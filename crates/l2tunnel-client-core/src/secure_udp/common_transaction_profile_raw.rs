@@ -24,7 +24,17 @@ impl Profile {
         initiator: transport::Config, responder: transport::Config, catalog: Catalog,
         parameters: transport::TransactionSettings, packet: PacketPolicy,
     ) -> io::Result<Self> {
-        Self::new_selected(connection, settings, peers, initiator, responder, catalog, parameters, Some(packet))
+        Self::new_selected(
+            connection,
+            settings,
+            peers,
+            initiator,
+            responder,
+            catalog,
+            parameters,
+            Some(packet),
+            None,
+        )
     }
     pub(super) fn select_raw(mut self, policy: PacketPolicy) -> io::Result<Self> {
         if self.settings.gate.path.client.is_ipv6() || self.settings.gate.path.server.is_ipv6() {
