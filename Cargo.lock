@@ -682,6 +682,9 @@ dependencies = [
 [[package]]
 name = "l2tunnel-fec"
 version = "0.1.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "l2tunnel-flow-control"
