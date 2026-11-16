@@ -556,7 +556,7 @@ impl Driver {
             .and_then(|v| v.checked_add(buffer_plan.capacity_bytes()))
             .and_then(|v| v.checked_add(input_plan.capacity_bytes()))
             .and_then(|v| v.checked_add(native_plan.capacity_bytes()))
-            .and_then(|v| v.checked_add(connection_plan.map_or(0, |plan| plan.capacity_bytes())))
+            .and_then(|v| v.checked_add(connection_plan.as_ref().map_or(0, |plan| plan.capacity_bytes())))
             .and_then(|v| v.checked_add(message_bytes))
             .and_then(|v| v.checked_add(input.io_capacity))
             .and_then(|v| v.checked_add(wrapper_plan.capacity_bytes()))

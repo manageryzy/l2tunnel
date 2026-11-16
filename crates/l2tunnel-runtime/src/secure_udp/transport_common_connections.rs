@@ -72,8 +72,9 @@ pub(super) struct Input {
 }
 impl Input {
     pub(super) fn new(limits: ConnectionIngressLimits, plan: native_storage::Plan<PendingInput>) -> io::Result<Self> {
+        let capacity_bytes = plan.capacity_bytes();
         let queue = native_storage::Queue::with_plan(plan)?;
-        if queue.capacity_bytes() != plan.capacity_bytes() || queue.capacity_bytes() > limits.capacity_bytes {
+        if queue.capacity_bytes() != capacity_bytes || queue.capacity_bytes() > limits.capacity_bytes {
             return Err(invalid("connection input capacity differs from its plan"));
         }
         Ok(Self { queue, limits, retained: 0, retried: 0, admitted: 0, dropped_full: 0, expired: 0 })
@@ -183,7 +184,7 @@ impl Driver {
 
     pub(super) fn retry_common_connection_input(&mut self, now: u64) -> io::Result<()> {
         let count = self.common.as_ref().and_then(|runtime| runtime.connection_input.as_ref())
-            .map_or(0, |input| input.queue.len()).min(self.config.work.receive_packets);
+            .map_or(0, |input| input.queue.len()).min(usize::try_from(self.config.work.receive_packets).map_err(invalid)?);
         if count == 0 || !self.check_expiry(now)? { return Ok(()); }
         for _ in 0..count {
             let Some((pending, bytes)) = self.common.as_ref().and_then(|runtime| runtime.connection_input.as_ref())

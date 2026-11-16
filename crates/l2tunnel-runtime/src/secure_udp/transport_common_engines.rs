@@ -1,6 +1,7 @@
 //! Exact leased intents over actual reserved common Bank generations.
 //! No method supplies authentication, a physical fence or a second transaction FSM.
 
+use super::common_contract;
 use super::transaction_family::{Backend, Reservation as ReservationContract};
 use l2tunnel::{
     record_bank as storage, record_configuration::Configuration as C, record_engine as records,
