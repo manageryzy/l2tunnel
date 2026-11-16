@@ -505,6 +505,7 @@ fn plan_with_ingress(
 ) -> io::Result<records::storage::Plan> {
     plan_with_options(config, identity, epoch, geometry, native, ingress, None)
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Exact existing plan inputs plus selected input custody.
 fn plan_with_options(
     config: C,
