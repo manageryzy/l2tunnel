@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (/tmp/l2tunnel-recursive-target/debug/deps/l2tunnel_fec-ef6ae4e7e379a216)
+
+running 3 tests
+test rolling::explicit::tests::explicit_original_queued_deadline_and_atomic_decoder_expiry ... ok
+test rolling::explicit::tests::explicit_constructor_storage_and_admission_failures_preserve_default_heap ... ok
+test rolling::explicit::tests::explicit_sparse_old_source_recovery_and_exact_coefficient_replay ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 0.01s
+

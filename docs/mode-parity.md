@@ -193,6 +193,12 @@ L2 and all existing entries retain their full scope.
 
 `coding.py:Decoder` performs coefficient/rank recovery. Bulk simulator repairs generally do **not** multiply and transmit actual payload bytes. `compact_wire.py` explicitly uses zero repair payload placeholders and a source ledger. The Rust FEC gate therefore requires real vector arithmetic and recovery from received bytes only, including nonzero/random payloads, partial symbols, lost contexts, and malformed coefficients. Passing the Python throughput experiment cannot satisfy this gate.
 
+The additive [legacy sliding/hybrid protocol component](modules/legacy-sliding.md)
+implements real-byte equations, causal feedback and residual ARQ in a pure library.
+It uses a new explicit-coefficient wire format and physical-send credit boundary;
+the documented packing, Common, carrier, platform and performance gaps keep both
+complete legacy P-* gates open. The contracts in the table are unchanged.
+
 ## Records, compression, wire framing, and MUX
 
 | Catalog ID | Existing Python implementation | Required variants and bounds | Rust milestone |

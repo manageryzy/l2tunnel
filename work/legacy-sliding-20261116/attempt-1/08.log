@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/home/mana/.codex/worktrees/recursive-fec-protocol/l2tunnel/tools/check_checklists.py", line 55, in <module>
+    main()
+  File "/home/mana/.codex/worktrees/recursive-fec-protocol/l2tunnel/tools/check_checklists.py", line 50, in main
+    result = validate(documents, modes)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/mana/.codex/worktrees/recursive-fec-protocol/l2tunnel/tools/check_checklists.py", line 34, in validate
+    raise ValueError(f"checked item lacks an evidence link: {identity}")
+ValueError: checked item lacks an evidence link: RRP-01
