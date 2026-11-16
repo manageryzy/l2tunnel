@@ -273,9 +273,10 @@ The preceding [batch9 scoped checkpoint](../work/parallel-features-20261115/para
 
 ## Reading order and detailed task lists
 
-The explicit fixed Common proxy slice and complete retained follow-up are tracked
-in [PCOM-01..PCOM-09](modules/common-tcp-proxy.md). Parent proxy, switching and
-platform gates remain unchanged.
+The explicit fixed and measured Common proxy slices and complete retained follow-up
+are tracked in [PCOM-01..PCOM-09](modules/common-tcp-proxy.md), including the finite
+[measured retained composition](modules/common-tcp-proxy-measured.md). Parent proxy,
+switching and platform gates remain unchanged.
 
 The current behavior-alignment work is tracked in
 [named Python compositions](modules/python-behavior-alignment.md), alongside

@@ -9,6 +9,13 @@ fn fixture_selected(
     hosts: &[Arc<Host>; 2],
     retained_close: bool,
 ) -> Result<([Prepared; 2], common_transaction_profile::Profile)> {
+    fixture_profile(hosts, retained_close, false)
+}
+fn fixture_profile(
+    hosts: &[Arc<Host>; 2],
+    retained_close: bool,
+    measured: bool,
+) -> Result<([Prepared; 2], common_transaction_profile::Profile)> {
     let TransactionPlans {
         plans,
         profile: old,
@@ -104,7 +111,21 @@ fn fixture_selected(
         connection, old.settings(), old.peers(), resources[0], resources[1],
         catalog.clone(), parameters, proxy.clone(),
     )?;
-    let profile = if retained_close {
+    let profile = if measured {
+        let selected = common_transaction_profile::Profile::new_proxy_measured_retained(
+            connection,
+            old.settings(),
+            old.peers(),
+            resources[0],
+            resources[1],
+            catalog,
+            parameters,
+            measured_common::config(proxy)?,
+        )?;
+        assert_ne!(selected.configuration()?, legacy.configuration()?);
+        assert!(selected.proxy_retirement());
+        selected
+    } else if retained_close {
         let selected = common_transaction_profile::Profile::new_proxy_retained(
             connection, old.settings(), old.peers(), resources[0], resources[1],
             catalog, parameters, proxy,
@@ -483,3 +504,9 @@ async fn common_proxy_abnormal_disconnect_observes_release_without_clean_close()
 
 #[path = "proxy_common_retirement.rs"]
 mod retirement;
+
+#[path = "proxy_common_measured.rs"]
+mod measured_common;
+
+#[path = "proxy_common_measured_policy.rs"]
+mod measured_policy;

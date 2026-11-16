@@ -1,7 +1,8 @@
-# Explicit fixed TCP proxy through Common records
+# Explicit TCP proxy through Common records
 
-Status: implemented and integration-tested finite slice; focused local Linux
-validation is recorded below.
+Status: fixed slice implemented and integration-tested; focused local Linux
+validation is recorded below. The additive measured slice has separate finite
+integration evidence in [PCOM-02a](common-tcp-proxy-measured.md).
 The complete proxy/Common mode remains open. This does not qualify kernel TUN,
 Windows/Android, native advertised-window control, or throughput.
 
@@ -14,6 +15,12 @@ Common configuration, admission, Noise and member authentication. Explicit
 owner, readiness, keyed operations, abort, release and reconnect machinery.
 The preexisting TLS fixed/measured constructors and production CLI keep their
 original selections. There is no new proxy CLI mode in this checkpoint.
+
+The additive explicit measured composition uses
+`Profile::new_proxy_measured_retained` and the same shared service. Its production
+call chain, receipt boundaries and pending finite verification are documented in
+[the measured Common slice](common-tcp-proxy-measured.md). The fixed slice and its
+recorded results below do not establish measured acceptance.
 
 The actual call chain is:
 
@@ -60,7 +67,7 @@ startup and shutdown semantics; fixed mode does not gain a new pre-stream queue-
 cap. Common's lease and physical output caps can only shorten the write cap. Startup remains bounded by the original
 membership/setup deadline through actual mutual proxy readiness. Terminal carrier
 failure wakes the same actor and awaits its owned child cleanup. Graceful stream
-shutdown waits any pending physical completion, then explicitly fails with
+shutdown in the old `new_proxy`/v1 selection waits any pending physical completion, then explicitly fails with
 `Unsupported`: no reliable session-close retirement owner is installed. It emits
 no synthetic EOF and cannot produce a clean `CloseReport`. The existing actor
 performs its original failure cleanup and the shared service observes actual release.
@@ -80,6 +87,7 @@ Transparent TUN still owns no endpoint cwnd; `exact_tcp_rwnd_control` remains fa
 
 - [x] [PCOM-01] Integrate and execute the fixed/full/one-channel Aligned direct-ARQ slice through actual authenticated original UDP, shared service, maintained native TCP endpoints, exact bidirectional opaque bytes/FIN, transparent bypass, management liveness and owned cleanup. Include admission refusal and original physical-completion cap evidence. Evidence: [actual shared-service fixture](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs), [typed record tests](../../crates/l2tunnel/src/record_engine/proxy_records_tests.rs), [physical bridge tests](../../crates/l2tunnel-runtime/src/proxy/common_bridge.rs), and [executed checks](#local-verification). Graceful close is explicitly refused and remains PCOM-09.
 - [ ] [PCOM-02] Integrate the existing measured controller without a second controller: preserve original measurement admission times, exact physical completion times and immutable token/ordinal callbacks; retain probe/report budgets, ACK provenance, growth/shrink and quiesce/drain semantics. Verify real ACK/window effects separately.
+- [x] [PCOM-02a] Verify the explicit measured/full/one-channel Aligned direct-ARQ composition through the shared service and original authenticated UDP owner, reusing the existing controller, immutable callbacks, actual-table observations and retained-close path. Evidence: [the executed measured slice](common-tcp-proxy-measured.md#executed-finite-verification). Exact per-token physical timestamp retention, native window qualification and the full PCOM-02 definition remain open.
 - [ ] [PCOM-03] Extend all required Common record families, codecs, FEC/repair/short/packed/rolling variants, configured multi-channel MUX and independent recovery owners. Map one logical proxy record to every actual physical fragment/copy and completion without early flush or duplicate debit; qualify mixed traffic/backpressure and finite resources.
 - [ ] [PCOM-04] Install paired-half and every required original carrier (including actual OpenVPN-like and raw TCP/HTTPS-like paths), retaining complete authentication/connection/five-tuple custody and platform constraints. Separate appearance parsing, interoperability and ISP behavior claims.
 - [ ] [PCOM-05] Implement authenticated epoch/digest transactions and idempotent drain barriers for proxy record changes while retaining old TCP flows, grants and readers. Define and implement explicitly permitted new-flow ownership transitions; no transparent-to-proxy local switch or config reload may seize existing TCP ownership. Preserve complete SW-11.
@@ -97,13 +105,15 @@ with `Unsupported` before new storage or epoch admission. Existing management ha
 no follower policy-rejection response for that case; this slice does not add one.
 
 
-## Selected retained-close implementation (authored, unexecuted)
+## Selected retained-close dependency
 
 An additive `Profile::new_proxy_retained` binds an explicit application/H0 domain
 before the existing immutable proxy commitment. `Profile::new_proxy` and its old
 wire/default selection remain unchanged and still refuse graceful close. No new
-CLI default or periodic key exchange is selected. This staged slice has not been
-built or executed; it does not change any checked evidence below.
+CLI default or periodic key exchange is selected. The root's staged slice was
+imported with source hashes and narrow compile/lint repairs; focused component
+and actual shared-service cases now pass in the
+[measured checkpoint](common-tcp-proxy-measured.md#executed-finite-verification).
 
 The existing actor passes its original minimum drain cap to the same bounded
 Bridge. Its single-byte EOF uses the same Pipeline and Aligned/direct ARQ. The
@@ -128,7 +138,7 @@ real Bridge EOF ports for final-source loss, first-final-feedback loss,
 duplicate-triggered ACKs, held retries, original-cap expiry and late receipt. A
 third authored case uses the actual shared service/original UDP/Noise/member path,
 maintained native TCP endpoints and existing quiesce/fence/join machinery. These
-cases have not run. End-to-end final-record/final-feedback loss, full selection,
+cases passed locally in that checkpoint. End-to-end final-record/final-feedback loss, full selection,
 native/platform/resource/performance and complete PCOM-09 remain required.
 
 ## Local verification
