@@ -97,6 +97,40 @@ with `Unsupported` before new storage or epoch admission. Existing management ha
 no follower policy-rejection response for that case; this slice does not add one.
 
 
+## Selected retained-close implementation (authored, unexecuted)
+
+An additive `Profile::new_proxy_retained` binds an explicit application/H0 domain
+before the existing immutable proxy commitment. `Profile::new_proxy` and its old
+wire/default selection remain unchanged and still refuse graceful close. No new
+CLI default or periodic key exchange is selected. This staged slice has not been
+built or executed; it does not change any checked evidence below.
+
+The existing actor passes its original minimum drain cap to the same bounded
+Bridge. Its single-byte EOF uses the same Pipeline and Aligned/direct ARQ. The
+maintained Reliable parser identifies the actual EOF `SourceId`; the code never
+converts a native record or physical packet ID into that source. A real peer ACK
+must retire the final source, including any exact physically held retry. Actual
+peer EOF, actor native/fence completion and child joins remain separate mandatory
+conditions. The same Driver retains duplicate-triggered feedback until the cap,
+then checks relevant user/record custody before waking the actor. Only afterward
+may the actor publish Closed or complete its administrative drain waiter.
+`Engine::drained()` is one local custody conjunct, never a peer-close proof, and
+unrelated periodic management/liveness output need not become globally empty.
+
+At the original cap, incomplete relevant output fails. Physical acceptance alone,
+ACK receipt with a still-held retry, local timeout, or cancelling ciphertext
+cannot produce clean closure. An explicit terminal failure wakes the actor and
+performs owned cleanup. Each peer's result is local; loss through the entire cap
+can yield different honest outcomes. Common reports no fabricated closed TLS lane.
+
+Two authored component cases use actual reserved Reliable senders/receivers and
+real Bridge EOF ports for final-source loss, first-final-feedback loss,
+duplicate-triggered ACKs, held retries, original-cap expiry and late receipt. A
+third authored case uses the actual shared service/original UDP/Noise/member path,
+maintained native TCP endpoints and existing quiesce/fence/join machinery. These
+cases have not run. End-to-end final-record/final-feedback loss, full selection,
+native/platform/resource/performance and complete PCOM-09 remain required.
+
 ## Local verification
 
 The isolated branch is based on source HEAD

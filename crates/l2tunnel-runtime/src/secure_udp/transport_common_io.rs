@@ -689,6 +689,19 @@ impl Driver {
                     .timing()?;
                 deadline = deadline.min(clock(self.origin, cap)?);
             }
+            if let Some(identity) = proxy_record
+                && let Some(bridge) = &runtime.proxy_bridge
+                && bridge.final_identity()? == Some(identity)
+            {
+                let owner::DataOwner::Common(state) = &self.owner else {
+                    return Err(protocol("Common final record lost actual Bank"));
+                };
+                let source = state.engine(epoch)?
+                    .proxy_output_source(&self.buffers.frame[..emission.bytes])
+                    .map_err(protocol)?
+                    .ok_or_else(|| protocol("Common final record has no actual ARQ source"))?;
+                bridge.bind_final_source(identity, source)?;
+            }
             runtime.sealed = Some(common::PendingWire {
                 proxy_record,
                 scope,
@@ -1164,6 +1177,11 @@ impl Driver {
         held_control: bool,
     ) -> io::Result<Instant> {
         let mut wake = self.lease;
+        if let Some(cap) = self.common.as_ref().and_then(|runtime| runtime.proxy_bridge.as_ref())
+            .map(|bridge| bridge.retirement_deadline()).transpose()?.flatten()
+        {
+            wake = wake.min(clock(self.origin, cap)?);
+        }
         if let Some(input) = self.common.as_ref().and_then(|runtime| runtime.connection_input.as_ref())
             && let Some(deadline) = input.snapshot().deadline_micros {
             wake = wake.min(deadline).min(add(now, self.config.work.receive_interval)?);

@@ -13,6 +13,7 @@ mod raw;
 pub struct CommonTransactionContract {
     expected: security::ConfigDigest,
     proxy_binding: Option<core::ConfigDigest>,
+    proxy_retirement: bool,
     role: security::Role,
     resources: Config,
     cover: cover::Config,
@@ -421,6 +422,7 @@ impl CommonTransactionContract {
         let result = Self {
             expected,
             proxy_binding: None,
+            proxy_retirement: false,
             role,
             resources,
             cover,
@@ -469,6 +471,19 @@ impl CommonTransactionContract {
         }
         self.proxy_binding = Some(binding);
         Ok(self)
+    }
+    /// Explicit immutable retained-close capability. Trusted construction must
+    /// bind its selection to the initial application/H0 before authentication.
+    pub fn with_proxy_retirement(mut self) -> io::Result<Self> {
+        if self.proxy_binding.is_none() {
+            return Err(invalid("retained retirement requires the actual proxy binding"));
+        }
+        self.proxy_retirement = true;
+        Ok(self)
+    }
+    /// True only for explicitly selected retained proxy retirement.
+    pub const fn proxy_retirement(&self) -> bool {
+        self.proxy_retirement
     }
     /// Complete fixed proxy policy included by the constructing authenticated plan.
     pub fn proxy_binding(&self) -> Option<core::ConfigDigest> {
