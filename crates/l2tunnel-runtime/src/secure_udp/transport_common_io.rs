@@ -237,13 +237,18 @@ impl Driver {
             self.counters.native_oversize = self.counters.native_oversize.saturating_add(1);
             return Ok(true);
         }
+        let connection_cap = if self.connection_scope(self.source_scope)? {
+            Some(add(before, self.config.native.stall_timeout)?.min(self.common_original_cap()?))
+        } else { None };
         let owner::DataOwner::Common(state) = &mut self.owner else {
             return Err(protocol("common ingress owner"));
         };
-        state
-            .entry(epoch)?
-            .enqueue_borrowed(engine::Tick(now), &output[..length])
-            .map_err(protocol)?;
+        if let Some(original_cap) = connection_cap {
+            state.entry(epoch)?.ingest_borrowed_at(engine::Tick(before), engine::Tick(now),
+                &output[..length], engine::Tick(original_cap)).map_err(protocol)?;
+        } else {
+            state.entry(epoch)?.enqueue_borrowed(engine::Tick(now), &output[..length]).map_err(protocol)?;
+        }
         self.counters.native_read = self.counters.native_read.saturating_add(1);
         Ok(true)
     }
@@ -640,46 +645,57 @@ impl Driver {
             .saturating_add(1);
         Ok(false)
     }
-    pub(super) fn send_common_carrier(
+    pub(super) fn send_common_carrier<R: super::raw_carrier::RawBacking>(
         &mut self,
-        socket: &mut carrier::IoOwner,
+        socket: &mut carrier::IoOwner<R>,
         now: u64,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<bool> {
-        if !self.prepare_common_wire(now)? {
-            return Ok(false);
-        }
-        let runtime = self
-            .common
-            .as_ref()
-            .ok_or_else(|| protocol("common carrier output owner"))?;
-        let pending = runtime
-            .sealed
-            .as_ref()
-            .ok_or_else(|| protocol("common carrier output custody"))?;
-        let identity = carrier::UserIdentity {
-            scope: pending.scope,
-            number: pending.sealed.number,
-            bytes: pending.sealed.bytes,
-            deadline: self
-                .origin
-                .checked_add(duration(pending.deadline))
-                .ok_or_else(exhausted)?,
-        };
-        match socket.try_user(identity, &runtime.wire[..pending.sealed.bytes])? {
-            carrier::SendProgress::Pending => Ok(false),
-            carrier::SendProgress::Whole { receipt, late } => {
-                self.complete_common_carrier(identity, receipt, late, &mut sample)
+        let result = (|| -> io::Result<bool> {
+            if !self.prepare_common_wire(now)? {
+                return Ok(false);
             }
+            let runtime = self
+                .common
+                .as_ref()
+                .ok_or_else(|| protocol("common carrier output owner"))?;
+            let pending = runtime
+                .sealed
+                .as_ref()
+                .ok_or_else(|| protocol("common carrier output custody"))?;
+            let identity = carrier::UserIdentity {
+                scope: pending.scope,
+                number: pending.sealed.number,
+                bytes: pending.sealed.bytes,
+                deadline: self
+                    .origin
+                    .checked_add(duration(pending.deadline))
+                    .ok_or_else(exhausted)?,
+            };
+            match socket.try_user(identity, &runtime.wire[..pending.sealed.bytes])? {
+                carrier::SendProgress::Pending => Ok(false),
+                carrier::SendProgress::Whole { receipt, late } => {
+                    self.complete_common_carrier(identity, receipt, late, &mut sample)
+                }
+            }
+        })();
+        // A terminal User/preparation error must not hide the other lane's
+        // irreversible Control receipt (or a saved User receipt). No new I/O is
+        // polled here: both existing physical facts are consumed exactly once.
+        let completed = self.complete_carrier_io(socket, &mut sample);
+        match result {
+            Err(error) => Err(error),
+            Ok(sent) => completed.map(|()| sent),
         }
     }
     pub(super) fn complete_common_carrier(
         &mut self,
         identity: carrier::UserIdentity,
-        receipt: crate::secure_udp::original_datagram::SendReceipt,
+        receipt: impl Into<carrier::PhysicalReceipt>,
         late: bool,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<bool> {
+        let receipt = receipt.into();
         // Physical facts are irreversible, including completion observed after a cap.
         self.counters.socket_accepted_packets =
             self.counters.socket_accepted_packets.saturating_add(1);
@@ -697,7 +713,10 @@ impl Driver {
         if pending.scope != identity.scope
             || pending.sealed.number != identity.number
             || pending.sealed.bytes != identity.bytes
-            || receipt.datagram_bytes != identity.bytes
+            || receipt.record_bytes != identity.bytes
+            || receipt
+                .udp_bytes
+                .is_some_and(|bytes| bytes < receipt.record_bytes || bytes > receipt.ip_bytes)
             || pending.cost != receipt.ip_bytes
             || !self.scope_registered(pending.scope)
         {
@@ -852,16 +871,19 @@ impl Driver {
             Err(error) => Err(error),
         }
     }
-    pub(super) fn receive_common_user(
+    pub(super) fn receive_common_user_at(
         &mut self,
         opened: record::Opened,
+        received: u64,
         now: u64,
     ) -> io::Result<()> {
         self.retry_common_feedback(now)?;
+        self.retry_common_connection_input(now)?;
         if self
             .common
             .as_ref()
             .is_some_and(|runtime| runtime.pending_feedback.is_some())
+            && !self.connection_scope(opened.scope)?
         {
             // Only one exact input is retained. Continue Control/Liveness reads;
             // additional lossy User packets cannot overwrite the retained ACK.
@@ -920,6 +942,12 @@ impl Driver {
                     self.info.role,
                 )?
             }
+            configuration::DirectionProfile::PerConnectionCompact(receive) => {
+                let configuration::DirectionProfile::PerConnectionCompact(send) = local.send().profile() else {
+                    return Err(protocol("connection directional family mismatch"));
+                };
+                common_connections::classify(body, *send, *receive, self.info.role)?
+            }
             configuration::DirectionProfile::Rolling { config, .. } => {
                 let recovery = config.scheduler.recovery;
                 let configuration::DirectionProfile::Rolling { config: send, .. } =
@@ -949,6 +977,11 @@ impl Driver {
                 }
             }
         };
+        if kind == engine::EmissionKind::Feedback
+            && self.common.as_ref().is_some_and(|runtime| runtime.pending_feedback.is_some()) {
+            self.counters.native_backpressure_drops = self.counters.native_backpressure_drops.saturating_add(1);
+            return Ok(());
+        }
         if reader.disposition == transaction::ReadDisposition::Staged
             && kind != engine::EmissionKind::Feedback
         {
@@ -956,27 +989,75 @@ impl Driver {
                 "staged common generation cannot admit native-producing data",
             ));
         }
+        let queued_rolling_input = self.config.rolling_ingress.is_some()
+            && matches!(
+                local.receive().profile(),
+                configuration::DirectionProfile::Rolling { .. }
+            )
+            && kind != engine::EmissionKind::Feedback;
         let width = usize::from(local.receive().channels());
         self.common
             .as_mut()
             .ok_or_else(|| protocol("common scan contract"))?
             .native_work[(epoch.0 % 2) as usize] = width;
+        let raw_connection = kind == engine::EmissionKind::UnreliableNative;
+        let mut original_deadline = if raw_connection {
+            self.raw_connection_deadline(opened.scope, received)?
+        } else { self.lease };
+        if raw_connection && now >= original_deadline {
+            return self.retain_common_connection_input(opened, received, now, original_deadline);
+        }
+        if queued_rolling_input
+            && let Some(cap) = self
+                .common_state()?
+                .operation_deadline()
+                .into_iter()
+                .chain(
+                    self.common
+                        .as_ref()
+                        .and_then(|runtime| runtime.outcome)
+                        .map(common_actions::outcome_deadline),
+                )
+                .min()
+        {
+            original_deadline =
+                original_deadline.min(u64::try_from(cap.as_micros()).map_err(invalid)?);
+        }
         let owner::DataOwner::Common(state) = &mut self.owner else {
             return Err(protocol("common receive owner"));
         };
-        match state.entry(epoch)?.accept_authenticated_at(
-            engine::Tick(now),
-            engine::Tick(now),
-            opened.number.0,
-            kind,
-            &mut self.buffers.plain[..opened.bytes],
-        ) {
+        let mut entry = state.entry(epoch)?;
+        let accepted = if queued_rolling_input || raw_connection {
+            entry.accept_authenticated_until(
+                engine::Tick(received),
+                engine::Tick(now),
+                engine::Tick(original_deadline),
+                opened.number.0,
+                kind,
+                &mut self.buffers.plain[..opened.bytes],
+            )
+        } else {
+            // Feedback and every unchanged family retain the existing service
+            // boundary; source-queue custody cannot monopolize reverse feedback.
+            entry.accept_authenticated_at(
+                engine::Tick(received),
+                engine::Tick(now),
+                opened.number.0,
+                kind,
+                &mut self.buffers.plain[..opened.bytes],
+            )
+        };
+        match accepted {
             Ok(()) => Ok(()),
-            Err(record_bank::Error::Engine(engine::Error::Aligned(
-                l2tunnel_aligned::Error::RecoveryPressure(l2tunnel_reliable::Error::Arq(
-                    recovery::RecoveryError::FeedbackAwaitingPhysical,
-                )),
-            ))) => self.retain_common_feedback(opened, kind, now),
+            Err(error) if common_connections::feedback_awaiting_physical(&error) =>
+                self.retain_common_feedback_at(opened, kind, received, now),
+            Err(record_bank::Error::Engine(engine::Error::Connections(
+                l2tunnel::connection_records::Error::UnreliableBusy))) =>
+                self.retain_common_connection_input(opened, received, now, original_deadline),
+            Err(record_bank::Error::Engine(engine::Error::Connections(error))) if error.is_backpressure() => {
+                self.counters.native_backpressure_drops = self.counters.native_backpressure_drops.saturating_add(1);
+                Ok(())
+            }
             Err(record_bank::Error::Engine(engine::Error::Aligned(error)))
                 if error.is_backpressure() =>
             {
@@ -1004,6 +1085,10 @@ impl Driver {
         held_control: bool,
     ) -> io::Result<Instant> {
         let mut wake = self.lease;
+        if let Some(input) = self.common.as_ref().and_then(|runtime| runtime.connection_input.as_ref())
+            && let Some(deadline) = input.snapshot().deadline_micros {
+            wake = wake.min(deadline).min(add(now, self.config.work.receive_interval)?);
+        }
         if let Some(pending) = self
             .common
             .as_ref()
@@ -1202,7 +1287,7 @@ fn classify(
 
 // Classification observes actual v2 source/feedback structure after the sole
 // Records opener authenticated it. It creates no new admission or replay proof.
-fn classify_compact(
+pub(super) fn classify_compact(
     body: &[u8],
     send: l2tunnel_reliable::CompactReliableConfig,
     receive: l2tunnel_reliable::CompactReliableConfig,
@@ -1231,11 +1316,12 @@ fn classify_compact(
 }
 
 impl Driver {
-    fn retain_common_feedback(
+    fn retain_common_feedback_at(
         &mut self,
         opened: record::Opened,
         kind: engine::EmissionKind,
         received: u64,
+        observed: u64,
     ) -> io::Result<()> {
         if kind != engine::EmissionKind::Feedback {
             return Err(protocol("physical feedback pressure on non-feedback body"));
@@ -1266,7 +1352,7 @@ impl Driver {
         {
             deadline = deadline.min(u64::try_from(cap.as_micros()).map_err(invalid)?);
         }
-        if received >= deadline {
+        if received > observed || observed >= deadline {
             self.terminal = Some(StopReason::PolicyTimeout);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1346,11 +1432,7 @@ impl Driver {
                 runtime.observation_dirty = true;
                 Ok(true)
             }
-            Err(record_bank::Error::Engine(engine::Error::Aligned(
-                l2tunnel_aligned::Error::RecoveryPressure(l2tunnel_reliable::Error::Arq(
-                    recovery::RecoveryError::FeedbackAwaitingPhysical,
-                )),
-            ))) => Ok(false),
+            Err(error) if common_connections::feedback_awaiting_physical(&error) => Ok(false),
             Err(error) => Err(protocol(error)),
         }
     }

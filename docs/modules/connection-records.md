@@ -2,12 +2,38 @@
 
 Status: implemented pure component with four executed protocol cases. No default
 or named profile selection changes. This is a prerequisite for full PBA-03;
-Common Engine/Bank/runtime/service installation remains required and open.
+The actual tag8 Engine/Bank consumer is now implemented in the worktree but has
+not yet been compiled or executed. Runtime/service installation remains open.
 
 The named `quic-overhead-1/2/3` reference constructs sixteen independent CompactTCP
 objects, each with directional recovery and codec contexts, and shares physical
 Links/events. The existing Rust Compact tags6/7 retain one shared duplex body
 owner. A channel count alone does not change that topology.
+
+## Next selected-owner integration in progress
+
+The next additive component slice supplies explicit bounded source-free ACK
+send/receive/native custody and immutable flow claims in the same collection.
+An optional per-direction policy provisions actual fixed slabs; the old omitted
+policy continues to refuse raw admission. A complete277-byte directional codec
+is a prerequisite for explicit tag8, not an installed Engine/runtime profile.
+Actual common Pipeline metadata now retains original received/admitted time and
+an optional original cap; old APIs select equal times and no new cap. Follow-on
+Engine admission must preserve this metadata and the earliest held ACK age.
+These new bodies pass source-stable Build39 and six actual collection cases plus
+five Pipeline handoff cases in [Cases25](../../work/parallel-features-20261115/parallel-tcp-cases-attempt-25/validation.json).
+The new raw ACK cases cover immutable flow claims, complete directional policy,
+original caps, exact wire debit, Busy retention and physical retirement without
+recovery debt. PCO-05/06 and full PBA-03 remain open: the complete tag8
+Engine/Bank/runtime/service topology is not installed by these component passes.
+
+The newly integrated explicit tag8 consumer selects that same collection behind
+one actual Pipeline, preserves its original received/cap metadata, and dispatches
+real physical/native custody tokens. Recovered and source-free native identities
+remain distinct; source-free ACKs create no reliable native-prefix debt. Its
+fixed-cohort capability explicitly reports `flow_reuse=false`, and passive
+retirement cannot discard live claims. Two new consumer/timing regressions are
+authored but unexecuted. PCO-05/06 retain their complete runtime and reuse gates.
 
 ## First deliverable and ownership
 
@@ -16,8 +42,8 @@ reserved `aligned::Endpoint` Compact owners. It supplies no classifier, Pipeline
 cryptography, socket, clock, task or congestion controller. Future Engine wiring
 must select it through one actual shared Pipeline and the existing single
 authenticated User/carrier path. Existing constructors, tags and defaults remain
-unchanged. Tag8 remains a proposed explicit CompleteV2 integration, not a claimed
-installed profile.
+unchanged. The explicit CompleteV2 tag8 source consumer described above has no
+runtime or named-profile acceptance claim yet.
 
 `Config { owners, incarnation, send, receive, send_carrier_overhead_bytes,
 receive_carrier_overhead_bytes }` requires owners1..=256, a positive

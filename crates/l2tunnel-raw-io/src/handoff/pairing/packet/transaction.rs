@@ -1251,6 +1251,84 @@ impl<I: PacketIo + Send + 'static> PacketCarrier<I> {
             Err(e) => Err(self.fail(e)),
         }
     }
+    /// Exact immutable physical geometry checked against every occupied original.
+    pub fn geometry(&self) -> Result<RecordGeometry, Error> {
+        self.check()?;
+        if !self.ready {
+            return Err(Error::Proof);
+        }
+        let geometry = self.policy.record_geometry()?;
+        for lane in self.lanes.iter().flatten() {
+            let state = lock(&lane.io.state)?;
+            if state.config.mtu != geometry.path_mtu || state.policy != self.policy {
+                return Err(Error::Proof);
+            }
+        }
+        if self.lanes.iter().flatten().count() != self.count() {
+            return Err(Error::Proof);
+        }
+        Ok(geometry)
+    }
+    /// Actual immutable authenticated packet policy, without any transfer authority.
+    pub fn policy(&self) -> PacketPolicy {
+        self.policy
+    }
+    /// Actual complete policy commitment accepted by the original raw transition.
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.policy_digest
+    }
+    /// Exact occupied original tuples in First/Second order, with no dummy lane.
+    pub fn lane_endpoints(
+        &self,
+    ) -> Result<[Option<(std::net::SocketAddr, std::net::SocketAddr)>; 2], Error> {
+        self.geometry()?;
+        let mut result = [None, None];
+        for (target, lane) in result.iter_mut().zip(&self.lanes) {
+            if let Some(lane) = lane {
+                let state = lock(&lane.io.state)?;
+                *target = Some((state.config.local.into(), state.config.peer.into()));
+            }
+        }
+        Ok(result)
+    }
+    /// Number of actual occupied original owners; never a synthetic duplex width.
+    pub fn lane_count(&self) -> usize {
+        self.count()
+    }
+    /// Original setup cap; observing it never grants another setup interval.
+    pub fn setup_deadline(&self) -> Instant {
+        self.deadline
+    }
+    /// Existing physical-service, transition and liveness wakes; no new timer owner.
+    pub fn next_wake(&self) -> Result<Instant, Error> {
+        self.check()?;
+        let mut wake = self.tick.deadline();
+        if !self.ready {
+            wake = wake.min(self.timer.deadline());
+        }
+        for lane in self.lanes.iter().flatten() {
+            if self.ready {
+                wake = wake.min(
+                    lane.last_alive
+                        .checked_add(Duration::from_secs(15))
+                        .ok_or(Error::Exhausted)?,
+                );
+                if lane.ping.is_none() {
+                    wake = wake.min(
+                        lane.last_ping
+                            .checked_add(Duration::from_secs(5))
+                            .ok_or(Error::Exhausted)?,
+                    );
+                }
+            } else if let Some(last) = lane.last_transition {
+                wake = wake.min(
+                    last.checked_add(Duration::from_millis(250))
+                        .ok_or(Error::Exhausted)?,
+                );
+            }
+        }
+        Ok(wake)
+    }
     /// Maximum complete upper recovery record under the authenticated packet policy.
     pub fn max_record_bytes(&self) -> usize {
         self.policy.body_limit()

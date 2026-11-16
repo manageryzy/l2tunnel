@@ -30,7 +30,8 @@ fn udp_values(kind: cover::Appearance) -> Result<[C; 3]> {
             c::Profile::Rolling { .. }
             | c::Profile::RollingCopies { .. }
             | c::Profile::AlignedCompact { .. }
-            | c::Profile::PackedCompact { .. } => {
+            | c::Profile::PackedCompact { .. }
+            | c::Profile::PerConnectionCompact { .. } => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "legacy three-family fixture does not select this profile",
@@ -70,8 +71,18 @@ fn contracts_with_catalog_and_work(
     work: usize,
     rolling_work: Option<l2tunnel_fec::rolling::WorkBudget>,
 ) -> Result<[CommonTransactionContract; 2]> {
+    contracts_with_catalog_and_options(kind, catalog, work, rolling_work, None)
+}
+fn contracts_with_catalog_and_options(
+    kind: cover::Appearance,
+    catalog: Catalog,
+    work: usize,
+    rolling_work: Option<l2tunnel_fec::rolling::WorkBudget>,
+    rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
+) -> Result<[CommonTransactionContract; 2]> {
     let mut base = config(kind);
     base.rolling_work = rolling_work;
+    base.rolling_ingress = rolling_ingress;
     base.work.native_write_batch = work;
     base.report_interval = None;
     base.lifetime.lease = Duration::from_secs(60);
@@ -982,3 +993,6 @@ mod compact_feedback_input;
 
 #[path = "transport_common_ingress_tests.rs"]
 mod ack_ingress;
+
+#[path = "transport_common_connection_tests.rs"]
+mod connections;
