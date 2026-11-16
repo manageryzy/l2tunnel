@@ -183,7 +183,7 @@ following are evidence boundaries, not a declaration that the target is running:
 | Genuine QUIC | Maintained QUIC connection with DATAGRAM data and scoped historical Linux native receipts. | Keep distinct from the owner's QUIC-header-only appearance profile and its shared-session integration. |
 | OpenVPN-like UDP | Preserved custom-gate native slices; additive outer-wire/control codec and actual same-socket TLS/member carrier. The selected shared-session Common Driver/service and finite APIv4 case exchange all four actual record families without exporter resealing, including explicit ARQ-only Aligned/Packed. | Production TAP/TUN CLI now has four finite clean cases; complete factory/service fault and resource matrices, standard-dissector capture and full native/platform/ISP qualification remain open. The historical custom 144-byte gate is a separate path. |
 | HTTPS | Focused real TLS/HTTP2 streaming code; separate raw TLS-to-packet owner and four historical clean Linux integrity cases. | HTTP2 does not satisfy the requested TCP/TLS-to-ACK-independent packet path; broader raw feasibility remains open. |
-| Platforms | Linux has named, finite native compositions. Windows is a status/help scaffold; Android has no JNI/VpnService. | New common-session support, Windows and Android execution are unqualified. |
+| Platforms | Linux has named, finite native compositions. Windows has an explicit foreground Wintun L3/TCP-TLS source implementation; Android has no JNI/VpnService. | New common-session support, Windows and Android execution are unqualified. |
 
 The [fourth record-family checkpoint](modules/rolling-common-records.md) is an
 actual pure Engine/Bank composition with explicit rolling work and move-only
@@ -752,8 +752,10 @@ liveness and private control deadlines do not satisfy the new recovery contract.
 The Android crate is currently an rlib/cdylib staging target with no JNI ABI.
 Native platform integration and native-device tests remain M5 gates. Cross-building
 portable contracts alone does not validate a platform client.
-The Windows entry point is currently a help/status scaffold and rejects runtime
-execution. Linux has implemented TAP/TUN adapters and finite named native tests;
+The Windows entry point now implements an explicit foreground Wintun L3/TCP-TLS
+connection through the shared service and [safe platform adapter](modules/windows-wintun.md).
+Native device execution is unqualified. Linux has implemented TAP/TUN adapters
+and finite named native tests;
 the common WireGuard-like session and minimal media appearance have no platform
 execution evidence yet. Keep those statuses separate from the wrapper contracts.
 

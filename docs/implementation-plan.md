@@ -254,7 +254,7 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `crates/l2tunnel-platform-linux`, `crates/l2tunnel-platform-vxlan`, `crates/l2tunnel-vxlan` | Native device/VTEP boundaries and portable VXLAN codec | Linux TAP/TUN and fixed-peer VXLAN qualified; broad VTEP switching/offloads pending |
 | `crates/l2tunnel-client-core` | Shared CLI/GUI lifecycle and local API | Managed TCP, base UDP and Swift paths use the shared service; explicit Common Prepared/Handle and APIv4 carry full configuration/status/catalog/keyed operations, with finite authenticated original-UDP/local-socket cross-profile evidence. Existing APIv1/v2/v3 bytes remain unchanged; Common CLI is wired to the same Prepared/Run and has strict full64 plan/inspection evidence. Four production Linux TAP/TUN cases pass external CLI execution and runtime-failure API survival. Complete failure/resource/lifecycle/native matrices, default retained recovery and GUI remain open |
 | `apps/l2tunneld`, `apps/l2tunnel-linux` | Linux server/client entry points | Real authenticated packet forwarding and supported local administrative actions |
-| `apps/l2tunnel-windows` | Windows service/client, Wintun or TAP | Status/help CLI; runtime returns nonzero |
+| `apps/l2tunnel-windows` | Windows service/client, Wintun or TAP | Explicit foreground Wintun L3/TCP-TLS source implementation via shared service; native qualification, service and TAP remain open |
 | `apps/l2tunnel-android` | Rust Android embedding library; later narrow JNI | rlib/cdylib staging crate, no JNI |
 | `apps/l2tunnelctl` | Local status and reload control | Private Unix status/compression requests; full versioned deployable config parser pending |
 | `simulator/` | Existing reference algorithms, experiments and golden oracle generation | Preserved existing Python project |
@@ -339,7 +339,7 @@ Additional unfinished source and integration boundaries:
 
 | Unfinished boundary | Responsibility |
 | --- | --- |
-| Native Windows/Android adapter crates | Reviewed driver/FD/JNI boundaries and native device lifecycle |
+| Native Windows/Android adapter crates | Windows foreground Wintun safe adapter is implemented; native qualification, service/TAP and Android driver/FD/JNI lifecycle remain open |
 | `clients/desktop`, `clients/android` | Future desktop GUI and Kotlin Android GUI/VpnService shell |
 | Cross-carrier secure-session lifecycle | Complete the existing pure security/Noise/control implementation draft across every carrier, including fresh-DH exchange and default retained-state recovery; parent SEC-* gates remain open |
 | Additional carrier and appearance composition | Preserve implemented QUIC-header/RTP codecs and the selected UDP driver while qualifying native use and other carriers; no native QUIC controller or full WebRTC is implied |

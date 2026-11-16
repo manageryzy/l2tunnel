@@ -666,6 +666,11 @@ integration or performance acceptance.
 
 ## M5 clients and validation
 
+The additive [Windows foreground Wintun slice](modules/windows-wintun.md) tracks
+WFG-01..05 beneath unchanged CL-25..27/APP-03/TEST-14 requirements. It uses
+the existing managed service and a fixed safe dependency API; local checks and
+Windows cross-compilation are separate from still-unexecuted native device gates.
+
 - [ ] [APP-01] Complete CL-01..CL-16 shared client core, versioned local API and full CLI operations before adding GUI-specific protocol logic.
 - [ ] [APP-02] Complete CL-17..CL-21 desktop GUI with a documented toolkit choice and shared service/API behavior.
 - [ ] [APP-03] Complete CL-22..CL-31 Linux/Windows/Android service/device/credential lifecycle and Android GUI integration.

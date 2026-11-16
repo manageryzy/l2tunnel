@@ -13,7 +13,7 @@ lifecycle paths; no complete GUI/API parity or default state-retaining outage
 recovery is claimed by that partial implementation.
 See [client runtime](modules/client-runtime.md), [local API](modules/local-api.md)
 and [native evidence](implementation-status.md) for exact implemented scope.
-Windows remains a staging entry point; Android has no JNI or application shell.
+Windows now has an explicit foreground Wintun L3/TCP-TLS source implementation through the same service API; native execution remains unqualified. See [the Windows slice](modules/windows-wintun.md). Android has no JNI or application shell.
 
 Keep task IDs stable when splitting work into issues. Completing a design does
 not complete its implementation item. Each completed item needs an evidence link
@@ -44,8 +44,8 @@ protocol crates remain independent of Tokio, OS handles, clocks and privileges.
 | Existing `client-core::local`; possible later `l2tunnel-control-api` crate | Bounded Unix status/switch schema; richer events, revisions and operation IDs remain planned | Service/client boundary; distinct from the peer wire protocol |
 | Existing partial `crates/l2tunnel-runtime` | Async execution, timers, socket ownership and managed device forwarding; persistence/telemetry remain planned | Runtime outside public protocol API; injected backend interfaces for client-core |
 | Existing partial `crates/l2tunnel-platform-linux` | TAP/TUN descriptors; helper, network setup and service lifecycle remain planned | Linux-only adapter with one documented ioctl FFI boundary |
-| Planned `crates/l2tunnel-platform-windows` | Wintun/TAP adapters, Windows service integration, native credentials and owned network configuration | Windows-only adapter; independently reviewed driver/FFI boundary |
-| Existing `apps/l2tunnel-linux`; staging `apps/l2tunnel-windows` | Runnable Linux entry point; Windows currently provides help/version/plan only and rejects runtime startup | Planned common client-core/runtime reuse; Windows service/device behavior requires independent implementation and native qualification |
+| Existing partial `crates/l2tunnel-platform-windows` | Wintun L3 safe dependency adapter and owned foreground device/address/MTU; TAP, service and native credentials remain planned | Fixed safe dependency API, unchanged unsafe prohibition; native lifecycle qualification remains open |
+| Existing `apps/l2tunnel-linux`; partial `apps/l2tunnel-windows` | Linux entry point and explicit Windows Wintun L3 foreground TCP/TLS connect | Windows uses shared Prepared/Run/Handle and real device I/O; service, other modes and native qualification remain open |
 | Existing `apps/l2tunneld` | Listener/server lifecycle and administrative endpoint | Reuse local control types where meaningful; reject client-only operations |
 | Existing `apps/l2tunnelctl` | CLI commands and machine-readable output | Uses local API; an explicit foreground mode may embed the same client-core |
 | Planned `clients/desktop` | Nonprivileged desktop GUI, profiles, status, operation progress and diagnostics | Linux/Windows first; framework selected at CL-17, no second protocol engine |
@@ -237,6 +237,9 @@ complete it.
   redaction; do not require an interactive desktop keyring for unattended service.
 
 ### Windows service and native adapters
+
+The [foreground Wintun slice](modules/windows-wintun.md) supplies a bounded first
+implementation under CL-26; it does not close or reduce CL-25..27.
 
 - [ ] [CL-25] Implement an installed Windows service plus a nonprivileged
   CLI/GUI connection. Scope named-pipe ACLs and administrative actions explicitly;
