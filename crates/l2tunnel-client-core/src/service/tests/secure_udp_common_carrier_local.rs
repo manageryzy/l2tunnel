@@ -17,6 +17,7 @@ fn arq_only_descriptor(value: common::Descriptor) -> Result<common::Descriptor> 
         | common::Profile::AlignedCompact { .. }
         | common::Profile::PackedCompact { .. }
         | common::Profile::Rolling { .. }
+        | common::Profile::PerConnectionCompact { .. }
         | common::Profile::RollingCopies { .. } => return Ok(value),
     }
     Ok(common::Descriptor::new(
@@ -124,6 +125,7 @@ fn assert_arq_only(value: common::Configuration) {
         | common::Profile::AlignedCompact { .. }
         | common::Profile::PackedCompact { .. }
         | common::Profile::Rolling { .. }
+        | common::Profile::PerConnectionCompact { .. }
         | common::Profile::RollingCopies { .. } => {}
     }
 }
