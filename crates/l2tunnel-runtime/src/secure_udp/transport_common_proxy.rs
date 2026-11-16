@@ -45,7 +45,7 @@ pub(crate) fn run_common_proxy_records(
 }
 
 impl Driver {
-    pub(super) fn observe_proxy_retirement(&self, runtime: &common::Runtime) -> io::Result<()> {
+    pub(in crate::secure_udp::transport) fn observe_proxy_retirement(&self, runtime: &common::Runtime) -> io::Result<()> {
         let Some(bridge) = &runtime.proxy_bridge else { return Ok(()); };
         let source = bridge.final_source()?;
         let engine = self.common_state()?.engine(core::Epoch(self.source_scope.epoch.0))?;
