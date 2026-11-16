@@ -192,16 +192,40 @@ async fn acknowledged_but_physically_retained_final_retry_fails_without_false_pe
     b.bridge.advance_retirement(Some(b.source), b.owner.source_retired(b.source)?, b.owner.drained())?;
     assert!(poll_once(a_wait.as_mut()).is_pending());
     tokio::time::advance(ms(1)).await;
-    assert_eq!(a.bridge.advance_retirement(Some(a.source), a.owner.source_retired(a.source)?,
-        a.owner.drained()).unwrap_err().kind(), io::ErrorKind::TimedOut);
-    b.bridge.advance_retirement(Some(b.source), b.owner.source_retired(b.source)?, b.owner.drained())?;
-    assert!(matches!(poll_once(a_wait.as_mut()), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut));
-    assert!(matches!(poll_once(b_wait.as_mut()), Poll::Ready(Ok(()))), "do not invent the peer's unobserved result");
+    assert_eq!(
+        a.bridge
+            .advance_retirement(
+                Some(a.source),
+                a.owner.source_retired(a.source)?,
+                a.owner.drained()
+            )
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+    b.bridge.advance_retirement(
+        Some(b.source),
+        b.owner.source_retired(b.source)?,
+        b.owner.drained(),
+    )?;
+    assert!(
+        matches!(poll_once(a_wait.as_mut()), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut)
+    );
+    assert!(
+        matches!(poll_once(b_wait.as_mut()), Poll::Ready(Ok(()))),
+        "do not invent the peer's unobserved result"
+    );
     assert_eq!(a.owner.pending_data_output(), Some(retry_token));
     // The late physical fact is consumed by the actual owner, but can never
     // resurrect the failed bridge or renew its original retirement cap.
     a.owner.confirm_output_at(ms(101), ms(10), retry_token)?;
     assert!(a.owner.source_retired(a.source)?);
-    assert_eq!(a.bridge.advance_retirement(Some(a.source), true, true).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        a.bridge
+            .advance_retirement(Some(a.source), true, true)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
     Ok(())
 }
