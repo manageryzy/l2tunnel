@@ -1,12 +1,15 @@
 //! `hub` local CLI command group:
 //! - `l2tunnelctl hub init --mode l2-switch|l2-vxlan|l2-per-peer-tap|l3-shared-tun|l3-per-peer-tun
-//!       --output DIR [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--vxlan-bind IP:PORT]
-//!       [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
+//!       --output DIR [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--quic-bind IP:PORT]
+//!       [--vxlan-bind IP:PORT] [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
 //!       [--domain ID[:VNI[:TAP]]] [--host-tun VRF:DEV] [--json]`
-//! - `l2tunnelctl hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|tcp
+//! - `l2tunnelctl hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|tcp|quic
 //!       --remote IP:PORT [--device DEV] [--domain-id ID] [--forced-vni VNI] [--client-isolation]
 //!       [--allowed-ips CIDR,...] [--assigned-ipv4 IP] [--vrf-id N] [--routing-link-local]
-//!       [--sni HOST] [--per-peer-device DEV] [--json]`
+//!       [--sni HOST] [--per-peer-device DEV] [--share-uri] [--include-secrets] [--json]`
+//! - `l2tunnelctl hub share --config PATH [--name NAME] [--tun CIDR] [--routes CIDR,...]
+//!       [--dns IP,...] [--include-secrets] [--json]`
+//! - `l2tunnelctl hub import --uri URI|- --output DIR [--name NAME] [--device DEV] [--json]`
 //! - `l2tunnelctl hub validate --config PATH [--json]`
 
 use super::{Exit, Usage, usage};
@@ -17,10 +20,12 @@ use crate::hub_config::{
     HubHostTunConfig, HubInitRequest, HubPeerL2Config, HubPeerL3Config, HubPeerPlacementConfig,
     HubServerFileConfig, add_hub_peer, init_hub_bundle, remove_hub_peer,
 };
+use crate::local::share_uri::{HubShareProfile, MAX_SHARE_URI_BYTES};
+use crate::local::validate_profile_name;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Value options and flags accepted by `hub` subcommands.
 pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
@@ -60,9 +65,19 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
                 "--sni",
                 "--per-peer-device",
             ],
-            &["--client-isolation", "--routing-link-local"],
+            &[
+                "--client-isolation",
+                "--routing-link-local",
+                "--share-uri",
+                "--include-secrets",
+            ],
         ),
         "remove-peer" => (&["--hub-dir", "--name"], &[]),
+        "share" => (
+            &["--config", "--name", "--tun", "--routes", "--dns"],
+            &["--include-secrets"],
+        ),
+        "import" => (&["--uri", "--output", "--name", "--device"], &[]),
         "validate" => (&["--config"], &[]),
         "status" | "peers" | "fdb" => (&[], &[]),
         "kick" => (&["--peer-id"], &[]),
@@ -75,10 +90,28 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum HubCommand {
     Init(Box<HubInitRequest>),
-    AddPeer(Box<HubAddPeerRequest>),
+    AddPeer {
+        req: Box<HubAddPeerRequest>,
+        share_uri: bool,
+        include_secrets: bool,
+    },
     RemovePeer {
         hub_dir: PathBuf,
         name: String,
+    },
+    Share {
+        config: PathBuf,
+        name: Option<String>,
+        tun: Option<String>,
+        routes: Vec<String>,
+        dns: Vec<String>,
+        include_secrets: bool,
+    },
+    Import {
+        uri: String,
+        output: PathBuf,
+        name: Option<String>,
+        device: Option<String>,
     },
     Validate {
         config: PathBuf,
@@ -390,17 +423,21 @@ pub(super) fn parse(
                 None
             };
 
-            Ok(HubCommand::AddPeer(Box::new(HubAddPeerRequest {
-                hub_dir,
-                name,
-                carrier,
-                remote,
-                device,
-                l2,
-                l3,
-                per_peer_device,
-                sni,
-            })))
+            Ok(HubCommand::AddPeer {
+                req: Box::new(HubAddPeerRequest {
+                    hub_dir,
+                    name,
+                    carrier,
+                    remote,
+                    device,
+                    l2,
+                    l3,
+                    per_peer_device,
+                    sni,
+                }),
+                share_uri: flag("--share-uri") || flag("--include-secrets"),
+                include_secrets: flag("--include-secrets"),
+            })
         }
         "remove-peer" => {
             let hub_dir = PathBuf::from(
@@ -413,6 +450,62 @@ pub(super) fn parse(
                 .ok_or_else(|| usage("hub remove-peer requires --name NAME"))?
                 .clone();
             Ok(HubCommand::RemovePeer { hub_dir, name })
+        }
+        "share" => {
+            let config = PathBuf::from(
+                options
+                    .get("--config")
+                    .ok_or_else(|| usage("hub share requires --config PATH"))?,
+            );
+            let name = options.get("--name").cloned();
+            let tun = options.get("--tun").cloned();
+            let routes = options
+                .get("--routes")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dns = options
+                .get("--dns")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(HubCommand::Share {
+                config,
+                name,
+                tun,
+                routes,
+                dns,
+                include_secrets: flag("--include-secrets"),
+            })
+        }
+        "import" => {
+            let uri = options
+                .get("--uri")
+                .ok_or_else(|| usage("hub import requires --uri URI (or --uri - for stdin)"))?
+                .clone();
+            let output = PathBuf::from(
+                options
+                    .get("--output")
+                    .ok_or_else(|| usage("hub import requires --output DIR"))?,
+            );
+            let name = options.get("--name").cloned();
+            let device = options.get("--device").cloned();
+            Ok(HubCommand::Import {
+                uri,
+                output,
+                name,
+                device,
+            })
         }
         "validate" => {
             let config = PathBuf::from(
@@ -536,20 +629,68 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
                 Exit::Failed
             }
         },
-        HubCommand::AddPeer(req) => match add_hub_peer(&req) {
+        HubCommand::AddPeer {
+            req,
+            share_uri,
+            include_secrets,
+        } => match add_hub_peer(&req) {
             Ok(res) => {
+                let encoded_uri = if share_uri {
+                    match HubClientFileConfig::load(&res.client_config)
+                        .map_err(|e| e.to_string())
+                        .and_then(|cli_cfg| {
+                            HubShareProfile::from_hub_client_config(
+                                Some(&res.name),
+                                &cli_cfg,
+                                &req.hub_dir,
+                                include_secrets,
+                            )
+                            .and_then(|p| p.encode())
+                            .map_err(|e| e.to_string())
+                        }) {
+                        Ok(uri) => Some(uri),
+                        Err(e) => {
+                            let _ = writeln!(err, "hub add-peer share URI failed: {e}");
+                            return Exit::Failed;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let write_res = if json {
-                    serde_json::to_writer_pretty(&mut *out, &res)
+                    let payload = if let Some(uri) = &encoded_uri {
+                        serde_json::json!({
+                            "peer_id": res.peer_id,
+                            "name": res.name,
+                            "client_config": res.client_config,
+                            "server_config": res.server_config,
+                            "share_uri": uri,
+                            "includes_secrets": include_secrets,
+                        })
+                    } else {
+                        serde_json::json!(res)
+                    };
+                    serde_json::to_writer_pretty(&mut *out, &payload)
                         .and_then(|()| writeln!(out).map_err(serde_json::Error::io))
                         .map_err(std::io::Error::other)
                 } else {
-                    writeln!(
+                    let first = writeln!(
                         out,
                         "Added peer '{}' (id={}) -> {}",
                         res.name,
                         res.peer_id,
                         res.client_config.display()
-                    )
+                    );
+                    if let (Ok(()), Some(uri)) = (&first, &encoded_uri) {
+                        let kind = if include_secrets {
+                            "provisioning (CONTAINS SECRETS)"
+                        } else {
+                            "public"
+                        };
+                        writeln!(out, "  share_uri ({kind}): {uri}")
+                    } else {
+                        first
+                    }
                 };
                 if write_res.is_ok() {
                     Exit::Completed
@@ -588,6 +729,145 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
                 Exit::Failed
             }
         },
+        HubCommand::Share {
+            config,
+            name,
+            tun,
+            routes,
+            dns,
+            include_secrets,
+        } => {
+            let cli_cfg = match HubClientFileConfig::load(&config) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writeln!(err, "hub share failed: {e}");
+                    return Exit::Failed;
+                }
+            };
+            let base_dir = config.parent().unwrap_or_else(|| Path::new("."));
+            let inferred_name = name.or_else(|| {
+                config
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.strip_prefix("client-").unwrap_or(s))
+                    .filter(|s| validate_profile_name(s).is_ok())
+                    .map(str::to_owned)
+            });
+            let mut share = match HubShareProfile::from_hub_client_config(
+                inferred_name.as_deref(),
+                &cli_cfg,
+                base_dir,
+                include_secrets,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "hub share failed: {e}");
+                    return Exit::Failed;
+                }
+            };
+            share.tun = tun;
+            share.routes = routes;
+            share.dns = dns;
+            let encoded = match share.encode() {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = writeln!(err, "hub share failed: {e}");
+                    return Exit::Failed;
+                }
+            };
+            let write_res = if json {
+                let payload = serde_json::json!({
+                    "uri": encoded,
+                    "name": share.name,
+                    "layer": share.layer,
+                    "carrier": share.carrier,
+                    "remote": share.remote,
+                    "noise": share.noise,
+                    "includes_secrets": include_secrets,
+                });
+                serde_json::to_writer_pretty(&mut *out, &payload)
+                    .and_then(|()| writeln!(out).map_err(serde_json::Error::io))
+                    .map_err(std::io::Error::other)
+            } else {
+                writeln!(out, "{encoded}")
+            };
+            if write_res.is_ok() {
+                Exit::Completed
+            } else {
+                Exit::Failed
+            }
+        }
+        HubCommand::Import {
+            uri,
+            output,
+            name,
+            device,
+        } => {
+            let raw_uri = if uri == "-" {
+                let mut buf = String::new();
+                let mut limited = std::io::stdin()
+                    .lock()
+                    .take(u64::try_from(MAX_SHARE_URI_BYTES + 64).unwrap_or(16_448));
+                if let Err(e) = limited.read_to_string(&mut buf) {
+                    let _ = writeln!(err, "hub import failed reading stdin: {e}");
+                    return Exit::Failed;
+                }
+                buf
+            } else {
+                uri
+            };
+            let parsed = match HubShareProfile::decode(&raw_uri) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "hub import failed: {e}");
+                    return Exit::Failed;
+                }
+            };
+            let res =
+                match parsed.materialize_client_config(&output, name.as_deref(), device.as_deref())
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = writeln!(err, "hub import failed: {e}");
+                        return Exit::Failed;
+                    }
+                };
+            let write_res = if json {
+                serde_json::to_writer_pretty(&mut *out, &res)
+                    .and_then(|()| writeln!(out).map_err(serde_json::Error::io))
+                    .map_err(std::io::Error::other)
+            } else {
+                let mut r = writeln!(
+                    out,
+                    "Imported hub client '{}' (layer={}, carrier={}, remote={}) -> {}",
+                    res.name,
+                    res.layer,
+                    res.carrier,
+                    res.remote,
+                    res.client_config.display()
+                );
+                if r.is_ok() {
+                    r = writeln!(
+                        out,
+                        "  connect: l2tunneld hub-connect --config {}",
+                        res.client_config.display()
+                    );
+                }
+                if r.is_ok() && res.generated_keys {
+                    r = writeln!(
+                        out,
+                        "  note: public URI imported; fresh local client keys generated. Register on hub-server.json:\n    noise_public_hex:  {}\n    member_public_hex: {}",
+                        res.client_noise_public_hex, res.member_public_hex
+                    );
+                }
+                r
+            };
+            if write_res.is_ok() {
+                Exit::Completed
+            } else {
+                Exit::Failed
+            }
+        }
         HubCommand::Validate { config } => {
             if let Ok(srv) = HubServerFileConfig::load(&config) {
                 let summary = serde_json::json!({
@@ -693,5 +973,96 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
                 Exit::Failed
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("l2t-hub-cli-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn cli_hub_add_peer_share_and_import_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let base = temp_dir("share-import");
+        let srv_dir = base.join("srv");
+        let imp_dir = base.join("imp");
+
+        // 1. hub init
+        let mut init_opts = BTreeMap::new();
+        init_opts.insert("--mode".into(), "l3-shared-tun".into());
+        init_opts.insert("--output".into(), srv_dir.display().to_string());
+        init_opts.insert("--udp-bind".into(), "127.0.0.1:4433".into());
+        init_opts.insert("--noise".into(), "ikpsk2".into());
+        let init_cmd = parse("init", &[], &init_opts, |_| false).map_err(|u| u.0)?;
+        let (mut out, mut err_buf) = (Vec::new(), Vec::new());
+        assert_eq!(run(init_cmd, true, &mut out, &mut err_buf), Exit::Completed);
+
+        // 2. hub add-peer --share-uri --include-secrets --json
+        let mut add_opts = BTreeMap::new();
+        add_opts.insert("--hub-dir".into(), srv_dir.display().to_string());
+        add_opts.insert("--name".into(), "alice".into());
+        add_opts.insert("--carrier".into(), "quic-like".into());
+        add_opts.insert("--remote".into(), "127.0.0.1:4433".into());
+        add_opts.insert("--allowed-ips".into(), "10.231.0.10/32".into());
+        let add_cmd = parse("add-peer", &[], &add_opts, |f| {
+            matches!(f, "--share-uri" | "--include-secrets")
+        })
+        .map_err(|u| u.0)?;
+        out.clear();
+        err_buf.clear();
+        assert_eq!(run(add_cmd, true, &mut out, &mut err_buf), Exit::Completed);
+        let add_json: serde_json::Value = serde_json::from_slice(&out)?;
+        let add_uri = add_json["share_uri"]
+            .as_str()
+            .ok_or("missing share_uri in add-peer JSON")?
+            .to_owned();
+        assert!(add_uri.starts_with("l2tunnel://v1/hub-connect?"));
+        assert_eq!(add_json["includes_secrets"], serde_json::json!(true));
+
+        // 3. hub share (public by default -> omits secrets)
+        let mut share_opts = BTreeMap::new();
+        share_opts.insert(
+            "--config".into(),
+            srv_dir.join("client-alice.json").display().to_string(),
+        );
+        share_opts.insert("--tun".into(), "10.231.0.10/24".into());
+        let share_cmd = parse("share", &[], &share_opts, |_| false).map_err(|u| u.0)?;
+        out.clear();
+        err_buf.clear();
+        assert_eq!(
+            run(share_cmd, false, &mut out, &mut err_buf),
+            Exit::Completed
+        );
+        let pub_uri = String::from_utf8(out.clone())?.trim().to_owned();
+        assert!(pub_uri.starts_with("l2tunnel://v1/hub-connect?name=alice&layer=tun"));
+        assert!(pub_uri.contains("&tun=10.231.0.10%2F24"));
+        assert!(!pub_uri.contains("&key="));
+        assert!(!pub_uri.contains("&member="));
+        assert!(!pub_uri.contains("&psk="));
+
+        // 4. hub import (full provisioning URI -> matches original client-alice.json)
+        let mut imp_opts = BTreeMap::new();
+        imp_opts.insert("--uri".into(), add_uri);
+        imp_opts.insert("--output".into(), imp_dir.display().to_string());
+        let imp_cmd = parse("import", &[], &imp_opts, |_| false).map_err(|u| u.0)?;
+        out.clear();
+        err_buf.clear();
+        assert_eq!(run(imp_cmd, true, &mut out, &mut err_buf), Exit::Completed);
+        let imp_json: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(imp_json["generated_keys"], serde_json::json!(false));
+        let orig = HubClientFileConfig::load(&srv_dir.join("client-alice.json"))?;
+        let imported = HubClientFileConfig::load(&imp_dir.join("client-alice.json"))?;
+        assert_eq!(orig, imported);
+
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
     }
 }

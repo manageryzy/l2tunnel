@@ -134,7 +134,12 @@ pub(super) const HELP: &str =
                [--allowed-macs MAC,...] [--client-isolation] [--max-macs N]
                [--allowed-ips CIDR,...] [--assigned-ipv4 IP] [--assigned-ipv6 IP] [--vrf-id N]
                [--routing-link-local] [--per-peer-device DEV] [--sni HOST]
+               [--share-uri] [--include-secrets]
   hub remove-peer --hub-dir DIR --name NAME
+  hub share --config PATH [--name NAME] [--tun CIDR] [--routes CIDR,...] [--dns IP,...] [--include-secrets]
+      (encode a multi-client hub client-<name>.json into an l2tunnel://v1/hub-connect?... URI)
+  hub import --uri URI|- --output DIR [--name NAME] [--device DEV]
+      (materialize an l2tunnel://v1/hub-connect?... URI into DIR/client-<name>.json; use --uri - for stdin)
   hub validate --config PATH
   hub status|peers|fdb --control-socket PATH
   hub kick --control-socket PATH --peer-id ID

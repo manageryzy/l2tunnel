@@ -1,19 +1,29 @@
-//! Versioned `l2tunnel://v1/connect?...` share URI codec for quick profile
-//! exchange across CLI (`l2tunnelctl`), Desktop GUI, and Android clients.
+//! Versioned `l2tunnel://v1/connect?...` (1-to-1 Common v1) and
+//! `l2tunnel://v1/hub-connect?...` (multi-client Hub v2) share URI codecs for
+//! quick profile exchange across CLI (`l2tunnelctl`), Desktop GUI, and Android.
 //!
-//! By default, [`ShareProfile::from_profile_document`] emits ONLY public
-//! connection parameters and the peer's public Noise key (`include_secrets = false`).
+//! By default, [`ShareProfile::from_profile_document`] and
+//! [`HubShareProfile::from_hub_client_config`] emit ONLY public connection
+//! parameters and server public trust material (`include_secrets = false`).
 //! Private credentials (`adm`, `key`, `member`, `psk`) are only embedded on
 //! explicit caller opt-in and must never be written to logs or diagnostics.
+use crate::hub_config::{HUB_CONFIG_VERSION, HubClientFileConfig};
 use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole, validate_profile_name};
+use l2tunnel_auth::MemberKey;
+use l2tunnel_handshake::LocalSecret;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
-/// URI prefix for version-1 client connect sharing.
+/// URI prefix for version-1 1-to-1 Common client connect sharing.
 pub const SHARE_URI_PREFIX: &str = "l2tunnel://v1/connect";
+/// URI prefix for version-1 multi-client Hub client connect sharing.
+pub const HUB_SHARE_URI_PREFIX: &str = "l2tunnel://v1/hub-connect";
 /// Maximum accepted URI length in bytes.
 pub const MAX_SHARE_URI_BYTES: usize = 16_384;
 /// Maximum raw member PKCS#8 DER length accepted inside a share URI.
@@ -746,6 +756,618 @@ impl ShareProfile {
     }
 }
 
+/// Optional explicit-opt-in secret material carried inside a hub provisioning URI.
+#[derive(Clone, Eq, PartialEq, Default)]
+pub struct HubShareSecrets {
+    /// 32-byte client Noise X25519 private key (`client_noise_secret_hex`).
+    pub noise_private: Option<[u8; 32]>,
+    /// Client Ed25519 PKCS#8 DER bytes (`member_pkcs8_hex`).
+    pub member_pk8: Option<Vec<u8>>,
+    /// 32-byte per-peer Noise PSK (`psk_hex`, only for `ikpsk2`).
+    pub noise_psk: Option<[u8; 32]>,
+}
+
+impl HubShareSecrets {
+    /// Whether any secret credential is populated.
+    pub fn is_empty(&self) -> bool {
+        self.noise_private.is_none() && self.member_pk8.is_none() && self.noise_psk.is_none()
+    }
+}
+
+impl fmt::Debug for HubShareSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubShareSecrets")
+            .field("noise_private", &self.noise_private.is_some())
+            .field("member_pk8", &self.member_pk8.is_some())
+            .field("noise_psk", &self.noise_psk.is_some())
+            .finish()
+    }
+}
+
+/// Portable multi-client Hub share payload encoded by `l2tunnel://v1/hub-connect?...`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HubShareProfile {
+    /// Optional suggested peer/client name (`[a-z0-9._-]`).
+    pub name: Option<String>,
+    /// Inner packet layer: `"tap"` (L2 Ethernet/VXLAN) or `"tun"` (L3 IP).
+    pub layer: String,
+    /// Carrier: `"quic-like"`, `"media-like"`, `"tls-like"`, `"tcp"`, or `"quic"`.
+    pub carrier: String,
+    /// Remote hub endpoint (`IP:port` or `host:port`).
+    pub remote: String,
+    /// Noise handshake profile (`"ik"` or `"ikpsk2"`).
+    pub noise: String,
+    /// Pinned 32-byte hub server Noise static X25519 public key (required).
+    pub server_pub: [u8; 32],
+    /// Optional local TAP/TUN device name (e.g. `l2t0`).
+    pub device: Option<String>,
+    /// Optional cover ClientHello SNI DNS name for outer TLS (`tcp`).
+    pub sni: Option<String>,
+    /// Optional outer TLS certificate verification hostname (`tcp`/`quic`).
+    pub server_name: Option<String>,
+    /// Optional 32-byte SHA-256 leaf server certificate pin (`tcp`/`quic`).
+    pub server_pin: Option<[u8; 32]>,
+    /// Optional own-server CA/leaf DER certificate (`tcp`/`quic`, bounded to [`MAX_CA_DER_BYTES`]).
+    pub ca_der: Option<Vec<u8>>,
+    /// Handshake completion timeout in seconds (`1..=120`, default `15`).
+    pub handshake_seconds: u16,
+    /// Optional client TUN CIDR hint (e.g. `10.231.0.10/24`).
+    pub tun: Option<String>,
+    /// Optional comma-separated CIDR routes hint (e.g. `10.231.0.0/24`).
+    pub routes: Vec<String>,
+    /// Optional DNS servers hint.
+    pub dns: Vec<String>,
+    /// Optional opt-in secret provisioning fields (absent in default public URIs).
+    pub secrets: HubShareSecrets,
+}
+
+/// Result of materializing a [`HubShareProfile`] into a local `client-<name>.json` bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HubImportResult {
+    /// Effective peer/client name.
+    pub name: String,
+    /// Written `client-<name>.json` path (mode `0600` on Unix).
+    pub client_config: PathBuf,
+    /// Written `server.cert.der` path if the URI carried a `ca=` certificate.
+    pub tls_ca_der: Option<PathBuf>,
+    /// Inner packet layer (`tap` or `tun`).
+    pub layer: String,
+    /// Carrier (`quic-like`, `media-like`, `tls-like`, `tcp`, or `quic`).
+    pub carrier: String,
+    /// Remote hub endpoint (`IP:PORT`).
+    pub remote: String,
+    /// Whether fresh local client keys were generated (true when importing a public URI).
+    pub generated_keys: bool,
+    /// Derived client Noise static X25519 public key (64 hex chars).
+    pub client_noise_public_hex: String,
+    /// Derived client Ed25519 member public key (64 hex chars).
+    pub member_public_hex: String,
+    /// Optional TUN CIDR hint from the URI.
+    pub tun: Option<String>,
+    /// Optional CIDR routes hint from the URI.
+    pub routes: Vec<String>,
+    /// Optional DNS servers hint from the URI.
+    pub dns: Vec<String>,
+}
+
+impl HubShareProfile {
+    /// Validate bounds and field syntax.
+    pub fn validate(&self) -> Result<(), ShareUriError> {
+        if let Some(name) = &self.name {
+            validate_profile_name(name).map_err(err)?;
+        }
+        if !matches!(self.layer.as_str(), "tap" | "tun") {
+            return Err(err(format!(
+                "invalid hub share URI layer '{}' (expected tap|tun)",
+                self.layer
+            )));
+        }
+        if !matches!(
+            self.carrier.as_str(),
+            "quic-like" | "media-like" | "tls-like" | "tcp" | "quic"
+        ) {
+            return Err(err(format!(
+                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|tcp|quic)",
+                self.carrier
+            )));
+        }
+        if self.remote.trim().is_empty()
+            || self.remote.contains(char::is_whitespace)
+            || !self.remote.contains(':')
+        {
+            return Err(err("remote must be a non-empty host:port"));
+        }
+        if !matches!(self.noise.as_str(), "ik" | "ikpsk2") {
+            return Err(err(format!("unsupported Noise profile: {}", self.noise)));
+        }
+        if let Some(dev) = &self.device
+            && (dev.is_empty()
+                || dev.len() > 15
+                || !dev
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        {
+            return Err(err(format!("invalid device name: {dev}")));
+        }
+        if let Some(sni) = &self.sni {
+            l2tunnel_auth::ClientSni::named(sni)
+                .map_err(|_| err(format!("invalid cover SNI DNS name: {sni}")))?;
+        }
+        if let Some(server_name) = &self.server_name
+            && (server_name.is_empty()
+                || server_name.len() > 253
+                || server_name.contains(char::is_whitespace))
+        {
+            return Err(err("invalid server_name"));
+        }
+        if let Some(ca) = &self.ca_der
+            && (ca.is_empty() || ca.len() > MAX_CA_DER_BYTES)
+        {
+            return Err(err("CA DER certificate length out of bounds"));
+        }
+        if !(1..=120).contains(&self.handshake_seconds) {
+            return Err(err("hs must be in 1..=120"));
+        }
+        if let Some(tun) = &self.tun {
+            validate_cidr(tun)?;
+        }
+        for route in &self.routes {
+            validate_cidr(route)?;
+        }
+        for dns in &self.dns {
+            dns.parse::<IpAddr>()
+                .map_err(|_| err(format!("invalid DNS IP address: {dns}")))?;
+        }
+        if let Some(pk8) = &self.secrets.member_pk8
+            && (pk8.len() < 32 || pk8.len() > MAX_MEMBER_DER_BYTES)
+        {
+            return Err(err("member PKCS#8 length out of bounds"));
+        }
+        if self.secrets.noise_psk.is_some() && self.noise != "ikpsk2" {
+            return Err(err("psk requires noise=ikpsk2"));
+        }
+        Ok(())
+    }
+
+    /// Encode this hub profile into a canonical `l2tunnel://v1/hub-connect?...` URI.
+    pub fn encode(&self) -> Result<String, ShareUriError> {
+        self.validate()?;
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(name) = &self.name {
+            pairs.push(("name", percent_encode(name)));
+        }
+        pairs.push(("layer", self.layer.clone()));
+        pairs.push(("carrier", self.carrier.clone()));
+        pairs.push(("remote", percent_encode(&self.remote)));
+        pairs.push(("noise", self.noise.clone()));
+        pairs.push(("server_pub", hex_encode(&self.server_pub)));
+        if let Some(device) = &self.device {
+            pairs.push(("device", percent_encode(device)));
+        }
+        if let Some(sni) = &self.sni {
+            pairs.push(("sni", percent_encode(sni)));
+        }
+        if let Some(server_name) = &self.server_name {
+            pairs.push(("server_name", percent_encode(server_name)));
+        }
+        if let Some(pin) = &self.server_pin {
+            pairs.push(("pin", hex_encode(pin)));
+        }
+        if let Some(ca) = &self.ca_der {
+            pairs.push(("ca", base64url_encode(ca)));
+        }
+        if self.handshake_seconds != 15 {
+            pairs.push(("hs", self.handshake_seconds.to_string()));
+        }
+        if let Some(tun) = &self.tun {
+            pairs.push(("tun", percent_encode(tun)));
+        }
+        if !self.routes.is_empty() {
+            pairs.push(("routes", percent_encode(&self.routes.join(","))));
+        }
+        if !self.dns.is_empty() {
+            pairs.push(("dns", percent_encode(&self.dns.join(","))));
+        }
+        if let Some(key) = &self.secrets.noise_private {
+            pairs.push(("key", hex_encode(key)));
+        }
+        if let Some(member) = &self.secrets.member_pk8 {
+            pairs.push(("member", base64url_encode(member)));
+        }
+        if let Some(psk) = &self.secrets.noise_psk {
+            pairs.push(("psk", hex_encode(psk)));
+        }
+        let mut out = String::from(HUB_SHARE_URI_PREFIX);
+        out.push('?');
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+        }
+        if out.len() > MAX_SHARE_URI_BYTES {
+            return Err(err("encoded hub share URI exceeds maximum length"));
+        }
+        Ok(out)
+    }
+
+    /// Parse and validate an `l2tunnel://v1/hub-connect?...` URI.
+    pub fn decode(raw: &str) -> Result<Self, ShareUriError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_SHARE_URI_BYTES {
+            return Err(err("hub share URI is empty or exceeds size limit"));
+        }
+        if !trimmed.is_ascii() {
+            return Err(err("hub share URI must be ASCII"));
+        }
+        let (without_frag, fragment) = match trimmed.split_once('#') {
+            Some((head, frag)) => (head, Some(percent_decode(frag)?)),
+            None => (trimmed, None),
+        };
+        let (head, query) = without_frag
+            .split_once('?')
+            .ok_or_else(|| err("hub share URI missing query parameters"))?;
+        if !head.eq_ignore_ascii_case(HUB_SHARE_URI_PREFIX) {
+            return Err(err(format!(
+                "unsupported hub share URI prefix (expected {HUB_SHARE_URI_PREFIX}?...)"
+            )));
+        }
+        let mut map = BTreeMap::<String, String>::new();
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| err(format!("malformed query parameter: {pair}")))?;
+            let key = k.to_ascii_lowercase();
+            let val = percent_decode(v)?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(err(format!("duplicate query parameter: {key}")));
+            }
+        }
+        for known_only in map.keys() {
+            if !matches!(
+                known_only.as_str(),
+                "name"
+                    | "layer"
+                    | "carrier"
+                    | "remote"
+                    | "noise"
+                    | "server_pub"
+                    | "device"
+                    | "sni"
+                    | "server_name"
+                    | "pin"
+                    | "ca"
+                    | "hs"
+                    | "tun"
+                    | "routes"
+                    | "dns"
+                    | "key"
+                    | "member"
+                    | "psk"
+            ) {
+                return Err(err(format!("unknown query parameter: {known_only}")));
+            }
+        }
+        let layer = map
+            .get("layer")
+            .cloned()
+            .ok_or_else(|| err("missing required layer=tap|tun"))?;
+        let carrier = map
+            .get("carrier")
+            .cloned()
+            .ok_or_else(|| err("missing required carrier="))?;
+        let remote = map
+            .get("remote")
+            .cloned()
+            .ok_or_else(|| err("missing required remote=host:port"))?;
+        let server_pub_hex = map
+            .get("server_pub")
+            .ok_or_else(|| err("missing required server_pub=<64-hex>"))?;
+        let server_pub = hex_decode_32(server_pub_hex)?;
+        let name = map
+            .get("name")
+            .cloned()
+            .or(fragment)
+            .filter(|s| !s.trim().is_empty());
+        let noise = map.get("noise").cloned().unwrap_or_else(|| "ik".to_owned());
+        let device = map.get("device").cloned().filter(|s| !s.is_empty());
+        let sni = map.get("sni").cloned().filter(|s| !s.is_empty());
+        let server_name = map.get("server_name").cloned().filter(|s| !s.is_empty());
+        let server_pin = map.get("pin").map(|h| hex_decode_32(h)).transpose()?;
+        let ca_der = map.get("ca").map(|b| base64url_decode(b)).transpose()?;
+        let handshake_seconds = map
+            .get("hs")
+            .map(|s| s.parse::<u16>().map_err(|_| err("invalid hs")))
+            .transpose()?
+            .unwrap_or(15);
+        let tun = map.get("tun").cloned().filter(|s| !s.is_empty());
+        let routes = map
+            .get("routes")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dns = map
+            .get("dns")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let secrets = HubShareSecrets {
+            noise_private: map.get("key").map(|h| hex_decode_32(h)).transpose()?,
+            member_pk8: map.get("member").map(|b| base64url_decode(b)).transpose()?,
+            noise_psk: map.get("psk").map(|h| hex_decode_32(h)).transpose()?,
+        };
+        let parsed = Self {
+            name,
+            layer,
+            carrier,
+            remote,
+            noise,
+            server_pub,
+            device,
+            sni,
+            server_name,
+            server_pin,
+            ca_der,
+            handshake_seconds,
+            tun,
+            routes,
+            dns,
+            secrets,
+        };
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Build a [`HubShareProfile`] from a validated [`HubClientFileConfig`].
+    ///
+    /// Relative `tls_ca_der` paths are resolved against `base_dir` (the parent
+    /// directory of `client-<name>.json`). Private client credentials (`key`,
+    /// `member`, `psk`) are embedded ONLY when `include_secrets` is `true`.
+    pub fn from_hub_client_config(
+        name: Option<&str>,
+        cfg: &HubClientFileConfig,
+        base_dir: &Path,
+        include_secrets: bool,
+    ) -> Result<Self, ShareUriError> {
+        cfg.validate().map_err(|e| err(e.to_string()))?;
+        let server_pub = hex_decode_32(&cfg.server_noise_public_hex)?;
+        let server_pin = cfg
+            .server_pin_sha256
+            .as_deref()
+            .map(hex_decode_32)
+            .transpose()?;
+        let ca_der = match &cfg.tls_ca_der {
+            Some(rel_or_abs) => {
+                let path = if rel_or_abs.is_absolute() {
+                    rel_or_abs.clone()
+                } else {
+                    base_dir.join(rel_or_abs)
+                };
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| err(format!("cannot read {}: {e}", path.display())))?;
+                if bytes.is_empty() || bytes.len() > MAX_CA_DER_BYTES {
+                    return Err(err(format!(
+                        "{} exceeds maximum hub share URI CA size ({MAX_CA_DER_BYTES} bytes)",
+                        path.display()
+                    )));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+        let handshake_seconds =
+            u16::try_from(cfg.handshake_timeout_secs).map_err(|_| err("hs out of range"))?;
+        let mut secrets = HubShareSecrets::default();
+        if include_secrets {
+            secrets.noise_private = Some(hex_decode_32(&cfg.client_noise_secret_hex)?);
+            secrets.member_pk8 = Some(hex_decode_vec(&cfg.member_pkcs8_hex)?);
+            if cfg.noise_profile == "ikpsk2"
+                && let Some(psk_hex) = &cfg.psk_hex
+            {
+                secrets.noise_psk = Some(hex_decode_32(psk_hex)?);
+            }
+        }
+        let share = Self {
+            name: name.map(str::to_owned),
+            layer: cfg.layer.clone(),
+            carrier: cfg.carrier.clone(),
+            remote: cfg.remote.to_string(),
+            noise: cfg.noise_profile.clone(),
+            server_pub,
+            device: cfg.device.clone(),
+            sni: cfg.sni.clone(),
+            server_name: cfg.server_name.clone(),
+            server_pin,
+            ca_der,
+            handshake_seconds,
+            tun: None,
+            routes: Vec::new(),
+            dns: Vec::new(),
+            secrets,
+        };
+        share.validate()?;
+        Ok(share)
+    }
+
+    /// Materialize this [`HubShareProfile`] into `output_dir/client-<name>.json`
+    /// (mode `0600` on Unix) and `output_dir/server.cert.der` (when `ca=` is present).
+    ///
+    /// If the URI is a public onboarding URI (missing `key`/`member`, or `psk`
+    /// for `ikpsk2`), fresh local client keys are generated and their public
+    /// keys are returned in [`HubImportResult`] so the operator can register
+    /// them in `hub-server.json`.
+    pub fn materialize_client_config(
+        &self,
+        output_dir: &Path,
+        name_override: Option<&str>,
+        device_override: Option<&str>,
+    ) -> Result<HubImportResult, ShareUriError> {
+        self.validate()?;
+        let name = name_override
+            .or(self.name.as_deref())
+            .unwrap_or("hub-client")
+            .to_owned();
+        validate_profile_name(&name).map_err(err)?;
+
+        let remote_addr: SocketAddr = self.remote.parse().map_err(|_| {
+            err(format!(
+                "hub client config requires numeric IP:PORT remote (got '{}')",
+                self.remote
+            ))
+        })?;
+        if matches!(self.carrier.as_str(), "tcp" | "quic") && self.ca_der.is_none() {
+            return Err(err(
+                "tcp/quic hub share URI is missing ca= (DER certificate)",
+            ));
+        }
+
+        std::fs::create_dir_all(output_dir)
+            .map_err(|e| err(format!("cannot create {}: {e}", output_dir.display())))?;
+
+        let (tls_ca_rel, tls_ca_abs) = if let Some(ca) = &self.ca_der {
+            let ca_path = write_key_file(output_dir, "server.cert.der", ca)?;
+            (Some(PathBuf::from("server.cert.der")), Some(ca_path))
+        } else {
+            (None, None)
+        };
+
+        let mut generated_keys = false;
+        let noise_priv = match self.secrets.noise_private {
+            Some(k) => Zeroizing::new(k),
+            None => {
+                generated_keys = true;
+                random_32_bytes()?
+            }
+        };
+        let client_noise_pub = LocalSecret::new(noise_priv.clone()).public_key();
+
+        let member_pk8 = match &self.secrets.member_pk8 {
+            Some(der) => Zeroizing::new(der.clone()),
+            None => {
+                generated_keys = true;
+                Zeroizing::new(
+                    MemberKey::generate_pkcs8()
+                        .map_err(|e| err(format!("Ed25519 keygen failed: {e:?}")))?,
+                )
+            }
+        };
+        let member_pub = MemberKey::from_pkcs8(&member_pk8)
+            .map_err(|e| err(format!("invalid member PKCS#8 key: {e:?}")))?
+            .public_key();
+
+        let psk_hex = if self.noise == "ikpsk2" {
+            match self.secrets.noise_psk {
+                Some(p) => Some(hex_encode(&p)),
+                None => {
+                    generated_keys = true;
+                    Some(hex_encode(&*random_32_bytes()?))
+                }
+            }
+        } else {
+            None
+        };
+
+        let server_name = self.server_name.clone().or_else(|| {
+            matches!(self.carrier.as_str(), "tcp" | "quic")
+                .then(|| "hub.l2tunnel.internal".to_owned())
+        });
+        let device = device_override
+            .map(str::to_owned)
+            .or_else(|| self.device.clone());
+
+        let client_cfg = HubClientFileConfig {
+            version: HUB_CONFIG_VERSION,
+            layer: self.layer.clone(),
+            carrier: self.carrier.clone(),
+            remote: remote_addr,
+            device,
+            noise_profile: self.noise.clone(),
+            client_noise_secret_hex: hex_encode(&*noise_priv),
+            server_noise_public_hex: hex_encode(&self.server_pub),
+            psk_hex,
+            member_pkcs8_hex: hex_encode(&member_pk8),
+            tls_ca_der: tls_ca_rel,
+            server_name,
+            sni: self.sni.clone(),
+            server_pin_sha256: self.server_pin.map(|p| hex_encode(&p)),
+            handshake_timeout_secs: u64::from(self.handshake_seconds),
+        };
+        client_cfg.validate().map_err(|e| err(e.to_string()))?;
+
+        let encoded = serde_json::to_vec_pretty(&client_cfg)
+            .map_err(|e| err(format!("cannot serialize hub client JSON: {e}")))?;
+        let client_config = write_key_file(output_dir, &format!("client-{name}.json"), &encoded)?;
+
+        Ok(HubImportResult {
+            name,
+            client_config,
+            tls_ca_der: tls_ca_abs,
+            layer: self.layer.clone(),
+            carrier: self.carrier.clone(),
+            remote: remote_addr.to_string(),
+            generated_keys,
+            client_noise_public_hex: hex_encode(&client_noise_pub.0),
+            member_public_hex: hex_encode(&member_pub.0),
+            tun: self.tun.clone(),
+            routes: self.routes.clone(),
+            dns: self.dns.clone(),
+        })
+    }
+}
+
+/// Either a 1-to-1 Common share URI (`l2tunnel://v1/connect?...`) or a
+/// multi-client Hub share URI (`l2tunnel://v1/hub-connect?...`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AnyShareUri {
+    /// 1-to-1 Common v1 profile (`l2tunnel://v1/connect?...`).
+    Common(Box<ShareProfile>),
+    /// Multi-client Hub v2 profile (`l2tunnel://v1/hub-connect?...`).
+    Hub(Box<HubShareProfile>),
+}
+
+impl AnyShareUri {
+    /// Dispatch and decode either `l2tunnel://v1/connect?...` or `l2tunnel://v1/hub-connect?...`.
+    pub fn decode(raw: &str) -> Result<Self, ShareUriError> {
+        let trimmed = raw.trim();
+        let without_frag = trimmed.split_once('#').map_or(trimmed, |(h, _)| h);
+        let head = without_frag
+            .split_once('?')
+            .map_or(without_frag, |(h, _)| h);
+        if head.eq_ignore_ascii_case(HUB_SHARE_URI_PREFIX) {
+            Ok(Self::Hub(Box::new(HubShareProfile::decode(trimmed)?)))
+        } else if head.eq_ignore_ascii_case(SHARE_URI_PREFIX) {
+            Ok(Self::Common(Box::new(ShareProfile::decode(trimmed)?)))
+        } else {
+            Err(err(format!(
+                "unsupported share URI prefix (expected {SHARE_URI_PREFIX}?... or {HUB_SHARE_URI_PREFIX}?...)"
+            )))
+        }
+    }
+}
+
+fn random_32_bytes() -> Result<Zeroizing<[u8; 32]>, ShareUriError> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(&mut *out)
+        .map_err(|_| err("system randomness unavailable"))?;
+    Ok(out)
+}
+
 fn read_raw_32(path: &Path) -> Result<[u8; 32], ShareUriError> {
     let bytes =
         std::fs::read(path).map_err(|e| err(format!("cannot read {}: {e}", path.display())))?;
@@ -1173,5 +1795,243 @@ mod tests {
 
         std::fs::remove_dir_all(&base_dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn canonical_hub_share_uri_public_and_provisioning_round_trip() -> Result<(), ShareUriError> {
+        let tap_public = HubShareProfile {
+            name: Some("branch-a".into()),
+            layer: "tap".into(),
+            carrier: "quic-like".into(),
+            remote: "203.0.113.10:4433".into(),
+            noise: "ik".into(),
+            server_pub: [0x11; 32],
+            device: Some("tap0".into()),
+            sni: None,
+            server_name: None,
+            server_pin: None,
+            ca_der: None,
+            handshake_seconds: 15,
+            tun: None,
+            routes: Vec::new(),
+            dns: Vec::new(),
+            secrets: HubShareSecrets::default(),
+        };
+        let tap_uri = tap_public.encode()?;
+        // Exact canonical vector shared with Kotlin Android tests.
+        assert_eq!(
+            tap_uri,
+            "l2tunnel://v1/hub-connect?name=branch-a&layer=tap&carrier=quic-like&remote=203.0.113.10%3A4433&noise=ik&server_pub=1111111111111111111111111111111111111111111111111111111111111111&device=tap0"
+        );
+        assert_eq!(HubShareProfile::decode(&tap_uri)?, tap_public);
+        assert_eq!(
+            AnyShareUri::decode(&tap_uri)?,
+            AnyShareUri::Hub(Box::new(tap_public.clone()))
+        );
+        // Old 1-to-1 ShareProfile decoder must reject hub URIs cleanly.
+        assert!(ShareProfile::decode(&tap_uri).is_err());
+
+        let tun_tcp_full = HubShareProfile {
+            name: Some("laptop-1".into()),
+            layer: "tun".into(),
+            carrier: "tcp".into(),
+            remote: "203.0.113.10:8443".into(),
+            noise: "ikpsk2".into(),
+            server_pub: [0xaa; 32],
+            device: Some("l2t0".into()),
+            sni: Some("google.com".into()),
+            server_name: Some("hub.l2tunnel.internal".into()),
+            server_pin: Some([0xbb; 32]),
+            ca_der: Some(vec![0x30, 0x82, 0x01, 0x0a, 0x01, 0x02]),
+            handshake_seconds: 20,
+            tun: Some("10.231.0.10/24".into()),
+            routes: vec!["10.231.0.0/24".into(), "10.232.0.0/16".into()],
+            dns: vec!["1.1.1.1".into()],
+            secrets: HubShareSecrets {
+                noise_private: Some([0x22; 32]),
+                member_pk8: Some(vec![0x33; 48]),
+                noise_psk: Some([0x44; 32]),
+            },
+        };
+        let tun_uri = tun_tcp_full.encode()?;
+        assert!(
+            tun_uri.starts_with("l2tunnel://v1/hub-connect?name=laptop-1&layer=tun&carrier=tcp")
+        );
+        assert!(tun_uri.contains("&sni=google.com"));
+        assert!(tun_uri.contains("&pin=bbbb"));
+        assert!(tun_uri.contains("&ca="));
+        assert!(tun_uri.contains("&hs=20"));
+        assert!(tun_uri.contains("&key=2222"));
+        assert!(tun_uri.contains("&member="));
+        assert!(tun_uri.contains("&psk=4444"));
+        assert_eq!(HubShareProfile::decode(&tun_uri)?, tun_tcp_full);
+        // Debug redacts secrets.
+        let dbg = format!("{:?}", tun_tcp_full.secrets);
+        assert!(!dbg.contains("2222"));
+        assert!(!dbg.contains("4444"));
+        Ok(())
+    }
+
+    #[test]
+    fn hub_share_uri_round_trips_real_hub_client_bundle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::hub_config::{
+            HubAddPeerRequest, HubDomainConfig, HubInitRequest, HubPeerL2Config,
+            HubPeerPlacementConfig, add_hub_peer, init_hub_bundle,
+        };
+
+        let base = std::env::temp_dir().join(format!("l2t-hub-uri-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let srv_dir = base.join("server");
+        let import_full_dir = base.join("import-full");
+        let import_pub_dir = base.join("import-pub");
+
+        init_hub_bundle(&HubInitRequest {
+            output_dir: srv_dir.clone(),
+            mode: "l2-vxlan".into(),
+            client_to_client: "disabled".into(),
+            noise_profile: "ikpsk2".into(),
+            udp_bind: Some("127.0.0.1:4433".parse()?),
+            tcp_bind: Some("127.0.0.1:8443".parse()?),
+            quic_bind: None,
+            vxlan_bind: None,
+            domains: vec![HubDomainConfig {
+                domain_id: 10,
+                vni: Some(10010),
+                stp: "bpdu-guard".into(),
+                reject_recursive_vxlan: true,
+                igmp_mld_snooping: false,
+                max_frame_bytes: 1518,
+                host_tap: None,
+                external_vteps: Vec::new(),
+            }],
+            host_tuns: Vec::new(),
+        })?;
+        let added = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: srv_dir.clone(),
+            name: "alice".into(),
+            carrier: "tcp".into(),
+            remote: "127.0.0.1:8443".parse()?,
+            device: Some("tap0".into()),
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::ForcedVni {
+                    domain_id: 10,
+                    vni: 10010,
+                },
+                client_isolation: false,
+                max_macs: 64,
+                allowed_macs: Vec::new(),
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: Some("google.com".into()),
+        })?;
+
+        let orig_cfg = HubClientFileConfig::load(&added.client_config)?;
+
+        // 1. Full provisioning URI round-trips every secret + TLS CA DER + pin.
+        let full_share =
+            HubShareProfile::from_hub_client_config(Some("alice"), &orig_cfg, &srv_dir, true)?;
+        let full_uri = full_share.encode()?;
+        let decoded_full = HubShareProfile::decode(&full_uri)?;
+        let imported_full = decoded_full.materialize_client_config(&import_full_dir, None, None)?;
+        assert!(!imported_full.generated_keys);
+        assert!(
+            imported_full
+                .tls_ca_der
+                .as_ref()
+                .is_some_and(|p| p.is_file())
+        );
+        let reloaded = HubClientFileConfig::load(&imported_full.client_config)?;
+        assert_eq!(reloaded, orig_cfg);
+
+        // 2. Public URI omits secrets and generates fresh local client keys on import.
+        let pub_share =
+            HubShareProfile::from_hub_client_config(Some("alice"), &orig_cfg, &srv_dir, false)?;
+        assert!(pub_share.secrets.is_empty());
+        let pub_uri = pub_share.encode()?;
+        assert!(!pub_uri.contains("&key="));
+        assert!(!pub_uri.contains("&member="));
+        assert!(!pub_uri.contains("&psk="));
+        let imported_pub = HubShareProfile::decode(&pub_uri)?.materialize_client_config(
+            &import_pub_dir,
+            Some("bob"),
+            Some("tap1"),
+        )?;
+        assert!(imported_pub.generated_keys);
+        assert_eq!(imported_pub.name, "bob");
+        assert_eq!(imported_pub.client_noise_public_hex.len(), 64);
+        assert_eq!(imported_pub.member_public_hex.len(), 64);
+        let bob_cfg = HubClientFileConfig::load(&imported_pub.client_config)?;
+        assert_eq!(bob_cfg.device.as_deref(), Some("tap1"));
+        assert_ne!(
+            bob_cfg.client_noise_secret_hex,
+            orig_cfg.client_noise_secret_hex
+        );
+        assert_eq!(
+            bob_cfg.server_noise_public_hex,
+            orig_cfg.server_noise_public_hex
+        );
+
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_malformed_hub_share_uris() {
+        let valid_pub = "11".repeat(32);
+        // Missing server_pub
+        assert!(
+            HubShareProfile::decode(
+                "l2tunnel://v1/hub-connect?layer=tap&carrier=quic-like&remote=1.2.3.4%3A4433"
+            )
+            .is_err()
+        );
+        // Invalid layer
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=l4&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub={valid_pub}"
+            ))
+            .is_err()
+        );
+        // Unsupported carrier
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&carrier=openvpn-like&remote=1.2.3.4%3A4433&server_pub={valid_pub}"
+            ))
+            .is_err()
+        );
+        // psk with noise=ik
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&carrier=quic-like&remote=1.2.3.4%3A4433&noise=ik&server_pub={valid_pub}&psk={valid_pub}"
+            ))
+            .is_err()
+        );
+        // Unknown key
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub={valid_pub}&adm={valid_pub}"
+            ))
+            .is_err()
+        );
+        // Duplicate key
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&layer=tap&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub={valid_pub}"
+            ))
+            .is_err()
+        );
+        // TCP hub URI without ca= fails materialization
+        let tcp_no_ca = HubShareProfile::decode(&format!(
+            "l2tunnel://v1/hub-connect?layer=tun&carrier=tcp&remote=127.0.0.1%3A8443&server_pub={valid_pub}"
+        ));
+        assert!(tcp_no_ca.is_ok());
+        if let Ok(parsed) = tcp_no_ca {
+            let tmp = std::env::temp_dir().join("l2t-hub-no-ca-test");
+            assert!(parsed.materialize_client_config(&tmp, None, None).is_err());
+        }
+        // AnyShareUri rejects unknown prefix
+        assert!(AnyShareUri::decode("l2tunnel://v2/hub?foo=bar").is_err());
     }
 }

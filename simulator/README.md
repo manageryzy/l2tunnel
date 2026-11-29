@@ -4,6 +4,23 @@ Run reproducible Monte Carlo comparisons of tunnel recovery, outer-IP byte cost,
 TCP payload goodput over a virtual link. The model runs locally in simulated time.
 [Design discussion](https://chatgpt.com/share/6af2f026-75d4-8322-9056-f73a901bed92).
 
+> **Note:** All results produced here are simulated-time experiments and do not
+> substitute for real-kernel qualification. Historical observations and saved
+> experiment receipts are preserved unchanged.
+
+## Contents
+
+- [Run](#run)
+- [Model and configuration](#model-and-configuration)
+- [Direct TCP baseline](#direct-tcp-baseline)
+- [Read the results](#read-the-results)
+- [QUIC carrying complete Ethernet frames](#quic-carrying-complete-ethernet-frames)
+- [Complete-frame Pareto study](#complete-frame-pareto-study)
+- [Flow counts, coding levels, and the 80/20 target](#flow-counts-coding-levels-and-the-8020-target)
+  - [Reproducing the compact multi-flow candidate](#reproducing-the-compact-multi-flow-candidate)
+  - [Payload-size and RTT measurements](#payload-size-and-rtt-measurements)
+  - [Latency mechanisms and complete experiment coverage](#latency-mechanisms-and-complete-experiment-coverage)
+
 ## Run
 
 Run these commands from the repository root with Python 3.11 or newer.

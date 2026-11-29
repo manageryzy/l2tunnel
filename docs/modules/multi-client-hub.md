@@ -102,10 +102,39 @@ l2tunnelctl hub add-peer \
 l2tunnelctl hub add-peer \
   --hub-dir ./my-hub --name dave \
   --carrier quic --remote 198.51.100.10:8444 \
-  --device tap0 --domain-id 10 --forced-vni 10010
+  --device tap0 --domain-id 10 --forced-vni 10010 \
+  --share-uri --include-secrets
 
 l2tunnelctl hub validate --config ./my-hub/hub-server.json
 ```
+
+### Hub Share URIs (`l2tunnel://v1/hub-connect?...`)
+
+Multi-client hub clients use a dedicated `l2tunnel://v1/hub-connect?...` prefix
+(separate from 1-to-1 Common v1 `l2tunnel://v1/connect?...`) that supports both
+`layer=tap` (L2/VXLAN) and `layer=tun` (L3), carries the hub server's pinned
+`server_pub`, outer TLS `sni`/`server_name`/`pin`/`ca` DER certificate when
+using `tcp` or `quic`, and omits private credentials (`key`, `member`, `psk`) by
+default unless `--include-secrets` is passed:
+
+```bash
+# Export a public hub share URI (no private keys; importing generates fresh local client keys)
+l2tunnelctl hub share --config ./my-hub/client-alice.json
+
+# Export a full provisioning hub URI (explicit opt-in; includes client Noise/Ed25519/PSK secrets)
+l2tunnelctl hub share --config ./my-hub/client-bob.json --include-secrets
+
+# Import a hub share URI from stdin into ./imported/client-<name>.json (0600) + server.cert.der
+printf '%s\n' 'l2tunnel://v1/hub-connect?...' | \
+  l2tunnelctl hub import --uri - --output ./imported
+```
+
+The Desktop GUI's **Import Share URI** bar accepts both
+`l2tunnel://v1/connect?...` (1-to-1 Common profiles) and
+`l2tunnel://v1/hub-connect?...` (materialized directly into
+`~/.local/share/l2tunnel/hub-clients/<name>/client-<name>.json` with `0600`
+permissions). Android's `ShareUri.kt` also includes byte-exact `HubShareUri` /
+`AnyShareUri` codecs (explicitly guarding `layer=tap` for `VpnService`).
 
 Start the server (with optional live Unix control socket) and clients with `l2tunneld`:
 

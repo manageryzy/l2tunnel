@@ -331,7 +331,7 @@ pub fn section(ui: &mut egui::Ui, model: &mut Model, state: &mut ProfileState) -
         ui.label("Import Share URI");
         ui.add(
             egui::TextEdit::singleline(&mut state.share_uri_input)
-                .hint_text("l2tunnel://v1/connect?peer=...")
+                .hint_text("l2tunnel://v1/connect?... or l2tunnel://v1/hub-connect?...")
                 .desired_width(360.0),
         );
         if ui
@@ -353,8 +353,8 @@ pub fn section(ui: &mut egui::Ui, model: &mut Model, state: &mut ProfileState) -
 
 fn import_share_uri(model: &mut Model, state: &mut ProfileState) {
     let raw = state.share_uri_input.trim();
-    match local::share_uri::ShareProfile::decode(raw) {
-        Ok(parsed) => {
+    match local::share_uri::AnyShareUri::decode(raw) {
+        Ok(local::share_uri::AnyShareUri::Common(parsed)) => {
             let name = parsed
                 .name
                 .as_deref()
@@ -375,6 +375,42 @@ fn import_share_uri(model: &mut Model, state: &mut ProfileState) {
                     };
                 }
                 Err(error) => model.notice = format!("Share URI import failed: {error}"),
+            }
+        }
+        Ok(local::share_uri::AnyShareUri::Hub(hub)) => {
+            let name = hub
+                .name
+                .as_deref()
+                .filter(|n| validate_profile_name(n).is_ok())
+                .unwrap_or("hub-client")
+                .to_owned();
+            let base = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(PathBuf::from)
+                .map_or_else(
+                    || std::env::temp_dir().join("l2tunnel/hub-clients"),
+                    |h| h.join(".local/share/l2tunnel/hub-clients"),
+                );
+            let out_dir = base.join(&name);
+            match hub.materialize_client_config(&out_dir, Some(&name), None) {
+                Ok(res) => {
+                    state.share_uri_input.clear();
+                    model.notice = if res.generated_keys {
+                        format!(
+                            "Imported public hub URI to {} (generated fresh keys; register noise_pub={} member_pub={} on hub-server.json). Run: l2tunneld hub-connect --config {}",
+                            res.client_config.display(),
+                            res.client_noise_public_hex,
+                            res.member_public_hex,
+                            res.client_config.display()
+                        )
+                    } else {
+                        format!(
+                            "Imported hub client config to {} (0600). Run: l2tunneld hub-connect --config {}",
+                            res.client_config.display(),
+                            res.client_config.display()
+                        )
+                    };
+                }
+                Err(error) => model.notice = format!("Hub share URI import failed: {error}"),
             }
         }
         Err(error) => model.notice = format!("Invalid share URI: {error}"),

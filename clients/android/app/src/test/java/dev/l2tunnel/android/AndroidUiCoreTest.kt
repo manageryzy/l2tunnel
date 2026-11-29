@@ -187,7 +187,7 @@ class AndroidUiCoreTest {
     @Test
     fun diagnosticsRedactsEndpointsAndNeverLeaksSecrets() {
         val report = DiagnosticsExporter.buildReportJson(
-            appVersion = "0.2.0",
+            appVersion = "0.2.1",
             state = VpnUiState(
                 running = true,
                 phase = "connected",
@@ -412,5 +412,101 @@ class AndroidUiCoreTest {
         // JSON persistence round-trip via android_vpn.json
         val parsed = RedirectPolicy.fromJson(cnPreset.toJson())
         assertEquals(cnPreset, parsed)
+    }
+
+    @Test
+    fun shareUriSupportsCarrierTlsParamsAndHubShareUriMatchesRustCanonicalVector() {
+        // 1. 1-to-1 Common v1 URI with outer TLS carrier/sni/server_name/pin/ca/bind params
+        val tlsCommon = ShareProfileUri(
+            name = "tls-edge",
+            carrier = "tcp",
+            peer = "198.51.100.20:8443",
+            cover = "tls-like",
+            noise = "ik",
+            peerPub = ByteArray(32) { 0x11 },
+            sni = "google.com",
+            serverName = "edge.l2tunnel.internal",
+            serverPin = ByteArray(32) { 0x22 },
+            caDer = byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x0a),
+            clientBind = "127.0.0.1:43101",
+        )
+        val encodedTlsCommon = tlsCommon.encode()
+        assertTrue(encodedTlsCommon.contains("&carrier=tcp"))
+        assertTrue(encodedTlsCommon.contains("&sni=google.com"))
+        assertTrue(encodedTlsCommon.contains("&server_name=edge.l2tunnel.internal"))
+        assertTrue(encodedTlsCommon.contains("&pin=2222"))
+        assertTrue(encodedTlsCommon.contains("&ca="))
+        assertTrue(encodedTlsCommon.contains("&bind=127.0.0.1%3A43101"))
+        val decodedTlsCommon = ShareProfileUri.decode(encodedTlsCommon)
+        assertEquals("tcp", decodedTlsCommon.carrier)
+        assertEquals("google.com", decodedTlsCommon.sni)
+        assertEquals("edge.l2tunnel.internal", decodedTlsCommon.serverName)
+        assertArrayEquals(tlsCommon.serverPin, decodedTlsCommon.serverPin)
+        assertArrayEquals(tlsCommon.caDer, decodedTlsCommon.caDer)
+        assertEquals("127.0.0.1:43101", decodedTlsCommon.clientBind)
+        assertEquals(encodedTlsCommon, decodedTlsCommon.encode())
+
+        // 2. Multi-client Hub v2 canonical vector matching Rust HubShareProfile
+        val rustCanonicalHubTap =
+            "l2tunnel://v1/hub-connect?name=branch-a&layer=tap&carrier=quic-like" +
+                "&remote=203.0.113.10%3A4433&noise=ik" +
+                "&server_pub=1111111111111111111111111111111111111111111111111111111111111111" +
+                "&device=tap0"
+        val decodedHub = HubShareUri.decode(rustCanonicalHubTap)
+        assertEquals("branch-a", decodedHub.name)
+        assertEquals("tap", decodedHub.layer)
+        assertEquals("quic-like", decodedHub.carrier)
+        assertEquals("203.0.113.10:4433", decodedHub.remote)
+        assertEquals("tap0", decodedHub.device)
+        assertEquals(rustCanonicalHubTap, decodedHub.encode())
+        assertTrue(AnyShareUri.decode(rustCanonicalHubTap) is AnyShareUri.Hub)
+
+        // TAP hub URI is explicitly rejected by Android VpnService guard
+        try {
+            decodedHub.requireAndroidTunLayer()
+            fail("TAP hub URI must throw UnsupportedLayerException for Android VpnService")
+        } catch (_: UnsupportedLayerException) {
+        }
+
+        // Legacy 1-to-1 ShareProfileUri.decode refuses hub URI with a clear message
+        try {
+            ShareProfileUri.decode(rustCanonicalHubTap)
+            fail("ShareProfileUri.decode must reject v1/hub-connect")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("Hub v2"))
+        }
+
+        // 3. Full TUN TCP/TLS + ikpsk2 Hub URI round-trip with secrets redacted in toString
+        val hubFull = HubShareUri(
+            name = "laptop-1",
+            layer = "tun",
+            carrier = "tcp",
+            remote = "203.0.113.10:8443",
+            noise = "ikpsk2",
+            serverPub = ByteArray(32) { 0xaa.toByte() },
+            device = "l2t0",
+            sni = "google.com",
+            serverName = "hub.l2tunnel.internal",
+            serverPin = ByteArray(32) { 0xbb.toByte() },
+            caDer = byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x0a, 0x01, 0x02),
+            handshakeSeconds = 20,
+            tun = "10.231.0.10/24",
+            routes = listOf("10.231.0.0/24", "10.232.0.0/16"),
+            dns = listOf("1.1.1.1"),
+            secrets = HubShareSecrets(
+                noisePrivate = ByteArray(32) { 0x22 },
+                memberPk8 = ByteArray(48) { 0x33 },
+                noisePsk = ByteArray(32) { 0x44 },
+            ),
+        )
+        hubFull.requireAndroidTunLayer()
+        val hubFullUri = hubFull.encode()
+        val decodedFull = HubShareUri.decode(hubFullUri)
+        assertEquals(hubFullUri, decodedFull.encode())
+        assertArrayEquals(hubFull.secrets.noisePrivate, decodedFull.secrets.noisePrivate)
+        assertArrayEquals(hubFull.secrets.memberPk8, decodedFull.secrets.memberPk8)
+        assertArrayEquals(hubFull.secrets.noisePsk, decodedFull.secrets.noisePsk)
+        assertFalse(decodedFull.secrets.toString().contains("2222"))
+        assertFalse(decodedFull.secrets.toString().contains("4444"))
     }
 }
