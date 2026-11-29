@@ -1,6 +1,9 @@
 # Standalone OpenVPN-like UDP bootstrap
 
-Status: pure gate, bounded reliable control bytes and verified TLS profile factories
+Status: **historical pre-cutover slice** (standalone OpenVPN runtime retired in
+the [compact Common cutover](compact-wire-cleanup.md); OpenVPN-like now runs as
+`--carrier openvpn-like` on the Common runtime). Historical notes below:
+pure gate, bounded reliable control bytes and verified TLS profile factories
 implemented; genuine TLS/member authentication tested over impaired loopback UDP.
 The [retained UDP runtime](standalone-openvpn-runtime.md) now has full/paired-half
 loopback packet tests; native and production qualification gates remain open. This is a custom

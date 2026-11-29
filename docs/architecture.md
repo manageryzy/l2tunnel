@@ -17,9 +17,10 @@ obsolete production entry points and wire encoders (Git retains their history).
 receiver credit `L2CR` is implemented and live across all Common profiles; see
 [receiver-credit.md](modules/receiver-credit.md)); **native Windows/Android
 device qualification** and **fresh-DH integration with the Compact owner** also
-remain open (Windows Common UDP service + Wintun + GUI and Android
-`l2tunnel-android-service` FD broker are implemented and cross-compiled). No
-full mode or platform gate closes through deletion.
+remain open (Windows multi-profile service + Wintun/TAP/VXLAN + GUI has a live
+x64 Wintun test, and Android `l2tunnel-android-service` + Jetpack Compose
+`VpnService` app is emulator-verified on Android 12 & 15). No full mode or
+platform gate closes through deletion.
 
 Current Common Records use a five-byte kind/reader and packet-number prefix.
 Data protection adds a 16-byte ChaCha20-Poly1305 tag by default (21 bytes total),
@@ -41,14 +42,18 @@ extent in their complete support. Common configuration/catalog domains are v5.
 
 The shared CLI/GUI service keeps requested and observed configuration separate:
 local API v5 (`l2tunnel-client-core::local`) serves async keyed operations,
-bounded events, profiles, host devices/routes, live tuning (`tuning_get` /
-`tuning_switch` across Swift/Aligned/Packed), authenticated live speed-budget
-tuning (`rate_budget_set`, `ProfileTag::RateBudgetV1`), local and remote CSR
-meters (`meters_read` / `meters_catalog`, `ProfileTag::MetersV1`), and
-in-process tunnel speed/ping tests (`test_start` / `test_get` / `test_cancel`,
-`ProfileTag::TunnelTestV1`), alongside API v4 catalog switching and API v1 proxy
-controls. All 49 catalog entries (`config/mode-catalog.toml`: 48 `planned`,
-1 `implemented`), full SW-11, native/platform, raw-kernel, resource,
+bounded events, profiles, `l2tunnel://v1/connect` share URIs, GeoIP/ASN redirect
+rules, host devices/routes, live tuning (`tuning_get` / `tuning_switch` across
+Swift/Aligned/Packed), authenticated live speed-budget tuning (`rate_budget_set`,
+`ProfileTag::RateBudgetV1`), live make-before-break UDP carrier/cover switching
+(`carrier_switch`, `ProfileTag::CarrierSwitchV1`), RFC 1928/1929 SOCKS5 over
+TCP-proxy (`socks_get`/`socks_set`/`socks_flows`), local and remote CSR meters
+(`meters_read` / `meters_catalog`, `ProfileTag::MetersV1`), in-process tunnel
+speed/ping tests (`test_start` / `test_get` / `test_cancel`,
+`ProfileTag::TunnelTestV1`), and the Quick Setup Wizard (`l2tunnelctl wizard` /
+GUI modal), alongside API v4 catalog switching, API v1 proxy controls, and
+multi-client hub mode (`l2tunneld hub-serve|hub-connect`, `l2tunnelctl hub`). All
+49 catalog entries (`config/mode-catalog.toml`: 48 `planned`, 1 `implemented`), full SW-11, native/platform, raw-kernel, resource,
 protocol-identification, and measured QoS/performance gates remain in scope. See
 [implementation status](implementation-status.md) and
 [compact-wire-cleanup.md](modules/compact-wire-cleanup.md#evidence-and-remaining-work).
@@ -246,12 +251,12 @@ following are evidence boundaries, not a declaration that the target is running:
 | Area | Current evidence | Target gap |
 | --- | --- | --- |
 | Pure protocol libraries | Typed bounded engines with injected time/I/O: reserved Swift/Aligned/Packed/Compact/Rolling/Striped/Research owners, Pipeline/MUX, two-slot Bank, session receiver credit (`L2CR`), CSR meters, and in-process `smoltcp` tunnel tests. | Complete nested/external allocator qualification and full selected-runtime acceptance; preserve pure boundaries across carriers. |
-| Swift | Common record profile running over UDP (`quic-like`, `media-like`, `tls-like`, `openvpn-like`), `raw-packet`, `tcp`, and `quic`, with SIMD GF(2^8), base-first rotating gap requests, tighter RTT retries, and HoL retry protection. Historical 100/10 Linux TAP receipts and in-process 200–1000 Mb/s 70 ms / 15%-loss benchmarks pass. | Full native high-BDP matrix, complete session recovery lifecycle, and full SW-11 parity. |
-| Common record runtime | Sole Tokio loop (`l2tunnel-runtime::secure_udp`) with reserved Bank, `L2CR` receiver credit, Noise M1/M2 live tuning + dynamic device MTU, live speed-budget tuning (`RateBudgetV1`), local/remote CSR meters (`MetersV1`), in-process tunnel tests (`TunnelTestV1`), and local API v5 / desktop GUI. | Complete resource/fault/lifecycle matrices, state-retaining outage recovery, fresh-DH rekey integration, live carrier switching, and high-BDP real-kernel qualification. |
-| Genuine QUIC | Maintained Quinn QUIC connection (`--carrier quic`) integrated into Common with finite Linux native receipts. | Distinct from appearance-only `quic-like` UDP; outer congestion control degrades under heavy loss. |
-| OpenVPN-like UDP | Standard outer handshake/control layout (`l2tunnel-openvpn-wire`, `l2tunnel-openvpn`) composed with the Common inner session on one UDP socket, with finite Linux TAP/TUN evidence. | Complete fault/resource matrices, unmodified dissector audit, and full ISP qualification. |
-| HTTPS / Raw TCP | `l2tunnel-https` (TLS/HTTP2) plus `raw-packet` TCP-to-raw Common carrier with synchronous fast-path send and optional `--udp-cover tls-like` 5-byte TLS 1.3 record cover. | General-path NAT/firewall/middlebox feasibility and cross-platform raw packet ownership. |
-| Platforms | Linux TAP/TUN/VXLAN + `l2tunnel-linux-gui` verified locally. Windows Common UDP service + Wintun L3 + named-pipe API v5 + `l2tunnel-windows-gui` cross-compiled and Wine-tested. Android `l2tunnel-android-service` implements abstract-Unix-socket `ScmRights` FD brokering. | Native Windows device/driver qualification, Android JNI/Kotlin VpnService shell, and GUI SOCKS5 remain open. |
+| Swift | Common record profile running over UDP (`quic-like`, `media-like`, `tls-like`, `openvpn-like`), `raw-packet`, `tcp`, and `quic`, with SIMD GF(2^8), base-first rotating gap requests, tighter RTT retries, and HoL retry protection. Real-kernel Linux netns TUN sweeps (`work/high-bdp-20261125/RESULTS.md`, 70 ms / 15% loss) pass `100/10` (81.8%), `200/20` (79.7%), and `300/30` (73.4%), and characterize the single-core CPU ceiling at `500/50`–`1000/100` (`224–238 Mbit/s`). | Multi-core scaling past the single-core CPU ceiling, state-retaining outage recovery, and full SW-11 parity. |
+| Common record runtime | Sole Tokio loop (`l2tunnel-runtime::secure_udp`) with reserved Bank, `L2CR` receiver credit, live tuning + dynamic MTU (up to `9000 B` internal over `1400 B` wire), live speed-budget (`RateBudgetV1`), live make-before-break UDP cover switching (`CarrierSwitchV1`), SOCKS5 over TCP-proxy, CSR meters (`MetersV1`), tunnel tests (`TunnelTestV1`), bounded auto-recovery (fresh-auth), 80-cell OpenGFW lab, and multi-client hub (`l2tunnel-runtime::hub`, up to 1024 peers). | Complete resource/fault/lifecycle matrices, state-retaining outage recovery, fresh-DH rekey integration, cross-protocol live carrier migration (`UDP <-> TCP/TLS <-> QUIC`), and multi-core 1-to-1 scaling. |
+| Genuine QUIC | Maintained Quinn QUIC connection (`--carrier quic`, `--server-pin`) integrated into Common and multi-client hub with Linux native & OpenGFW receipts. | Distinct from appearance-only `quic-like` UDP; outer congestion control degrades under heavy loss. |
+| OpenVPN-like UDP | Standard outer handshake/control layout (`l2tunnel-openvpn-wire`, `l2tunnel-openvpn`, `--server-pin`) composed with the Common inner session on one UDP socket, with Linux TAP/TUN and OpenGFW evidence. | Complete fault/resource matrices, unmodified dissector audit, and full ISP qualification. |
+| HTTPS / Raw TCP | `l2tunnel-https` (TLS/HTTP2) plus `raw-packet` TCP-to-raw Common carrier (`--sni`, `--server-pin`, synchronous fast-path send, optional `--udp-cover tls-like`). | General-path NAT/firewall/middlebox feasibility and cross-platform raw packet ownership. |
+| Platforms | Linux TAP/TUN/VXLAN + multi-client hub + `l2tunnel-linux-gui` verified locally. Windows multi-profile service + Wintun L3 + TAP-Windows6 L2 + driverless VXLAN L2 + DPAPI + IP Helper routes + named-pipe API v5 + UAC auto-install + `l2tunnel-windows-gui` cross-compiled (`x86_64`/`aarch64`) with a live x64 Wintun test. Android `l2tunnel-android-service` (`ScmRights` FD broker) + Jetpack Compose Material 3 `clients/android` `VpnService` app live-verified on Android 12 & 15 emulators. | Formal Windows `Verify-L2TunnelWindows.ps1` / TAP & VXLAN / ACL / ARM64 receipts and physical Android device runs (`CL-35`, `TEST-14`). |
 
 The owner relaxed QUIC-like to header appearance without native QUIC data ACK or
 congestion semantics, and added minimal audio/video media (`media-like`) and
@@ -355,9 +360,10 @@ Key exchange therefore precedes tunnel-member authentication, while TLS server
 verification protects that exchange from interception. TLS sequence numbers,
 TCP byte sequence numbers and our tunnel packet numbers are distinct spaces.
 TLS record counters are managed by the TLS library. Our counters never reset on a
-mode change, and rotate keys/session before exhaustion. Public APIs support
-root/name verification with SNI disabled or configurable independent SNI
-(`ClientSni::Named`, `--sni`); a public pin verifier remains an open gate.
+mode change, and rotate keys/session before exhaustion. Public APIs support root/name verification with SNI disabled, configurable
+independent SNI (`ClientSni::Named`, `--sni`), and server leaf certificate
+SHA-256 pinning (`ServerIdentity`, `--server-pin HEX64`) across TCP/TLS,
+OpenVPN-like, raw-packet, and Quinn QUIC.
 
 The new target replaces the separate TCP/TLS-bootstrap dependency with one shared
 message-oriented WireGuard-like authentication/session layer. Reuse maintained
@@ -369,9 +375,11 @@ copying two packet formats does not implement that complete lifecycle.
 Both endpoints must authenticate the selected carrier/appearance, packet layer,
 roles, fresh session identity, full configuration digest and capability/resource
 selection. Retain purpose/direction/lane-separated secret derivation and fresh
-packet-number domains without extracting private library state. Existing member
-credentials and lane requirements remain until a reviewed binding is specified;
-the point-to-point deployment does not require account or device-enrollment work.
+packet-number domains without extracting private library state. Existing member credentials and lane requirements remain until a reviewed binding
+is specified; the 1-to-1 point-to-point profile requires no account server, while
+optional multi-client deployments (up to 1024 peers across mixed carriers with
+forced-VNI VXLAN / L2 switch / strict-RPF L3 routing) are served separately by
+[multi-client hub mode](modules/multi-client-hub.md).
 
 Use the selected carrier's **same connection or UDP socket and five-tuple** through
 authentication, data and ongoing control. A TCP authentication flow followed by a
@@ -662,18 +670,20 @@ Expose reconnecting/recovering/failed outcomes and bounded retention pressure
 through the shared client/service API. Retry and retention defaults, authenticated
 rebinding and exact resumption protocol remain SEC-* design/qualification work.
 
-Current status: the Common driver supports manual fresh-session reconnect and
-same-flow transient UDP error recovery (`common-flow-recovery`), while default
-state-retaining automatic recovery across outages (`CL-38`, `SEC-*`) remains
-open.
+Current status: bounded automatic fresh-authentication reconnect on lease expiry,
+counter exhaustion, and peer timeout is implemented and enabled by default in
+`l2tunnel-client-core::service::recovery` (alongside same-flow transient UDP
+error recovery `common-flow-recovery` and explicit `terminal_reason` / `recovery`
+status), while *state-retaining* logical-delivery recovery across outages
+(`CL-38`, `SEC-*`) remains open.
 
 ## Platform wrappers
 
 | Wrapper | Device/runtime contract |
 | --- | --- |
 | Linux | TAP or TUN via precreated or privileged setup; optional multiqueue after ordering proof; isolated capability helper where needed. |
-| Windows | Wintun for L3; TAP-Windows-compatible driver for L2; service owns driver lifecycle, privileges, routes and shutdown. |
-| Android | Kotlin VpnService obtains user authorization, creates IP interface, protects outer sockets from VPN routing, passes owned descriptor to Rust via narrow JNI. No ordinary TAP promise. |
+| Windows | Wintun for L3; TAP-Windows6 (`tap0901`) or driverless VXLAN for L2; service owns driver lifecycle, privileges, IP Helper routes, DPAPI secrets and shutdown. |
+| Android | Kotlin Jetpack Compose `VpnService` (`clients/android`) obtains user authorization, creates IP interface, protects outer sockets from VPN routing, and passes owned descriptors to `l2tunnel-android-service` via a UID-verified abstract-Unix-socket `SCM_RIGHTS` FD broker. No ordinary TAP promise. |
 
 [Linux TUN/TAP](https://docs.kernel.org/networking/tuntap.html),
 [Wintun](https://git.zx2c4.com/wintun/about/),
@@ -681,15 +691,22 @@ open.
 [Android VpnService](https://developer.android.com/reference/android/net/VpnService)
 
 Current platform status: Linux has implemented TAP/TUN/VXLAN adapters, Common
-UDP/raw-packet/TCP/QUIC carriers, and `l2tunnel-linux-gui` with local tests.
-Windows (`apps/l2tunnel-windows`, `crates/l2tunnel-platform-windows`) implements
-the Common UDP service (`install|start|install-start|uninstall|run`,
-`foreground`), Wintun L3, named-pipe local API v1/v4/v5, and
-`l2tunnel-windows-gui` (cross-compiled and Wine-tested; native Windows execution
-and L2 TAP remain unqualified). Android (`apps/l2tunnel-android`) builds
-`l2tunnel-android-service` with an abstract-Unix-socket `ScmRights` TUN FD
-broker and `protect` callback (no JNI ABI or Kotlin app shell yet). Cross-building
-alone does not satisfy native platform qualification gates.
+UDP/raw-packet/TCP/QUIC carriers, multi-client hub mode, and `l2tunnel-linux-gui`
+with local and netns verification. Windows (`apps/l2tunnel-windows`,
+`crates/l2tunnel-platform-windows`) implements the multi-profile service
+(`daemon --state-dir`, `service install|start|install-start|uninstall|run`,
+one-click UAC auto-install, `foreground`), Wintun L3, TAP-Windows6 L2, driverless
+VXLAN L2, cross-platform Common carriers (`quic-like`/`media-like`/`tls-like`/
+`openvpn-like`/`tcp`/`quic`), IP Helper routes, DPAPI sealing, Event Log +
+rotating log, sleep/interface-change reconnect, named-pipe API v1/v4/v5, and
+`l2tunnel-windows-gui` (cross-compiled for `x86_64` and `aarch64`, with a live
+x64 Wintun hardware test; formal `Verify-L2TunnelWindows.ps1`, TAP/VXLAN L2,
+ACL, and ARM64 receipts remain open). Android (`apps/l2tunnel-android`,
+`clients/android`) builds `l2tunnel-android-service` (`arm64-v8a`/`x86_64`) with
+the UID-verified `ScmRights` TUN FD broker + `protect` callback and the adaptive
+Jetpack Compose Material 3 `VpnService` app (live-verified on Android 12 & 15
+emulators; physical Android device runs remain open). Cross-building alone does
+not satisfy native platform qualification gates.
 
 GUI and CLI use a shared nonprivileged client core and versioned local API. The
 service owns credentials, native devices and peer transactions; the GUI does not

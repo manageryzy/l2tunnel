@@ -8,14 +8,13 @@ implements real TCP/TLS and post-handshake member authentication, without TAP/TU
 device setup, multistream joining, UDP/raw transport, data-carrier encapsulation
 or traffic shaping.
 
-This is the existing TLS adapter's implementation contract. The 2026-11-13
-owner-selected target is a [shared WireGuard-like point-to-point secure session](secure-session.md)
-over the selected carrier, preserving encrypted/authenticated data and replacing
-the separate TLS-bootstrap dependency. That target is planned; this adapter's
-exporter-bound member exchange cannot be treated as a bare datagram handshake.
-HTTPS-like still requires its real outer TCP/TLS handshake. Existing credentials,
-trust tests and historical receipts remain unchanged until a reviewed binding is
-specified; no dependency or credential migration is approved here.
+This is the maintained TLS adapter's implementation contract (now also
+supporting `--sni` `ClientSni::Named` and `--server-pin HEX64` SHA-256 leaf
+certificate pinning). The [shared WireGuard-like secure session](secure-session.md)
+(Noise IK/IKpsk2 + Ed25519) is now implemented across Common carriers and
+multi-client hub mode; `l2tunnel-auth` continues to supply verified outer TLS 1.3
+and exporter-bound membership for `tcp`, `raw-packet`, `openvpn-like`, and
+`quic` carriers.
 
 The [pure identity extraction](session-identity.md) now supplies one maintained
 Ed25519 key/parser, public member type, signature verifier and bounded allowlist.

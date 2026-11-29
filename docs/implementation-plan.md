@@ -7,9 +7,11 @@ checks and separately qualified upstream comparisons. `P-kcp-like-l2` is additiv
 existing FEC modes, the pinned `P-kcp-baseline`, management, platforms and the
 single-flow throughput target retain their original requirements.
 
-Status: compact Common cutover is active and operational on Linux with
-cross-compiled Windows/Android service components; full native/platform
-qualification and remaining parity gates stay tracked in
+Status: compact Common cutover and multi-client hub mode are active and verified
+on Linux, Android Compose `VpnService` is live-verified on Android 12 & 15
+emulators, and the Windows multi-profile service/GUI/TAP/VXLAN host is
+cross-compiled (`x86_64`/`aarch64`) with a live x64 Wintun test; formal native
+Windows/Android hardware qualification and remaining parity gates stay tracked in
 [docs/implementation-checklist.md](implementation-checklist.md) and
 [docs/implementation-status.md](implementation-status.md). Removing an obsolete
 entry never counts as implementing its replacement.
@@ -50,8 +52,11 @@ WireGuard-like separation of responsibilities, not a decision to use WireGuard's
 wire protocol, a particular library, provisioning scheme, packet format or cipher
 negotiation. Those contracts remain open in the
 [secure-session design and SEC-01..SEC-12 ledger](modules/secure-session.md).
-Account systems, multi-device enrollment and multi-peer product workflows are
-not assumed by this point-to-point design.
+Account systems and external identity providers are not assumed by the 1-to-1
+point-to-point design; optional multi-client hub deployments (up to 1024
+explicitly provisioned peers across mixed carriers with forced-VNI VXLAN / L2
+switch / strict-RPF L3 routing) are provided separately by
+[multi-client hub mode](modules/multi-client-hub.md).
 
 The operator selects the outer carrier/cover independently of the data algorithm:
 OpenVPN-like UDP, QUIC header cover, minimal RTP audio/video-like UDP, or the
@@ -84,8 +89,10 @@ of the old five-tuple when recovery must create a new carrier connection.
 
 These are planned migration requirements. Current certificate-root/name and
 exporter-bound member APIs, finite Linux receipts, and existing custom UDP/raw
-formats do not implement the common target. Configurable cover SNI now has finite maintained-TLS and supported CLI evidence;
-complete effective IPC naming and pin-based verification remain unfinished. Preserve simulator
+formats do not implement the common target. Configurable cover SNI (`--sni`) and server leaf certificate SHA-256 pinning
+(`--server-pin HEX64`) are implemented and contract-tested across TCP/TLS,
+OpenVPN-like, raw-packet, and Quinn QUIC (and verified in the 80-cell OpenGFW
+lab); full cross-platform qualification remains tracked in the checklist. Preserve simulator
 outputs, source-bound receipts and independently useful existing transports.
 
 ## Current execution priority: named Python behavior and L3 TCP
@@ -219,10 +226,10 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `crates/l2tunnel` | Public embedding facade | Exports pure reserved Engine/mixed Bank, live tuning (`live_tuning`), shared native pool/counts, and record profiles |
 | `crates/l2tunnel-core` | Typed IDs, capabilities, policy and config validation | Mode types and structural validation |
 | `crates/l2tunnel-wire`, `crates/l2tunnel-session` | Versioned records, parsers, session contracts | Bounded wire/framing and local reload guard; distributed transactions live in management |
-| `crates/l2tunnel-auth` | Verified TLS and member authentication | Retained TCP/TLS and generic I/O TLS, configurable named SNI (`ClientSni::Named`), exporter/member/config binding |
+| `crates/l2tunnel-auth` | Verified TLS and member authentication | Retained TCP/TLS and generic I/O TLS, configurable named SNI (`ClientSni::Named`), SHA-256 leaf cert pinning (`--server-pin`), exporter/member/config binding |
 | `crates/l2tunnel-identity` | Reusable member keys and possession proofs | Pure Ed25519 keys and Noise-bound member authentication |
 | `crates/l2tunnel-security` | Compact record protection and key ratchets | 5-byte compact prefix, ChaCha20-Poly1305 / HMAC-SHA256 / AES-CCM-4 / ChaCha20+CRC32C, replay and key generations |
-| `crates/l2tunnel-handshake` | Maintained Noise IK/IKpsk2 adapter (`snow`) | Pinned-peer proof, M1/M2 live-tuning proposal/verdict payloads, confirmation context binding; timed fresh-DH runtime integration remains open |
+| `crates/l2tunnel-handshake` | Maintained Noise IK/IKpsk2 adapter (`snow`) | Pinned-peer v1 handshake, M1/M2 live-tuning proposal/verdict payloads, confirmation context binding, plus `hub` v2 multi-client handshake with read-only M2 debug metadata; timed fresh-DH runtime integration remains open |
 | `crates/l2tunnel-cover` | Explicit UDP/raw cover appearance | Pure codecs for `quic-like`, `media-like`, and `tls-like` (no transport-interoperability or ISP classification claim) |
 | `crates/l2tunnel-swift` | Systematic sliding-window packing/recovery & policy | Pure multi-channel Swift codec with SIMD GF(2^8), base-first rotating gap requests, tighter RTT retries, and bounded HoL retry copy protection |
 | `crates/l2tunnel-aligned` | Aligned/packed frame codec & compact endpoint owners | Aligned/Packed ARQ, Cauchy FEC, and Compact/KCP-like L2 endpoints |
@@ -230,36 +237,37 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `crates/l2tunnel-mux`, `crates/l2tunnel-packet`, `crates/l2tunnel-pipeline` | Classification, connection affinity, common admission | Parsed frames, bounded affinity/channel scheduling and DRR composition |
 | `crates/l2tunnel-codec` | L2/L3 fragmentation and compression | None/LZ4 frames, bounded reassembly, Python timestamp/delta and aligned body primitives |
 | `crates/l2tunnel-recovery`, `crates/l2tunnel-fec`, `crates/l2tunnel-reliable` | Feedback, ARQ, Cauchy/Rolling/Striped/Research FEC | Selective repeat, CompactARQ/KCP-like, Cauchy, Rolling, Striped, Research, and Legacy Sliding recovery |
-| `crates/l2tunnel-flow-control`, `crates/l2tunnel-qos`, `crates/l2tunnel-active` | Receiver credit, tunnel credit, QoS, demand | Live `session_credit` (`L2CR`, quiescent backoff, high-BDP bursts/ceilings), `delivery_window`, bounded credits/DRR; per-flow transparent TUN active credit pending |
-| `crates/l2tunnel-management` | Fixed authenticated control framing and mode transactions | `L2SC` PREPARE/READY/DRAIN/COMMIT/RETIRE, control streams, and `ProfileTag` 1..=6 (`SwiftPolicyV1`, `SessionRefreshV1`, `SlotReuseV1`, `TunnelTestV1`, `MetersV1`, `RateBudgetV1`) |
+| `crates/l2tunnel-flow-control`, `crates/l2tunnel-qos`, `crates/l2tunnel-active` | Receiver credit, tunnel credit, QoS, demand | Live `session_credit` (`L2CR`, quiescent backoff, high-BDP bursts/ceilings), `delivery_window`, routing control classifier (`l2tunnel-qos::routing`), bounded credits/DRR; per-flow transparent TUN active credit pending |
+| `crates/l2tunnel-management` | Fixed authenticated control framing and mode transactions | `L2SC` PREPARE/READY/DRAIN/COMMIT/RETIRE, control streams, and `ProfileTag` 1..=7 (`SwiftPolicyV1`, `SessionRefreshV1`, `SlotReuseV1`, `TunnelTestV1`, `MetersV1`, `RateBudgetV1`, `CarrierSwitchV1`) |
 | `crates/l2tunnel-meters` | Control/status register (CSR) catalog, snapshots & wire paging | Typed local and in-band remote CSR meters |
 | `crates/l2tunnel-tunnel-test` | In-process authenticated TCP speed & ICMP ping tester/responder | Embedded `smoltcp` stack with 4 MiB buffers and adaptive upload/download send-queue caps |
+| `crates/l2tunnel-hub`, `crates/l2tunnel-switch`, `crates/l2tunnel-router` | Multi-client peer registry, pure multi-VNI L2 switch, dual-stack L3 router | `PeerRegistry`/`SessionTable`/`AssignedDebugInfo`, `L2HubSwitch` (forced-VNI, VLAN trunks, BUM/IGMP/MLD, `BpduGuard`, ring-echo dedup & flap quarantine), strict-RPF VRF `Router` (default `ClientToClientMode::Disabled`) |
 | `crates/l2tunnel-datagram`, `crates/l2tunnel-udp` | Protected UDP envelopes and lanes | UDP framing and socket helpers |
-| `crates/l2tunnel-quic`, `crates/l2tunnel-https` | Genuine Quinn QUIC and TLS/HTTP2 carriers | Maintained QUIC Common carrier (`--carrier quic`); `l2tunnel-https` HTTP/2 streaming crate (runtime exposure `MOD-HTTPS-07` open) |
+| `crates/l2tunnel-quic`, `crates/l2tunnel-https` | Genuine Quinn QUIC and TLS/HTTP2 carriers | Maintained QUIC Common & hub carrier (`--carrier quic`, `--server-pin`); `l2tunnel-https` HTTP/2 streaming crate (runtime exposure `MOD-HTTPS-07` open) |
 | `crates/l2tunnel-udp-control`, `crates/l2tunnel-openvpn-wire`, `crates/l2tunnel-openvpn` | OpenVPN outer handshake/control and carrier | Standard outer OpenVPN handshake composed with Common inner session on one UDP socket (dissector audit open) |
 | `crates/l2tunnel-raw-tcp`, `crates/l2tunnel-raw-io` | Userspace TCP and raw-packet carrier | Real TCP/TLS handshake to synchronous fast-path raw packet phase, optional `--udp-cover tls-like`; broader NAT/firewall qualification open |
-| `crates/l2tunnel-tcp-proxy` | Explicit TCP ownership and reliable relay | Maintained-TCP legs and fixed-buffer relay; adaptive TCP receive-window ownership pending |
+| `crates/l2tunnel-tcp-proxy` | Explicit TCP ownership and reliable relay | Maintained-TCP legs, fixed-buffer relay, and RFC 1928/1929 SOCKS5 ingress; adaptive TCP receive-window ownership pending |
 | `crates/l2tunnel-device` | Packet-device abstraction and adapter capability rules | Native packet-layer validation and trait |
-| `crates/l2tunnel-runtime` | Tokio/clock/I/O orchestration | Sole Common `secure_udp` driver (`L2CR` credit, live tuning + MTU gate, live speed budget, CSR meters, tunnel tests), `retained_tls`, `proxy`, `buffer_metrics` |
-| `crates/l2tunnel-platform-linux`, `crates/l2tunnel-platform-vxlan`, `crates/l2tunnel-vxlan` | Linux TAP/TUN/rtnetlink and VXLAN boundaries | Linux TAP/TUN + rtnetlink `netconf.rs` and fixed-peer VXLAN qualified |
-| `crates/l2tunnel-platform-windows` | Windows Wintun L3 and named-pipe ACL/owner FFI | Narrow documented `unsafe` FFI boundary; cross-compiled and Wine-tested, native Windows run open |
-| `crates/l2tunnel-client-core` | Shared CLI/GUI lifecycle, `daemon`, and local API v1/v4/v5 | Profile store, host device/route mgmt, `pkexec` systemd installer, live tuning, live speed budget, CSR meters, tunnel tests, 15 grouped CLI commands on Unix & Windows |
-| `crates/l2tunnel-desktop-ui` | Shared `egui`/`eframe` desktop GUI | 8-page GUI (`l2tunnel-linux-gui`, `l2tunnel-windows-gui`), version-mismatch service installer; SOCKS5 & live carrier switch remain open |
-| `apps/l2tunneld`, `apps/l2tunnel-linux`, `apps/l2tunnelctl` | Linux server/client/GUI and cross-platform grouped CLI | Thin frontends delegating to `l2tunnel-client-core` and `l2tunnel-desktop-ui` |
-| `apps/l2tunnel-windows` | Windows Common UDP service, foreground host, and GUI | `service install|start|install-start|uninstall|run`, `foreground`, `l2tunnel-windows-gui`; cross-compiled/Wine-tested, native Windows run open |
-| `apps/l2tunnel-android` | Android embedding library and FD-broker service binary | `rlib`/`cdylib` plus `l2tunnel-android-service` (`ScmRights` TUN + `protect`); Kotlin app & JNI shell remain open |
+| `crates/l2tunnel-runtime` | Tokio/clock/I/O orchestration | Sole Common `secure_udp` driver (`L2CR`, live tuning + MTU, live speed budget, live UDP cover switch, CSR meters, tunnel tests, auto-recovery), `retained_tls`, `proxy`, `hub` (mixed-carrier multi-client server/client with per-peer sharded UDP workers) |
+| `crates/l2tunnel-platform-linux`, `crates/l2tunnel-platform-vxlan`, `crates/l2tunnel-vxlan` | Linux TAP/TUN/rtnetlink and VXLAN/VTEP boundaries | Linux TAP/TUN + rtnetlink `netconf.rs`, full RFC 7348 VTEP engine + `VxlanVtepDevice` + `MultiVniVtepHost` (`VX-01..VX-08` qualified on Linux) |
+| `crates/l2tunnel-platform-windows` | Windows Wintun L3, TAP-Windows6 L2, IP Helper routes, DPAPI, Event Log, ACL & named-pipe FFI | Narrow documented `unsafe` FFI boundary; cross-compiled (`x86_64`/`aarch64`) + live x64 Wintun test; formal hardware suite open |
+| `crates/l2tunnel-client-core` | Shared CLI/GUI lifecycle, `daemon`, hub runner, and local API v1/v4/v5 | Profile store, Share URIs, GeoIP/ASN Redirect Rules, Quick Setup Wizard, SOCKS5, live carrier switch, auto-recovery, host device/route mgmt, `pkexec`/UAC installers, 21 grouped CLI commands on Unix & Windows |
+| `crates/l2tunnel-desktop-ui` | Shared `egui`/`eframe` desktop GUI | Full desktop GUI (`l2tunnel-linux-gui`, `l2tunnel-windows-gui`, 13/14 `DGUI-*` closed) with SOCKS5, live UDP carrier switch, Redirect Rules, Share URIs, `--server-pin`, Quick Setup Wizard modal, and service installer |
+| `apps/l2tunneld`, `apps/l2tunnel-linux`, `apps/l2tunnelctl` | Linux server/client/GUI, multi-client hub runner, and cross-platform grouped CLI | Thin frontends delegating to `l2tunnel-client-core` and `l2tunnel-desktop-ui` |
+| `apps/l2tunnel-windows` | Windows multi-profile service (`daemon --state-dir`), foreground host, and GUI | Wintun L3, TAP-Windows6 L2, driverless VXLAN L2, all cross-platform Common carriers, DPAPI, one-click UAC auto-install, `scripts/build-windows-bundle.sh`; live x64 Wintun test passed, formal suite open |
+| `apps/l2tunnel-android`, `clients/android` | Android Rust FD-broker service binary + Jetpack Compose Material 3 `VpnService` app | `l2tunnel-android-service` (`arm64-v8a`/`x86_64`, `ScmRights` TUN + `protect`) + adaptive Compose UI, `AndroidKeyStore` AES-256-GCM sealing, Redirect Rules, Share URIs; live-verified on Android 12 & 15 emulators; physical device runs open |
 | `simulator/` | Reference Python algorithms, experiments and golden oracle | Preserved Python simulator |
-| `tools/` | Local checks, isolated namespace labs and native campaign runners | Source-hashed checks, `common_native_campaign.py`, `local_real_pair.py`, `fake_local_service.py`, golden generators |
+| `tools/` | Local checks, isolated namespace labs and native campaign runners | Source-hashed checks, `common_native_campaign.py`, `opengfw_lab.py` (80-cell DPI lab), `hub_netns_lab.py` (4-scenario multi-client hub lab), `verify_android_real_ui_e2e.py`, `local_real_pair.py`, `fake_local_service.py`, golden generators |
 | `config/` | Mode requirement catalog (49 entries) | Inventory validated by `tools/check.py` |
 
 Remaining unfinished source and qualification boundaries:
 
 | Unfinished boundary | Responsibility |
 | --- | --- |
-| Native Windows & Android device qualification | Real-host Windows driver/service/ACL/L2 TAP tests and Android Kotlin/JNI `VpnService` app |
-| Desktop GUI remaining gaps | SOCKS5 (`DGUI-08`) and live carrier switching |
-| Cross-carrier secure-session lifecycle | Timed fresh-DH rekey integration on Compact owner and default state-retaining automatic outage recovery (`CL-38`, `SEC-*`) |
-| Native high-BDP & parity qualification | Real Linux kernel/netns high-BDP sweeps (`200/20`..`1000/100`), per-flow transparent TUN active credit, adaptive TCP-proxy receive windows, and remaining 48 `planned` catalog modes |
+| Native Windows & physical Android device qualification | Formal Windows `Verify-L2TunnelWindows.ps1` / TAP & VXLAN L2 / ACL / sleep-resume / ARM64 receipts (x64 Wintun test passed) and physical Android hardware runs (`CL-35`, `TEST-14`; emulator E2E passed) |
+| Desktop GUI & cross-protocol migration gaps | Elevated root/UAC installer qualification (`DGUI-13`) and cross-protocol live carrier migration (`UDP <-> TCP/TLS <-> QUIC`; UDP cover switching `DGUI-14` & SOCKS5 `DGUI-08` are closed) |
+| Cross-carrier secure-session lifecycle | Timed fresh-DH rekey integration on Compact owner and *state-retaining* automatic outage recovery (`CL-38`, `SEC-*`; bounded fresh-auth reconnect is enabled by default) |
+| Native high-BDP scaling & parity qualification | Multi-core/batched I/O scaling past the 1-to-1 single-core impaired TUN CPU ceiling (`100/10`–`300/30` passed; `500/50`–`1000/100` characterized at `224–238 Mbit/s`), per-flow transparent TUN active credit, adaptive TCP-proxy receive windows, and remaining 48 `planned` catalog modes |
 
 [Client design](client-design.md) assigns service/runtime/platform responsibilities;
 [flow control](flow-control.md) and [overlays](overlay-and-carriers.md) define protocol

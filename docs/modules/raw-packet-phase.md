@@ -131,7 +131,7 @@ SwitchDriver::run(self) -> Result<DriverExit<I>, io::Error>;
 // HandoffParts owns I, the unique quiescent capability, fixed old-prefix
 // responder state and actual bootstrap counters. It does not expose a new socket.
 
-// Proposed pure l2tunnel-raw-packet module, injected time and finite work.
+// Initial design sketch (implemented across `l2tunnel-raw-tcp`, `l2tunnel-raw-io`, and `l2tunnel-runtime::secure_udp`).
 PacketEngine::new(capability, authenticated_config, key_material, now)
     -> Result<PacketEngine, PhaseError>;
 PacketEngine::prepare(kind, payload, &mut common_wire_budget, now)

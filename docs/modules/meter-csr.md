@@ -1,13 +1,17 @@
 # Meter CSR and management query
 
-Status: in progress. MCSR-01, MCSR-11 and MCSR-13 pass. The always-on collector,
-Common CSR publisher, local API (`meters_read`/`meters_catalog` and CSR-derived
-`metrics`), CLI (`l2tunnelctl meters`), Common in-band remote reads over `Liveness`
-(`ProfileTag::MetersV1`, MCSR-09 partial), and the GUI Statistics CSR meters panel
-(MCSR-12 partial) are implemented and contract-tested. Full meter-family coverage
-(MCSR-04..07), a dedicated negotiated `Meters = 5` stream/capability bit (MCSR-08/09),
-TCP-proxy remote reads (MCSR-10), histogram percentiles in the GUI (MCSR-12), and
-real-pair overhead receipts (MCSR-14) remain open. This document does not change
+Status: implemented and integration-tested (`MCSR-01`, `MCSR-05`, `MCSR-07`,
+`MCSR-11`, and `MCSR-13` pass). The always-on collector, Common CSR publisher
+(including recovery, MUX channel/flow, and session credit/RTT families), local
+API (`meters_read`/`meters_catalog` and CSR-derived `metrics`), CLI
+(`l2tunnelctl meters`), Common in-band remote reads over `Liveness`
+(`ProfileTag::MetersV1`, `MCSR-09`), and the GUI Statistics CSR meters panel
+(including log2 wait-histogram p50/p99 percentiles and channel/flow tables) are
+implemented and contract-tested. Remaining open items: full `BP-01..24` buffer
+family (`MCSR-04`), per-lane Quinn QUIC congestion/TLS pending (`MCSR-06`), a
+dedicated negotiated `Meters = 5` stream/capability bit (`MCSR-08`/`09`),
+TCP-proxy remote reads (`MCSR-10`), and real-pair overhead receipts (`MCSR-14`).
+This document does not change
 the [buffer coverage inventory](buffer-observability.md) or its measurement
 contract; it adds a live, queryable home for those meters and for further
 meter families.
@@ -249,7 +253,7 @@ changes there are minimal, made with the Edit tool, and formatted per file.
 - [ ] [MCSR-09] Runtime in-band dispatch of meter reads under whole-message control custody with MUX admission, deadline and single-in-flight bound. Depends on generic control dispatch (SCM-07/SCS-07). Progress: implemented on Common sessions over the authenticated `Liveness` control stream (`ProfileTag::MetersV1`, `Control` scope, stream-bounded paging via `answer_bounded`, single-in-flight, 250 ms rate gate, 2 s deadline; [port](../../crates/l2tunnel-runtime/src/secure_udp/transport_remote_meters.rs), integration test `remote_meters_cross_the_real_session_with_paging_and_rate_gate`). Open: dedicated `Meters = 5` stream and negotiated capability bit if later split from `Liveness`.
 - [ ] [MCSR-10] Local API `meters_read`/`meters_catalog` with paging and remote forwarding; `metrics` computed from the CSR; service tests for every refusal code. Progress: both actions, local paging, Common remote forwarding (`side: remote`), the `meters` capability, CSR-derived `metrics`, and service refusal tests (`invalid_limit`, `invalid_prefix`, `invalid_cursor`, `not_running`, `busy`, catalog paging) pass focused and two-peer loopback tests ([service](../../crates/l2tunnel-client-core/src/service/meters_local.rs), [metrics view](../../crates/l2tunnel-client-core/src/service/metrics_local.rs), [integration test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs)). Open: TCP-proxy remote forwarding.
 - [x] [MCSR-11] CLI `meters read|catalog|watch` with rates and percentiles; tests against the fake service. Evidence: [CLI](../../crates/l2tunnel-client-core/src/cli_groups_meters.rs) with parse and watch-line tests, [fake-service CLI test](../../tools/test_fake_local_service.py) (`test_simulated_meter_reads_page_local_remote_and_catalog`, 2026-11-24, local Linux).
-- [ ] [MCSR-12] GUI Statistics views (advances DGUI-09): local/remote, lane/channel/flow tables, percentiles, bounded history. Progress: Statistics page includes bounded charts, carrier/MUX/flow/device sections, and live CSR meters with Local/Remote toggle, prefix filter, auto-refresh, rate deltas, and log2 wait-histogram p50/p99 percentiles ([pages](../../crates/l2tunnel-desktop-ui/src/pages.rs)). Open: per-channel/flow tables once MCSR-07 populates them.
+- [ ] [MCSR-12] GUI Statistics views (advances DGUI-09): local/remote, lane/channel/flow tables, percentiles, bounded history. Progress: Statistics page includes bounded charts, carrier/MUX/flow/device tables (`metrics.channels` / `metrics.flows`, populated by `MCSR-07`), and live CSR meters with Local/Remote toggle, prefix filter, auto-refresh, rate deltas, and log2 wait-histogram p50/p99 percentiles ([pages](../../crates/l2tunnel-desktop-ui/src/pages.rs)). Open: remaining `MCSR-04`/`06` buffer & QUIC-lane families and formal GUI overhead sign-off.
 - [x] [MCSR-13] Fake service CSR, labelled FAKE, with CLI tests. Evidence: [SIMULATED CSR in the fake service](../../tools/fake_local_service.py) (`meters_table`, version `fake`), [CLI test](../../tools/test_fake_local_service.py).
 - [ ] [MCSR-14] Integration: local and remote reads on the real loopback pair (`tools/local_real_pair.py`); always-on overhead comparison recorded as a receipt. Privileged labs only when the owner asks.
 

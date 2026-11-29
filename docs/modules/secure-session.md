@@ -1,13 +1,13 @@
 # Shared point-to-point secure session
 
-Status: **target architecture under implementation**, reviewed with the owner
-on 2026-11-13 (Asia/Tokyo). Scoped pure components now implement packet security,
-cover codecs, a Noise adapter, protected User/Control routing and reliable control
-delivery. Their ledgers distinguish protocol tests and finite loopback fixtures
-from the unfinished client/service, native, recovery and carrier integrations.
-No credential migration or recovery default is enabled by these components.
-The [architecture](../architecture.md), [master ledger](../implementation-checklist.md)
-and [carrier contracts](../overlay-and-carriers.md) retain their wider requirements.
+Status: **implemented across Common carriers** (UDP covers, raw-packet TCP,
+maintained TCP/TLS, genuine Quinn QUIC, desktop GUI, Windows service, Android
+Compose `VpnService`, plus v2 multi-client hub); timed fresh-DH rekey
+integration (`SREF-*`), *state-retaining* outage recovery (`CL-38`; bounded
+fresh-auth reconnect is enabled by default), and formal hardware/ISP
+qualification remain open (see
+[implementation status](../implementation-status.md)). The sections below
+preserve the 2026-11-13 architecture specification and initial component notes.
 
 ## Owner decisions and remaining design work
 
@@ -38,7 +38,7 @@ The following requirements were explicitly confirmed in the architecture discuss
   Rekeying alone does not reset a record-profile epoch. Peer restart or lost state
   requires authentication and explicit reconciliation or a new session.
 - SW-11 still means negotiated switching between Swift and other record profiles.
-  RLNC, parity, rolling, packed, proxy and all 47 Python parity gates remain required.
+  RLNC, parity, rolling, packed, proxy and all 49 Python parity gates remain required.
 
 These decisions do **not** choose a Rust dependency, crypto suite, packet layout,
 key-export API, credential conversion, timeout value or NAT-rebinding policy.
@@ -89,14 +89,14 @@ scoped statements above. It is not a current implementation inventory.
 | --- | --- | --- |
 | TLS/member authentication | `l2tunnel-auth` implements verified TLS 1.3, exporter-bound Ed25519 membership and focused loopback tests. | Its generic channel interface still requires an actually verified TLS channel; it is not a standalone message-oriented key exchange. |
 | Swift algorithm | `l2tunnel-swift` owns bounded packing, channel records, retransmission and optional repairs, with caller-supplied time and authenticated bodies. | Preserve this pure boundary while extracting shared security and control. |
-| Swift security/runtime | `client-core/src/swift.rs` exports TLS data roots; the runtime consumes common-library Swift v2 compatibility owners for ChaCha20-Poly1305, replay and the unchanged 2^28-packet chain. | Separate TCP/TLS control plus UDP data remains; extraction does not enable the target common handshake on the CLI. |
+| Swift security/runtime | *(Historical pre-cutover note: retired `client-core/src/swift.rs`)*; Swift now runs over the Common compact secure session. | Superseded by the [compact Common cutover](compact-wire-cleanup.md). |
 | Common packet security | `l2tunnel-security` implements purpose/direction/lane-separated AEAD and authenticated-cleartext/HMAC, metadata, counters, replay and adjacent generations. | Deterministic ratcheting is not fresh key exchange, time expiry or complete lifecycle recovery. |
 | Maintained handshake adapter | `l2tunnel-handshake` implements fixed pinned-key Noise profiles, explicit confirmation, caller entropy/time, supported consuming key handoff and retained final-confirmation ciphertext. | Upstream is unaudited; anti-amplification/runtime admission, existing-member provisioning and complete lifecycle integration remain separate acceptance work. |
 | Protected records and covers | The facade composes authenticated User/Control routes with QUIC-header or RTP-like appearance and fixed control scope. | Local data-reader staging is not negotiated SW-11; no new CLI carrier is enabled. |
 | Swift control | `l2tunnel-swift/src/control.rs` defines private policy proposal/barrier messages on retained TLS. | SW-13 is within-Swift policy change, not the stable shared control service or SW-11. |
 | Shared control | `l2tunnel-management` has pure framing, admission and transaction contracts; compression switching has scoped runtime evidence. | A universal negotiated control envelope and dispatch across data modes remain open under FIX-11. |
 | UDP admission | `l2tunnel-udp-control` has bounded cookies, retries, replay checks and reliable control bytes, used by standalone OpenVPN-like TLS. | These mechanisms do not establish a WireGuard-like authenticated session or remove the stream dependency. |
-| Platform/runtime | Finite Linux native receipts exist for named compositions. Windows is a CLI scaffold; Android is a staging library without JNI/VpnService. | No new common-session platform support follows from this design. |
+| Platform/runtime | *(Historical 2026-11-13 snapshot — superseded: Linux, Windows service/Wintun/TAP/VXLAN/GUI, and Android Compose `VpnService` are now implemented; see [implementation status](../implementation-status.md).)* | Formal Windows & physical Android hardware receipts remain open. |
 
 Source entry points: [Swift factory (retired in Common cutover)](compact-wire-cleanup.md),
 [Swift runtime (retired in Common cutover)](compact-wire-cleanup.md),
@@ -269,7 +269,7 @@ git diff --check
 
 The required full check passed dependency, catalog/checklist, source-identity,
 golden-vector and formatting stages, then failed strict Clippy at
-`crates/l2tunnel-runtime/src/swift.rs:1951` (`manual_is_multiple_of`) in the
+`crates/l2tunnel-runtime/src/swift.rs:1951` *(historical pre-cutover file)* (`manual_is_multiple_of`) in the
 pre-existing runtime test code. It stopped before workspace Rust tests, rustdoc,
 CLI/lab checks and the full simulator suite; none of those later stages is claimed
 as executed by this update. The separate final checklist check passed 1,134 unique

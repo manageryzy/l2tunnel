@@ -1,7 +1,12 @@
 # Authenticated stream runtime
 
-Status: implementation in progress. This crate is an I/O boundary, not a pure
-protocol crate. It uses Tokio and the maintained TLS authentication adapter.
+Status: **implemented** (early retained-TLS stream slice preserved below). This
+crate is an I/O boundary using Tokio, and now hosts the Common `secure_udp`
+driver (UDP covers, raw-packet TCP, maintained TCP/TLS, genuine Quinn QUIC),
+`proxy`, `retained_tls`, `buffer_metrics`, and multi-client `hub` (up to 1024
+peers across mixed carriers); bounded automatic fresh-auth recovery and host
+routing live in `l2tunnel-client-core` (see
+[implementation status](../implementation-status.md)).
 
 ## Interface and ownership
 

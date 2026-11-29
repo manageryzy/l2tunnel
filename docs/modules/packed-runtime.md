@@ -1,6 +1,9 @@
 # Authenticated packed runtime composition
 
-Status: required v2 native identity/byte-budget integration is implemented and
+Status: **historical pre-cutover slice** (`l2tunnel_runtime::packed` was retired
+in the [compact Common cutover](compact-wire-cleanup.md); Packed now runs inside
+the Common `Engine`/`Bank` in `l2tunnel-runtime::secure_udp`). Historical notes
+below: required v2 native identity/byte-budget integration is implemented and
 locally integration-tested with [the source27e aggregate](../../work/implementation-wave27e/validation.json). The historical v1 [wave11](../../work/implementation-wave11/validation.json)
 remains valid for its stated nine packed tests and ordinary aligned regressions;
 it does not qualify changed v2 authentication/control or native performance.

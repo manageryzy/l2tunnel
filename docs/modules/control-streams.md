@@ -1,11 +1,11 @@
 # Explicit authenticated control streams
 
-Status: additive pure implementation with protocol and both-cover original-socket
-tests. An explicitly selected [Swift runtime backend](streamed-swift-control.md)
-now composes these owners; focused qualification is in progress and CLI defaults
-remain legacy. This refines FIX-11 and SEC-07 without changing legacy L2SC/L2MC bytes,
-default carrier, common security owners or full SW-11 scope. It is not an owner
-decision about the final public wire protocol.
+Status: **implemented and live** — `L2CF` independent `Transaction`, `Liveness`,
+and `DataFeedback` control streams now carry Common control, live tuning,
+speed-budget, remote CSR meters, tunnel tests, and live UDP carrier switching
+across all Common profiles (legacy standalone defaults were retired in
+[compact-wire-cleanup.md](compact-wire-cleanup.md)). Full SW-11 and FIX-11
+adversarial matrices remain open.
 
 One reliable sequence cannot guarantee liveness behind a missing management
 fragment. Queue priority does not solve that head-of-line dependency. Define

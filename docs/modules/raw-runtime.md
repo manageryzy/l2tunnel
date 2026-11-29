@@ -1,6 +1,10 @@
 # Original-owner raw packet runtime
 
-Status: implemented with finite local integration tests over real maintained TCP,
+Status: **historical pre-cutover slice** (`l2tunnel_runtime::raw_packet` was
+retired in the [compact Common cutover](compact-wire-cleanup.md); raw TCP
+handover now runs as `--carrier raw-packet` inside `l2tunnel-runtime::secure_udp`,
+see [raw-common-carrier.md](raw-common-carrier.md)). Historical notes below:
+implemented with finite local integration tests over real maintained TCP,
 TLS/member authentication and original mock PacketIo. The original checkpoint16
 did not include a native descriptor opener or CLI; those later capabilities have
 separate [client](raw-packet-client.md) and [native opener](raw-native-packet.md)

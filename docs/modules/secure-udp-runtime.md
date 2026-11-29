@@ -6,7 +6,7 @@ The parent integrator reviewed and froze the interfaces below before implementat
 integrator choices, not additional owner decisions. This scoped FIX-13/SW-15
 driver consumes actual [shared-client authentication](client-secure-udp.md) and
 the existing [member handoff](shared-udp-session.md). It does not replace the
-OpenVPN wire-handshake, original HTTPS raw-packet, full SW-11, 47-mode parity,
+OpenVPN wire-handshake, original HTTPS raw-packet, full SW-11, 49-mode parity,
 native performance, lifecycle recovery or platform acceptance gates.
 
 An additive [streamed Swift-control backend](streamed-swift-control.md) is now
@@ -525,7 +525,7 @@ source remains separate from the earlier baseline performance receipts.
 - [x] [SUR-06] Implement and test fixed-control authenticated Ping/Pong, finite lease and explicit cancellation/failure/status behavior across data changes without renewing unrelated deadlines. Evidence: [native/policy/liveness, matching-Pong-deadline and cancellation tests](../../crates/l2tunnel-runtime/src/secure_udp/transport_tests.rs) include control progress with blocked native output and prove fresh User traffic does not renew a challenge. The [20-test focused deadline result](../../work/secure-udp-deadline-focused-20261113/attempt-2/validation.json) adds original established-lease expiry, fresh stale/mismatched Pongs and exact/late matching-Pong rejection for both covers through actual protected control dispatch. Native event/completion expiry is independently verified under SUR-04; this scoped liveness gate does not complete recovery or the hostile-input matrix.
 - [ ] [SUR-07] Exercise real shared factories, connected sockets and nonblocking PacketDevice adapters in independent runtimes for both covers/profiles, IP/Ethernet bytes, loss/reorder/replay, bounded hostile input, final handoff and policy/liveness cases.
 - [x] [SUR-08] Pass focused tests, formatting, warning-denied Clippy/rustdoc and required frozen-source aggregate; preserve failed receipts and distinguish loopback runtime from privileged native/network/device performance. Evidence: the [28-test focused driver check](../../work/secure-udp-deadline-focused-20261113/attempt-4/validation.json) and [required source-stable aggregate](../../work/secure-udp-native-progress-20261113/attempt-1/validation.json) passed. The aggregate records 1498 Rust cases including doctests, 285 Python tooling cases and 1658 simulator cases, with formatting, strict workspace Clippy, rustdoc and unchanged input maps. Failed Pong/wake regression attempts and failed native attempts remain preserved. Full fault/lifecycle/native/GUI/platform qualification stays open.
-- [ ] [SUR-09] Qualify shared service/CLI/GUI selection and owned-namespace TAP/TUN transport/performance while retaining all lifecycle, full SW-11, OpenVPN/HTTPS, platform and 47-mode requirements.
+- [ ] [SUR-09] Qualify shared service/CLI/GUI selection and owned-namespace TAP/TUN transport/performance while retaining all lifecycle, full SW-11, OpenVPN/HTTPS, platform and 49-mode requirements.
 
 The checked tasks above include their scoped implementation/test evidence;
 writing a design alone did not complete them. Ownership is limited to this document

@@ -1,11 +1,13 @@
 # Point-to-point UDP VXLAN device adapter
 
-Status: implemented and tested with real loopback UDP sockets on Linux,
-2026-11-12 (Asia/Tokyo). The design was written before code. This adapter connects one
-configured UDP VTEP to the existing `PacketDevice` Ethernet boundary. It uses
-[the portable VXLAN codec](vxlan.md) and implements only the configured-peer subset
-of [the overlay design](../overlay-and-carriers.md). It does not learn peers/MACs,
-implement a forwarding database, replicate BUM traffic or authenticate raw VXLAN.
+Status: implemented and tested with real loopback UDP sockets on Linux
+(and subsequently expanded with multi-peer `VxlanVtepDevice` in `src/vtep.rs`
+under `MOD-VTEP-07` and shared UDP/4789 multi-VNI `MultiVniVtepHost` in
+`src/multi_vni.rs` for [multi-client hub mode](multi-client-hub.md)). The
+original `VxlanDevice` slice below connects one configured UDP VTEP to the
+`PacketDevice` Ethernet boundary; FDB learning, BUM replication, split-horizon,
+and multi-VNI switching live in `VxlanVtepDevice`, `MultiVniVtepHost`, and
+`l2tunnel-switch`.
 
 ## Public API and ownership
 

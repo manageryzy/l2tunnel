@@ -1,11 +1,11 @@
 # Actual record admission handoff
 
-Status: **frozen engineering contract, implementation and focused tests authored,
-not yet executed** from clean checkpoint `d988ab4`. No execution result is claimed. This
-is the actual queue handoff prerequisite beneath
-[CRE-03](common-record-engine.md), not the common record Engine or a new owner
-scope decision. Full CRE, SW-11, GSU-05, SRS-07, every requested algorithm,
-mode-parity, native, resource and platform requirement remains unchanged.
+Status: **implemented and tested** (`RAH-01..RAH-05` all `[x]` closed with 49
+passing protocol tests and functional Engine integration; `RAH-06` full resource/
+native gate remains open). This is the actual queue handoff prerequisite beneath
+[CRE-03](common-record-engine.md). Full CRE, SW-11, GSU-05, SRS-07, every
+requested algorithm, mode-parity, native, resource and platform requirement
+remains unchanged.
 
 The integrator owns public facade/manifest registration, common Engine consumers,
 master ledgers, validation and Git. This lane owns MUX/QoS/Pipeline source plus

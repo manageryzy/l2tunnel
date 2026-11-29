@@ -1,13 +1,10 @@
 # Coordinated active-TUN policy switching
 
-Status: design and proposed interfaces reviewed by the coordinating owner;
-implementation is authorized in staged library-first slices. Generic transactions,
-canonical policy/catalog binding, explicit drained retirement and atomic pure epoch
-rotation are implemented and locally tested. The separate managed active runtime
-now exposes the reviewed local transaction endpoint and passes actual authenticated
-loopback tests. The original [active runtime](active-runtime.md) retains its
-unmanaged API. Privileged native policy switching, CLI integration and the full
-adversarial management matrix remain separate unchecked gates.
+Status: **historical pre-cutover slice** (9/12 checkboxes `[x]` closed; the
+standalone `l2tunnel_runtime::active_management` adapter was retired in the
+[compact Common cutover](compact-wire-cleanup.md)). Common per-flow transparent
+TUN active credit (`FC-*`) remains open. The sections below preserve the original
+active-management contract.
 
 ## Minimal compatible change
 
@@ -94,8 +91,9 @@ authenticate as one another.
 
 ## Runtime surface
 
-The new adapter belongs in `l2tunnel_runtime::active_management`. Existing
-`active::run` and its public Settings remain unchanged. Public types are:
+The standalone adapter originally lived in `l2tunnel_runtime::active_management`
+*(retired in the [compact Common cutover](compact-wire-cleanup.md))*. Existing
+`active::run` and its public Settings remain unchanged. Public types were:
 
 ```rust,ignore
 pub struct Mode {

@@ -5,11 +5,10 @@ a thin stub returning `Unsupported`) has been superseded by the Common Windows
 service host (`apps/l2tunnel-windows/src/host.rs`, `service.rs`), named-pipe
 local API v5 (`l2tunnel-platform-windows/src/local_pipe`), and shared GUI
 (`l2tunnel-windows-gui`), which are implemented and cross-compiled for
-`x86_64-pc-windows-gnu` (see [Windows local service](windows-local-service.md)).
-Native Windows execution remains open until a native Windows receipt records
-actual Wintun device traffic, named-pipe ACLs, cancellation and resource
-cleanup. Compilation, portable tests, Wine checks, `help`, `version` and `plan`
-are not native tunnel evidence.
+`x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnullvm` with a live x64 Wintun
+test (see [Windows local service](windows-local-service.md)). Formal native
+Windows hardware qualification (`Verify-L2TunnelWindows.ps1`, TAP/VXLAN L2,
+named-pipe ACLs, sleep/resume, and ARM64) remains open.
 
 The descriptions and receipts below document the retired foreground slice;
 they do not qualify the current application. Its prior portable and GNU checks
@@ -20,12 +19,13 @@ records actual device traffic, cancellation and resource cleanup. Compilation,
 portable tests, `help`, `version` and `plan` are not native tunnel evidence.
 
 The platform crate is `crates/l2tunnel-platform-windows`. It exports portable
-`Config::new(PathBuf, [u8; 32], Ipv4Addr, u8, u16)` validation and, only on
-Windows, `Device::open(&Config)`, `Device::name()` and the existing
-`l2tunnel_device::PacketDevice` implementation. It owns no protocol,
-authentication, reconnect or service state machine. Its owning application
-must create the device on a blocking worker and supply it to the same shared
-client/service runtime used by other clients.
+`Config` / `TapConfig` validation and, on Windows, `Device::open(&Config)`,
+`Device::open_with_mtu(&Config)`, `Device::name()`, `MtuController`,
+`TapDevice` (OpenVPN TAP-Windows6 `tap0901`), `l2tunnel_device::PacketDevice`,
+plus `local_pipe`, `routes`, `dpapi`, `security`, `event_log`, and `net_watch`.
+It owns no protocol, authentication, reconnect or service state machine. Its
+owning application must create the device on a blocking worker and supply it to
+the same shared client/service runtime used by other clients.
 
 ## Explicit foreground lifecycle controls
 
@@ -56,10 +56,11 @@ was inspected from the published crate archive, including its Windows loader,
 session, adapter, packet and destructor paths. The workspace and this crate
 retain `unsafe_code = "forbid"` for the device; no local FFI exception is
 introduced for Wintun. This is a dependency-boundary source review, not a full
-dependency audit or a claim of native qualification. The crate's later
-named-pipe security module `local_pipe::ffi` is a separate, narrow exception
-(the crate now `deny`s `unsafe` everywhere else). It is documented in
-[Windows local service](windows-local-service.md) and is awaiting owner
+dependency audit or a claim of native qualification. The crate's narrow Win32
+FFI modules (`local_pipe::ffi`, `routes::ffi`, `dpapi::ffi`, `security::ffi`,
+`event_log::ffi`, and `net_watch::ffi`) are explicit exceptions (the crate
+`deny`s `unsafe` everywhere else); they are documented in
+[Windows local service](windows-local-service.md) and await formal owner
 approval under the rule below.
 
 Relevant primary sources:
@@ -108,11 +109,11 @@ pre-load pin is not an attestation of the mapped image. See the official
 architecture, missing exports, driver setup failure and insufficient privilege
 must return construction errors, not an effective connected capability.
 
-No DLL or driver is bundled or published by this change. Wintun's official
-distribution terms and native architecture selection must be resolved by any
-future package work. The Common Windows service host, named-pipe local API v5,
-and unprivileged `l2tunnelctl`/`l2tunnel-windows-gui` frontends are now
-implemented and cross-compiled (native qualification open under
+No DLL or driver is checked into Git; `scripts/build-windows-bundle.sh` bundles
+SHA-256-verified Wintun 0.14.1 (`amd64`/`arm64`) into release archives at build
+time. The Common Windows service host, TAP/VXLAN L2, named-pipe local API v5,
+and unprivileged `l2tunnelctl`/`l2tunnel-windows-gui` frontends are implemented
+and cross-compiled (formal native qualification open under
 [Windows local service](windows-local-service.md)).
 
 ## Device ownership and packet contract

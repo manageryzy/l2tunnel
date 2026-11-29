@@ -6,6 +6,8 @@
 //! in `docs/modules/noise-handshake.md`. Application data is never a handshake input.
 
 mod crypto;
+/// Multi-client hub v2 Noise IK / IKpsk2 handshake with server-assigned debug metadata.
+pub mod hub;
 /// Explicit maintained-Noise fresh-DH lane, separate from deterministic ratchets.
 pub mod refresh;
 

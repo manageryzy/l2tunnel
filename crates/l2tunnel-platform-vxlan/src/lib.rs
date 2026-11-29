@@ -12,9 +12,12 @@ use l2tunnel_vxlan::{HEADER_LEN, Vni};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
+/// Shared single-socket multi-VNI UDP VXLAN host adapter (RFC 7348).
+pub mod multi_vni;
 /// Multi-peer UDP VTEP adapter backed by the pure [`l2tunnel_vxlan::vtep`] engine.
 pub mod vtep;
 
+pub use multi_vni::{MultiVniHostStats, MultiVniIngress, MultiVniVtepHost};
 pub use vtep::{MAX_VTEP_PEERS, VtepDeviceConfig, VtepDeviceStats, VxlanVtepDevice};
 
 /// Portable non-jumbo IPv4 UDP payload ceiling, used for both address families.

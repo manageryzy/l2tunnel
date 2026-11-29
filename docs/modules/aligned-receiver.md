@@ -1,9 +1,10 @@
 # Bounded aligned channel receiver
 
-Status: bounded primitive implemented and Python event-parity tested. This slice ports the observable receiver
-behavior of `simulator/src/l2tunnel_sim/aligned_records.py` onto finite storage and
-explicit native-delivery ownership. It reuses the verified aligned-body codec.
-Runtime integration, sender scheduling, coding and full catalog gates stay planned.
+Status: **implemented, Python event-parity tested, and integrated into Common**
+(Aligned sender, receiver, ARQ/Cauchy FEC, and Linux-native Common runtime are
+live; full 49-mode catalog gates remain open). This slice ports the observable
+receiver behavior of `simulator/src/l2tunnel_sim/aligned_records.py` onto finite
+storage and explicit native-delivery ownership.
 
 ## Authenticated identity and wire boundary
 

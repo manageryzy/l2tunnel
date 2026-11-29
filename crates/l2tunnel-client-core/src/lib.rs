@@ -1,4 +1,4 @@
-//! Shared headless connection lifecycle for CLI and future GUI clients.
+//! Shared headless connection lifecycle for CLI, daemon, Windows service, and desktop GUI clients.
 use l2tunnel_auth::{
     self as auth, ClientTls, MemberAllowlist, MemberKey, ServerTls, SessionConfig,
 };
@@ -18,9 +18,11 @@ use tokio::time::{Instant, timeout_at};
 pub mod cli;
 /// Shared strict native delivery policy for versioned profile configuration.
 pub mod delivery;
+/// Multi-client hub JSON configuration, provisioning, and live Linux runner.
+pub mod hub_config;
 /// Explicit TAP native encodings over Common KCP-like recovery.
 pub mod kcp_like_l2;
-/// Versioned private local API shared by CLI and future GUI.
+/// Versioned private local API v5 shared by CLI, daemon, Windows service, and desktop GUI.
 pub mod local;
 /// Explicit fixed-credit TUN proxy with retained original TCP/TLS ownership.
 pub mod proxy;

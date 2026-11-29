@@ -1,11 +1,8 @@
 # Read-only preparation before leased admission
 
-Status: **implemented and protocol-tested; selected runtime consumption pending**. This is a prerequisite
-for actual GSU-04/GSU-05 driver integration, not a second management state
-machine, an owner decision or completed SW-11. The
-[source-reviewed draft](../../work/generic-secure-udp-20261114/preparation-preview-design-v0.md)
-describes the existing admission gap and exact source binding. All original
-carrier, lifecycle,47-mode, platform and80 Mbit/s requirements remain in scope.
+Status: **implemented, protocol-tested, and integrated** (`MPR-01..MPR-05` all
+`[x]` closed; consumed by Common transaction state/runtime). All original
+carrier, lifecycle, 49-mode, platform and 80 Mbit/s requirements remain in scope.
 
 ## Additive public interface
 

@@ -9,7 +9,10 @@ outage
 [observations](openvpn-native.md#finite-outcome-checkpoint) do not prove clean
 native shutdown. No new native run is authorized by this checkpoint. The additive [client/CLI selection](openvpn-drain-client.md) now has local
 integration evidence, including an unresolved historical timing observation.
-Privileged native clean-drain qualification remains a separate unimplemented gate.
+Privileged native clean-drain qualification is tracked and closed for the 7
+clean native-drain cases in [openvpn-drain-native.md](openvpn-drain-native.md);
+the standalone OpenVPN runtime itself was later retired in the
+[compact Common cutover](compact-wire-cleanup.md).
 
 ## Existing ownership and the missing seam
 

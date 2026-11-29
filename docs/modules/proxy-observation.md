@@ -1,7 +1,9 @@
 # Measured proxy controller checkpoint
 
-Status: implemented and focused-tested as a pure controller; runtime and native
-activation remain unimplemented. The canonical interface lives in
+Status: **implemented and tested** (all 6 checkboxes `[x]` closed; Common
+measured TCP-proxy runtime and service activation are implemented in
+[common-tcp-proxy-measured.md](common-tcp-proxy-measured.md); adaptive receive-
+window qualification remains open). The canonical interface lives in
 [`measurement::Controller`](../../crates/l2tunnel-tcp-proxy/src/measurement/controller.rs).
 This is checkpoint C of [proxy measurement](proxy-measurement.md), following the
 tested canonical codec and bounded record owner. The existing

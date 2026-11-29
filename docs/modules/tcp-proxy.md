@@ -1,15 +1,11 @@
 # Explicit TUN TCP proxy
 
-Status: bounded relay primitive implemented and locally tested; native interception
-and client selection remain planned. Transparent active TUN still preserves
-endpoint TCP bytes. This optional profile terminates TCP at each tunnel end and
-keeps application bytes, including application TLS, opaque. It is not selected by
-the current CLI and does not change established transparent connections.
-
-The [bounded session dispatcher](proxy-session.md) now composes actual reserved
-IPv4/IPv6 legs with lifetime ownership rules and reliable terminal notices. Its
-native/runtime/QoS integration remains pending, and its documented sustained-loss
-test bound is not qualified by the passing primitive tests.
+Status: **implemented and integrated** in Common TCP-proxy (`l2tunnel-runtime::proxy`,
+`l2tunneld daemon`, CLI, Desktop GUI, and RFC 1928/1929 SOCKS5 `DGUI-08`; see
+[common TCP proxy](common-tcp-proxy.md) and
+[implementation status](../implementation-status.md)). Adaptive TCP receive-window
+ownership remains open; the sections below document the initial `l2tunnel-tcp-proxy`
+pure relay primitive.
 
 ## Ownership and first slice
 

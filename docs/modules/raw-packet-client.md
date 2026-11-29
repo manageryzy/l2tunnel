@@ -1,6 +1,9 @@
 # Explicit raw packet client
 
-Status: implemented with real original-owner TCP/TLS transition and native runtime
+Status: **historical pre-cutover slice** (superseded by Common `--carrier raw-packet`,
+see [raw-common-carrier.md](raw-common-carrier.md) and
+[compact-wire-cleanup.md](compact-wire-cleanup.md)). Historical notes below:
+implemented with real original-owner TCP/TLS transition and native runtime
 integration over finite mock PacketIo. Independent final source review accepted.
 Existing retained raw/TCP defaults remain unchanged. The v2 delivery profile passed the
 [source28 aggregate](../../work/implementation-wave28/validation.json); new-profile

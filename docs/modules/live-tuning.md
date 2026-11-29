@@ -1,7 +1,8 @@
 # Live protocol tuning
 
-Status: implemented and integration-tested in loopback/service suites (LT-01..LT-05
-done; LT-06, the owner's real-TUN run, open). Note: handshake M1/M2 catalog
+Status: implemented, loopback integration-tested, and real-TUN qualified on Linux
+(`LT-01..LT-06` all `[x]` closed; real-TUN receipts `work/quick-close-20261125/receipt.json`
+and `work/protocol-matrix-20261126/RESULTS.md`). Note: handshake M1/M2 catalog
 proposal generation remains Swift-only, while the local API/GUI tuning controls
 (`tuning_get` / `tuning_switch`) now tune FEC and MTU across Swift, Aligned, and
 Packed catalog entries, and authenticated live speed-budget tuning
@@ -334,4 +335,4 @@ largest; `CommonTransactionContract::resolve` refuses anything else).
   golden checks and the simulator suite (need numpy), and workspace-wide
   Clippy/tests (another session's in-progress Windows code does not
   compile: `l2tunnel_platform_windows::local_pipe`).
-- [x] [LT-06] Real run: switch FEC and MTU live on a connected session. Evidence: [live tuning service](../../crates/l2tunnel-client-core/src/service/tuning_local.rs), [rate budget service](../../crates/l2tunnel-client-core/src/service/rate_budget_local.rs), and local isolated-namespace real-TUN `l2tunneld` + `l2tunnelctl` receipt `work/quick-close-20261125/receipt.json` (real kernel `tun0` MTU `1500 -> 1400 -> 1500` on both peers with `failures: 0`, live FEC `off -> 1/4 -> off` with `0%` ping loss at every step, and live `tune budget --symmetric 250` accepted).
+- [x] [LT-06] Real run: switch FEC and MTU live on a connected session. Evidence: [live tuning service](../../crates/l2tunnel-client-core/src/service/tuning_local.rs), [rate budget service dispatch](../../crates/l2tunnel-client-core/src/service/operations_local.rs), and local isolated-namespace real-TUN `l2tunneld` + `l2tunnelctl` receipt `work/quick-close-20261125/receipt.json` (real kernel `tun0` MTU `1500 -> 1400 -> 1500` on both peers with `failures: 0`, live FEC `off -> 1/4 -> off` with `0%` ping loss at every step, and live `tune budget --symmetric 250` accepted).

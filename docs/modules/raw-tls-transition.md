@@ -1,6 +1,8 @@
 # Authenticated raw TLS freeze and peer transition
 
-Status: bounded startup-only implementation with real full/half local integration
+Status: **historical pre-cutover slice** (integrated into Common `--carrier raw-packet`;
+see [raw-common-carrier.md](raw-common-carrier.md)). Historical notes below:
+bounded startup-only implementation with real full/half local integration
 tests; no native activation. See [checkpoint 15](../../work/raw-transition-checkpoint15/REPORT.md).
 The [tracked owner and switchable driver](raw-owner-handoff.md) prove local
 ownership using maintained TCP and mock packet I/O. This document specifies the

@@ -3,11 +3,15 @@
 Scope: a portable bounded standard VXLAN header/Ethernet codec (`l2tunnel-vxlan`),
 a pure clock-injected multi-domain VTEP policy engine (`l2tunnel-vxlan::vtep`),
 and the safe nonblocking UDP device adapters (`l2tunnel-platform-vxlan`:
-point-to-point `VxlanDevice` and multi-peer `VxlanVtepDevice`) attached to the
-Common authenticated session runtime (`--vxlan-bind`, `--vxlan-peer`, `--vni`
-on `--layer tap`). Public protocol crates remain free of Tokio, OS handles, and
-real clocks; privileged Linux kernel bridge/VXLAN/netem interoperability remains
-tracked separately under `VX-08`.
+point-to-point `VxlanDevice`, multi-peer `VxlanVtepDevice`, and shared UDP/4789
+multi-VNI `MultiVniVtepHost`) attached to the Common authenticated session
+runtime (`--vxlan-bind`, `--vxlan-peer`, `--vni` on `--layer tap`) and the
+multi-client hub (`l2-vxlan` with `l2tunnel-switch`). Public protocol crates
+remain free of Tokio, OS handles, and real clocks. Privileged Linux kernel
+bridge/VLAN/VXLAN/netem interoperability (`VX-01..VX-08`, `MOD-VX-06`) is
+qualified in [receipt](../../work/vxlan-live-20261125/receipt.json) and
+[hub receipt](../../work/hub-live-20261128/receipt.json); Windows/Android L2
+qualification remains open under `VX-09`.
 
 ## Key interfaces
 

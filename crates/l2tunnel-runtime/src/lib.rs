@@ -2,6 +2,8 @@
 pub(crate) mod buffer_metrics;
 /// Canonical native limits and configuration digests shared by current profiles.
 pub mod configuration;
+/// Multi-client hub runtime (mixed-carrier UDP/TCP/TLS demux + L2/VXLAN/L3 fabrics).
+pub mod hub;
 /// Opt-in bounded setup and local API timing; not protocol authority.
 pub mod initialization_timing;
 /// Explicit bounded TUN TCP ownership over the selected Common carrier.

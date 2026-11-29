@@ -1,13 +1,10 @@
 # Common record engine composition
 
-Status: **actual functional Engine implemented and protocol-tested; reserved
-mixed-generation/runtime composition remains planned**. The explicit
-`new_functional` owner follows the frozen interface below; it is not a runtime
-fallback. This document records no new owner decision, default carrier or scope reduction. The
-[pre-edit source binding](../../work/record-composition-20261114/common-record-engine/source-binding-v0.json)
-identifies the inspected prerequisite inputs. The subsequent
-[functional pre-edit binding](../../work/common-record-engine-20261114/functional-engine-preedit-v0.json)
-precedes this implementation. Runtime/resource integration is not established.
+Status: **implemented and integrated** — reserved mixed-generation `Engine`/`Bank`
+(`l2tunnel::record_bank::Bank`) and Common runtime composition are now live
+across Swift, Aligned, Packed, Compact, Rolling, Striped, Research, and TCP-proxy
+(see [implementation status](../implementation-status.md)). The sections below
+preserve the original 2026-11-14 composition contract.
 
 Compose the actual Swift, duplex Aligned and duplex Packed owners. Do not add
 another recovery/FEC algorithm, header codec, classifier, MUX, transaction FSM,
@@ -35,7 +32,7 @@ The following parent definitions remain unchanged:
 - [GSU-05](generic-secure-udp.md): Integrate actual prepared/current/draining record owners, bounded combined resources, stopped admission, original identities, physical fence equality, commit and retirement without resetting security state or fabricating delivery.
 - [SRS-07](swift-storage.md): Integrate actual storage reservations into the selected generic driver and leased management transaction before PREPARE/staging; qualify physical custody, shared external owners and original resource/native/performance requirements. Pure storage tests cannot close this gate or GSU-05.
 
-RLNC, parity, rolling, packed, proxy and all47 mode-parity gates remain in scope.
+RLNC, parity, rolling, packed, proxy and all 49 mode-parity gates remain in scope.
 This adapter initially selects three actual existing families, not substitutes
 for the remaining algorithms. Unequal same-family directional configurations
 are required. Mixed directional families remain explicit later composition and

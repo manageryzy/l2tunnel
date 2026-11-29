@@ -22,7 +22,7 @@ The preceding [batch9 scoped checkpoint](../work/parallel-features-20261115/para
 - [ ] [FIX-01] Separate local storage from authenticated byte/record flight budgets in every packet runtime, including base UDP, its QUIC owner and raw; size delivery credit from bandwidth and causal feedback RTT. Rolling, aligned/packed and now base UDP/QUIC/raw have focused implementations; [shared packet delivery](modules/packet-delivery.md) and [raw integration](modules/raw-runtime.md) prove native flight larger than the local queue. The [source28 aggregate](../work/implementation-wave28/validation.json) passed; new native profile qualification remains open. Keep recovery retained-source byte/record limits a third independently configured and observed domain: the base ARQ default/cap of64 can remain an RTT bottleneck after native credit grows. Validate small local queues with larger real outstanding debt, exact mixed-size bytes, receiver pressure, original deadlines and full/half operation. Carry actual first-send and authenticated delivery timestamps through bounded queues; enqueue is not physical-send completion.
 - [ ] [FIX-10] Separate carrier delivery semantics from user-data recovery. OpenVPN-like bootstrap may retain reliable TLS control, but `DataState` must not force every user packet through `SelectiveRepeat`. Expose authenticated datagrams and compose the selected recovery above them. Require the same selected recovery contract over supported UDP, QUIC and OpenVPN-like owners and the planned appearance profiles, explicit unsupported-combination rejection, original deadlines and shared wire accounting; capability flags alone do not complete this fix. Swift remains a data algorithm within this composition, not an independent carrier or an implicit default.
 - [ ] [FIX-11] Freeze a session control envelope independently of data MUX/FEC/codec. Extract the legacy parser from the UDP owner without changing existing wire identities, then implement a negotiated stable envelope with separately typed recovery feedback. The [additive pure envelope](modules/management.md) has borrowed parsing, explicit active/draining scopes and recovery tags; its admission tests do not implement negotiation or runtime dispatch. Keep authentication, epoch/digest checks, bounded service and retry/drain barriers alive while switching data modes. Migrate Swift's private policy-control messages into this shared service without treating SW-13 as SW-11. Moving functions alone does not complete this gate; test delayed old-mode feedback, lost replies and control progress during a real switch on the selected carrier.
-- [ ] [FIX-12] Move connection lifecycle and local command execution out of private CLI dispatch into a shared service API. CLI and future GUI must use the same typed profile, connect/disconnect/reconnect/apply operations, ownership and terminal results. Preserve original handshake deadlines and distinguish accepted operations from completed peer changes. The [managed TCP service slice](modules/client-runtime.md) now owns the actual CLI connection, cancellation, abort/reconnect and compression-apply path; uncertain peer outcomes remain explicit. Portable command types are separated from Unix IPC. The [swift profile](modules/swift.md) runs through the same owner and adds local `disconnect` and `reconnect` commands that report actual completion. The remaining profiles, clean peer-confirmed drain, a non-CLI frontend and platform qualification remain open; an enum or wrapper around CLI arguments is insufficient.
+- [ ] [FIX-12] Move connection lifecycle and local command execution out of private CLI dispatch into a shared service API. CLI and GUI frontends must use the same typed profile, connect/disconnect/reconnect/apply operations, ownership and terminal results. Preserve original handshake deadlines and distinguish accepted operations from completed peer changes. All Common profiles, TCP-proxy, Desktop GUI (`l2tunnel-desktop-ui`), Android Compose client (`clients/android`), and `l2tunnelctl` now run through the shared service API and Local API v5 (`l2tunnel-client-core::local`). Clean peer-confirmed drain and formal native Windows/physical Android hardware qualification remain open.
 - [ ] [FIX-02] Make the Python high-performance composition reachable as one authenticated client profile: the explicitly named shared Packed reference with common connection-RR MUX16, actual local/global RLNC, correct retained-source bounds, compact records and the selected short-frame/ACK policy. Trace every selected option to the running data plane; do not substitute TCP/TLS frame forwarding or isolated library tests. Remove fixed-width systematic-source tail padding with explicit authenticated wire versioning, then compose compact records with the actual rolling owner; current FrameCodec/LX composition turns a 1500-byte TUN packet into two full 1500-byte outer IPv4 datagrams for the audited MTU1500 geometry. Preserve old wire bytes, arbitrary real zero tails, exact emitted-byte charging and native completion only after every physical fragment sends. The [source-pinned accounting](../work/rolling-fast30/next-step.md) is static evidence, not a native bandwidth result.
 - [ ] [FIX-03] Qualify the reference local support128/global support8192/every16 geometry, retained unconfirmed sources and bounded row/history storage as distinct limits. Current `window` is global support, so adding8192 retained debt behind support128 would strand old loss. Measure and remove the decoder's full-bank copy bottleneck, then prove old-source recovery, memory/work bounds and delayed feedback before replacing the runtime global-support128 ceiling. Before widening the guard, decouple wire-ingress queue storage from recovery support; the current queue grows with `window * physical_lanes`. Qualify actual full8192 support, old losses outside local128, ring reuse, receiver Busy/Capacity, original deadlines and authenticated full/half pressure with local2. Measure global-repair GF work and feedback-induced Busy loss; clean originals and rank-one witnesses with three sources are insufficient. Design evidence: [ownership audit](../work/rolling-bdp27/fix03-retention-design.md) and [remaining geometry gates](../work/rolling-fast30/next-step.md).
 - [ ] [FIX-04] Run a matched native performance workload on that composition: record the exact reference profile, sixteen forward bulk flows and its ACK-return policy, 100/10 Mbit/s,70ms RTT and15% loss; compare clean/delay controls, exact payload/confirmation, same-window wire cost and latency. Keep simultaneous reverse-bulk stress as a distinct workload. Actual forward80Mbit/s remains required. The explicit [swift profile](modules/swift.md) ran the matched workload on TAP in unprivileged namespaces at 79.7–80.5 Mbit/s, 98.8–99.7% of the simulator at equal per-datagram overhead, using the simulator's documented selective-repeat candidate rather than the FIX-02 composition; real-device qualification is open, so this item stays unchecked.
@@ -39,18 +39,15 @@ The explicit fixed and measured Common proxy slices retain complete follow-up in
 switching and platform gates retain their definitions.
 
 Session receiver credit (owner decisions 2026-11-23) is tracked in
-[MOD-RCREDIT-01..07](modules/receiver-credit.md): a processed window and drain
-rate in an unreliable authenticated Credit message, gating data datagrams of
-every Common profile after native Packed overran its receiver. Implemented and
-contract-tested; native Packed with 16 flows at 0% loss now passes (89.0 and
-71.7 Mbit/s, receive-buffer drops 0 and 1.3% instead of 31%), and Aligned
-with 16 flows rose from 74.3 to 85.5 Mbit/s
-([results](../work/credit-20261123b/RESULTS.md)). A burst-loss blackhole found in
-the record receiver's key-generation range is closed by a sender range bound
-and a range floor, now a clamp with a warning (MOD-RCREDIT-08..11). The UDP
-data socket requests a receive buffer of the credit byte ceiling, which ended
-Packed receive-buffer drops in native cells (MOD-RCREDIT-12). Full native
-qualification is open.
+[MOD-RCREDIT-01..12](modules/receiver-credit.md): all 12 items are `[x]` closed,
+delivering an unreliable authenticated `L2CR` processed-window + drain-rate
+message across every Common profile, burst-loss sender range bounds,
+`SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` sizing (`0/0` `RcvbufErrors` through 1 Gbit/s),
+bounded high-BDP rate-scaled `allowance` (`work/high-bdp-20261125/RESULTS.md`:
+`100/10` 81.8%, `200/20` 79.7%, `300/30` 73.4%), and authenticated live
+speed-budget tuning (`ProfileTag::RateBudgetV1`). Multi-core scaling above the
+1-to-1 single-core CPU ceiling and per-flow transparent TUN active credit
+(`FC-*`) remain open.
 
 Rolling TUN native release order and the return-traffic guard are tracked in
 [DP-01..DP-08](modules/delivery-policy.md). DP-01..DP-07 are contract-tested;
@@ -80,7 +77,8 @@ The actual runtime/service integration additionally tracks
 [directional scopes and typed control](modules/directional-control.md),
 [one reusable Swift policy coordinator](modules/swift-policy-coordinator.md) and
 [shared secure-UDP service integration](modules/secure-udp-service.md).
-[Generic selected-UDP transactions](modules/generic-secure-udp.md) now track
+[Generic selected-UDP transactions](modules/generic-secure-udp.md) track generic
+engine preparation, switching, and runtime integration across Common profiles.
 
 | Workstream | Detailed checkbox IDs | Specification | Depends on |
 | --- | --- | --- | --- |
@@ -89,8 +87,8 @@ The actual runtime/service integration additionally tracks
 | Common original-carrier native CLI | CCN-01..CCN-03 | [Finite native qualification](modules/common-carrier-cli-native.md) | genuine outer/inner authentication, complete catalog, shared APIv4, owned TAP/TUN and unchanged full acceptance gates |
 | Complete configuration wire bounds | TCE-01..TCE-05 | [Explicit encoding](modules/transaction-configuration-encoding.md) | actual typed limits/Peer/lease; selected runtime/resource/API integration remains open |
 | Complete directional record policies | RCF-01..RCF-06 | [Canonical record configuration](modules/record-configuration.md) | complete field-preserving values/catalogs; representation does not install a runtime capability |
-| Common record engine composition | CRE-01..CRE-08 | [Actual-owner adapter](modules/common-record-engine.md) | real functional three-profile Engine tested; complete policy/width/fence/resource/Bank/Driver acceptance remains open |
-| Actual transactional queue admission | RAH-01..RAH-06 | [MUX/DRR/Pipeline handoff](modules/record-admission-handoff.md) | actual queues pass49 local protocol tests and real-profile functional consumers pass; complete resources and runtime/native integration remain open |
+| Common record engine composition | CRE-01..CRE-08 | [Actual-owner adapter](modules/common-record-engine.md) | reserved `Engine`/`Bank`/driver live in Common; complete resource/fault/parity acceptance remains open |
+| Actual transactional queue admission | RAH-01..RAH-06 | [MUX/DRR/Pipeline handoff](modules/record-admission-handoff.md) | actual queues pass 49 local protocol tests and real-profile functional consumers pass; complete resources and runtime/native integration remain open |
 | Actual FEC/Reliable reserved backing | RRS-01..RRS-06 | [Record recovery storage](modules/record-recovery-storage.md) | real reusable encoder/decoder/duplex Reliable tested; complete nested allocator/drop qualification remains open |
 | Actual Aligned/Packed reserved backing | ARS-01..ARS-08 | [Aligned record storage](modules/aligned-record-storage.md) | actual codecs/duplex endpoints tested; full inventory/matrix and reserved Engine/Bank/runtime integration remain open |
 | Actual FlowTable/MUX storage | CQS-01..CQS-06 | [Common queue backing](modules/common-queue-storage.md) | actual fixed backing and borrowed handoff tested; complete Bank/runtime resources remain open |
@@ -105,19 +103,20 @@ The actual runtime/service integration additionally tracks
 | Streamed Swift runtime control | SUC-01..SUC-08 | [Selected runtime custody](modules/streamed-swift-control.md) | authenticated explicit backend, original caps and semantic custody; generic switching remains open |
 | Swift byte-transfer correction | SBC-01..SBC-06 | [Bounded bulk transfer](modules/swift-bulk-copy.md) | source-bound perf evidence, exact ownership/bytes and immutable pre/post measurements |
 | Swift fallible engine storage | SRS-01..SRS-07 | [Owned engine storage](modules/swift-storage.md) | complete capacity/failure/pool reuse before actual generic driver preparation; GSU-05 and full SW-11 remain open |
-| Read-only leased preparation | MPR-01..MPR-05 | [Preparation preflight](modules/transaction-preparation.md) | actual Gate/Peer validation before resource construction; selected driver consumption remains open |
+| Read-only leased preparation | MPR-01..MPR-05 | [Preparation preflight](modules/transaction-preparation.md) | `MPR-01..05` closed; consumed by Common transaction state/runtime |
 | Native completion storage | NQP-01..NQP-05 | [Owned native pool](modules/runtime-native-storage.md) | fallible physical-output custody in the existing driver; full combined memory/API/native gates remain open |
 | Generic duplex generations | EGB-01..EGB-03 | [Two-generation bank](modules/runtime-engine-bank.md) | actual prepared/current/draining engines; physical control/native proofs remain external |
 | Generic transaction custody | TCS-01..TCS-03 | [Actual State consumer](modules/runtime-transaction-state.md) | one leased Peer, real prepared allocation and whole-message proofs; selected driver integration remains open |
 | Native capture tail | NCD-01..NCD-06 | [Bounded capture witness](modules/native-capture-drain.md) | exact final probe fingerprints before capture stop; original final audits and performance gates retained |
-| Host-runtime comparison | HRT-01..HRT-07 | [Explicit process host](modules/host-runtime.md) | scoped selector tested; fresh complete evidence-verified 16-case ABBA; eight impaired 80 targets and parent gates remain open |
-| Secure UDP diagnostics | SGD-01..SGD-14 | [Capture and setup evidence](modules/secure-udp-diagnostics.md) | implemented bounded IPv4/options/setup/quote/counter observations; all16 fresh captures verified and checkpoint saved; finite native/kernel evidence retains eight failed80 targets |
-| VXLAN | VX-01..VX-09 | [Overlay design](overlay-and-carriers.md) | L2 frame validation, tenancy and MTU accounting |
+| Host-runtime comparison | HRT-01..HRT-07 | [Explicit process host](modules/host-runtime.md) | `HRT-01..07` closed (16-case ABBA evidence verified); eight impaired 80 Mbit/s targets and parent gates remain open |
+| Secure UDP diagnostics | SGD-01..SGD-14 | [Capture and setup evidence](modules/secure-udp-diagnostics.md) | implemented bounded IPv4/options/setup/quote/counter observations; all 16 fresh captures verified and checkpoint saved; finite native/kernel evidence retains eight failed 80 targets |
+| VXLAN | VX-01..VX-09 | [Overlay design](overlay-and-carriers.md) | `VX-01..08` closed on Linux; Windows/Android `VX-09` open |
+| Multi-client hub | Hub (L2/VXLAN/L3) | [Multi-client hub](modules/multi-client-hub.md) | `l2tunnel-hub`, `l2tunnel-switch`, `l2tunnel-router`, `l2tunnel-runtime::hub`, 4-scenario Linux netns verified |
 | UDP covers | UDP-01..UDP-16 | [Carrier design](overlay-and-carriers.md) | selected authenticated bootstrap; UDP-only is its own gate |
-| CLI/GUI/native clients | CL-01..CL-39 | [Client plan](client-design.md) | shared client-core/local API; native adapters independently qualified |
-| Python parity | P-* below | [Parity matrix](mode-parity.md) | actual byte codecs/recovery and test traces |
+| CLI/GUI/native clients | CL-01..CL-39 | [Client plan](client-design.md) | shared client-core/local API v5; Linux GUI & Android emulator verified, formal Windows/physical Android hardware runs open |
+| Python parity | P-* below | [Parity matrix](mode-parity.md) | actual byte codecs/recovery and test traces (49 catalog entries) |
 | Kernel/native verification | TEST-* and RELEASE-* | [Test plan](testing.md) | implemented runtime, no mock-only acceptance |
-| Swift algorithm and current profile | SW-01..SW-16 | [Swift module](modules/swift.md) | current TLS-bootstrap evidence; planned shared security/carrier migration and full SW-11 |
+| Swift algorithm and current profile | SW-01..SW-16 | [Swift module](modules/swift.md) | runs over Common Noise/compact secure session (`100/10`–`300/30` Linux TUN passed); full SW-11 & multi-core scaling open |
 
 Current composition work is tracked in the narrower module ledgers:
 [packed sender](modules/packed-sender.md),
@@ -196,13 +195,13 @@ integration or performance acceptance.
 - [x] [BASE-07] Contract-test TUN/TAP TCP ownership, system/custom QoS boundary, explicit carrier selection and required UDP cover without claiming runtime implementations. Evidence: [traffic-policy tests](../crates/l2tunnel-core/src/traffic.rs), [carrier tests](../crates/l2tunnel-transport/src/lib.rs).
 - [ ] [BASE-08] Freeze a strict runtime configuration schema, canonical encoding, digest and version/migration rules; the mode catalog is not a daemon config.
 - [ ] [BASE-09] Specify common resource limits, typed errors, cancellation and observable capabilities before engine integration.
-- [ ] [BASE-10] Create runtime, flow-control, QoS, TCP-proxy, management and VXLAN crates when their first real behavior is implemented; avoid empty success stubs.
+- [x] [BASE-10] Create runtime, flow-control, QoS, TCP-proxy, management and VXLAN crates when their first real behavior is implemented; avoid empty success stubs. Evidence: [workspace](../Cargo.toml), [runtime](../crates/l2tunnel-runtime/Cargo.toml), [flow-control](../crates/l2tunnel-flow-control/Cargo.toml), [qos](../crates/l2tunnel-qos/Cargo.toml), [tcp-proxy](../crates/l2tunnel-tcp-proxy/Cargo.toml), [management](../crates/l2tunnel-management/Cargo.toml), [vxlan](../crates/l2tunnel-vxlan/Cargo.toml).
 - [ ] [BASE-11] Introduce pinned audited crypto/runtime dependencies and isolate native unsafe/FFI exceptions from protocol crates.
 
 ## M1 connection and authentication
 
 - [ ] [CONN-01] Implement retained TCP/TLS socket ownership through handshake, member auth and user traffic for that compatibility profile; capture the absence of an auth-boundary reconnect. Separately qualify the selected carrier's original connection/socket/five-tuple through common authentication and data, including the requested HTTPS-like TLS-to-packet transition; a separate TCP bootstrap plus UDP data flow cannot satisfy it.
-- [ ] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation and its separate focused gates.
+- [ ] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation; `--sni` (`ClientSni::Named`) and `--server-pin HEX64` SHA-256 leaf cert pinning are now implemented and contract-tested across TCP/TLS, OpenVPN-like, raw-packet, and Quinn QUIC (and exercised in the 80-cell OpenGFW lab).
 - [ ] [CONN-03] Implement transcript/exporter-bound member authentication, capability selection, role separation and 0-RTT rejection in retained TLS profiles; integrate shared WireGuard-like session authentication with equally explicit peer/carrier/configuration binding under SEC-01..SEC-04. Preserve existing credential requirements until a reviewed binding/migration is specified.
 - [ ] [CONN-04] Implement session creation, single-use lane join tokens, expiry, replay rejection and per-lane identity.
 - [ ] [CONN-05] Implement bounded framing, byte/count budgets, timeouts and pre-auth work/connection limits.

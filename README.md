@@ -8,25 +8,37 @@ session state, records, MUX, recovery and codecs.
 **Current status:** the Common record runtime (`--record-profile common`) is
 runnable on Linux over authenticated UDP (`quic-like`, `media-like`, `tls-like`,
 `openvpn-like`), raw-packet TCP (`raw-packet`, with optional `--udp-cover tls-like`),
-TCP/TLS (`tcp`), and genuine QUIC (`quic`), carrying TAP, TUN, and RFC 7348
-VXLAN/VTEP traffic with Swift, Aligned, Packed, Compact, Rolling, Striped,
-Research, and TCP-proxy record profiles. A shared local control API v5 backs
-`l2tunnelctl`, the `l2tunneld` / `l2tunnel-linux` daemon (with bounded automatic
+TCP/TLS (`tcp`, with `--sni` and `--server-pin`), and genuine QUIC (`quic`, with
+`--server-pin`), carrying TAP, TUN, and RFC 7348 VXLAN/VTEP traffic with Swift,
+Aligned, Packed, Compact, Rolling, Striped, Research, and TCP-proxy record profiles.
+A **multi-client hub** (`l2tunnel-hub`, `l2tunnel-switch`, `l2tunnel-router`,
+`l2tunneld hub-serve|hub-connect`, `l2tunnelctl hub`) supports up to 1024
+authenticated peers across simultaneous mixed carriers (`quic-like`, `media-like`,
+`tls-like`, `tcp`, `quic`) with server-forced multi-VNI VXLAN, L2 ring/BUM/IGMP
+protection, and strict-RPF L3 routing (4-scenario Linux netns verified). A shared
+local control API v5 backs `l2tunnelctl` (including the Quick Setup Wizard
+`l2tunnelctl wizard` and GeoIP/ASN `l2tunnelctl policy`), the Linux/Windows
+`l2tunneld` / `l2tunnel-linux` / `l2tunnel-windows` daemon (with bounded automatic
 fresh-authentication recovery enabled by default), and the `egui` desktop GUI
 (`l2tunnel-linux-gui` / `l2tunnel-windows-gui`), including live protocol and
 FEC/MTU tuning, live speed-budget tuning (`1 Mbit/s..=10 Gbit/s`), live
 make-before-break UDP carrier/cover switching, RFC 1928/1929 SOCKS5 over
 TCP-proxy, local and remote CSR meters, in-process tunnel speed/ping tests,
-and cross-platform `l2tunnel://v1/connect` profile share URIs. The Android
-`VpnService` client (`clients/android`, Jetpack Compose + Material You) runs
-the shared Rust `l2tunnel-android-service` binary (`arm64-v8a` / `x86_64`) with
-`AndroidKeyStore` AES-256-GCM key sealing, per-app split tunneling, and
+Quick Setup Wizard, and cross-platform `l2tunnel://v1/connect` profile share URIs.
+The embedded 80-cell OpenGFW inline DPI lab (`tools/opengfw_lab.py`) verifies
+carrier survival and fingerprinting on Linux. The Android `VpnService` client
+(`clients/android`, Jetpack Compose + Material You) runs the shared Rust
+`l2tunnel-android-service` binary (`arm64-v8a` / `x86_64`) with `AndroidKeyStore`
+AES-256-GCM key sealing, GeoIP/ASN redirect rules, per-app split tunneling, and
 unprivileged live emulator verification on Android 12 (API 32) and Android 15
-(API 35). Windows service/Wintun binaries cross-compile and pass unit/Wine
-checks, while native Windows and physical Android device qualification,
-multi-core scaling past the single-core CPU ceiling, state-retaining outage
-recovery, and full 49-mode parity acceptance remain open. This is not a
-complete production VPN. See [current implementation status](docs/implementation-status.md).
+(API 35). Windows (`l2tunnel-windows`, `l2tunnel-windows-gui`) implements the
+multi-profile service, Wintun L3, TAP-Windows6 L2, driverless VXLAN L2, DPAPI
+sealing, UAC auto-install, `x86_64`/`aarch64` cross-builds, and a live x64 Wintun
+hardware test. Formal `Verify-L2TunnelWindows.ps1` / Windows TAP & VXLAN / ARM64
+and physical Android device qualification, multi-core scaling past the 1-to-1
+single-core impaired TUN CPU ceiling, state-retaining outage recovery, and full
+49-mode parity acceptance remain open. This is not a complete production VPN. See
+[current implementation status](docs/implementation-status.md).
 
 ## Desktop GUI
 

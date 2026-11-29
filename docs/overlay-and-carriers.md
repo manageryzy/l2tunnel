@@ -57,8 +57,8 @@ ID and content; conflicting content for the same request is rejected.
 Messages cover capability/status exchange, `PREPARE`, `READY`, directional
 `BARRIER`, `COMMIT`, `COMMIT_ACK`, `RETIRE`, reconciliation and explicit rejection
 (`L2SC` in `l2tunnel-management`), plus authenticated profile-control extensions
-(`ProfileTag` 1..=6: `SwiftPolicyV1`, `SessionRefreshV1`, `SlotReuseV1`,
-`TunnelTestV1`, `MetersV1`, `RateBudgetV1`). Liveness and unreliable `L2CR`
+(`ProfileTag` 1..=7: `SwiftPolicyV1`, `SessionRefreshV1`, `SlotReuseV1`,
+`TunnelTestV1`, `MetersV1`, `RateBudgetV1`, `CarrierSwitchV1`). Liveness and unreliable `L2CR`
 receiver-credit records share bounded control service with separate message
 types and counters. A user-generated latency probe, TCP ACK or SYN cannot become
 a management message by selecting a QoS class.
@@ -161,11 +161,14 @@ from inner frame length. The tunnel may fragment/reassemble its own bounded user
 records; a VTEP must reconstruct a complete frame and respect its VXLAN path MTU
 before egress. Do not depend on outer IP fragmentation for a valid VTEP deployment.
 
-On Linux, qualify both a system VXLAN netdevice attached to an owned bridge and
-the explicit userspace adapter. On Windows, the adapter needs a qualified L2
-driver path for local Ethernet delivery. Android's ordinary VpnService remains
-L3: nested VXLAN IP pass-through is possible as user traffic, while exposing a
-local L2 network needs a separate adapter and is not implied by VTEP support.
+On Linux, both a system VXLAN netdevice attached to an owned bridge and the
+explicit userspace adapter are qualified (`VX-01..VX-08`, plus multi-VNI hub
+`MultiVniVtepHost`). On Windows, both TAP-Windows6 L2 (`tap0901`) and driverless
+VXLAN L2 (`--vxlan-bind`/`--vxlan-peer`/`--vni`) are implemented and
+cross-compiled (native Windows hardware qualification `VX-09` remains open).
+Android's ordinary VpnService remains L3: nested VXLAN IP pass-through is
+possible as user traffic, while exposing a local L2 network needs a separate
+adapter and is not implied by VTEP support.
 
 ### VXLAN acceptance checklist
 
@@ -220,9 +223,12 @@ See [secure-session design](modules/secure-session.md). Public protocol APIs
 still inject time and I/O and own no OS handles, privileges, Tokio runtime or
 device setup.
 
-The deployment is fixed point-to-point between configured clients and servers.
-Peer identity is not inferred from the outer header, SNI, address alone or a
-successful cookie exchange. No packet-prefix format substitutes for key exchange,
+The 1-to-1 deployment is fixed point-to-point between configured clients and
+servers (while optional multi-client deployments up to 1024 peers across mixed
+carriers with authenticated UDP NAT roaming after AEAD verification are served by
+[multi-client hub mode](modules/multi-client-hub.md)). Peer identity is not
+inferred from the outer header, SNI, address alone or a successful cookie
+exchange. No packet-prefix format substitutes for key exchange,
 identity verification or anti-replay. AEAD data remains required; any existing
 separately negotiated integrity-only profile retains authentication and replay
 protection. A WireGuard-like design must not silently remove that profile, adopt
@@ -243,10 +249,13 @@ state, backoff and an explicit terminal outcome. Identity/configuration failures
 must not trigger an authentication downgrade or unconfigured carrier fallback.
 Expose recovery phase, reason, attempt count and effective connection identity.
 Fresh sessions reject stale traffic and reconcile or fail uncertain switching;
-recovery must not label abandoned old records delivered. Exact retry/deadline and
-reconnect/resume semantics remain to be frozen before implementation. Fixed-peer
-operation does not grant unsolicited address retargeting; legacy rebinding/NAT
-qualification remains a separately tracked gate.
+recovery must not label abandoned old records delivered. Bounded automatic
+fresh-authentication reconnect is implemented and enabled by default in
+`l2tunnel-client-core::service::recovery` (with `terminal_reason` and `recovery`
+status), while state-retaining logical-delivery resumption across outages remains
+open. Fixed-peer 1-to-1 operation does not grant unsolicited address retargeting
+(multi-client hub mode separately implements authenticated UDP NAT roaming only
+after AEAD verification).
 
 ### Outer protocol consistency and claim boundaries
 
@@ -290,7 +299,9 @@ Retain the original real TCP/TLS handshake requirement. Configurable TLS SNI
 (`ClientSni::Named`, `--sni`) is an outer name; server authentication stays
 anchored to our own roots/pins/identity configuration (`crates/l2tunnel-auth/src/sni.rs`).
 Neither an arbitrary cover name nor SNI off permits accepting an untrusted
-server; certificate pin verification remains an open gate. Once data leaves
+server; server leaf certificate SHA-256 pinning (`ServerIdentity`,
+`--server-pin HEX64`) is implemented and contract-tested across TCP/TLS,
+OpenVPN-like, raw-packet, and Quinn QUIC. Once data leaves
 TLS record and TCP stream semantics, call it a custom HTTPS-like TCP-shaped
 carrier, not continuing HTTPS.
 

@@ -1,8 +1,10 @@
 # Raw TCP ownership and userspace stream prototype
 
-Status: bounded userspace stream and lab adapter implemented; finite clean native
-TAP/TUN full/half cases integration-tested. Impaired robustness remains open.
-Raw TCP remains unavailable in the CLI.
+Status: bounded userspace stream and lab adapter implemented and integrated into
+the Common CLI (`--carrier raw-packet`, optional `--udp-cover tls-like`, `--sni`,
+`--server-pin`; see [raw Common carrier](raw-common-carrier.md) and
+[OpenGFW lab](opengfw-lab.md)). Broader internet NAT/firewall robustness remains
+open. The sections below document the initial `l2tunnel-raw-tcp` stream primitive.
 This work first establishes one bounded packet owner from SYN through a real TCP
 byte stream. It must not claim the later custom unreliable packet phase merely
 because raw sockets can emit TCP headers.

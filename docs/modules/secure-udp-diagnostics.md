@@ -11,7 +11,7 @@ recorded below. The contract below was recorded before production edits. This co
 HRT-05/SNL-11/FIX-04 evidence gaps. It does not change carrier, cryptography,
 protocol bytes, recovery, accepted deadlines, retry limits, cookie lifetime,
 default runtime, control backend or any parent requirement. Historical HRT/NCD
-receipts retain their original failed or passed verdicts. Full SW-11, all 47
+receipts retain their original failed or passed verdicts. Full SW-11, all 49
 mode-parity gates, the impaired 80 Mbit/s target and platform/lifecycle work remain
 in scope.
 

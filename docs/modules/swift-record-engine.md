@@ -499,7 +499,7 @@ observes lower system CPU and switching with current-thread and unchanged
 causal throughput gain or default change. The
 [actual source checkpoint5df423ae05e0cb1e84dbbc6cef971b0c5851bf7e](../../work/native-capture-observations-20261114/checkpoint-attempt-1/validation.json)
 completes SWR-12's scoped reconciliation/observation/checkpoint deliverable.
-Parent80, full SW-11,47-mode and carrier/lifecycle/platform gates remain open.
+Parent 80, full SW-11, 49-mode and carrier/lifecycle/platform gates remain open.
 
 ## Native record identity and physical custody
 

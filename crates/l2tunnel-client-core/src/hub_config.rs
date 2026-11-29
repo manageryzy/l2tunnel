@@ -1,0 +1,1932 @@
+//! Multi-client hub JSON configuration, strict validation, provisioning helpers
+//! (`init_hub_bundle` / `add_hub_peer`), and live Linux `hub-serve` / `hub-connect`
+//! runners bridging real kernel TUN/TAP/VXLAN interfaces into [`l2tunnel_runtime::hub`].
+
+use l2tunnel_auth::{ClientSni, ClientTls, MemberKey, ServerIdentity, ServerTls};
+use l2tunnel_cover::Appearance;
+use l2tunnel_device::PacketLayer;
+use l2tunnel_handshake::{LocalSecret, PeerKey, Profile as NoiseProfile};
+use l2tunnel_hub::{
+    AssignedDebugInfo, HubPeerId, IpPrefix, NoiseKey, PeerL2Policy, PeerL3Policy, PeerQuotas,
+    PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode,
+};
+use l2tunnel_identity::MemberPublicKey;
+use l2tunnel_platform_vxlan::MultiVniVtepHost;
+use l2tunnel_quic::{ClientConfig as QuicClientConfig, ServerConfig as QuicServerConfig};
+use l2tunnel_router::ClientToClientMode;
+use l2tunnel_runtime::hub::{
+    HubClient, HubClientCarrier, HubClientConfig, HubFabric, HubFabricMode, HubServer,
+    HubServerConfig, HubSnapshot, hub_quic_limits, hub_quic_profile,
+};
+use l2tunnel_switch::{SwitchDomainConfig, SwitchStpPolicy};
+use l2tunnel_vxlan::Vni;
+use l2tunnel_vxlan::vtep::{
+    BumPolicy, DomainId, FdbConfig, Mac, PeerId as VtepPeerId, UnknownUnicastPolicy, VlanPolicy,
+};
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+/// Supported schema version for hub server and client JSON configurations.
+pub const HUB_CONFIG_VERSION: u32 = 1;
+const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CERT_DER_BYTES: usize = 64 * 1024;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_c2c() -> String {
+    "disabled".to_owned()
+}
+
+fn default_noise_profile() -> String {
+    "ik".to_owned()
+}
+
+fn default_max_sessions() -> usize {
+    256
+}
+
+fn default_timeout_secs() -> u64 {
+    15
+}
+
+fn default_max_macs() -> usize {
+    64
+}
+
+fn default_stp() -> String {
+    "bpdu-guard".to_owned()
+}
+
+fn default_max_frame_bytes() -> usize {
+    1518
+}
+
+/// External remote VTEP entry attached to a server L2/VXLAN domain.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubExternalVtepConfig {
+    /// Stable VTEP peer identifier (`1..=u32::MAX`).
+    pub peer_id: u32,
+    /// Remote VTEP UDP endpoint (e.g. `10.0.0.2:4789`).
+    pub addr: SocketAddr,
+}
+
+/// Server-side L2 / multi-VNI VXLAN bridge domain definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubDomainConfig {
+    /// Logical L2 bridge domain identifier.
+    pub domain_id: u32,
+    /// Optional 24-bit VXLAN Network Identifier (`0..=16_777_215`).
+    #[serde(default)]
+    pub vni: Option<u32>,
+    /// STP / BPDU policy: `"bpdu-guard"` (default) or `"transparent"`.
+    #[serde(default = "default_stp")]
+    pub stp: String,
+    /// Drop recursive UDP/4789 nested VXLAN frames from clients (default `true`).
+    #[serde(default = "default_true")]
+    pub reject_recursive_vxlan: bool,
+    /// Enable IGMPv2/v3 & MLDv1/v2 multicast snooping (default `false`).
+    #[serde(default)]
+    pub igmp_mld_snooping: bool,
+    /// Maximum Ethernet frame size accepted in this domain.
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+    /// Optional Linux host TAP interface bridged into this domain.
+    #[serde(default)]
+    pub host_tap: Option<String>,
+    /// External VXLAN VTEP peers participating in this domain's VNI.
+    #[serde(default)]
+    pub external_vteps: Vec<HubExternalVtepConfig>,
+}
+
+/// Server-side host TUN device attached to a VRF in `l3-shared-tun` mode.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubHostTunConfig {
+    /// VRF identifier (default `0`).
+    #[serde(default)]
+    pub vrf_id: u32,
+    /// Linux TUN device name (e.g. `l2t-hub0`).
+    pub device: String,
+}
+
+mod vlan_map_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub(super) fn serialize<S: Serializer>(
+        map: &BTreeMap<u16, (u32, u32)>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let string_map: BTreeMap<String, (u32, u32)> =
+            map.iter().map(|(&k, &v)| (k.to_string(), v)).collect();
+        string_map.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u16, (u32, u32)>, D::Error> {
+        let raw = BTreeMap::<String, (u32, u32)>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let vid = k
+                .parse::<u16>()
+                .map_err(|_| serde::de::Error::custom(format!("invalid VLAN ID key '{k}'")))?;
+            out.insert(vid, v);
+        }
+        Ok(out)
+    }
+}
+
+/// Server-enforced L2 placement policy for a peer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum HubPeerPlacementConfig {
+    /// Plain L2 bridge domain without external VXLAN encapsulation.
+    BridgeDomain {
+        /// Domain ID configured in `domains`.
+        domain_id: u32,
+    },
+    /// Server-forced single VNI placement (zero client trust).
+    ForcedVni {
+        /// Domain ID configured in `domains`.
+        domain_id: u32,
+        /// Server-forced 24-bit VNI.
+        vni: u32,
+    },
+    /// Server-enforced 802.1Q VLAN-to-VNI trunk mapping.
+    VlanTrunkToVni {
+        /// Mapping of outer VLAN ID (`1..=4094`) to `(domain_id, vni)`.
+        #[serde(with = "vlan_map_serde")]
+        vlan_map: BTreeMap<u16, (u32, u32)>,
+        /// Strip outer 802.1Q tag on ingress and re-push on egress.
+        #[serde(default = "default_true")]
+        strip_outer_vlan: bool,
+    },
+}
+
+/// Per-peer L2 policy in `hub-server.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubPeerL2Config {
+    /// Server-enforced bridge domain or forced VNI placement.
+    pub placement: HubPeerPlacementConfig,
+    /// PVLAN isolation (blocks client-to-client L2 forwarding inside the domain).
+    #[serde(default)]
+    pub client_isolation: bool,
+    /// Maximum learned source MACs for this peer (`1..=1024`).
+    #[serde(default = "default_max_macs")]
+    pub max_macs: usize,
+    /// Optional explicit source MAC allowlist (`aa:bb:cc:dd:ee:ff` strings; empty = unrestricted).
+    #[serde(default)]
+    pub allowed_macs: Vec<String>,
+}
+
+/// Per-peer L3 policy in `hub-server.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubPeerL3Config {
+    /// Allowed source/destination CIDRs (e.g. `["10.231.0.10/32"]`).
+    pub allowed_ips: Vec<String>,
+    /// Optional primary IPv4 echoed inside read-only M2 debug info.
+    #[serde(default)]
+    pub assigned_ipv4: Option<Ipv4Addr>,
+    /// Optional primary IPv6 echoed inside read-only M2 debug info.
+    #[serde(default)]
+    pub assigned_ipv6: Option<Ipv6Addr>,
+    /// VRF identifier (default `0`).
+    #[serde(default)]
+    pub vrf_id: u32,
+    /// Allow routing link-local/multicast (`224.0.0.0/24`, `fe80::/10`, `ff02::/16`) for FRR/BIRD.
+    #[serde(default)]
+    pub routing_link_local_allow: bool,
+}
+
+/// Authorized peer entry in `hub-server.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubPeerFileConfig {
+    /// Stable nonzero peer ID (`1..=u32::MAX`).
+    pub id: u32,
+    /// Human-readable peer label (1..=48 ASCII chars).
+    pub name: String,
+    /// Client static X25519 public key (64 hex chars).
+    pub noise_public_hex: String,
+    /// Client Ed25519 member public key (64 hex chars).
+    pub member_public_hex: String,
+    /// Optional per-peer PSK (64 hex chars; required when `noise_profile == "ikpsk2"`).
+    #[serde(default)]
+    pub psk_hex: Option<String>,
+    /// Server-enforced L2/VXLAN placement policy.
+    #[serde(default)]
+    pub l2: Option<HubPeerL2Config>,
+    /// Server-enforced L3 policy.
+    #[serde(default)]
+    pub l3: Option<HubPeerL3Config>,
+    /// Dedicated per-peer Linux TAP/TUN device (`l2-per-peer-tap` / `l3-per-peer-tun`).
+    #[serde(default)]
+    pub per_peer_device: Option<String>,
+}
+
+/// Complete multi-client hub server JSON configuration (`hub-server.json`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubServerFileConfig {
+    /// Must equal [`HUB_CONFIG_VERSION`] (`1`).
+    pub version: u32,
+    /// Fabric mode: `"l2-switch"`, `"l2-vxlan"`, `"l2-per-peer-tap"`, `"l3-shared-tun"`, or `"l3-per-peer-tun"`.
+    pub mode: String,
+    /// L3 shared-TUN client-to-client forwarding: `"disabled"` (default), `"kernel"`, or `"hairpin"`.
+    #[serde(default = "default_c2c")]
+    pub client_to_client: String,
+    /// Noise handshake pattern: `"ik"` (default) or `"ikpsk2"`.
+    #[serde(default = "default_noise_profile")]
+    pub noise_profile: String,
+    /// Server static X25519 secret key (64 hex chars).
+    pub server_noise_secret_hex: String,
+    /// Optional shared UDP demux bind accepting `quic-like`, `media-like`, and `tls-like` simultaneously.
+    #[serde(default)]
+    pub udp_bind: Option<SocketAddr>,
+    /// Optional TCP/TLS 1.3 bind accepting `tcp` clients into the same fabric.
+    #[serde(default)]
+    pub tcp_bind: Option<SocketAddr>,
+    /// Optional genuine Quinn QUIC bind accepting `quic` clients into the same fabric.
+    #[serde(default)]
+    pub quic_bind: Option<SocketAddr>,
+    /// Path to DER-encoded TLS leaf certificate (required when `tcp_bind` or `quic_bind` is set).
+    #[serde(default)]
+    pub tls_cert_der: Option<PathBuf>,
+    /// Path to DER-encoded TLS private key (required when `tcp_bind` or `quic_bind` is set).
+    #[serde(default)]
+    pub tls_key_der: Option<PathBuf>,
+    /// Optional shared multi-VNI VXLAN VTEP UDP bind (typically `0.0.0.0:4789`).
+    #[serde(default)]
+    pub vxlan_bind: Option<SocketAddr>,
+    /// Maximum concurrent active sessions (`1..=1024`).
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    /// Handshake completion timeout in seconds (`1..=120`).
+    #[serde(default = "default_timeout_secs")]
+    pub handshake_timeout_secs: u64,
+    /// L2 / VXLAN bridge domains (`l2-switch` / `l2-vxlan`).
+    #[serde(default)]
+    pub domains: Vec<HubDomainConfig>,
+    /// Per-VRF host TUN uplinks (`l3-shared-tun`).
+    #[serde(default)]
+    pub host_tuns: Vec<HubHostTunConfig>,
+    /// Authorized peer list.
+    #[serde(default)]
+    pub peers: Vec<HubPeerFileConfig>,
+}
+
+/// Complete multi-client hub client JSON configuration (`client-<name>.json`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HubClientFileConfig {
+    /// Must equal [`HUB_CONFIG_VERSION`] (`1`).
+    pub version: u32,
+    /// Inner packet layer: `"tap"` (Ethernet) or `"tun"` (IP).
+    pub layer: String,
+    /// Carrier: `"quic-like"`, `"media-like"`, `"tls-like"`, or `"tcp"`.
+    pub carrier: String,
+    /// Server UDP or TCP/TLS endpoint.
+    pub remote: SocketAddr,
+    /// Optional local Linux TAP/TUN device name to bridge.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Noise handshake pattern: `"ik"` or `"ikpsk2"`.
+    #[serde(default = "default_noise_profile")]
+    pub noise_profile: String,
+    /// Client static X25519 secret key (64 hex chars).
+    pub client_noise_secret_hex: String,
+    /// Pinned server static X25519 public key (64 hex chars).
+    pub server_noise_public_hex: String,
+    /// Optional per-peer PSK (64 hex chars; required when `noise_profile == "ikpsk2"`).
+    #[serde(default)]
+    pub psk_hex: Option<String>,
+    /// Client Ed25519 PKCS#8 private identity key (hex).
+    pub member_pkcs8_hex: String,
+    /// DER-encoded server CA/self-signed certificate (required for `"tcp"`).
+    #[serde(default)]
+    pub tls_ca_der: Option<PathBuf>,
+    /// Expected TLS server name for certificate verification (default `"hub.l2tunnel.internal"`).
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Optional decoy SNI presented in TLS ClientHello (e.g. `"google.com"`).
+    #[serde(default)]
+    pub sni: Option<String>,
+    /// Optional SHA-256 leaf certificate pin (64 hex chars).
+    #[serde(default)]
+    pub server_pin_sha256: Option<String>,
+    /// Handshake timeout in seconds (`1..=120`).
+    #[serde(default = "default_timeout_secs")]
+    pub handshake_timeout_secs: u64,
+}
+
+/// Encode raw bytes as lowercase hexadecimal.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Decode a hexadecimal string of arbitrary even length.
+pub fn decode_hex(text: &str) -> io::Result<Vec<u8>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+        return Err(invalid("hex string must have even nonzero length"));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for pair in trimmed.as_bytes().chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+/// Decode a fixed 32-byte hexadecimal string.
+pub fn decode_hex_32(text: &str, field: &str) -> io::Result<[u8; 32]> {
+    let bytes = decode_hex(text).map_err(|_| invalid(format!("invalid hex for {field}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| invalid(format!("{field} must be exact 32 bytes (64 hex chars)")))
+}
+
+fn hex_nibble(byte: u8) -> io::Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(invalid("invalid hex character")),
+    }
+}
+
+/// Parse a colon-separated Ethernet MAC address (`aa:bb:cc:dd:ee:ff`).
+pub fn parse_mac(text: &str) -> io::Result<Mac> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
+        return Err(invalid(format!(
+            "invalid MAC address '{text}' (expected aa:bb:cc:dd:ee:ff)"
+        )));
+    }
+    let mut bytes = [0u8; 6];
+    for (slot, part) in bytes.iter_mut().zip(parts) {
+        let b = part.as_bytes();
+        *slot = (hex_nibble(b[0])? << 4) | hex_nibble(b[1])?;
+    }
+    Ok(Mac(bytes))
+}
+
+/// Parse a CIDR prefix string (IPv4 or IPv6) into [`IpPrefix`].
+pub fn parse_cidr(text: &str) -> io::Result<IpPrefix> {
+    let (ip_str, len_str) = text
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| invalid(format!("invalid CIDR '{text}' (expected IP/PREFIX)")))?;
+    let prefix_len: u8 = len_str
+        .parse()
+        .map_err(|_| invalid(format!("invalid prefix length in '{text}'")))?;
+    if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+        return IpPrefix::v4(v4, prefix_len)
+            .map_err(|e| invalid(format!("invalid IPv4 CIDR '{text}': {e:?}")));
+    }
+    if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
+        return IpPrefix::v6(v6, prefix_len)
+            .map_err(|e| invalid(format!("invalid IPv6 CIDR '{text}': {e:?}")));
+    }
+    Err(invalid(format!("invalid IP address in CIDR '{text}'")))
+}
+
+fn parse_c2c(mode: &str) -> io::Result<ClientToClientMode> {
+    match mode {
+        "disabled" => Ok(ClientToClientMode::Disabled),
+        "kernel" => Ok(ClientToClientMode::Kernel),
+        "hairpin" | "userspace-hairpin" => Ok(ClientToClientMode::UserspaceHairpin),
+        other => Err(invalid(format!(
+            "invalid client_to_client '{other}' (expected disabled|kernel|hairpin)"
+        ))),
+    }
+}
+
+fn parse_fabric_mode(mode: &str, c2c: ClientToClientMode) -> io::Result<HubFabricMode> {
+    match mode {
+        "l2-switch" => Ok(HubFabricMode::L2Switch),
+        "l2-vxlan" => Ok(HubFabricMode::L2Vxlan),
+        "l2-per-peer-tap" => Ok(HubFabricMode::L2PerPeerTap),
+        "l3-shared-tun" => Ok(HubFabricMode::L3SharedTun(c2c)),
+        "l3-per-peer-tun" => Ok(HubFabricMode::L3PerPeerTun),
+        other => Err(invalid(format!(
+            "invalid hub mode '{other}' (expected l2-switch|l2-vxlan|l2-per-peer-tap|l3-shared-tun|l3-per-peer-tun)"
+        ))),
+    }
+}
+
+fn parse_noise_profile(profile: &str) -> io::Result<NoiseProfile> {
+    match profile {
+        "ik" => Ok(NoiseProfile::Ik),
+        "ikpsk2" => Ok(NoiseProfile::IkPsk2),
+        other => Err(invalid(format!(
+            "invalid noise_profile '{other}' (expected ik|ikpsk2)"
+        ))),
+    }
+}
+
+fn parse_stp_policy(stp: &str) -> io::Result<SwitchStpPolicy> {
+    match stp {
+        "bpdu-guard" => Ok(SwitchStpPolicy::BpduGuard),
+        "transparent" | "pseudowire-transparent" => Ok(SwitchStpPolicy::PseudowireTransparent),
+        other => Err(invalid(format!(
+            "invalid stp policy '{other}' (expected bpdu-guard|transparent)"
+        ))),
+    }
+}
+
+fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() as usize > limit {
+        return Err(invalid(format!(
+            "file {} exceeds maximum allowed size ({limit} bytes)",
+            path.display()
+        )));
+    }
+    fs::read(path)
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn resolve_path(base_dir: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+impl HubServerFileConfig {
+    /// Load and parse a `hub-server.json` file with bounded size checking.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = read_bounded(path, MAX_CONFIG_FILE_BYTES)?;
+        let cfg: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| invalid(format!("invalid hub server JSON: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parse fabric mode, Noise profile, registry, and domain mappings strictly (no I/O).
+    pub fn validate(&self) -> io::Result<(HubFabricMode, NoiseProfile, PeerRegistry)> {
+        if self.version != HUB_CONFIG_VERSION {
+            return Err(invalid(format!(
+                "unsupported hub config version {} (expected {HUB_CONFIG_VERSION})",
+                self.version
+            )));
+        }
+        if self.udp_bind.is_none() && self.tcp_bind.is_none() && self.quic_bind.is_none() {
+            return Err(invalid(
+                "hub requires at least one of udp_bind, tcp_bind, or quic_bind",
+            ));
+        }
+        if (self.tcp_bind.is_some() || self.quic_bind.is_some())
+            && (self.tls_cert_der.is_none() || self.tls_key_der.is_none())
+        {
+            return Err(invalid(
+                "tcp_bind and quic_bind require both tls_cert_der and tls_key_der",
+            ));
+        }
+        if self.max_sessions == 0 || self.max_sessions > 1024 {
+            return Err(invalid("max_sessions must be 1..=1024"));
+        }
+        if self.handshake_timeout_secs == 0 || self.handshake_timeout_secs > 120 {
+            return Err(invalid("handshake_timeout_secs must be 1..=120"));
+        }
+        let c2c = parse_c2c(&self.client_to_client)?;
+        let mode = parse_fabric_mode(&self.mode, c2c)?;
+        let profile = parse_noise_profile(&self.noise_profile)?;
+        let _server_sec = decode_hex_32(&self.server_noise_secret_hex, "server_noise_secret_hex")?;
+
+        let mut domain_vnis: BTreeMap<u32, Option<Vni>> = BTreeMap::new();
+        let mut seen_vnis = std::collections::BTreeSet::new();
+        for dom in &self.domains {
+            let _ = parse_stp_policy(&dom.stp)?;
+            let vni = match dom.vni {
+                Some(raw) => {
+                    let v =
+                        Vni::new(raw).map_err(|e| invalid(format!("invalid VNI {raw}: {e:?}")))?;
+                    if !seen_vnis.insert(v.get()) {
+                        return Err(invalid(format!("duplicate VNI {}", v.get())));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            if domain_vnis.insert(dom.domain_id, vni).is_some() {
+                return Err(invalid(format!("duplicate domain_id {}", dom.domain_id)));
+            }
+        }
+
+        let mut registry = PeerRegistry::new(self.max_sessions.max(self.peers.len()).max(1))
+            .map_err(|e| invalid(format!("peer registry: {e:?}")))?;
+        for peer in &self.peers {
+            let noise_pub = decode_hex_32(&peer.noise_public_hex, "noise_public_hex")?;
+            let member_pub = decode_hex_32(&peer.member_public_hex, "member_public_hex")?;
+            if matches!(profile, NoiseProfile::IkPsk2) {
+                let psk_raw = peer.psk_hex.as_deref().ok_or_else(|| {
+                    invalid(format!("peer '{}' missing psk_hex for ikpsk2", peer.name))
+                })?;
+                let _ = decode_hex_32(psk_raw, "psk_hex")?;
+            } else if let Some(psk_raw) = &peer.psk_hex {
+                let _ = decode_hex_32(psk_raw, "psk_hex")?;
+            }
+
+            let l2 = match &peer.l2 {
+                Some(cfg) => {
+                    let placement = match &cfg.placement {
+                        HubPeerPlacementConfig::BridgeDomain { domain_id } => {
+                            if !domain_vnis.contains_key(domain_id)
+                                && matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan)
+                            {
+                                return Err(invalid(format!(
+                                    "peer '{}' references unknown domain_id {domain_id}",
+                                    peer.name
+                                )));
+                            }
+                            PeerVxlanPlacement::BridgeDomain(DomainId(*domain_id))
+                        }
+                        HubPeerPlacementConfig::ForcedVni { domain_id, vni } => {
+                            let parsed_vni = Vni::new(*vni)
+                                .map_err(|e| invalid(format!("invalid forced_vni {vni}: {e:?}")))?;
+                            if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan) {
+                                match domain_vnis.get(domain_id) {
+                                    Some(Some(dv)) if *dv == parsed_vni => {}
+                                    _ => {
+                                        return Err(invalid(format!(
+                                            "peer '{}' forced_vni {vni} does not match configured domain_id {domain_id}",
+                                            peer.name
+                                        )));
+                                    }
+                                }
+                            }
+                            PeerVxlanPlacement::ForcedVni {
+                                domain: DomainId(*domain_id),
+                                vni: parsed_vni,
+                            }
+                        }
+                        HubPeerPlacementConfig::VlanTrunkToVni {
+                            vlan_map,
+                            strip_outer_vlan,
+                        } => {
+                            if vlan_map.is_empty() {
+                                return Err(invalid(format!(
+                                    "peer '{}' vlan_map must not be empty",
+                                    peer.name
+                                )));
+                            }
+                            let mut mapped = BTreeMap::new();
+                            for (&vid, &(dom_id, raw_vni)) in vlan_map {
+                                if vid == 0 || vid >= 4095 {
+                                    return Err(invalid(format!(
+                                        "peer '{}' invalid VLAN ID {vid} (expected 1..=4094)",
+                                        peer.name
+                                    )));
+                                }
+                                let v = Vni::new(raw_vni).map_err(|e| {
+                                    invalid(format!("invalid trunk VNI {raw_vni}: {e:?}"))
+                                })?;
+                                if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan)
+                                {
+                                    match domain_vnis.get(&dom_id) {
+                                        Some(Some(dv)) if *dv == v => {}
+                                        _ => {
+                                            return Err(invalid(format!(
+                                                "peer '{}' trunk VLAN {vid} -> (domain {dom_id}, vni {raw_vni}) does not match configured domain",
+                                                peer.name
+                                            )));
+                                        }
+                                    }
+                                }
+                                mapped.insert(vid, (DomainId(dom_id), v));
+                            }
+                            PeerVxlanPlacement::VlanTrunkToVni {
+                                vlan_map: mapped,
+                                strip_outer_vlan: *strip_outer_vlan,
+                            }
+                        }
+                    };
+                    let allowed_macs = if cfg.allowed_macs.is_empty() {
+                        None
+                    } else {
+                        let mut set = BTreeSet::new();
+                        for m in &cfg.allowed_macs {
+                            set.insert(parse_mac(m)?);
+                        }
+                        Some(set)
+                    };
+                    Some(PeerL2Policy {
+                        placement,
+                        stp_mode: StpPortMode::BpduGuard,
+                        client_isolation: cfg.client_isolation,
+                        max_macs: cfg.max_macs,
+                        allowed_macs,
+                    })
+                }
+                None => None,
+            };
+
+            let l3 = match &peer.l3 {
+                Some(cfg) => {
+                    let mut prefixes = Vec::with_capacity(cfg.allowed_ips.len());
+                    for cidr in &cfg.allowed_ips {
+                        prefixes.push(parse_cidr(cidr)?);
+                    }
+                    Some(PeerL3Policy {
+                        allowed_ips: prefixes,
+                        assigned_ipv4: cfg.assigned_ipv4,
+                        assigned_ipv6: cfg.assigned_ipv6,
+                        vrf_id: cfg.vrf_id,
+                        routing_link_local_allow: cfg.routing_link_local_allow,
+                    })
+                }
+                None => None,
+            };
+
+            match mode {
+                HubFabricMode::L2Switch | HubFabricMode::L2Vxlan if l2.is_none() => {
+                    return Err(invalid(format!(
+                        "peer '{}' requires l2 policy for mode '{}'",
+                        peer.name, self.mode
+                    )));
+                }
+                HubFabricMode::L3SharedTun(_) if l3.is_none() => {
+                    return Err(invalid(format!(
+                        "peer '{}' requires l3 policy for mode '{}'",
+                        peer.name, self.mode
+                    )));
+                }
+                _ => {}
+            }
+
+            registry
+                .insert(PeerRecord {
+                    id: HubPeerId(peer.id),
+                    name: peer.name.clone(),
+                    noise_key: NoiseKey(noise_pub),
+                    member_key: MemberPublicKey(member_pub),
+                    l2,
+                    l3,
+                    quotas: PeerQuotas::default(),
+                })
+                .map_err(|e| invalid(format!("peer '{}': {e:?}", peer.name)))?;
+        }
+
+        Ok((mode, profile, registry))
+    }
+
+    /// Build a live [`HubServerConfig`] and [`HubFabric`], attaching configured Linux TUN/TAP
+    /// devices and shared multi-VNI VXLAN host socket.
+    pub fn build_runtime(&self, base_dir: &Path) -> io::Result<(HubServerConfig, HubFabric)> {
+        let (mode, noise_profile, registry) = self.validate()?;
+        let server_noise_secret = Zeroizing::new(decode_hex_32(
+            &self.server_noise_secret_hex,
+            "server_noise_secret_hex",
+        )?);
+        let mut peer_psks = BTreeMap::new();
+        for peer in &self.peers {
+            if let Some(hex) = &peer.psk_hex {
+                peer_psks.insert(
+                    HubPeerId(peer.id),
+                    Zeroizing::new(decode_hex_32(hex, "psk_hex")?),
+                );
+            }
+        }
+        let (server_tls, quic_server_config) =
+            if self.tcp_bind.is_some() || self.quic_bind.is_some() {
+                let cert_path = resolve_path(
+                    base_dir,
+                    self.tls_cert_der
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tls_cert_der"))?,
+                );
+                let key_path = resolve_path(
+                    base_dir,
+                    self.tls_key_der
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tls_key_der"))?,
+                );
+                let cert_der = read_bounded(&cert_path, MAX_CERT_DER_BYTES)?;
+                let key_der = read_bounded(&key_path, MAX_CERT_DER_BYTES)?;
+                let tls = if self.tcp_bind.is_some() {
+                    Some(
+                        ServerTls::from_der(std::slice::from_ref(&cert_der), &key_der)
+                            .map_err(|e| invalid(format!("server TLS credentials: {e:?}")))?,
+                    )
+                } else {
+                    None
+                };
+                let quic = if self.quic_bind.is_some() {
+                    Some(
+                        QuicServerConfig::from_der(
+                            std::slice::from_ref(&cert_der),
+                            &key_der,
+                            hub_quic_profile(),
+                            hub_quic_limits(
+                                self.max_sessions,
+                                Duration::from_secs(self.handshake_timeout_secs),
+                            ),
+                        )
+                        .map_err(|e| invalid(format!("server QUIC credentials: {e}")))?,
+                    )
+                } else {
+                    None
+                };
+                (tls, quic)
+            } else {
+                (None, None)
+            };
+
+        let mut fabric = HubFabric::new(mode)?;
+        if let Some(vxlan_bind) = self.vxlan_bind {
+            let max_frame = self
+                .domains
+                .iter()
+                .map(|d| d.max_frame_bytes)
+                .max()
+                .unwrap_or(1518);
+            let host = MultiVniVtepHost::bind(vxlan_bind, max_frame)?;
+            fabric.set_vxlan_host(host)?;
+        }
+
+        if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan) {
+            for dom in &self.domains {
+                let vni = dom
+                    .vni
+                    .map(|raw| Vni::new(raw).map_err(|e| invalid(format!("vni {raw}: {e:?}"))))
+                    .transpose()?;
+                fabric.add_l2_domain(SwitchDomainConfig {
+                    domain: DomainId(dom.domain_id),
+                    vni,
+                    vlan: VlanPolicy::PreserveAll,
+                    unknown_unicast: UnknownUnicastPolicy::Flood,
+                    fdb: FdbConfig {
+                        max_entries: 4096,
+                        aging_ttl_micros: 300_000_000,
+                        move_window_micros: 1_000_000,
+                        max_moves_per_window: 8,
+                    },
+                    bum: BumPolicy {
+                        bytes_per_sec: 50_000_000,
+                        burst_bytes: 2_000_000,
+                        packets_per_sec: 50_000,
+                        burst_packets: 2_000,
+                        max_replicas_per_frame: 128,
+                        per_peer_packets_per_sec: 5_000,
+                    },
+                    max_frame_bytes: dom.max_frame_bytes,
+                    stp: parse_stp_policy(&dom.stp)?,
+                    reject_recursive_vxlan: dom.reject_recursive_vxlan,
+                    igmp_mld_snooping: dom.igmp_mld_snooping,
+                })?;
+                for ext in &dom.external_vteps {
+                    fabric.add_vxlan_peer(
+                        DomainId(dom.domain_id),
+                        VtepPeerId(ext.peer_id),
+                        ext.addr,
+                    )?;
+                }
+                if let Some(tap_name) = &dom.host_tap {
+                    attach_os_host_tap(&mut fabric, DomainId(dom.domain_id), tap_name)?;
+                }
+            }
+        }
+
+        if matches!(mode, HubFabricMode::L3SharedTun(_)) {
+            for tun in &self.host_tuns {
+                attach_os_host_tun(&mut fabric, tun.vrf_id, &tun.device)?;
+            }
+        }
+
+        if matches!(
+            mode,
+            HubFabricMode::L2PerPeerTap | HubFabricMode::L3PerPeerTun
+        ) {
+            for peer in &self.peers {
+                if let Some(dev_name) = &peer.per_peer_device {
+                    attach_os_per_peer(
+                        &mut fabric,
+                        HubPeerId(peer.id),
+                        dev_name,
+                        mode.packet_layer(),
+                    )?;
+                }
+            }
+        }
+
+        let server_cfg = HubServerConfig {
+            mode,
+            server_noise_secret,
+            noise_profile,
+            registry,
+            peer_psks,
+            udp_bind: self.udp_bind,
+            tcp_bind: self.tcp_bind,
+            server_tls,
+            quic_bind: self.quic_bind,
+            quic_server_config,
+            max_sessions: self.max_sessions,
+            handshake_timeout: Duration::from_secs(self.handshake_timeout_secs),
+        };
+        Ok((server_cfg, fabric))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_os_host_tap(fabric: &mut HubFabric, domain: DomainId, name: &str) -> io::Result<()> {
+    let dev = l2tunnel_platform_linux::TunTap::attach(name, PacketLayer::Ethernet)?;
+    fabric.attach_host_tap(domain, Box::new(dev))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_os_host_tap(_fabric: &mut HubFabric, _domain: DomainId, _name: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS TAP attachment is only supported on Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn attach_os_host_tun(fabric: &mut HubFabric, vrf_id: u32, name: &str) -> io::Result<()> {
+    let dev = l2tunnel_platform_linux::TunTap::attach(name, PacketLayer::Ip)?;
+    fabric.attach_host_tun(vrf_id, Box::new(dev))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_os_host_tun(_fabric: &mut HubFabric, _vrf_id: u32, _name: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS TUN attachment is only supported on Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn attach_os_per_peer(
+    fabric: &mut HubFabric,
+    peer_id: HubPeerId,
+    name: &str,
+    layer: PacketLayer,
+) -> io::Result<()> {
+    let dev = l2tunnel_platform_linux::TunTap::attach(name, layer)?;
+    fabric.attach_per_peer_device(peer_id, Box::new(dev))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_os_per_peer(
+    _fabric: &mut HubFabric,
+    _peer_id: HubPeerId,
+    _name: &str,
+    _layer: PacketLayer,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "per-peer OS TAP/TUN attachment is only supported on Linux",
+    ))
+}
+
+impl HubClientFileConfig {
+    /// Load and validate a `client-<name>.json` file.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = read_bounded(path, MAX_CONFIG_FILE_BYTES)?;
+        let cfg: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| invalid(format!("invalid hub client JSON: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Strictly validate client config fields without performing I/O.
+    pub fn validate(&self) -> io::Result<(PacketLayer, NoiseProfile)> {
+        if self.version != HUB_CONFIG_VERSION {
+            return Err(invalid(format!(
+                "unsupported hub client config version {} (expected {HUB_CONFIG_VERSION})",
+                self.version
+            )));
+        }
+        let layer = match self.layer.as_str() {
+            "tap" => PacketLayer::Ethernet,
+            "tun" => PacketLayer::Ip,
+            other => {
+                return Err(invalid(format!(
+                    "invalid layer '{other}' (expected tap|tun)"
+                )));
+            }
+        };
+        if !matches!(
+            self.carrier.as_str(),
+            "quic-like" | "media-like" | "tls-like" | "tcp" | "quic"
+        ) {
+            return Err(invalid(format!(
+                "invalid carrier '{}' (expected quic-like|media-like|tls-like|tcp|quic)",
+                self.carrier
+            )));
+        }
+        let profile = parse_noise_profile(&self.noise_profile)?;
+        let _ = decode_hex_32(&self.client_noise_secret_hex, "client_noise_secret_hex")?;
+        let _ = decode_hex_32(&self.server_noise_public_hex, "server_noise_public_hex")?;
+        if matches!(profile, NoiseProfile::IkPsk2) {
+            let p = self
+                .psk_hex
+                .as_deref()
+                .ok_or_else(|| invalid("psk_hex required for ikpsk2"))?;
+            let _ = decode_hex_32(p, "psk_hex")?;
+        }
+        let pkcs8 = decode_hex(&self.member_pkcs8_hex)?;
+        let _ = MemberKey::from_pkcs8(&pkcs8)
+            .map_err(|e| invalid(format!("invalid member_pkcs8_hex: {e:?}")))?;
+        if matches!(self.carrier.as_str(), "tcp" | "quic") && self.tls_ca_der.is_none() {
+            return Err(invalid("tcp and quic carriers require tls_ca_der"));
+        }
+        if let Some(pin) = &self.server_pin_sha256 {
+            let _ = decode_hex_32(pin, "server_pin_sha256")?;
+        }
+        if self.handshake_timeout_secs == 0 || self.handshake_timeout_secs > 120 {
+            return Err(invalid("handshake_timeout_secs must be 1..=120"));
+        }
+        Ok((layer, profile))
+    }
+
+    /// Build a live [`HubClientConfig`] ready for [`HubClient::connect`].
+    pub fn build_client_config(&self, base_dir: &Path) -> io::Result<HubClientConfig> {
+        let (layer, noise_profile) = self.validate()?;
+        let client_noise_secret = Zeroizing::new(decode_hex_32(
+            &self.client_noise_secret_hex,
+            "client_noise_secret_hex",
+        )?);
+        let server_noise_public = PeerKey(decode_hex_32(
+            &self.server_noise_public_hex,
+            "server_noise_public_hex",
+        )?);
+        let psk = self
+            .psk_hex
+            .as_deref()
+            .map(|h| decode_hex_32(h, "psk_hex").map(Zeroizing::new))
+            .transpose()?;
+        let member_pkcs8 = Zeroizing::new(decode_hex(&self.member_pkcs8_hex)?);
+
+        let carrier = match self.carrier.as_str() {
+            "quic-like" => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::QuicLike,
+            },
+            "media-like" => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::MediaLike,
+            },
+            "tls-like" => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::TlsLike,
+            },
+            "tcp" => {
+                let ca_path = resolve_path(
+                    base_dir,
+                    self.tls_ca_der
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tls_ca_der"))?,
+                );
+                let ca_der = read_bounded(&ca_path, MAX_CERT_DER_BYTES)?;
+                let sni = match &self.sni {
+                    Some(name) => ClientSni::named(name)
+                        .map_err(|e| invalid(format!("invalid sni '{name}': {e:?}")))?,
+                    None => ClientSni::default(),
+                };
+                let pin = self
+                    .server_pin_sha256
+                    .as_deref()
+                    .map(|h| decode_hex_32(h, "server_pin_sha256").map(ServerIdentity))
+                    .transpose()?;
+                let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
+                    .map_err(|e| invalid(format!("client TLS config: {e:?}")))?;
+                let server_name = self
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| "hub.l2tunnel.internal".to_owned());
+                HubClientCarrier::TcpTls {
+                    remote: self.remote,
+                    tls,
+                    server_name,
+                }
+            }
+            "quic" => {
+                let ca_path = resolve_path(
+                    base_dir,
+                    self.tls_ca_der
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tls_ca_der"))?,
+                );
+                let ca_der = read_bounded(&ca_path, MAX_CERT_DER_BYTES)?;
+                let pin = self
+                    .server_pin_sha256
+                    .as_deref()
+                    .map(|h| decode_hex_32(h, "server_pin_sha256").map(ServerIdentity))
+                    .transpose()?;
+                let qcfg = QuicClientConfig::from_der_roots_with_pin(
+                    &[ca_der],
+                    pin,
+                    hub_quic_profile(),
+                    hub_quic_limits(4, Duration::from_secs(self.handshake_timeout_secs)),
+                )
+                .map_err(|e| invalid(format!("client QUIC config: {e}")))?;
+                let server_name = self
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| "hub.l2tunnel.internal".to_owned());
+                HubClientCarrier::Quic {
+                    remote: self.remote,
+                    config: qcfg,
+                    server_name,
+                }
+            }
+            other => return Err(invalid(format!("unsupported carrier '{other}'"))),
+        };
+
+        Ok(HubClientConfig {
+            layer,
+            carrier,
+            noise_profile,
+            client_noise_secret,
+            server_noise_public,
+            psk,
+            member_pkcs8,
+            handshake_timeout: Duration::from_secs(self.handshake_timeout_secs),
+        })
+    }
+}
+
+/// Format read-only server-assigned debug info as structured JSON for client CLI/GUI visibility.
+pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
+    serde_json::json!({
+        "event": "hub_connected",
+        "peer_id": info.peer_id.0,
+        "peer_name": info.peer_name,
+        "assigned_cid": format!("{:016x}", info.assigned_cid.0),
+        "assigned_ssrc": format!("{:08x}", info.assigned_ssrc.0),
+        "forced_vni": info.forced_vni.map(Vni::get),
+        "domain_id": info.domain_id.map(|d| d.0),
+        "vrf_id": info.vrf_id,
+        "assigned_ipv4": info.assigned_ipv4.map(|ip| ip.to_string()),
+        "assigned_ipv6": info.assigned_ipv6.map(|ip| ip.to_string()),
+        "isolated": info.isolated,
+    })
+}
+
+/// Serialize a live [`HubSnapshot`] to structured JSON for the hub control API.
+pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = snap
+        .active_sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "peer_id": s.peer_id.0,
+                "generation": s.generation,
+                "carrier": format!("{:?}", s.carrier),
+                "remote_addr": s.remote_addr.to_string(),
+                "cid": format!("{:016x}", s.cid.0),
+                "ssrc": format!("{:08x}", s.ssrc.0),
+                "activated_micros": s.activated_micros,
+                "last_authenticated_micros": s.last_authenticated_micros,
+            })
+        })
+        .collect();
+    let fdb: Vec<serde_json::Value> = snap
+        .fabric
+        .fdb
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "domain": e.domain.0,
+                "vni": e.vni.map(Vni::get),
+                "vlan": e.vlan,
+                "mac": format!(
+                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    e.mac.0[0], e.mac.0[1], e.mac.0[2], e.mac.0[3], e.mac.0[4], e.mac.0[5]
+                ),
+                "port": format!("{:?}", e.port),
+                "last_seen_micros": e.last_seen_micros,
+            })
+        })
+        .collect();
+    let l2 = snap.fabric.l2.map(|s| {
+        serde_json::json!({
+            "forwarded_frames": s.forwarded_frames,
+            "unicast_deliveries": s.unicast_deliveries,
+            "bum_deliveries": s.bum_deliveries,
+            "broadcast_deliveries": s.broadcast_deliveries,
+            "multicast_deliveries": s.multicast_deliveries,
+            "unknown_unicast_deliveries": s.unknown_unicast_deliveries,
+            "bpdu_guard_drops": s.bpdu_guard_drops,
+            "recursive_vxlan_drops": s.recursive_vxlan_drops,
+            "mac_policy_drops": s.mac_policy_drops,
+            "isolation_drops": s.isolation_drops,
+            "bum_budget_drops": s.bum_budget_drops,
+            "vlan_drops": s.vlan_drops,
+            "loop_drops": s.loop_drops,
+            "mcast_snooping_pruned": s.mcast_snooping_pruned,
+            "flap_quarantines": s.flap_quarantines,
+        })
+    });
+    let l3 = snap.fabric.l3.map(|r| {
+        serde_json::json!({
+            "routed_to_host": r.forwarded_to_host,
+            "routed_to_peer": r.forwarded_to_peer,
+            "routed_hairpin": r.hairpinned_client_to_client,
+            "dropped_malformed": r.dropped_malformed,
+            "dropped_spoofed_source": r.dropped_spoofed_source,
+            "dropped_no_route": r.dropped_no_route,
+            "dropped_client_to_client": r.dropped_client_to_client,
+            "link_local_passed": r.routing_link_local_admitted,
+        })
+    });
+    serde_json::json!({
+        "ok": true,
+        "mode": format!("{:?}", snap.mode),
+        "udp_addr": snap.udp_addr.map(|a| a.to_string()),
+        "tcp_addr": snap.tcp_addr.map(|a| a.to_string()),
+        "quic_addr": snap.quic_addr.map(|a| a.to_string()),
+        "configured_peers": snap.configured_peers,
+        "active_sessions": sessions,
+        "routing_control_packets": snap.fabric.routing_control_packets,
+        "l2": l2,
+        "l3": l3,
+        "fdb": fdb,
+    })
+}
+
+/// Send one newline-delimited JSON admin command to a running `l2tunneld hub-serve --control-socket`.
+#[cfg(unix)]
+pub fn hub_control_request(
+    socket_path: &Path,
+    request: &serde_json::Value,
+) -> io::Result<serde_json::Value> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    let n = reader.read_line(&mut reply)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "hub control socket closed without reply",
+        ));
+    }
+    serde_json::from_str(&reply).map_err(|e| invalid(format!("invalid hub control reply: {e}")))
+}
+
+/// Run a live multi-client hub server from `config_path` (Linux), with optional Unix control socket.
+#[cfg(target_os = "linux")]
+pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_cfg = HubServerFileConfig::load(config_path)?;
+    let (server_cfg, fabric) = file_cfg.build_runtime(base_dir)?;
+    let server = std::sync::Arc::new(HubServer::start(server_cfg, fabric).await?);
+
+    let ctrl_task = if let Some(sock_path) = control_socket {
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let _ = fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path)?;
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+        let srv = std::sync::Arc::clone(&server);
+        Some(tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let srv = std::sync::Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let resp = match serde_json::from_str::<serde_json::Value>(line.trim()) {
+                        Ok(val) => match val.get("cmd").and_then(|c| c.as_str()) {
+                            Some("status") => match srv.snapshot().await {
+                                Ok(snap) => snapshot_to_json(&snap),
+                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                            },
+                            Some("peers") => match srv.snapshot().await {
+                                Ok(snap) => {
+                                    let full = snapshot_to_json(&snap);
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "active_sessions": full["active_sessions"],
+                                    })
+                                }
+                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                            },
+                            Some("fdb") => match srv.snapshot().await {
+                                Ok(snap) => {
+                                    let full = snapshot_to_json(&snap);
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "fdb": full["fdb"],
+                                    })
+                                }
+                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                            },
+                            Some("kick") => match val
+                                .get("peer_id")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok())
+                            {
+                                Some(pid) => match srv.kick_peer(HubPeerId(pid)).await {
+                                    Ok(removed) => serde_json::json!({
+                                        "ok": true,
+                                        "peer_id": pid,
+                                        "removed": removed,
+                                    }),
+                                    Err(e) => {
+                                        serde_json::json!({"ok": false, "error": e.to_string()})
+                                    }
+                                },
+                                None => {
+                                    serde_json::json!({"ok": false, "error": "missing peer_id"})
+                                }
+                            },
+                            Some("unquarantine") => {
+                                let domain_id = val
+                                    .get("domain_id")
+                                    .and_then(|v| v.as_u64())
+                                    .and_then(|v| u32::try_from(v).ok());
+                                let peer_id = val
+                                    .get("peer_id")
+                                    .and_then(|v| v.as_u64())
+                                    .and_then(|v| u32::try_from(v).ok());
+                                match (domain_id, peer_id) {
+                                    (Some(did), Some(pid)) => {
+                                        match srv
+                                            .unquarantine_port(DomainId(did), HubPeerId(pid))
+                                            .await
+                                        {
+                                            Ok(cleared) => serde_json::json!({
+                                                "ok": true,
+                                                "domain_id": did,
+                                                "peer_id": pid,
+                                                "cleared": cleared,
+                                            }),
+                                            Err(e) => {
+                                                serde_json::json!({"ok": false, "error": e.to_string()})
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        serde_json::json!({"ok": false, "error": "unquarantine requires domain_id and peer_id"})
+                                    }
+                                }
+                            }
+                            _ => serde_json::json!({"ok": false, "error": "unknown hub command"}),
+                        },
+                        Err(e) => {
+                            serde_json::json!({"ok": false, "error": format!("bad JSON: {e}")})
+                        }
+                    };
+                    if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                        encoded.push('\n');
+                        let _ = w.write_all(encoded.as_bytes()).await;
+                        let _ = w.flush().await;
+                    }
+                });
+            }
+        }))
+    } else {
+        None
+    };
+
+    let ready = serde_json::json!({
+        "event": "hub_ready",
+        "mode": file_cfg.mode,
+        "client_to_client": file_cfg.client_to_client,
+        "udp_addr": server.udp_addr().map(|a| a.to_string()),
+        "tcp_addr": server.tcp_addr().map(|a| a.to_string()),
+        "quic_addr": server.quic_addr().map(|a| a.to_string()),
+        "control_socket": control_socket.map(|p| p.display().to_string()),
+        "configured_peers": file_cfg.peers.len(),
+    });
+    println!("{ready}");
+    let _ = io::stdout().flush();
+    std::future::pending::<()>().await;
+    if let Some(t) = ctrl_task {
+        t.abort();
+    }
+    Ok(())
+}
+
+/// Run a live multi-client hub client from `config_path`, attaching the local Linux TAP/TUN
+/// device BEFORE printing the read-only server-assigned debug info (`forced_vni`, `domain_id`,
+/// `vrf_id`, `assigned_ipv4/v6`, `isolated`).
+#[cfg(target_os = "linux")]
+pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
+    use l2tunnel_device::PacketDevice;
+
+    let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_cfg = HubClientFileConfig::load(config_path)?;
+    let (layer, _) = file_cfg.validate()?;
+    let client_cfg = file_cfg.build_client_config(base_dir)?;
+    let dev = match &file_cfg.device {
+        Some(dev_name) => Some(l2tunnel_platform_linux::TunTap::attach(dev_name, layer)?),
+        None => None,
+    };
+    let mut client = HubClient::connect(client_cfg).await?;
+
+    let banner = assigned_debug_json(client.assigned_debug_info());
+    println!("{banner}");
+    let _ = io::stdout().flush();
+
+    let Some(dev) = dev else {
+        std::future::pending::<()>().await;
+        client.close().await;
+        return Ok(());
+    };
+    let mut dev_async =
+        tokio::io::unix::AsyncFd::with_interest(dev, tokio::io::Interest::READABLE)?;
+    let mut rx_buf = vec![0u8; l2tunnel_device::READ_BUFFER_BYTES];
+    loop {
+        tokio::select! {
+            maybe_pkt = client.recv_packet() => {
+                let Some(pkt) = maybe_pkt else {
+                    break;
+                };
+                let _ = dev_async.get_mut().transmit(&pkt);
+            }
+            ready = dev_async.readable_mut() => {
+                let Ok(mut guard) = ready else {
+                    break;
+                };
+                let mut eof = false;
+                for _ in 0..256 {
+                    match guard.get_inner_mut().receive(&mut rx_buf) {
+                        Ok(Some(n)) => {
+                            let _ = client.send_packet(rx_buf[..n].to_vec());
+                        }
+                        Ok(None) => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            eof = true;
+                            break;
+                        }
+                        Err(_) => {
+                            guard.clear_ready();
+                            break;
+                        }
+                    }
+                }
+                if eof {
+                    break;
+                }
+            }
+        }
+    }
+    client.close().await;
+    Ok(())
+}
+
+fn random_32() -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    SystemRandom::new()
+        .fill(&mut *out)
+        .map_err(|_| io::Error::other("system randomness unavailable"))?;
+    Ok(out)
+}
+
+/// Request parameters for `l2tunnelctl hub init`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HubInitRequest {
+    /// Target directory where `hub-server.json`, `server.cert.der`, and `server.key.der` are written.
+    pub output_dir: PathBuf,
+    /// Hub mode (`l2-switch`, `l2-vxlan`, `l2-per-peer-tap`, `l3-shared-tun`, `l3-per-peer-tun`).
+    pub mode: String,
+    /// L3 shared-TUN C2C mode (`disabled` default, `kernel`, or `hairpin`).
+    pub client_to_client: String,
+    /// Noise pattern (`ik` or `ikpsk2`).
+    pub noise_profile: String,
+    /// Optional UDP demux bind address.
+    pub udp_bind: Option<SocketAddr>,
+    /// Optional TCP/TLS 1.3 bind address.
+    pub tcp_bind: Option<SocketAddr>,
+    /// Optional genuine Quinn QUIC bind address.
+    pub quic_bind: Option<SocketAddr>,
+    /// Optional shared VXLAN VTEP bind address.
+    pub vxlan_bind: Option<SocketAddr>,
+    /// Initial L2/VXLAN domains.
+    pub domains: Vec<HubDomainConfig>,
+    /// Initial L3 host TUNs.
+    pub host_tuns: Vec<HubHostTunConfig>,
+}
+
+/// Summary returned by [`init_hub_bundle`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HubInitResult {
+    /// Path to generated `hub-server.json`.
+    pub server_config: PathBuf,
+    /// Server static X25519 public key (64 hex chars).
+    pub server_noise_public_hex: String,
+    /// SHA-256 leaf TLS certificate pin (64 hex chars), if TCP/TLS was generated.
+    pub server_pin_sha256: Option<String>,
+    /// Hub mode.
+    pub mode: String,
+    /// Effective L3 client-to-client setting.
+    pub client_to_client: String,
+}
+
+/// Initialize a new multi-client hub server bundle (`hub-server.json` + TLS DER credentials).
+pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
+    fs::create_dir_all(&req.output_dir)?;
+    let secret = random_32()?;
+    let pub_key = LocalSecret::new(secret.clone()).public_key();
+
+    let (tls_cert_der, tls_key_der, pin_hex) = if req.tcp_bind.is_some() || req.quic_bind.is_some()
+    {
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
+            .map_err(|e| io::Error::other(format!("TLS cert generation failed: {e}")))?;
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+        let pin = encode_hex(digest(&SHA256, &cert_der).as_ref());
+        let cert_name = PathBuf::from("server.cert.der");
+        let key_name = PathBuf::from("server.key.der");
+        fs::write(req.output_dir.join(&cert_name), &cert_der)?;
+        write_secret_file(&req.output_dir.join(&key_name), &key_der)?;
+        (Some(cert_name), Some(key_name), Some(pin))
+    } else {
+        (None, None, None)
+    };
+
+    let cfg = HubServerFileConfig {
+        version: HUB_CONFIG_VERSION,
+        mode: req.mode.clone(),
+        client_to_client: req.client_to_client.clone(),
+        noise_profile: req.noise_profile.clone(),
+        server_noise_secret_hex: encode_hex(&*secret),
+        udp_bind: req.udp_bind,
+        tcp_bind: req.tcp_bind,
+        quic_bind: req.quic_bind,
+        tls_cert_der,
+        tls_key_der,
+        vxlan_bind: req.vxlan_bind,
+        max_sessions: default_max_sessions(),
+        handshake_timeout_secs: default_timeout_secs(),
+        domains: req.domains.clone(),
+        host_tuns: req.host_tuns.clone(),
+        peers: Vec::new(),
+    };
+    cfg.validate()?;
+
+    let server_path = req.output_dir.join("hub-server.json");
+    let encoded = serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?;
+    write_secret_file(&server_path, &encoded)?;
+
+    Ok(HubInitResult {
+        server_config: server_path,
+        server_noise_public_hex: encode_hex(&pub_key.0),
+        server_pin_sha256: pin_hex,
+        mode: cfg.mode,
+        client_to_client: cfg.client_to_client,
+    })
+}
+
+/// Request parameters for `l2tunnelctl hub add-peer`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HubAddPeerRequest {
+    /// Directory containing `hub-server.json`.
+    pub hub_dir: PathBuf,
+    /// Human-readable peer name.
+    pub name: String,
+    /// Client carrier (`quic-like`, `media-like`, `tls-like`, `tcp`).
+    pub carrier: String,
+    /// Server endpoint address for the client config.
+    pub remote: SocketAddr,
+    /// Optional client local TAP/TUN device name.
+    pub device: Option<String>,
+    /// Optional server-side L2 policy.
+    pub l2: Option<HubPeerL2Config>,
+    /// Optional server-side L3 policy.
+    pub l3: Option<HubPeerL3Config>,
+    /// Optional dedicated per-peer server TAP/TUN device (`l2-per-peer-tap` / `l3-per-peer-tun`).
+    pub per_peer_device: Option<String>,
+    /// Optional cover SNI for `tcp` clients (e.g. `google.com`).
+    pub sni: Option<String>,
+}
+
+/// Summary returned by [`add_hub_peer`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HubAddPeerResult {
+    /// Assigned numeric peer ID.
+    pub peer_id: u32,
+    /// Peer name.
+    pub name: String,
+    /// Path to generated `client-<name>.json`.
+    pub client_config: PathBuf,
+    /// Updated `hub-server.json` path.
+    pub server_config: PathBuf,
+}
+
+/// Provision a new authenticated peer into `hub-server.json` and emit `client-<name>.json`.
+pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
+    let server_path = req.hub_dir.join("hub-server.json");
+    let mut server_cfg = HubServerFileConfig::load(&server_path)?;
+    let (mode, profile, _) = server_cfg.validate()?;
+
+    let next_id = server_cfg
+        .peers
+        .iter()
+        .map(|p| p.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| invalid("peer ID space exhausted"))?;
+    let client_noise_secret = random_32()?;
+    let client_noise_pub = LocalSecret::new(client_noise_secret.clone()).public_key();
+    let server_noise_secret = Zeroizing::new(decode_hex_32(
+        &server_cfg.server_noise_secret_hex,
+        "server_noise_secret_hex",
+    )?);
+    let server_noise_pub = LocalSecret::new(server_noise_secret).public_key();
+
+    let member_pkcs8 = Zeroizing::new(
+        MemberKey::generate_pkcs8()
+            .map_err(|e| io::Error::other(format!("Ed25519 keygen failed: {e:?}")))?,
+    );
+    let member_pub = MemberKey::from_pkcs8(&member_pkcs8)
+        .map_err(|e| io::Error::other(format!("Ed25519 parse failed: {e:?}")))?
+        .public_key();
+
+    let psk_hex = if matches!(profile, NoiseProfile::IkPsk2) {
+        Some(encode_hex(&*random_32()?))
+    } else {
+        None
+    };
+
+    server_cfg.peers.push(HubPeerFileConfig {
+        id: next_id,
+        name: req.name.clone(),
+        noise_public_hex: encode_hex(&client_noise_pub.0),
+        member_public_hex: encode_hex(&member_pub.0),
+        psk_hex: psk_hex.clone(),
+        l2: req.l2.clone(),
+        l3: req.l3.clone(),
+        per_peer_device: req.per_peer_device.clone(),
+    });
+    server_cfg.validate()?;
+
+    let (tls_ca_der, server_pin_sha256) = if matches!(req.carrier.as_str(), "tcp" | "quic") {
+        let cert_rel = server_cfg
+            .tls_cert_der
+            .clone()
+            .ok_or_else(|| invalid("hub-server.json has no tls_cert_der for tcp/quic client"))?;
+        let cert_bytes = read_bounded(&resolve_path(&req.hub_dir, &cert_rel), MAX_CERT_DER_BYTES)?;
+        let pin = encode_hex(digest(&SHA256, &cert_bytes).as_ref());
+        (Some(cert_rel), Some(pin))
+    } else {
+        (None, None)
+    };
+
+    let layer = match mode.packet_layer() {
+        PacketLayer::Ethernet => "tap",
+        PacketLayer::Ip => "tun",
+    };
+    let client_cfg = HubClientFileConfig {
+        version: HUB_CONFIG_VERSION,
+        layer: layer.to_owned(),
+        carrier: req.carrier.clone(),
+        remote: req.remote,
+        device: req.device.clone(),
+        noise_profile: server_cfg.noise_profile.clone(),
+        client_noise_secret_hex: encode_hex(&*client_noise_secret),
+        server_noise_public_hex: encode_hex(&server_noise_pub.0),
+        psk_hex,
+        member_pkcs8_hex: encode_hex(&member_pkcs8),
+        tls_ca_der,
+        server_name: if matches!(req.carrier.as_str(), "tcp" | "quic") {
+            Some("hub.l2tunnel.internal".to_owned())
+        } else {
+            None
+        },
+        sni: req.sni.clone(),
+        server_pin_sha256,
+        handshake_timeout_secs: server_cfg.handshake_timeout_secs,
+    };
+    client_cfg.validate()?;
+
+    let server_bytes = serde_json::to_vec_pretty(&server_cfg).map_err(io::Error::other)?;
+    write_secret_file(&server_path, &server_bytes)?;
+    let client_path = req.hub_dir.join(format!("client-{}.json", req.name));
+    let client_bytes = serde_json::to_vec_pretty(&client_cfg).map_err(io::Error::other)?;
+    write_secret_file(&client_path, &client_bytes)?;
+
+    Ok(HubAddPeerResult {
+        peer_id: next_id,
+        name: req.name.clone(),
+        client_config: client_path,
+        server_config: server_path,
+    })
+}
+
+/// Summary returned by [`remove_hub_peer`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct HubRemovePeerResult {
+    /// Removed numeric peer ID.
+    pub peer_id: u32,
+    /// Removed peer name.
+    pub name: String,
+    /// Updated `hub-server.json` path.
+    pub server_config: PathBuf,
+    /// Whether `client-<name>.json` was also removed from `hub_dir`.
+    pub client_config_removed: bool,
+}
+
+/// Remove a peer by name from `hub-server.json` and delete its `client-<name>.json` if present.
+pub fn remove_hub_peer(hub_dir: &Path, name: &str) -> io::Result<HubRemovePeerResult> {
+    let server_path = hub_dir.join("hub-server.json");
+    let mut server_cfg = HubServerFileConfig::load(&server_path)?;
+    let idx = server_cfg
+        .peers
+        .iter()
+        .position(|p| p.name == name)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("peer '{name}' not found in hub-server.json"),
+            )
+        })?;
+    let removed = server_cfg.peers.remove(idx);
+    server_cfg.validate()?;
+    let server_bytes = serde_json::to_vec_pretty(&server_cfg).map_err(io::Error::other)?;
+    write_secret_file(&server_path, &server_bytes)?;
+    let client_path = hub_dir.join(format!("client-{name}.json"));
+    let client_config_removed = if client_path.exists() {
+        fs::remove_file(&client_path)?;
+        true
+    } else {
+        false
+    };
+    Ok(HubRemovePeerResult {
+        peer_id: removed.id,
+        name: removed.name,
+        server_config: server_path,
+        client_config_removed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> io::Result<PathBuf> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("l2t-hub-cfg-{tag}-{nanos}"));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn hub_init_and_add_peer_mixed_carriers_and_forced_vni() -> io::Result<()> {
+        let dir = temp_dir("vxlan")?;
+        let init = init_hub_bundle(&HubInitRequest {
+            output_dir: dir.clone(),
+            mode: "l2-vxlan".to_owned(),
+            client_to_client: "disabled".to_owned(),
+            noise_profile: "ikpsk2".to_owned(),
+            udp_bind: Some("127.0.0.1:4433".parse().map_err(io::Error::other)?),
+            tcp_bind: Some("127.0.0.1:8443".parse().map_err(io::Error::other)?),
+            quic_bind: Some("127.0.0.1:8444".parse().map_err(io::Error::other)?),
+            vxlan_bind: Some("127.0.0.1:4789".parse().map_err(io::Error::other)?),
+            domains: vec![
+                HubDomainConfig {
+                    domain_id: 10,
+                    vni: Some(10010),
+                    stp: "bpdu-guard".to_owned(),
+                    reject_recursive_vxlan: true,
+                    igmp_mld_snooping: false,
+                    max_frame_bytes: 1518,
+                    host_tap: None,
+                    external_vteps: Vec::new(),
+                },
+                HubDomainConfig {
+                    domain_id: 20,
+                    vni: Some(20020),
+                    stp: "bpdu-guard".to_owned(),
+                    reject_recursive_vxlan: true,
+                    igmp_mld_snooping: false,
+                    max_frame_bytes: 1518,
+                    host_tap: None,
+                    external_vteps: Vec::new(),
+                },
+            ],
+            host_tuns: Vec::new(),
+        })?;
+        assert!(init.server_pin_sha256.is_some());
+
+        let alice = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "alice".to_owned(),
+            carrier: "quic-like".to_owned(),
+            remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+            device: Some("l2t-alice".to_owned()),
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::ForcedVni {
+                    domain_id: 10,
+                    vni: 10010,
+                },
+                client_isolation: false,
+                max_macs: 32,
+                allowed_macs: vec!["02:aa:00:00:00:01".to_owned()],
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: None,
+        })?;
+        assert_eq!(alice.peer_id, 1);
+
+        let bob = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "bob".to_owned(),
+            carrier: "tcp".to_owned(),
+            remote: "127.0.0.1:8443".parse().map_err(io::Error::other)?,
+            device: Some("l2t-bob".to_owned()),
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::ForcedVni {
+                    domain_id: 10,
+                    vni: 10010,
+                },
+                client_isolation: false,
+                max_macs: 32,
+                allowed_macs: Vec::new(),
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: Some("google.com".to_owned()),
+        })?;
+        assert_eq!(bob.peer_id, 2);
+
+        // Add a VLAN-to-VNI trunk peer mapped cleanly to both configured domains.
+        let mut trunk_map = BTreeMap::new();
+        trunk_map.insert(100, (10, 10010));
+        trunk_map.insert(200, (20, 20020));
+        let trunk = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "trunk1".to_owned(),
+            carrier: "quic".to_owned(),
+            remote: "127.0.0.1:8444".parse().map_err(io::Error::other)?,
+            device: None,
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::VlanTrunkToVni {
+                    vlan_map: trunk_map,
+                    strip_outer_vlan: true,
+                },
+                client_isolation: false,
+                max_macs: 64,
+                allowed_macs: Vec::new(),
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: None,
+        })?;
+        assert_eq!(trunk.peer_id, 3);
+
+        // Reject peer with mismatched forced VNI.
+        let bad = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "mallory".to_owned(),
+            carrier: "tls-like".to_owned(),
+            remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+            device: None,
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::ForcedVni {
+                    domain_id: 10,
+                    vni: 99999,
+                },
+                client_isolation: false,
+                max_macs: 16,
+                allowed_macs: Vec::new(),
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: None,
+        });
+        assert!(bad.is_err());
+
+        // Reject peer with invalid MAC syntax.
+        let bad_mac = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "badmac".to_owned(),
+            carrier: "quic-like".to_owned(),
+            remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+            device: None,
+            l2: Some(HubPeerL2Config {
+                placement: HubPeerPlacementConfig::ForcedVni {
+                    domain_id: 10,
+                    vni: 10010,
+                },
+                client_isolation: false,
+                max_macs: 16,
+                allowed_macs: vec!["not-a-mac".to_owned()],
+            }),
+            l3: None,
+            per_peer_device: None,
+            sni: None,
+        });
+        assert!(bad_mac.is_err());
+
+        let loaded_srv = HubServerFileConfig::load(&init.server_config)?;
+        assert_eq!(loaded_srv.peers.len(), 3);
+        let (_, _, reg) = loaded_srv.validate()?;
+        let alice_rec = reg
+            .get(HubPeerId(1))
+            .ok_or_else(|| io::Error::other("missing alice"))?;
+        assert!(
+            alice_rec
+                .l2
+                .as_ref()
+                .and_then(|l| l.allowed_macs.as_ref())
+                .is_some_and(|s| s.contains(&Mac([0x02, 0xaa, 0, 0, 0, 1])))
+        );
+
+        // Remove trunk1 cleanly and confirm both hub-server.json and client-trunk1.json updated.
+        let rem = remove_hub_peer(&dir, "trunk1")?;
+        assert_eq!(rem.peer_id, 3);
+        assert!(rem.client_config_removed);
+        assert!(!trunk.client_config.exists());
+        assert_eq!(
+            HubServerFileConfig::load(&init.server_config)?.peers.len(),
+            2
+        );
+
+        let loaded_bob = HubClientFileConfig::load(&bob.client_config)?;
+        assert_eq!(loaded_bob.sni.as_deref(), Some("google.com"));
+        assert!(loaded_bob.server_pin_sha256.is_some());
+        let _ = loaded_bob.build_client_config(&dir)?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn l3_shared_tun_defaults_to_disabled_client_to_client() -> io::Result<()> {
+        let dir = temp_dir("l3")?;
+        let init = init_hub_bundle(&HubInitRequest {
+            output_dir: dir.clone(),
+            mode: "l3-shared-tun".to_owned(),
+            client_to_client: "disabled".to_owned(),
+            noise_profile: "ik".to_owned(),
+            udp_bind: Some("127.0.0.1:4434".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            quic_bind: None,
+            vxlan_bind: None,
+            domains: Vec::new(),
+            host_tuns: Vec::new(),
+        })?;
+        let loaded = HubServerFileConfig::load(&init.server_config)?;
+        let (mode, _, _) = loaded.validate()?;
+        assert_eq!(
+            mode,
+            HubFabricMode::L3SharedTun(ClientToClientMode::Disabled)
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

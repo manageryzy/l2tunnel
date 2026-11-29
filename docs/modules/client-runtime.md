@@ -1,13 +1,12 @@
 # Shared client and headless entry point
 
-Status: partial shared service implementation. Managed TCP/TLS system traffic with
-frame records now uses `service::{Prepared, Handle, Run}` from the Linux CLI and
-non-CLI embedding tests. It owns connect, explicit local abort, reconnect after
-original-owner cleanup, and the existing compression apply operation. The same
-owner can also hold a base system/frame UDP session through its typed embedding
-API only; the CLI still runs UDP through its private path. Genuine QUIC and all
-other profiles still have private CLI lifecycle paths; FIX-12 and the broad CL
-service, GUI and cross-platform gates remain open.
+Status: **superseded early slice note** — the shared service owner
+(`service::{Prepared, Handle, Run}`) and Local API v5 now drive ALL Common
+profiles (UDP covers, maintained TCP/TLS, genuine QUIC, raw-packet, TCP-proxy),
+`l2tunnelctl`, Desktop GUI (`l2tunnel-desktop-ui`), Windows service, and Android
+service (see [local operations](local-operations.md) and
+[implementation status](../implementation-status.md)). The sections below
+preserve the original 2026-11-15 managed-TCP / early-UDP slice notes.
 
 The caller parses credentials before constructing an immutable Prepared plan.
 Acceptance reserves one operation and starts the original setup deadline before
@@ -41,7 +40,8 @@ expose a readiness descriptor. The service keeps the latest accepted plan so
 without re-parsing credentials, and `Handle::wait_next` lets a frontend follow
 operations another local client submitted. `apply` is rejected as Unsupported
 for swift exactly as for UDP. Evidence: the [two-service lifecycle
-test](../../crates/l2tunnel-client-core/src/service/tests/swift.rs).
+test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_swift_lifecycle.rs)
+*(replacing retired `service/tests/swift.rs` after the Common cutover)*.
 
 ## Base UDP in the same owner (embedding API only)
 

@@ -1,6 +1,10 @@
 # Explicit packed record client selection
 
-Status: implemented with independent source review, focused client tests and
+Status: **historical pre-cutover slice** (`l2tunnel_runtime::packed`,
+`l2tunnel_client_core::packed`, and legacy `--record-profile frame|aligned|packed`
+were retired in the [compact Common cutover](compact-wire-cleanup.md); Packed
+now runs inside `--record-profile common`). Historical notes below:
+implemented with independent source review, focused client tests and
 [stable wave11 checks](../../work/implementation-wave11/validation.json).
 Native qualification remains pending. The implemented
 `l2tunnel_runtime::packed` owns authenticated UDP/QUIC bindings, common MUX,

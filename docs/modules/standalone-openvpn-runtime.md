@@ -1,6 +1,9 @@
 # Standalone OpenVPN-like retained runtime
 
-Status: implemented and loopback integration-tested. The retained standalone UDP
+Status: **historical pre-cutover slice** (standalone `l2tunnel-runtime::openvpn`
+retired in the [compact Common cutover](compact-wire-cleanup.md); OpenVPN-like
+now runs as `--carrier openvpn-like` inside `l2tunnel-runtime::secure_udp`).
+Historical notes below: implemented and loopback integration-tested. The retained standalone UDP
 runtime carries actual verified TLS/member control and protected recovered user
 packets over full or authenticated paired half lanes, without TCP sockets.
 Native TAP/TUN, client selection, production qualification and FEC integration

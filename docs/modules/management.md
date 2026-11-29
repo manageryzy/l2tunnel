@@ -6,13 +6,12 @@ Authenticated network dispatch and actual device drain barriers belong to the ru
 This module refines MG-01, MG-03 and the local replay portion of MG-04, without
 completing any whole management acceptance gate.
 
-The [shared point-to-point session target](secure-session.md) requires this fixed
-authenticated control service through every selected carrier, independently of
-Swift or another data profile. Swift's private TLS policy messages are current
-implementation scope, not the completed common control protocol. SEC-07/SEC-08
-and full SW-11 retain reliable bounded service, duplicate/epoch/digest/deadline
-checks and recovery/reconciliation under loss; a WireGuard-like handshake or
-encrypted packet alone does not implement those operations.
+The [shared secure session](secure-session.md) uses this fixed authenticated
+control service (`L2SC`, `L2CF` control streams, `ProfileTag` `1..=7`) across
+every Common carrier (Swift's legacy private TLS policy messages were retired in
+the [compact Common cutover](compact-wire-cleanup.md)). SEC-07/SEC-08 and full
+SW-11 retain reliable bounded service, duplicate/epoch/digest/deadline checks
+and recovery/reconciliation under loss.
 
 ## Public API and dependency boundary
 

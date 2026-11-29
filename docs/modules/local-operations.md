@@ -108,6 +108,8 @@ request version first and then the strict typed request for that version.
 | `profile_get`, `profile_validate` | `name` | `profile` (`{name, revision, document}`) / `check` (`{valid, summary, reason?}`) |
 | `profile` | `request_key`, `change` (`op`: `save` with `document` and optional `expected_revision`, `delete` with `expected_revision`, `default` with optional `name`) | `operation`; result `profile_applied` or `profile_refused` |
 | `profile_connect` | `request_key`, `name`, `replace` | `operation` (kind `connect`, or `reconnect` when replacing); code `invalid_profile` with `check` when the plan cannot be built (key not consumed) |
+| `socks_get`, `socks_set`, `socks_flows` | — / SOCKS5 settings / — | RFC 1928/1929 SOCKS5 status, live settings update, and active flow table over client TCP-proxy sessions (`DGUI-08`) |
+| `carrier_switch_get`, `carrier_switch` | — / `target`, `request_key` | live make-before-break UDP cover/carrier switch (`ProfileTag::CarrierSwitchV1`, `DGUI-14`) |
 
 Device, route and profile changes are keyed operations sequenced by the
 service actor like lifecycle operations; they never change the session phase.
@@ -182,14 +184,18 @@ reply after a submission exits 5 and prints the key to retry. Human-readable tex
 is the default; `--json` prints each version-5 reply as one JSON line.
 `connect`/`serve` (foreground daemon entry points) stay flat.
 
-Additional groups (see [desktop GUI](desktop-gui.md) for the full parity table):
-`service info|start|stop`, `service connect|reconnect --profile NAME`,
-`tune show|set|budget`, `test speed|ping|status|cancel`, `stats show|watch`,
+Additional groups (21 groups total; see [desktop GUI](desktop-gui.md) for the
+full parity table): `service info|start|stop`,
+`service connect|reconnect --profile NAME`, `tune show|set|budget`,
+`plan tune`, `test speed|ping|status|cancel`, `stats show|watch`,
 `meters read|catalog|watch`, `device list|create|configure|delete`,
-`route list|add|remove|default`, `profile list|show|validate|export|import|delete|default|keys`,
-`key generate|generate-noise|generate-secret`, `session list|kick`, `member revoke`,
-`diagnostics export`. `daemon --control-socket PATH --state-dir DIR` is the
-long-running Linux service that hosts stored profiles.
+`route list|add|remove|default`, `socks show|set|flows`,
+`carrier show|switch`, `policy presets|lookup|test|compile`,
+`wizard crawl|init`, `hub init|add-peer|remove-peer|validate|status|peers|fdb|kick|unquarantine`,
+`profile list|show|validate|export|import|delete|default|keys|share`,
+`key generate|generate-noise|generate-secret`, `session list|kick`,
+`member revoke`, `diagnostics export`. `daemon --control-socket PATH --state-dir DIR`
+is the long-running Linux and Windows service that hosts stored profiles.
 
 ## File ownership
 

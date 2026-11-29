@@ -31,7 +31,7 @@ mod system_service;
 #[path = "cli_tls.rs"]
 mod tls_frontend;
 
-const HELP: &str = "l2tunnel connect|serve --record-profile common --common-transaction-plan PATH --carrier CARRIER. Use inspect-common-transaction-plan before startup. Select a native --device or Ethernet --vxlan-bind/--vxlan-peer/--vni attachment. keygen creates member keys. Current local commands: status, disconnect, reconnect, drain-proxy (API1), common-catalog and switch-common-configuration (API4). Without --state-dir, interface setup/routes belong to the caller; with --state-dir DIR the service creates owned devices and session routes on request (l2tunnelctl device/route). daemon --control-socket PATH --state-dir DIR runs the long-lived Linux service with stored profiles (l2tunnelctl profile ...; service connect --profile NAME); it starts idle unless a default profile is set. Legacy standalone entries are retired; Common active TUN credit and Windows service migration remain unfinished.";
+const HELP: &str = "l2tunnel connect|serve --record-profile common --common-transaction-plan PATH --carrier CARRIER. Use inspect-common-transaction-plan before startup. Select a native --device or Ethernet --vxlan-bind/--vxlan-peer/--vni attachment. keygen creates member keys. Multi-client hub mode: l2tunneld hub-serve|hub-connect and l2tunnelctl hub init|add-peer|remove-peer|validate|status|peers|fdb|kick|unquarantine. Local API v5 commands: service, session, member, device, route, stats, meters, socks, carrier, tune, test, diagnostics, policy, wizard, and hub. Without --state-dir, interface setup/routes belong to the caller; with --state-dir DIR the service creates owned devices and session routes on request. daemon --control-socket PATH --state-dir DIR runs the long-lived Linux service with stored profiles; Windows service/Wintun is provided by l2tunnel-service-windows. Legacy standalone entries are retired; Common active TUN credit remains open.";
 fn input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -203,6 +203,15 @@ async fn execute(command: &str, options: &BTreeMap<String, String>) -> io::Resul
     if command == "daemon" {
         return daemon::run(options).await;
     }
+    if command == "hub-serve" {
+        let path = Path::new(required(options, "--config")?);
+        let ctrl = options.get("--control-socket").map(Path::new);
+        return crate::hub_config::run_hub_serve(path, ctrl).await;
+    }
+    if command == "hub-connect" {
+        let path = Path::new(required(options, "--config")?);
+        return crate::hub_config::run_hub_connect(path).await;
+    }
     tls_frontend::preflight(command, options)?;
     let config = configuration(options)?;
     let selected = secure_udp_frontend::selection(command, options, config)?.ok_or_else(|| input(
@@ -335,7 +344,7 @@ pub fn main_entry(args: impl IntoIterator<Item = String>) -> ExitCode {
     }
     if args.as_slice() == ["plan"] {
         println!(
-            "Current production entries use Common compact Records with explicit original UDP, OpenVPN, raw TCP, retained TLS or genuine QUIC carriers. Algorithms remain explicit catalog configurations. Common active TUN credit, Windows service, complete Python mode parity and native qualification remain unfinished."
+            "Current production entries use Common compact Records with explicit UDP, OpenVPN, raw TCP, retained TLS or genuine QUIC carriers, plus multi-client hub mode (L2 switch, forced-VNI VXLAN, per-peer TAP/TUN, L3 shared TUN). Algorithms remain explicit catalog configurations. Common active TUN credit, fresh-DH session rekey, and full Python mode-catalog parity remain open."
         );
         return ExitCode::SUCCESS;
     }
@@ -406,6 +415,10 @@ pub fn main_entry(args: impl IntoIterator<Item = String>) -> ExitCode {
             "--path-mtu",
         ],
         "connect" | "serve" => run_options(command),
+        #[cfg(target_os = "linux")]
+        "hub-serve" => vec!["--config", "--control-socket", "--runtime-model"],
+        #[cfg(target_os = "linux")]
+        "hub-connect" => vec!["--config", "--runtime-model"],
         #[cfg(target_os = "linux")]
         "daemon" => vec!["--control-socket", "--state-dir", "--runtime-model"],
         _ => {

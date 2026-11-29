@@ -11,6 +11,11 @@ workspace = true
 [dependencies]
 l2tunnel = { path = "../l2tunnel" }
 l2tunnel-identity = { path = "../l2tunnel-identity" }
+l2tunnel-hub = { path = "../l2tunnel-hub" }
+l2tunnel-router = { path = "../l2tunnel-router" }
+l2tunnel-switch = { path = "../l2tunnel-switch" }
+l2tunnel-vxlan = { path = "../l2tunnel-vxlan" }
+l2tunnel-platform-vxlan = { path = "../l2tunnel-platform-vxlan" }
 l2tunnel-handshake = { path = "../l2tunnel-handshake" }
 l2tunnel-cover = { path = "../l2tunnel-cover" }
 l2tunnel-udp-control = { path = "../l2tunnel-udp-control" }

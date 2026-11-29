@@ -2,7 +2,7 @@
 
 Status: implemented and locally tested selective-repeat real-payload baseline,
 not completion of `compact-arq`, `legacy-arq`, FEC or the
-47-mode parity catalog. It preserves the public `RecoveryEngine` event boundary.
+49-mode parity catalog. It preserves the public `RecoveryEngine` event boundary.
 
 ## APIs and ownership
 

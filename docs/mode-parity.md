@@ -13,13 +13,17 @@ with ChaCha20-Poly1305 (21 B), HMAC-SHA256 (37 B), or optional 4-byte CCM /
 CRC32C data suites (9 B), while management and recovery feedback retain full
 21-byte authentication (`l2tunnel-security`, [compact-wire-cleanup.md](modules/compact-wire-cleanup.md)).
 The shared service exposes local API v5 (`l2tunnel-client-core::local`: async
-operations, live tuning, live speed-budget tuning, local/remote CSR meters,
-in-process tunnel tests, profiles, host devices/routes) alongside API v4
-catalog switching and API v1 proxy controls. **Common per-flow transparent TUN
-active credit**, **native Windows/Android device runs**, and **fresh-DH
-integration with the Compact owner** remain open (session receiver credit `L2CR`
-and Windows Common UDP service + GUI are implemented; see
-[implementation status](implementation-status.md)). All 49 `P-*` catalog gates,
+operations, live tuning, live speed-budget tuning, live make-before-break UDP
+carrier/cover switching, RFC 1928/1929 SOCKS5 over TCP-proxy, GeoIP/ASN redirect
+rules, `l2tunnel://v1/connect` share URIs, Quick Setup Wizard, local/remote CSR
+meters, in-process tunnel tests, profiles, host devices/routes) alongside API v4
+catalog switching, API v1 proxy controls, and multi-client hub mode
+(`l2tunneld hub-serve|hub-connect`, `l2tunnelctl hub`). **Common per-flow
+transparent TUN active credit**, **formal Windows/physical Android hardware
+qualification**, and **fresh-DH integration with the Compact owner** remain open
+(session receiver credit `L2CR`, Windows multi-profile service/Wintun/TAP/VXLAN/
+GUI + live x64 Wintun test, and Android Compose `VpnService` emulator E2E are
+implemented; see [implementation status](implementation-status.md)). All 49 `P-*` catalog gates,
 full SW-11, native/platform, raw-kernel, resource, protocol-identification and
 measured QoS/performance gates remain tracked.
 
@@ -44,18 +48,18 @@ inside Common; RLNC, parity, rolling, packed, proxy, and every catalog entry
 remain in scope. Negotiated switching across record profiles retains the full
 SW-11 gate; changing Swift's own policy under SW-13 is an internal policy
 operation and does not satisfy cross-profile parity or switching. See
-[implementation status](implementation-status.md) for current subsystem evidence.
-its external CLI/device qualification is separate. Existing Swift-only APIv3
+[implementation status](implementation-status.md) for current subsystem evidence;
+external CLI/device qualification remains separate. Existing Swift-only APIv3
 retains its original bytes and is not relabeled as a complete Common schema.
 
 The [source-bound performance workload audit](../work/secure-udp-performance-analysis-20261113/hash-geometry-attempt-1/diagnostic.json)
-distinguishes the independent per-connection recovery used by the78.7502Mbit/s
+distinguishes the independent per-connection recovery used by the 78.7502 Mbit/s
 compact simulator sensitivity from current Rust directional hash/channel ordering.
 In that archived build8 test, sixteen TCP connections occupy nine forward and
 ten reverse ACK channels; the simulator's reverse ACKs bypass compact recovery.
 Neither that study nor the later SUR-11 runtime fairness correction qualifies
 P-unified-duplex-mux, full mode parity, reverse affinity or connection-round-robin
-admission. All47 complete catalog gates retain their stated scope and status.
+admission. All 49 complete catalog gates retain their stated scope and status.
 
 The [named behavior-alignment contract](modules/python-behavior-alignment.md)
 separates the archived per-connection CompactARQ reference from the shared

@@ -33,6 +33,7 @@ pub(super) const GROUPS: &[&str] = &[
     "policy",
     "plan",
     "wizard",
+    "hub",
 ];
 /// Default and maximum client-side watch bound for submissions, in seconds.
 const DEFAULT_WATCH_SECONDS: u64 = 120;
@@ -124,6 +125,20 @@ pub(super) const HELP: &str =
       (one-step setup: optionally crawls --look-like domain, generates fresh server/client keys
        + pinned own-server TLS cert/key, writes server/ & client/ bundles + run-server.sh, and
        prints a ready-to-import l2tunnel://v1/connect?... client share link)
+  hub init --mode l2-switch|l2-vxlan|l2-per-peer-tap|l3-shared-tun|l3-per-peer-tun --output DIR
+           [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--quic-bind IP:PORT] [--vxlan-bind IP:PORT]
+           [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
+           [--domain ID[:VNI[:TAP]],...] [--ext-vtep DOM:PEER:IP:PORT,...] [--host-tun VRF:DEV,...] [--igmp-snooping]
+  hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|tcp|quic --remote IP:PORT
+               [--device DEV] [--domain-id ID] [--forced-vni VNI] [--vlan-trunk VID:DOM:VNI,...]
+               [--allowed-macs MAC,...] [--client-isolation] [--max-macs N]
+               [--allowed-ips CIDR,...] [--assigned-ipv4 IP] [--assigned-ipv6 IP] [--vrf-id N]
+               [--routing-link-local] [--per-peer-device DEV] [--sni HOST]
+  hub remove-peer --hub-dir DIR --name NAME
+  hub validate --config PATH
+  hub status|peers|fdb --control-socket PATH
+  hub kick --control-socket PATH --peer-id ID
+  hub unquarantine --control-socket PATH --domain-id ID --peer-id ID
   config switch --configuration HEX [--request-key K] [--watch SECONDS | --detach]
   config catalog --generation G --catalog HEX --offset O --limit 1..4
   profile inspect OPTIONS   (same as inspect-common-transaction-plan)
@@ -220,6 +235,7 @@ enum Command {
     KeyGenerate(local::keys::KeyGeneration),
     LocalTool(policy::LocalToolCommand),
     Wizard(wizard_cli::WizardCommand),
+    Hub(hub_cli::HubCommand),
     Info,
     Sessions,
     Revoke {
@@ -557,6 +573,12 @@ fn parse(args: &[String]) -> Result<Parsed, Usage> {
                 flags.extend(more_flags);
             }
         }
+        ("hub", _) if hub_cli::accepted(verb).is_some() => {
+            if let Some((more_values, more_flags)) = hub_cli::accepted(verb) {
+                values.extend(more_values);
+                flags.extend(more_flags);
+            }
+        }
         _ => return Err(usage(format!("unknown command {group} {verb}"))),
     }
     if group == "service" && matches!(verb, "connect" | "reconnect") {
@@ -735,6 +757,7 @@ fn parse(args: &[String]) -> Result<Parsed, Usage> {
             Command::LocalTool(policy::parse(group, verb, &positional, &options, flag)?)
         }
         ("wizard", _) => Command::Wizard(wizard_cli::parse(verb, &positional, &options, flag)?),
+        ("hub", _) => Command::Hub(hub_cli::parse(verb, &positional, &options, flag)?),
         _ => return Err(usage(format!("unknown command {group} {verb}"))),
     };
     Ok(Parsed {
@@ -1623,7 +1646,8 @@ async fn execute(parsed: Parsed) -> Exit {
         Command::Delegate(_)
         | Command::KeyGenerate(_)
         | Command::LocalTool(_)
-        | Command::Wizard(_) => Exit::Usage,
+        | Command::Wizard(_)
+        | Command::Hub(_) => Exit::Usage,
     }
 }
 
@@ -1650,6 +1674,11 @@ pub(super) fn main(args: &[String]) -> ExitCode {
         let mut out = io::stdout().lock();
         let mut err = io::stderr().lock();
         return wizard_cli::run(cmd, parsed.json, &mut out, &mut err).into();
+    }
+    if let Command::Hub(cmd) = parsed.command {
+        let mut out = io::stdout().lock();
+        let mut err = io::stderr().lock();
+        return hub_cli::run(cmd, parsed.json, &mut out, &mut err).into();
     }
     if let Command::KeyGenerate(generation) = &parsed.command {
         return match local::keys::generate(generation) {
@@ -1690,6 +1719,8 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 mod carrier;
 #[path = "cli_groups_host.rs"]
 mod host;
+#[path = "cli_groups_hub.rs"]
+mod hub_cli;
 #[path = "cli_groups_meters.rs"]
 mod meters;
 #[path = "cli_groups_policy.rs"]

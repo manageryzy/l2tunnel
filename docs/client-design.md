@@ -11,16 +11,18 @@ Implemented today:
 - Common CLI (`l2tunneld`, `l2tunnel-linux`, `l2tunnelctl`) and `daemon` profile
   store over local API v5 (async keyed operations, event ring, compare-and-set
   profiles, host device/route management, live tuning, live speed-budget tuning,
-  local/remote CSR meters, in-process tunnel speed/ping tests, redacted
-  diagnostics export, and elevated `pkexec` systemd service install/restart).
+  local/remote CSR meters, in-process tunnel speed/ping tests, Quick Setup Wizard
+  `l2tunnelctl wizard`, GeoIP/ASN `l2tunnelctl policy`, redacted diagnostics
+  export, and elevated `pkexec` systemd service install/restart), plus
+  multi-client hub mode (`l2tunneld hub-serve|hub-connect`, `l2tunnelctl hub`).
 - Shared `egui`/`eframe` desktop GUI (`crates/l2tunnel-desktop-ui`, built as
   `l2tunnel-linux-gui` and `l2tunnel-windows-gui`) implementing Overview,
   Connection (live tuning, speed budget, catalog switch, live make-before-break
   UDP carrier/cover switching, tunnel tests), Devices, Routes (including GeoIP/ASN
   redirect rules), SOCKS5 (RFC 1928/1929 over TCP-proxy profiles), Statistics
   (rolling charts + CSR meters), Management (profiles, Share URI import/export,
-  keys, `--server-pin` TLS leaf pinning, service info/update/stop, server sessions),
-  and Events (diagnostics export).
+  Quick Setup Wizard modal, keys, `--server-pin` TLS leaf pinning, service
+  info/update/stop, server sessions), and Events (diagnostics export).
 - Windows multi-profile service host (`apps/l2tunnel-windows`,
   `crates/l2tunnel-platform-windows`: Wintun L3, OpenVPN TAP-Windows6 `tap0901`
   L2 via `tun-rs`, driverless VXLAN L2 via `l2tunnel-platform-vxlan`, Windows IP
@@ -44,16 +46,15 @@ not complete its implementation item. Each completed item needs an evidence link
 and a label: `contract-tested`, `implemented`, or `integration-tested`. Record the
 tested OS, carrier, packet layer and configuration with integration evidence.
 
-The approved deployment is fixed point-to-point between an owner's client and
-server. The planned [common inner secure session](modules/secure-session.md) must supply
-authentication, key exchange, record security and management across the selected
-carrier, including TCP/HTTPS. This WireGuard-like responsibility split does not
-choose a WireGuard library, wire format, provisioning flow or cipher negotiation.
-Do not assume account administration, multi-device enrollment or multi-peer
-workflows. Outer carrier selection, inner security and data record/recovery
-selection are separate configuration domains. Swift remains an algorithm inside
-the selected carrier; moving security to the common layer must preserve its
-existing AEAD behavior and all other requested modes.
+The core 1-to-1 deployment is point-to-point between an owner's client and server
+(optional multi-client hub mode for up to 1024 explicitly provisioned peers is
+provided separately by [multi-client hub mode](modules/multi-client-hub.md)). The
+[common inner secure session](modules/secure-session.md) supplies authentication,
+key exchange, record security and management across the selected carrier,
+including TCP/HTTPS. Outer carrier selection, inner security and data
+record/recovery selection are separate configuration domains. Swift remains an
+algorithm inside the selected carrier; moving security to the common layer
+preserves its AEAD behavior and all other requested modes.
 
 ## Source projects and ownership
 
@@ -68,13 +69,13 @@ protocol crates remain independent of Tokio, OS handles, clocks and privileges.
 | Existing `client-core::local` | Versioned local API (v1/v4/v5): async keyed operations, bounded event ring, profiles, tuning, meters, tunnel tests, diagnostics | Service/client boundary; distinct from the peer wire protocol |
 | Existing `crates/l2tunnel-runtime` | Async Tokio execution, timers, carrier/socket ownership, session credit, meters, live tuning/MTU, speed budget, tunnel tests | Runtime outside public protocol API; injected backend interfaces for client-core |
 | Existing `crates/l2tunnel-platform-linux` | TAP/TUN descriptors (`ioctl`), rtnetlink device/route management (`netconf.rs`) | Linux-only adapter with narrow documented FFI boundary |
-| Existing `crates/l2tunnel-platform-windows` | Wintun L3 adapter (`tun-rs`), Windows named-pipe ACL/owner-check FFI (`local_pipe.rs`) | Windows-only adapter with narrow documented FFI boundary; cross-compiled/Wine-tested, native run open |
-| Existing `apps/l2tunnel-linux` & `apps/l2tunnel-windows` | Runnable Linux client/service/GUI and Windows Common UDP service/foreground/GUI host | Shared `client-core`/`desktop-ui` reuse; Windows native qualification remains open |
-| Existing `apps/l2tunneld` | Listener/server lifecycle and administrative endpoint | Reuses `client-core`; rejects client-only operations |
-| Existing `apps/l2tunnelctl` | Grouped CLI commands and machine-readable `--json` output | Uses local API v5 over Unix sockets and Windows named pipes |
-| Existing `crates/l2tunnel-desktop-ui` (`l2tunnel-linux-gui`, `l2tunnel-windows-gui`) | Nonprivileged `egui`/`eframe` desktop GUI (profiles, connection, live tuning, speed budget, tunnel tests, devices, routes, statistics/meters, management, events) | Calls local API v5 only; no second protocol engine; SOCKS5 & live carrier switch remain open |
-| Existing `apps/l2tunnel-android` | `rlib`/`cdylib` plus `l2tunnel-android-service` binary with abstract-Unix-socket `ScmRights` TUN handoff & `protect` callback, Local API v5 (`serve_service`), bounded auto-recovery, and standby carrier-switch socket protection | Cross-compiled for `arm64-v8a` and `x86_64`; physical Android device qualification remains open |
-| Implemented `clients/android` | Core Kotlin `VpnService` (`L2TunnelVpnService`), UID-verified `FdBrokerServer`, `LocalApiV5Client`, debounced `NetworkChangeCoordinator`, `AndroidVpnProfile` (explicit TAP/VXLAN L2 refusal), and minimal Material 3 connect/status `MainActivity` | JVM unit-tested and debug APK assembled with `arm64-v8a`/`x86_64` native binaries; full Compose UI, Keystore credential UI (`CL-31`), and physical Android device runs (`CL-35`) remain open |
+| Existing `crates/l2tunnel-platform-windows` | Wintun L3 + TAP-Windows6 `tap0901` L2 (`tun-rs`), IP Helper routes, DPAPI sealing, Event Log/rotating log, power/interface watchers, `WLS-08` ACL audit, named-pipe ACL/owner FFI | Windows-only adapter with narrow documented FFI boundary; cross-compiled (`x86_64`/`aarch64`) + live x64 Wintun test; formal hardware suite open |
+| Existing `apps/l2tunnel-linux` & `apps/l2tunnel-windows` | Runnable Linux client/service/GUI and Windows multi-profile service/foreground/GUI host (Wintun L3, TAP L2, driverless VXLAN L2, all cross-platform carriers, UAC auto-install) | Shared `client-core`/`desktop-ui` reuse; formal Windows `Verify-L2TunnelWindows.ps1` / TAP & VXLAN / ARM64 receipts remain open |
+| Existing `apps/l2tunneld` | Listener/server lifecycle, multi-client hub (`hub-serve`/`hub-connect`), and administrative endpoint | Reuses `client-core`; rejects client-only operations |
+| Existing `apps/l2tunnelctl` | 21 grouped CLI commands (including `socks`, `carrier`, `policy`, `wizard`, `hub`) and `--json` output | Uses local API v5 over Unix sockets and Windows named pipes (plus hub Unix control socket) |
+| Existing `crates/l2tunnel-desktop-ui` (`l2tunnel-linux-gui`, `l2tunnel-windows-gui`) | Nonprivileged `egui`/`eframe` desktop GUI (Overview, Connection + live tuning/speed budget/carrier switch/tunnel tests, Devices, Routes + GeoIP/ASN, SOCKS5, Statistics/CSR meters, Management + Quick Setup Wizard/Share URIs/`--server-pin`, Events) | Calls local API v5 only; no second protocol engine; 13/14 `DGUI-*` closed (`DGUI-13` elevated installer qualification open) |
+| Existing `apps/l2tunnel-android` | `rlib`/`cdylib` plus `l2tunnel-android-service` binary with abstract-Unix-socket `ScmRights` TUN handoff & `protect` callback, Local API v5 (`serve_service`), bounded auto-recovery, and standby carrier-switch socket protection | Cross-compiled for `arm64-v8a` and `x86_64`; live-verified on Android 12 & 15 emulators; physical device qualification remains open |
+| Implemented `clients/android` | Adaptive 4-tab Jetpack Compose Material 3 (Material You) `VpnService` app (`L2TunnelVpnService`, `FdBrokerServer`, `LocalApiV5Client`, `NetworkChangeCoordinator`, `KeystoreSecretStore` AES-256-GCM, `ProfileStore`, Share URIs, GeoIP/ASN `RedirectPolicy`, split tunneling) | JVM unit-tested and debug APK live-verified on Android 12 & 15 emulators (`CL-28..31` emulator-verified); physical Android device runs (`CL-35`) & biometric unlock policy remain open |
 | Existing `tools/fake_local_service.py` & unit fixtures | Fake v5 local service backend and scripted client workflows | CLI/GUI contract parity tests before privileged native validation |
 
 ### Shared core and local control API
@@ -184,9 +185,10 @@ complete it.
   Peer restart requires fresh authentication and a new cryptographic session;
   never blindly replay old-session packets, reuse nonces, or report a replacement
   carrier as the retained old connection. Test outage, peer restart, expiry,
-  exhausted retries, cancellation and uncertain mode-switch outcomes. The current
-  optional Swift reconnect that starts fresh ordering state does not satisfy this
-  state-retaining recovery contract.
+  exhausted retries, cancellation and uncertain mode-switch outcomes. Bounded
+  automatic fresh-authentication reconnect is enabled by default in
+  `l2tunnel-client-core::service::recovery`, but does not yet preserve in-flight
+  delivery state across outages (so this state-retaining contract stays open).
 - [ ] [CL-39] Validate carrier continuity and cover limits through identical CLI/
   GUI service operations: carrier handshake, inner authentication, user data and
   management use the same connection or UDP socket and five-tuple. Report the
@@ -282,22 +284,30 @@ complete it.
   CLI/GUI connection. Scope named-pipe ACLs and administrative actions explicitly;
   isolate installation, driver setup and service control from ordinary connection
   management. Test user changes and concurrent interactive sessions.
-  Progress (2026-11-23, cross-compiled and unit-tested on Linux only, with no
-  native Windows run): [Windows local service](modules/windows-local-service.md)
-  implements the `l2tunnel-windows` service host (install/uninstall/run and
-  foreground mode, one directly hosted service owner), local API v1/v4/v5 on
-  the named pipe `\\.\pipe\l2tunnel` with a *proposed* DACL awaiting owner
-  confirmation, a client-side pipe-owner check, and the nonprivileged
-  `l2tunnelctl` and `l2tunnel-windows-gui` frontends. Native, ACL and
-  multi-session evidence is tracked as WLS-02..WLS-08.
+  Progress (2026-11-27, cross-compiled `x86_64` & `aarch64` + real Windows x64
+  Wintun live test): [Windows local service](modules/windows-local-service.md)
+  implements multi-profile `daemon --state-dir` / `service install --state-dir`,
+  one-click UAC auto-install, local API v1/v4/v5 over `\\.\pipe\l2tunnel` with
+  client pipe-owner check and `WLS-08` DACL audit, and nonprivileged `l2tunnelctl`
+  + `l2tunnel-windows-gui`. Formal `Verify-L2TunnelWindows.ps1`, ACL,
+  multi-session, and ARM64 receipts remain tracked as WLS-02..WLS-08.
 - [ ] [CL-26] Qualify separate Wintun L3 and TAP L2 adapters, handle lifetimes,
   driver distribution requirements, MTU and address/route cleanup. Determine
   VXLAN attachment support independently; do not infer it from TAP support.
   Native FFI requires its own documented unsafe boundary and review.
+  Progress (2026-11-27): Wintun L3 (`tun-rs`, live `MtuController`, x64 live test
+  passed), TAP-Windows6 `tap0901` L2 (`TapDevice` via `tun-rs`), driverless
+  VXLAN L2 (`l2tunnel-platform-vxlan`), and IP Helper (`iphlpapi.dll`) routes are
+  implemented and cross-compiled (`x86_64`/`aarch64`); formal TAP/VXLAN/ARM64
+  hardware receipts remain open.
 - [ ] [CL-27] Implement Windows credential storage, bounded event logging,
   service recovery, sleep/resume and network-change handling. Validate cleanup
   after crashes and driver errors without disturbing existing routes/adapters.
   Record native Windows tests separately from cross-compilation.
+  Progress (2026-11-27): DPAPI sealing (`L2DP`), Windows Event Log + bounded
+  rotating `service.log`, crash-safe `host-state.json`, and debounced
+  `POWER_EVENT` / `NotifyIpInterfaceChange` auto-reconnect are implemented and
+  cross-compiled; native Windows fault/sleep-resume receipts remain open.
 
 [Wintun's official documentation](https://www.wintun.net/) identifies it as an L3
 adapter and supplies distribution guidance; the release implementation must check

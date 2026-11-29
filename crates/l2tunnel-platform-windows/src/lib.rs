@@ -47,7 +47,7 @@ pub const RING_CAPACITY: u32 = 1024 * 1024;
 /// Local, administrator-supplied configuration for a Windows TAP L2 adapter
 /// backed by the OpenVPN TAP-Windows6 (`tap0901`) driver (`CL-26`).
 ///
-/// No custom FFI is added: [`tun_rs`] owns the reviewed NDIS 6 TAP driver FFI.
+/// No custom FFI is added: `tun_rs` owns the reviewed NDIS 6 TAP driver FFI.
 /// An explicit IPv4 address is optional because L2 TAP adapters are frequently
 /// attached unnumbered to a Windows network bridge or hypervisor switch.
 #[derive(Clone, Debug, Eq, PartialEq)]

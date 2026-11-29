@@ -1,6 +1,8 @@
 # Standalone OpenVPN-like packet-device adapter
 
-Status: implemented and integration-tested with real authenticated loopback UDP
+Status: **historical pre-cutover slice** (`l2tunnel-runtime::openvpn` / `src/openvpn.rs`
+retired in the [compact Common cutover](compact-wire-cleanup.md); OpenVPN-like
+now runs on the Common runtime). Historical notes below: implemented and integration-tested with real authenticated loopback UDP
 carriers and independent memory packet devices. [Explicit shared client selection](openvpn-client.md)
 is implemented; native device qualification remains open. The [carrier runtime](standalone-openvpn-runtime.md)
 owns actual TLS/member control, protected selective repeat, paired directional

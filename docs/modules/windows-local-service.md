@@ -1,12 +1,10 @@
 # Windows local service and named-pipe local API
 
-Status: **implemented and cross-compiled only.** The code builds for
-`x86_64-pc-windows-gnu`, its portable logic is unit-tested on Linux, and two
-Windows test binaries were also run under Wine 9.0 on Linux (see
-[executed checks](#executed-checks)). Nothing has run on native Windows yet:
-there is no evidence from a native run, a service install, an ACL check
-against a real logon or a Wintun device. CL-25 in
-[client design](../client-design.md) stays open.
+Status: **implemented, cross-compiled (`x86_64-pc-windows-gnu` and
+`aarch64-pc-windows-gnullvm`), Wine-tested, and live x64 Wintun-tested.** Formal
+native Windows hardware qualification (`Verify-L2TunnelWindows.ps1`, Windows L2
+TAP/VXLAN, DACL logon auditing, sleep/resume, and ARM64 hardware receipts)
+remains open, so `CL-25..CL-27` in [client design](../client-design.md) stay open.
 
 ## Owner decisions this implements (2026-11-23)
 
@@ -161,10 +159,13 @@ Limits, as far as Windows allows:
 
 ### Narrow unsafe boundary
 
-`crates/l2tunnel-platform-windows/src/local_pipe/ffi.rs` is the only module
-in the workspace that may contain `unsafe` for this feature. The crate's
-`[lints]` table copies the workspace lints but sets `unsafe_code` to `deny`
-instead of `forbid`, so that module alone can carry `#[allow(unsafe_code)]`.
+`crates/l2tunnel-platform-windows/src/local_pipe/ffi.rs` is the named-pipe
+`unsafe` boundary (alongside the five later narrow FFI modules `routes::ffi`,
+`dpapi::ffi`, `security::ffi`, `event_log::ffi`, and `net_watch::ffi` documented
+under [Recent Windows parity & hardening additions](#recent-windows-parity--hardening-additions-2026-11-27)).
+The crate's `[lints]` table copies the workspace lints but sets `unsafe_code` to
+`deny` instead of `forbid`, so only these explicit `ffi` modules carry
+`#[allow(unsafe_code)]`.
 The module also denies `clippy::undocumented_unsafe_blocks`. It makes four
 kinds of foreign call:
 
@@ -226,9 +227,9 @@ HOST_OPTIONS: --profile ABSOLUTE_DIR --wintun-dll ABSOLUTE_DLL
   request races the shutdown. It then submits a disconnect and waits up to
   `STOP_LIMIT` (10 s) for it to actually complete, while the owner keeps
   running, and then drops the owner. The service reports exit code 0, or the
-  service-specific code 1 on failure. Windows event logging is still CL-27,
-  so the exit code is currently the only failure signal of the installed
-  service.
+  service-specific code 1 on failure. Windows Event Log reporting (`event_log::ffi`)
+  and bounded rotating `<state-dir>/service.log` diagnostics are implemented
+  (see the 2026-11-27 additions below).
 - The service starts **disconnected**. A client submits `service connect`
   (v5) to open the Wintun adapter and the peer session from the provisioned
   plan.
@@ -240,7 +241,8 @@ The operator must trust the installation paths. The service runs the
 installed executable, loads the profile and loads the pinned DLL as
 LocalSystem, so all three must be in directories only administrators can
 write to (for example `Program Files` and a restricted `ProgramData` folder).
-The code does not check those directory ACLs (WLS-08).
+`security::ffi` (`WLS-08`) now audits install/state/DLL directory ownership and
+DACLs (native Windows logon verification remains open).
 
 ### Frontends (WLS-06, WLS-07)
 
@@ -295,7 +297,7 @@ deliverable.
 | Remote, device and missing pipe names send nothing (`NotFound`) | Windows | Wine: passed |
 | `l2tunnelctl` unreachable/invalid/missing-option exit codes | Windows | Wine: 3, 3, 2 observed |
 | `service run` outside the service control manager fails explicitly | Windows | Wine: error 1063, exit 2 |
-| Elevated foreground, LocalSystem service, nonelevated clients, DACL refusals, squatting, stop and disconnect, GUI | native Windows | **none** |
+| Elevated foreground, LocalSystem service, nonelevated clients, DACL refusals, squatting, stop and disconnect, GUI | native Windows | live x64 Wintun connect verified; formal `Verify-L2TunnelWindows.ps1`, ACL, TAP/VXLAN & ARM64 receipts open |
 
 ## Executed checks
 
@@ -340,8 +342,10 @@ lacks the simulator's optional dependencies.
 
 ## Recent Windows parity & hardening additions (2026-11-27)
 
-Still **cross-compiled and Wine-tested only** (native Windows hardware qualification
-remains open until `Verify-L2TunnelWindows.ps1` runs on a real Windows host):
+Cross-compiled for `x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnullvm`,
+Wine-tested, and verified with a live Windows x64 Wintun test (formal native
+Windows hardware qualification remains open until `Verify-L2TunnelWindows.ps1`
+runs across Wintun, TAP/VXLAN, ACL, sleep/resume, and ARM64):
 
 - **Multi-profile daemon mode (`--state-dir`):** `l2tunnel-windows daemon` and
   `l2tunnel-windows service install --state-dir DIR --wintun-dll DLL --wintun-sha256 HEX`
@@ -349,9 +353,10 @@ remains open until `Verify-L2TunnelWindows.ps1` runs on a real Windows host):
   and `AutoRecoveryPolicy::default_enabled()` so `l2tunnelctl` and
   `l2tunnel-windows-gui` have full multi-profile, Share URI, and route parity with Linux.
 - **All non-raw Common carriers on Windows:** `quic-like`, `media-like`, `tls-like`,
-  `openvpn-like`, maintained `tcp` (TLS 1.3 with custom `--sni`), and genuine `quic`
-  (Quinn) prepare and attach cleanly to Wintun L3 (`raw-packet` and `--layer tap`
-  remain explicitly refused with `Unsupported`).
+  `openvpn-like`, maintained `tcp` (TLS 1.3 with custom `--sni` and `--server-pin`),
+  and genuine `quic` (Quinn with `--server-pin`) prepare and attach cleanly to
+  Wintun L3, TAP-Windows6 L2, or driverless VXLAN L2 (`raw-packet` remains
+  explicitly refused with `Unsupported`).
 - **Live Wintun MTU (`MtuController` / `WindowsDevice`):** `Device::open_with_mtu`
   exposes live MTU read/update to `service::device_mtu::DeviceMtuHost` for live
   `Internal MTU > Capsule MTU` switches.
@@ -412,7 +417,9 @@ remains open until `Verify-L2TunnelWindows.ps1` runs on a real Windows host):
 
 - The proposed DACL (IU read/write without instance creation), or a dedicated
   group instead.
-- Approval of the `local_pipe::ffi` unsafe boundary.
+- Approval of the narrow `l2tunnel-platform-windows` FFI boundaries
+  (`local_pipe::ffi`, `routes::ffi`, `dpapi::ffi`, `security::ffi`,
+  `event_log::ffi`, and `net_watch::ffi`).
 - Service start type (manual start was chosen) and whether the service should
   connect automatically when it starts (it does not).
 - Removing the now-unused `local::serve_private_common_stream`.

@@ -6,7 +6,7 @@ prerequisite beneath GSU-05 and FIX-09, not generic driver integration or full
 SW-11. The source-reviewed [preparation investigation](../../work/generic-secure-udp-20261114/swift-storage-design-v0.md)
 records the existing allocation sites and pinned standard-library evidence.
 This engineering interface does not record a new owner decision or reduce any
-carrier, record-profile,47-mode, lifecycle, platform or80 Mbit/s requirement.
+carrier, record-profile, 49-mode, lifecycle, platform or 80 Mbit/s requirement.
 
 ## Boundary and ownership
 

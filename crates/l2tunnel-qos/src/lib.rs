@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 mod backing;
+/// Pure routing control-plane packet classifier (BGP/OSPF/Babel/BFD/ICMPv6 ND).
+pub mod routing;
 pub mod storage;
 
 /// Caller-assigned local flow identity; peer generation/replay checks are external.

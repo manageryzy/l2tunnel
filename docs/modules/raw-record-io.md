@@ -1,8 +1,9 @@
 # Bounded TLS record I/O checkpoint
 
-Status: implemented and focused-tested; independently reviewed. Coordinated
-aggregate validation is pending. This is only
-an envelope-boundary adapter around the original counted endpoint. It performs
+Status: **implemented and validated** (all 8 checkboxes `[x]` closed and
+integrated into the Common `raw-packet` carrier; see
+[raw-common-carrier.md](raw-common-carrier.md)). This is the envelope-boundary
+adapter around the original counted endpoint. It performs
 no TLS authentication, crypto, Seal parsing, freeze, handoff, transition or native
 activation. Retain the entire maintained TLS object. The earlier [scratch evidence](../../work/raw-tls-freeze-feasibility-20261112/REPORT.md)
 refutes simple freeze checks; those counterexamples remain applicable even with

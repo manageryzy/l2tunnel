@@ -1,8 +1,8 @@
 # Tunnel speed and ping tests
 
-Status: implemented and loopback integration-tested on Common TUN sessions
-(TT-01 and TT-02 done; API/CLI/GUI/real-service path implemented; real-TUN
-qualification TT-05 and remaining TT-03/04 sign-off open).
+Status: implemented, loopback integration-tested, and real-TUN qualified on Linux
+(`TT-01..TT-05` all `[x]` closed; real-TUN receipt `work/quick-close-20261125/receipt.json`
+and Android emulator E2E `work/android-e2e-20261126/RESULTS.md`).
 
 ## Owner decisions (2026-11-24)
 

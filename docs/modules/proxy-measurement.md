@@ -1,11 +1,9 @@
 # Proxy measurement records and bounded ownership
 
-Status: checkpoints A codec and B bounded owner are implemented and focused-tested.
-Checkpoint B's bounded owner API is separately approved below; C's
-observation/runtime work remains planned and subject to source/API review. This refines
-[ADAPT04/05](proxy-adaptive.md#acceptance-checklist) after the pure allocator. Its
-feedback inputs remain caller assertions until an actual observation owner and
-reviewed runtime adapter supply evidence.
+Status: **implemented and tested across checkpoints A, B, and C** (canonical
+codec, bounded owner, `measurement::Controller`, and Common measured TCP-proxy
+runtime/service are all implemented; adaptive TCP receive-window ownership
+remains open). This refines [ADAPT04/05](proxy-adaptive.md#acceptance-checklist).
 
 Three checkpoints are separate: A, canonical codec without state authority; B,
 bounded pure record/output owner; C, actual table-derived rate, demand and echo

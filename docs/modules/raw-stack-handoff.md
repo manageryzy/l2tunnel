@@ -1,6 +1,8 @@
 # Pinned smoltcp quiescent snapshot proposal
 
-Status: exact patch independently reviewed, imported and activated locally.
+Status: **historical pre-cutover slice** (patch activated and later integrated
+into Common `--carrier raw-packet`; see [raw-common-carrier.md](raw-common-carrier.md)).
+Historical notes below: exact patch independently reviewed, imported and activated locally.
 The pure [tracked owner](raw-owner-handoff.md) now implements logical consume;
 external driver transfer and authenticated packet-phase integration remain planned.
 This document specifies a small additive seam

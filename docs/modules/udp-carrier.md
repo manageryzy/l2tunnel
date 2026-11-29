@@ -1,6 +1,9 @@
 # TLS-bootstrapped UDP carrier
 
-Status: implemented and integration-tested on local Linux TCP/TLS and UDP loopback.
+Status: **historical pre-cutover slice** (TLS-bootstrapped standalone UDP carrier
+retired in the [compact Common cutover](compact-wire-cleanup.md); UDP carriers
+now run on the same-socket Common Noise runtime in `l2tunnel-runtime::secure_udp`).
+Historical notes below: implemented and integration-tested on local Linux TCP/TLS and UDP loopback.
 The design below was recorded before implementation. This is a Tokio socket adapter for
 `l2tunnel-datagram`, outside the runtime-independent protocol facade. UDP carries
 protected data after real TCP/TLS authentication. The same authenticated TLS

@@ -20,6 +20,11 @@ harnesses live alongside it in `tools/`:
   OpenGFW inline inside the isolated router namespace `l2t-<id>-wan` via NFQUEUE
   `FORWARD` with `rst=true` across all carriers and rulesets; see
   [docs/modules/opengfw-lab.md](modules/opengfw-lab.md)).
+- **Multi-client hub isolated Linux netns lab:** `tools/hub_netns_lab.py` (dry-run by
+  default; `--apply` runs real `l2tunneld hub-serve` / `hub-connect` and `l2tunnelctl hub`
+  across ephemeral `l2t-hub-*` namespaces, verifying mixed-carrier forced multi-VNI L2
+  isolation and `l3-shared-tun` default disabled client-to-client isolation; unprivileged
+  tests in `tools/test_hub_netns_lab.py`; see [docs/modules/multi-client-hub.md](modules/multi-client-hub.md)).
 - **Unprivileged local & in-process harnesses:** `tools/local_real_pair.py`
   (real loopback/forwarding daemon pair with `--replace` restart),
   `tools/fake_local_service.py` (API v5 contract harness), `common_cli_process_probe`
@@ -52,7 +57,7 @@ host A                 endpoint A           underlay           endpoint B       
 
 The two LAN bridges are intentionally disconnected until the endpoint daemons
 read/write their local `tap0`. The traffic hosts share an IPv4 subnet only
-through the future L2 tunnel. A successful underlay ping does not validate the
+through the L2 tunnel. A successful underlay ping does not validate the
 tunnel. Each endpoint has only a specific route to the opposite underlay subnet;
 there is no added default route. MTU is 1500 on every non-loopback interface.
 
@@ -64,14 +69,15 @@ extra impairment. These are requested kernel settings, not measured guarantees.
 Queueing, timer granularity, kernel version, offloads/GSO, TCP pacing, and where
 packet loss is counted can change realized latency, rate, and loss. Record and
 measure them before comparing with simulator results. Avoid interpreting loss
-as exactly 15% of application frames or bytes. A fixed kernel random seed and
-offload policy are future reproducibility work; this scaffold does not promise
-bit-for-bit repeated packet traces.
+as exactly 15% of application frames or bytes. Seeded `tc netem`
+(`tools/common_native_netem_seed.py`) and explicit offload disabling
+(`ethtool -K ... off`) are used by the native campaign runners; the standalone
+topology helper does not promise bit-for-bit identical packet traces across
+kernel versions.
 
 ## Explicit setup and ownership-aware cleanup
 
-The following commands are for a later authorized Linux integration run; they
-were not executed as part of scaffold verification:
+Authorized Linux integration runs create and remove the isolated topology with:
 
 ```sh
 sudo python3 tools/netns_lab.py --lab-id trial --apply
@@ -159,38 +165,41 @@ The unit tests exercise dry-run purity, deterministic namespace-scoped command
 generation, the directional impairment plan, invalid identifiers, privilege
 checks, pre-existing state/namespace collisions, namespace replacement and live
 process refusals, and rollback using mocked commands. They never invoke `sudo`,
-create namespaces/TAP devices, or alter network state. A printed plan and passing
-unit tests do not establish that this host's kernel accepts every command or that
-any end-to-end tunnel behavior exists.
+create namespaces/TAP devices, or alter network state. Unit tests alone verify
+the dry-run planner; real-kernel Linux netns execution is recorded separately in
+the campaign receipts (`work/high-bdp-20261125/RESULTS.md`,
+`work/vxlan-live-20261125/receipt.json`, `work/protocol-matrix-20261126/RESULTS.md`,
+`work/opengfw-20261127/RESULTS.md`, and `work/hub-live-20261128/receipt.json`).
 
 ## Added traffic, management, overlay and client gates
 
 The [master checklist](implementation-checklist.md) and FC/MG/VX/UDP/CL detailed
-checklists are the source of completion status. Remaining qualification gates
-beyond the implemented Linux smoke/matrix runners:
+checklists are the source of completion status. Executed and remaining
+qualification gates across the Linux netns harnesses:
 
 | Workstream | Required real test | Distinguishing evidence |
 | --- | --- | --- |
-| TUN active credit | Routed IP with 1/2/4/16/64 demanding flows, many idle flows, flow churn and slow receiver | Credit target versus advertised reservation, queue delay, aggregate path allowance, growth/backpressure transitions |
-| Actual TCP proxy | Explicitly terminated TCP legs with SACK/scaling/persist/FIN/RST and stalled destination | Per-leg cwnd/rwnd, buffer ownership, retained accepted bytes, reset/crash semantics; contrast with transparent TUN |
+| TUN active credit | Routed IP with 1/2/4/16/64 demanding flows, many idle flows, flow churn and slow receiver | Credit target versus advertised reservation, queue delay, aggregate path allowance, growth/backpressure transitions (open beyond session `L2CR`) |
+| Actual TCP proxy | Explicitly terminated TCP legs with SACK/scaling/persist/FIN/RST and stalled destination | Per-leg cwnd/rwnd, buffer ownership, retained accepted bytes, reset/crash semantics; contrast with transparent TUN (adaptive rwnd open) |
 | TAP system behavior | Transparent bridged traffic under loss and QoS | Original ACK/window/sequence semantics, system algorithm/settings; no custom TUN credit controller |
 | QoS | Saturated bulk plus ordinary interactive/background traffic and competing external TCP | Minimum shares, ceilings, idle borrowing, starvation, P95/P99 sojourn, FEC/retry attribution and lane-count fairness |
 | L2 management | Full data queues, lost/replayed/conflicting control, changed data codec/FEC/MUX and peer restart | Stable control decoding, bounded service/overhead, no user EtherType/MAC escalation, no uncertain-commit rollback |
-| VXLAN | External Linux VTEPs plus bridges, multiple VNIs, VLAN/IPv6, BUM and MTU changes | Byte-preserving pass-through separately from VTEP termination, tenant isolation, FDB bounds and loop prevention |
-| Selected carriers | OpenVPN-like, QUIC-like, HTTPS-like and minimal media cover, each with the same inner session and selected data profile; TCP blocked before UDP-only authentication | Same lane connection/socket/five-tuple through handshake and data; exact declared protocol/header behavior, identity/replay/PMTU and requested/effective state; full endpoint interoperability is a separate optional claim |
-| CLI/GUI | Same scripted operations through CLI and GUI, service restart during switch | Same requested/effective configuration and job result; UI detachment cannot terminate the service accidentally |
+| VXLAN | External Linux VTEPs plus bridges, multiple VNIs, VLAN/IPv6, BUM and MTU changes | **Executed on Linux** (`VX-01..VX-08`, `work/vxlan-live-20261125/receipt.json` & multi-VNI hub `work/hub-live-20261128/receipt.json`); Windows/Android `VX-09` open |
+| Selected carriers | OpenVPN-like, QUIC-like, HTTPS-like and minimal media cover, each with the same inner session and selected data profile; TCP blocked before UDP-only authentication | **Linux matrix & 80-cell OpenGFW lab executed** (`work/protocol-matrix-20261126/RESULTS.md`, `work/opengfw-20261127/RESULTS.md`); unmodified OpenVPN dissector audit & public ISP campaigns open |
+| CLI/GUI | Same scripted operations through CLI and GUI, service restart during switch | Same requested/effective configuration and job result; UI detachment cannot terminate the service accidentally (Linux GUI & Android emulator E2E verified; elevated installer `DGUI-13` & physical Windows/Android suites open) |
 
 Do not route a test probe through a special class unavailable to equivalent user
 traffic. Test management liveness without promising it can bypass bytes already
 queued in a TCP stream. Include total control/auth/cover/repair bytes in comparisons.
-No added gate above has been executed by this planning change.
 
 ## Carrier consistency and classification campaign
 
-Status: **planned qualification campaign** (carrier covers and common inner
-session are implemented with finite Linux evidence; full dissector and ISP QoS
-campaigns remain open). This campaign qualifies the selected-cover/common-inner-session
-architecture in [carrier profiles](overlay-and-carriers.md) and
+Status: **Linux inline DPI lab executed; dissector & ISP campaigns open**
+(80-cell inline OpenGFW survival & fingerprinting matrix executed in
+`work/opengfw-20261127/RESULTS.md`; unmodified Wireshark/OpenVPN dissector audits
+and controlled public ISP QoS campaigns remain open). This campaign qualifies
+the selected-cover/common-inner-session architecture in
+[carrier profiles](overlay-and-carriers.md) and
 [secure-session design](modules/secure-session.md). Existing receipts keep
 their original source hashes, acceptance criteria, failures and finite scopes.
 
