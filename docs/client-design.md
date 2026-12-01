@@ -85,7 +85,7 @@ protocol crates remain independent of Tokio, OS handles, clocks and privileges.
   `failed`), permitted transitions and ownership of every device/socket/task.
   Include cancellation, service restart and resumable UI attachment. Test the
   state machine with injected clocks and fake I/O before wiring a service.
-- [ ] [CL-02] Specify a versioned local control API with negotiation, minimum
+- [x] [CL-02] Specify a versioned local control API with negotiation, minimum Evidence: [local-api.md](modules/local-api.md), [local-operations.md](modules/local-operations.md), [transport_operations_tests.rs](../crates/l2tunnel-client-core/src/local/transport_operations_tests.rs). Explicit per-request version selection and refusal, a v1 minimum, supported v4/v5 contracts, version-framed bounds and feature discovery are specified with real transport tests.
   supported version, strict bounded decoding, typed errors and feature discovery.
   Keep local API version, configuration schema, wire protocol and application
   version independent. An unsupported method fails explicitly.
@@ -211,7 +211,7 @@ complete it.
   credential or network side effects. Print the effective profile, unsupported
   combinations, required privileges and whether a proposed change is local,
   coordinated hot switching or a controlled reconnect.
-- [ ] [CL-14] Implement the connected CLI through the shared local API, including
+- [x] [CL-14] Implement the connected CLI through the shared local API, including Evidence: [cli_groups_tests.rs](../crates/l2tunnel-client-core/src/cli_groups_tests.rs), [local-operations.md](modules/local-operations.md), [source-stable workspace receipt](../work/todo-handoff-20261129/validation.json). The connected CLI submits keyed operations with IDs. A watch deadline returns running, and reattachment or a retry uses the retained operation rather than a fresh apply.
   operation IDs, watch deadlines and idempotent retries. A watch timeout reports
   an operation still running; it does not claim failure or issue a second apply.
 - [ ] [CL-15] Keep all service operations available through the API/CLI when a
@@ -241,7 +241,7 @@ complete it.
   `crates/l2tunnel-desktop-ui`; see [desktop GUI](modules/desktop-gui.md)). The
   formal multi-toolkit comparison matrix was skipped by owner decision, so this
   box stays open.
-- [ ] [CL-18] Implement a nonprivileged desktop GUI over the local API: service
+- [x] [CL-18] Implement a nonprivileged desktop GUI over the local API: service Evidence: [desktop-gui.md](modules/desktop-gui.md), [worker.rs](../crates/l2tunnel-desktop-ui/src/worker.rs), [start.rs](../crates/l2tunnel-desktop-ui/src/start.rs), [quick-close-20261125 receipt](../work/quick-close-20261125/receipt.json). The desktop model drives discovery, profile/connect/disconnect/reconnect and effective state over the existing local API. Elevation is confined to the service installer. The formal installer run remains DGUI-13.
   discovery, profile workflow, connect/disconnect, effective state, errors and
   reconnect handling. Run privileged setup through the platform service/helper;
   do not launch the whole GUI with administrator/root privileges.
@@ -315,14 +315,11 @@ the chosen driver artifact and terms before packaging.
 
 ### Android application and VpnService
 
-- [ ] [CL-28] Implement the Kotlin shell and user authorization through
-  `VpnService.prepare()`, an IP interface through `Builder`, required service
-  lifecycle/notification behavior for supported Android versions, and revocation
-  handling. Standard operation is TUN/L3; no root, raw-socket or TAP capability is
-  presumed. Keep unsupported L2/VXLAN attachment scenarios explicit.
-  Progress (2026-11-26, cross-compiled, host/JVM unit-tested, and live-verified on
-  Android 12 API 32 + Android 15 API 35 x86_64 MuMu emulators; no physical Android
-  device run yet): `clients/android` implements `MainActivity` (`VpnService.prepare()`,
+- [x] [CL-28] Implement the Kotlin shell, VpnService authorization, IP interface, foreground lifecycle, notifications and revocation handling. Evidence: [Android 12 and 15 emulator receipt](../work/android-emu-20261126/receipt.json).
+  Standard operation uses unprivileged TUN/L3 and explicitly reports unsupported
+  L2/VXLAN attachments. The [Android implementation](../clients/android/README.md)
+  passed the 2026-11-26 cross-build, host/JVM tests and live x86_64 MuMu emulator
+  runs on API 32 and 35. `clients/android` implements `MainActivity` (`VpnService.prepare()`,
   API 33+ `POST_NOTIFICATIONS`), `L2TunnelVpnService` (`Builder` L3 TUN, foreground
   `specialUse` notification, `onRevoke()` cleanup), and `AndroidVpnProfile` (explicit
   `UnsupportedLayerException` refusal for TAP/VXLAN, matched by `UdpClientProfile::load`
@@ -330,7 +327,7 @@ the chosen driver artifact and terms before packaging.
   and `x86_64` `libl2tunnel_android_service.so`. Unprivileged (`run-as` + UI taps)
   emulator runs against a Linux `l2tunneld` server verified `tun0` creation, real ICMP
   forwarding (5/5, 0% loss, `~4.7–4.9 ms` avg), and clean teardown with zero orphans or
-  leftover `tun0`/`service.sock` ([receipt](../work/android-emu-20261126/receipt.json)).
+  leftover `tun0` or `service.sock`.
 - [ ] [CL-29] Protect every outer/control socket with `VpnService.protect()`
   before connecting/sending through the VPN path, including newly joined lanes
   and reconnect sockets. Specify JNI ownership, descriptor close/dup rules,
@@ -347,7 +344,9 @@ the chosen driver artifact and terms before packaging.
   `udp_socket_protector_covers_initial_and_live_carrier_switch_sockets` and
   `broker_protect_and_open_tun_round_trip_and_reject_bad_replies`; live emulator
   runs confirmed `3/3` `VpnService.protect() -> true` across initial connect, live
-  `quic-like -> media-like` cover switch, and UI reconnect on both API 32 and API 35).
+  `quic-like -> media-like` cover switch, and UI reconnect on both API 32 and API 35 in the
+  [emulator receipt](../work/android-emu-20261126/receipt.json)). Full lifecycle
+  coverage for cancelled setup and process death remains open.
 - [ ] [CL-30] Implement Android network-change, background/foreground, permission
   revocation and reconnect behavior with bounded work and battery-aware retry
   limits. Test Wi-Fi/mobile transitions and app recreation without duplicate
@@ -361,8 +360,8 @@ the chosen driver artifact and terms before packaging.
   source address), and verified UI `Reconnect`/`Disconnect` + live UDP cover switching;
   `NetworkChangeCoordinator` + `ConnectivityManager.NetworkCallback` debounce
   transitions (`1.5 s`, max `6` reconnects per `5 min`) and `L2TunnelVpnService`
-  enforces single-tunnel `AtomicBoolean` guarding. Physical Wi-Fi/cellular transition
-  testing remains open.
+  enforces single-tunnel `AtomicBoolean` guarding. Physical Wi-Fi/cellular transitions,
+  permission revocation and app/process recreation need native lifecycle receipts.
 - [ ] [CL-31] Add Android credential-provider integration and a UI using the
   same configuration/operation contracts as desktop. Select supported key types
   and storage behavior after provider capability testing; never assume that a
@@ -409,11 +408,19 @@ Native lifecycle behavior must be validated on the declared Android API levels.
   for installation, user permissions, lifecycle, packet forwarding, connectivity
   changes and cleanup. Include driver/API/kernel versions, effective profiles,
   logs and known unsupported combinations; compile-only jobs are not device tests.
+  Progress: [Linux real-TUN lifecycle](../work/quick-close-20261125/receipt.json),
+  [Android emulator forwarding and UI](../work/android-e2e-20261126/RESULTS.md),
+  and a finite Windows x64 Wintun live connect are recorded. The formal Windows
+  hardware suite and physical Android device suite remain open.
 - [ ] [CL-36] Define distributable artifacts, signing/update/rollback policy,
   dependency/driver license review, supported OS versions and migration behavior.
   Preserve explicit owner decisions for project license and publication. Freeze
   supported CLI/local-API compatibility only after the above behavioral gates;
   do not ship scaffold-only controls as working features.
+  Progress: [v0.2.1 artifacts](https://github.com/manageryzy/l2tunnel/releases/tag/v0.2.1)
+  include Linux and Windows x64/ARM64 bundles, Android ABI bundles and the
+  universal APK, plus a checksum manifest. Signing, update/rollback,
+  licensing review and compatibility policy remain open.
 
 ## Delivery order
 

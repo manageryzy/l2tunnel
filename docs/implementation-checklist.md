@@ -31,6 +31,30 @@ The preceding [batch9 scoped checkpoint](../work/parallel-features-20261115/para
 - [ ] [FIX-07] Finish the requirement-to-runtime/test audit, repair each confirmed behavior discrepancy, and remove superseded designs, duplicated progress prose and tests that do not distinguish correct behavior. Retain meaningful parser/security/deadline regressions and all historical experiment receipts.
 - [x] [FIX-08] Reject packed MUX channel256 at composition setup, before any flow is created; preserve packed255/unpacked256 delivery and correct the documented Python integer repair-credit behavior. Evidence must include the formerly accepted invalid composition and valid boundary transfers. Evidence: [composition regressions](../simulator/tests/test_mux_tcp.py) reject packed256 before flow construction and confirm packed255/unpacked256 both-direction delivery; [corrected repair-credit description](modules/local-global-rlnc.md), [complete source27e check](../work/implementation-wave27e/validation.json).
 
+## Handoff status
+
+| Workstream | Verified scope | Remaining work |
+| --- | --- | --- |
+| [Live tuning](modules/live-tuning.md#tasks) and [in-tunnel tests](modules/tunnel-tests.md#tasks) | LT-01 through LT-06 and TT-01 through TT-05 are closed. The real-TUN pair exercised live FEC and MTU changes and internal ping/upload/download. [Linux receipt](../work/quick-close-20261125/receipt.json). | Platform and installer qualification is tracked separately in the client ledger. |
+| [Research recovery](modules/research-recursive.md#tasks) | RRP-04 through RRP-06 and RRP-09 passed local contract tests. The selected Common configuration also passed finite UDP and raw shared-service tests. | Research status coverage, duplicate receipt semantics, Common qualification and 15% native UDP forwarding remain open under RRP-03, RRP-07, RRP-08 and RRP-10. |
+| [Meter CSR](modules/meter-csr.md#tasks) | Recovery and MUX meters are published. Common remote paging passed through an authenticated session, and local and remote CLI reads passed on real Linux TUN. | Full collector coverage/identity, the negotiated stream, TCP-proxy remote reads, GUI coverage of the remaining meter families, and comparative overhead. |
+| [Hub and Share URIs](modules/multi-client-hub.md#hub-share-uris-l2tunnelv1hub-connect) | Linux hub runtime, Rust CLI/Desktop provisioning and Android codec parity. | Hub profile import and connection through Android VpnService. |
+
+The isolated v0.2.1 source passed the 2026-11-29 local Linux workspace check.
+The run used the release snapshot while other source edits were underway.
+[Source-hashed validation receipt](../work/todo-handoff-20261129/validation.json).
+
+## Item-by-item checklist audit
+
+The 2026-11-29 audit reviewed all 667 open task IDs. It closed 23 with
+scope-matched evidence and recorded the acceptance gap for each of the 644
+remaining tasks. The reports include historical evidence that could not be
+recovered locally. The release source passed the isolated Linux workspace
+check. The final checkbox states passed the repository checklist validator.
+[Per-task report](../work/todo-audit-20261129/task-audit.txt),
+[structured results](../work/todo-audit-20261129/task-audit.json),
+[source-hashed check receipt](../work/todo-audit-check-20261129/validation.json).
+
 ## Reading order and detailed task lists
 
 The explicit fixed and measured Common proxy slices retain complete follow-up in
@@ -187,7 +211,7 @@ integration or performance acceptance.
 ## Existing foundation versus outstanding M0 work
 
 - [x] [BASE-01] Initialize 14 Rust packages with runtime-independent public library boundaries. Evidence: [workspace](../Cargo.toml), [scaffold receipt](../work/implementation-scaffold/validation.json).
-- [x] [BASE-02] Define formatting, lint, documentation and local checks plus CI jobs; remote CI remains unexecuted. Evidence: [checks](../tools/check.py), [workflow](../.github/workflows/checks.yml).
+- [x] [BASE-02] Define formatting, lint, documentation and local checks plus CI jobs. Follow release CI outcomes under TEST-13. Evidence: [checks](../tools/check.py), [workflow](../.github/workflows/checks.yml).
 - [x] [BASE-03] Contract-test bounded inner framing and FIFO/round-robin MUX admission, including malformed sizes and queue limits. Evidence: [wire tests](../crates/l2tunnel-wire/src/lib.rs), [MUX tests](../crates/l2tunnel-mux/src/lib.rs).
 - [x] [BASE-04] Contract-test local epoch/attempt guard, conflict rejection and no rollback after possible commit. Evidence: [guard tests](../crates/l2tunnel-session/src/lib.rs).
 - [x] [BASE-05] Inventory every Python mode family and separate source evidence from analytical/oracle diagnostics. Evidence: [catalog](../config/mode-catalog.toml), [parity audit](mode-parity.md).
@@ -201,7 +225,7 @@ integration or performance acceptance.
 ## M1 connection and authentication
 
 - [ ] [CONN-01] Implement retained TCP/TLS socket ownership through handshake, member auth and user traffic for that compatibility profile; capture the absence of an auth-boundary reconnect. Separately qualify the selected carrier's original connection/socket/five-tuple through common authentication and data, including the requested HTTPS-like TLS-to-packet transition; a separate TCP bootstrap plus UDP data flow cannot satisfy it.
-- [ ] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation; `--sni` (`ClientSni::Named`) and `--server-pin HEX64` SHA-256 leaf cert pinning are now implemented and contract-tested across TCP/TLS, OpenVPN-like, raw-packet, and Quinn QUIC (and exercised in the 80-cell OpenGFW lab).
+- [x] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. Evidence: [TLS trust and SNI tests](../crates/l2tunnel-auth/src/sni_tests.rs), [QUIC pin tests](../crates/l2tunnel-quic/src/lib.rs) and [source-stable workspace check](../work/todo-handoff-20261129/validation.json). The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation; `--sni` (`ClientSni::Named`) and `--server-pin HEX64` SHA-256 leaf cert pinning are now implemented and contract-tested across TCP/TLS, OpenVPN-like, raw-packet, and Quinn QUIC (and exercised in the 80-cell OpenGFW lab).
 - [ ] [CONN-03] Implement transcript/exporter-bound member authentication, capability selection, role separation and 0-RTT rejection in retained TLS profiles; integrate shared WireGuard-like session authentication with equally explicit peer/carrier/configuration binding under SEC-01..SEC-04. Preserve existing credential requirements until a reviewed binding/migration is specified.
 - [ ] [CONN-04] Implement session creation, single-use lane join tokens, expiry, replay rejection and per-lane identity.
 - [ ] [CONN-05] Implement bounded framing, byte/count budgets, timeouts and pre-auth work/connection limits.
@@ -245,14 +269,14 @@ integration or performance acceptance.
 - [ ] [APP-02] Complete CL-17..CL-21 desktop GUI with a documented toolkit choice and shared service/API behavior.
 - [ ] [APP-03] Complete CL-22..CL-31 Linux/Windows/Android service/device/credential lifecycle and Android GUI integration.
 - [ ] [APP-04] Complete CL-32..CL-36 native receipts, CLI/GUI parity and packaging/update policy.
-- [ ] [TEST-01] Extend isolated lab with daemon launch, TUN routing, TAP bridge and external Linux VXLAN VTEPs; retain ownership-safe cleanup.
+- [x] [TEST-01] Extend isolated lab with daemon launch, TUN routing, TAP bridge and external Linux VXLAN VTEPs; retain ownership-safe cleanup. Evidence: [netns_lab.py](../tools/netns_lab.py), [test_netns_lab.py](../tools/test_netns_lab.py), [quick-close-20261125 receipt](../work/quick-close-20261125/receipt.json), [vxlan-live-20261125 receipt](../work/vxlan-live-20261125/receipt.json), [hub-live-20261128 receipt](../work/hub-live-20261128/receipt.json). Ownership-safe lab plan/cleanup and separately executed daemon, kernel TUN, Linux bridge/TAP and external multi-VNI VXLAN.
 - [ ] [TEST-02] Calibrate rate/delay/loss/offloads/MTU before protocol comparison; record actual kernel/qdisc settings and captures.
 - [ ] [TEST-03] Run fixed 100/10 Mbps, 70 ms RTT, 15% IID loss plus clean, burst, reorder, duplication and PMTU profiles.
 - [ ] [TEST-04] Sweep payloads 64/256/512/1024/1228/1448 and 1/2/4/16/64 demand-bearing flows, including many idle connections.
 - [ ] [TEST-05] Exercise both duplex policies, all selected carriers, both original UDP covers and the new minimal media cover; measure full wire overhead and terminal confirmation. Preserve separate genuine QUIC, retained TLS/HTTPS and requested HTTPS-like packet-phase evidence.
 - [ ] [TEST-06] Measure few-flow ramp, queue delay, active backpressure, receiver stalls, QoS shares/starvation and external TCP fairness.
 - [ ] [TEST-07] Verify TAP byte/TCP transparency and contrast transparent TUN with explicit TCP proxy lifecycle/failure semantics.
-- [ ] [TEST-08] Test spoofed management-looking user frames, cross-VNI injection, FDB/BUM limits and bridge loop prevention.
+- [x] [TEST-08] Test spoofed management-looking user frames, cross-VNI injection, FDB/BUM limits and bridge loop prevention. Evidence: [overlay-and-carriers.md](overlay-and-carriers.md#vxlan-support), [pipeline.rs](../crates/l2tunnel/tests/pipeline.rs), [vtep.rs](../crates/l2tunnel-vxlan/src/vtep.rs), [lib.rs](../crates/l2tunnel-switch/src/lib.rs), [hub-live-20261128 receipt](../work/hub-live-20261128/receipt.json). Separate tested controls cover user-frame management isolation, forged/cross-domain VNI ingress, FDB limits, per-domain BUM, split horizon and loop quarantine.
 - [ ] [TEST-09] Inject lost/late/duplicate management and credit messages under saturated traffic and each supported hot switch.
 - [ ] [TEST-10] Run real OS TCP, QUIC and pinned KCP baselines with matching channel/probe policies and labeled congestion settings.
 - [ ] [TEST-11] Fuzz parsers, reassembly, management, VXLAN and flow/context boundaries; enforce memory/CPU/time limits.
@@ -268,8 +292,8 @@ integration or performance acceptance.
 - [x] [PBL-08] Evaluate one optional repeat round for the first 128 groups per direction after all original shards have been paid. Preserve shared pacing, priority of ordinary traffic and old-hole recovery. Verify actual payment, rank cancellation, the 35 ms eligibility deadline and both matched native throughput and latency controls. Evidence: [six-arm actual payment and recovery comparison](../work/fec-native-order-20261121/initial-128-actual-low-load-six-arm-v1.json), [full local gate 07](../work/c48-parity-20261119/native/tun-ring-fix-20261119/inner-retrans-analysis/kcp-fec-scheduler-gate-20261121-07/result.json) and [policy boundaries](modules/frame-channel-experiment.md#one-additional-round-during-idle-startup-capacity-pbl-08). The fair 6/5 case reached 46.803 Mbit/s with zero steady inner retries; 12/8 latency regressed. The option remains off and throughput qualification remains open.
 - [x] [PBL-OBS-02] Add optional bounded router UDP packet taps and queue/process scheduling observations to the owned shaper-before-loss lab. Validate namespace identity, incomplete-sample refusal, packet drops and cleanup. Evidence: [four-surface native audit](../work/fec-native-order-20261121/underlay-observed-12-8-four-surface-audit-v1.json) and [observer checks](../work/kcp-native-reference-trace-build-20261121-v1/observer-focused.log). This run does not establish the cause of the earlier host-wide sampling gap.
 - [x] [PBL-09] Evaluate explicitly selected transfer of stale unfrozen physical repair members to a different path's actually paid named repair. Preserve new-path loss recovery, independent replicas, frozen sends, original shards and old-gap custody. Verify mixed-member retirement and measure same-parameter throughput, application P99 and actual repair bytes before any default decision. Evidence: [focused checks](../work/fec-native-order-20261121/named-transfer-v1/focused-rust.log), [native comparison](../work/fec-native-order-20261121/named-transfer-pair-v1.json) and [aggregate gate 08](../work/c48-parity-20261119/native/tun-ring-fix-20261119/inner-retrans-analysis/kcp-fec-scheduler-gate-20261121-08/result.json). Wire cost decreased, but the longest old-gap wait increased. This finite evaluation keeps the option off and does not close the single-flow throughput target.
-- [ ] [TEST-13] Run remote Linux/Windows CI and Android compile gates; keep native device execution as a separate gate.
-- [ ] [TEST-14] Run native Windows TAP/Wintun and Android VpnService/protect/lifecycle tests, not only cross-compilation.
+- [ ] [TEST-13] Run remote Linux/Windows CI and Android compile gates; keep native device execution as a separate gate. Progress (release commit `8981426`): Windows stopped when `check_checklists.py` read UTF-8 Markdown as CP1252. Android stopped when `ring` could not find `aarch64-linux-android-clang`. Linux was cancelled in both runs. Passing results for all three jobs remain outstanding. [First push run](https://github.com/manageryzy/l2tunnel/actions/runs/46222587620), [second push run](https://github.com/manageryzy/l2tunnel/actions/runs/46222594464).
+- [ ] [TEST-14] Run native Windows TAP/Wintun and Android VpnService/protect/lifecycle tests, not only cross-compilation. Progress: Windows x64 Wintun live connect and Android 12/15 emulator connect, protection, forwarding and clean teardown are recorded in the [client ledger](client-design.md#android-application-and-vpnservice). Windows TAP/VXLAN, the formal Windows service and driver suite, and physical Android lifecycle receipts remain open.
 
 TEST-12 now has a [causal frame-channel experiment and PackedWire service study](modules/frame-channel-experiment.md)
 with independently ordered frames, bounded admission, lossy gap requests,
@@ -454,4 +478,4 @@ records its own completion scope. New mode IDs require new checklist entries aut
 - [ ] [RELEASE-01] Verify every selected release capability is implemented and integration-tested; expose remaining planned/research capabilities as unavailable.
 - [ ] [RELEASE-02] Complete all P-* research ports for a full-parity claim; a narrower release must list exclusions explicitly.
 - [ ] [RELEASE-03] Choose project license, stable API/wire/config support policy, security contact, dependency audit and changelog.
-- [ ] [RELEASE-04] Publish reproducible native build/test receipts and reviewed artifacts only after separate release authorization.
+- [ ] [RELEASE-04] Publish reproducible native build/test receipts and reviewed artifacts only after separate release authorization. [v0.2.1](https://github.com/manageryzy/l2tunnel/releases/tag/v0.2.1) has Linux, Windows and Android packages and a SHA-256 manifest. Reproducible native receipts and release qualification remain open under TEST-13, TEST-14 and RELEASE-01.

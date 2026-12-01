@@ -181,7 +181,34 @@ fn read_file(
     maximum: usize,
     private: bool,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
+    #[cfg(unix)]
+    let expected_owner = Some(rustix::process::geteuid().as_raw());
+    #[cfg(not(unix))]
+    let expected_owner: Option<u32> = None;
+    read_file_with_owner(path, maximum, private, expected_owner)
+}
+
+fn read_file_with_owner(
+    path: &std::path::Path,
+    maximum: usize,
+    private: bool,
+    expected_owner: Option<u32>,
+) -> io::Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
+    #[cfg(unix)]
+    let expected_uid = {
+        let euid = rustix::process::geteuid().as_raw();
+        let target = expected_owner.unwrap_or(euid);
+        if target != euid && euid != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "delegated credential owner requires root effective UID",
+            ));
+        }
+        target
+    };
+    #[cfg(not(unix))]
+    let _ = expected_owner;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -208,13 +235,7 @@ fn read_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if private
-            && !private_permissions(
-                metadata.uid(),
-                metadata.mode(),
-                rustix::process::geteuid().as_raw(),
-            )
-        {
+        if private && !private_permissions(metadata.uid(), metadata.mode(), expected_uid) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "credential must be a private owned regular file",
@@ -266,7 +287,25 @@ fn read_file(
 /// Read an exact private raw32 input from a bounded regular file.
 /// Unix checks owner/mode; Windows relies on OS access checks and rejects reparse points.
 pub fn read_secret(path: &std::path::Path) -> io::Result<Zeroizing<[u8; 32]>> {
-    let bytes = read_file(path, 32, true)?;
+    read_secret_for_owner(path, None)
+}
+
+/// Read an exact private raw32 input owned by `expected_owner` (requires UID 0 when
+/// `expected_owner != geteuid()`, used by root-elevated Android service processes reading
+/// Keystore-materialized runtime secrets owned by the authenticated app UID).
+#[cfg(unix)]
+pub(crate) fn read_secret_owned_by(
+    path: &std::path::Path,
+    expected_owner: u32,
+) -> io::Result<Zeroizing<[u8; 32]>> {
+    read_secret_for_owner(path, Some(expected_owner))
+}
+
+fn read_secret_for_owner(
+    path: &std::path::Path,
+    expected_owner: Option<u32>,
+) -> io::Result<Zeroizing<[u8; 32]>> {
+    let bytes = read_file_with_owner(path, 32, true, expected_owner)?;
     let mut secret = Zeroizing::new([0; 32]);
     if bytes.len() != secret.len() {
         return Err(invalid(
@@ -295,6 +334,16 @@ pub fn read_member(path: &std::path::Path) -> io::Result<identity::IdentityKey> 
 /// Read once for the maintained inner and TLS member parsers, with identical limits.
 pub(crate) fn read_member_der(path: &std::path::Path) -> io::Result<Zeroizing<Vec<u8>>> {
     read_file(path, 4096, true)
+}
+
+/// Read a member PKCS#8 private key owned by `expected_owner` (requires UID 0 when
+/// `expected_owner != geteuid()`).
+#[cfg(unix)]
+pub(crate) fn read_member_der_owned_by(
+    path: &std::path::Path,
+    expected_owner: u32,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    read_file_with_owner(path, 4096, true, Some(expected_owner))
 }
 
 #[cfg(test)]

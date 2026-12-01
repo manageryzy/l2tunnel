@@ -30,20 +30,27 @@ endpoint_a (l2t-<id>-ea)         router (l2t-<id>-wan)            endpoint_b (l2
   wan0: 192.0.2.2/30  <-------->  a0: 192.0.2.1/30 | b0: .5/30 <--> wan0: 192.0.2.6/30
 ```
 
-## Carrier Profiles Under Test (10 Variants Covering All 7 Carriers)
+## Carrier Profiles Under Test (17 Variants Across Common & Hub Runtimes)
 
-| Profile ID | Carrier | Outer Transport / Cover | ClientHello SNI | Provisioning Path |
-| --- | --- | --- | --- | --- |
-| `quic-like` | `quic-like` | UDP + QUIC-like cover | N/A | `l2tunnelctl wizard init --offline` |
-| `media-like` | `media-like` | UDP + media/RTP-like cover | N/A | `l2tunnelctl wizard init --offline` |
-| `tls-like` | `tls-like` | UDP + TLS-like cover | N/A | `l2tunnelctl wizard init --offline` |
-| `openvpn-like-google` | `openvpn-like` | UDP + OpenVPN wire handshake + TLS 1.3 | `google.com` | `l2tunnelctl wizard init --offline` |
-| `tcp-nosni` | `tcp` | Maintained TCP/TLS 1.3 | *(none)* | `l2tunnelctl wizard init --offline` (`--sni` stripped) |
-| `tcp-google` | `tcp` | Maintained TCP/TLS 1.3 | `google.com` | `l2tunnelctl wizard init --offline` |
-| `tcp-blocked` | `tcp` | Maintained TCP/TLS 1.3 (positive control) | `blocked.example` | `l2tunnelctl wizard init --offline` |
-| `quic` | `quic` | Genuine Quinn QUIC (RFC 9000) | *(Quinn default)* | `l2tunnelctl wizard init --offline` |
-| `raw-packet-google` | `raw-packet` | TCP/TLS 1.3 bootstrap -> AEAD raw TCP phase | `google.com` | Ephemeral EC cert + `raw-packet-runtime-v2` policy |
-| `raw-packet-blocked` | `raw-packet` | TCP/TLS 1.3 bootstrap -> AEAD raw TCP phase (control) | `blocked.example` | Ephemeral EC cert + `raw-packet-runtime-v2` policy |
+| Profile ID | Runtime | Carrier | Outer Transport / Cover | ClientHello SNI | Provisioning / Fault Injection |
+| --- | --- | --- | --- | --- | --- |
+| `quic-like` | `common` | `quic-like` | UDP + QUIC-like cover | N/A | `l2tunnelctl wizard init --offline` |
+| `media-like` | `common` | `media-like` | UDP + media/RTP-like cover | N/A | `l2tunnelctl wizard init --offline` |
+| `tls-like` | `common` | `tls-like` | UDP + TLS-like cover | N/A | `l2tunnelctl wizard init --offline` |
+| `openvpn-like-google` | `common` | `openvpn-like` | UDP + OpenVPN wire handshake + TLS 1.3 | `google.com` | `l2tunnelctl wizard init --offline` |
+| `tcp-nosni` | `common` | `tcp` | Maintained TCP/TLS 1.3 | *(none)* | `l2tunnelctl wizard init --offline` (`--sni` stripped) |
+| `tcp-google` | `common` | `tcp` | Maintained TCP/TLS 1.3 | `google.com` | `l2tunnelctl wizard init --offline` |
+| `tcp-blocked` | `common` | `tcp` | Maintained TCP/TLS 1.3 (positive control) | `blocked.example` | `l2tunnelctl wizard init --offline` |
+| `quic` | `common` | `quic` | Genuine Quinn QUIC (RFC 9000) | *(disabled)* | `l2tunnelctl wizard init --offline` |
+| `quic-google` | `common` | `quic` | Genuine Quinn QUIC (RFC 9000) | `google.com` | `l2tunnelctl wizard init --offline` (`--sni google.com`) |
+| `quic-blocked` | `common` | `quic` | Genuine Quinn QUIC (RFC 9000, positive control) | `blocked.example` | `l2tunnelctl wizard init --offline` (`--sni blocked.example`) |
+| `raw-packet-google` | `common` | `raw-packet` | TCP/TLS 1.3 bootstrap -> AEAD raw TCP phase | `google.com` | `raw-common-carrier-v1` policy |
+| `raw-packet-blocked` | `common` | `raw-packet` | TCP/TLS 1.3 bootstrap -> AEAD raw TCP phase (control) | `blocked.example` | `raw-common-carrier-v1` policy |
+| `hub-quic-like` | `hub` | `quic-like` | Multi-client Hub (`l3-shared-tun`) UDP `quic-like` | N/A | `l2tunnelctl hub init` + `hub add-peer` |
+| `hub-quic-like-drop-sconf` | `hub` | `quic-like` | Multi-client Hub UDP `quic-like` + 1st `S_CONF` dropped | N/A | In-namespace UDP fault proxy (`drop_s2c=[2]`), verifies `s_conf_replayed >= 1` and single `generation == 1` |
+| `hub-tcp-google` | `hub` | `tcp` | Multi-client Hub (`l3-shared-tun`) TCP/TLS 1.3 | `google.com` | `l2tunnelctl hub init --tcp-bind` + `hub add-peer --sni google.com` |
+| `hub-quic-google` | `hub` | `quic` | Multi-client Hub (`l3-shared-tun`) genuine Quinn QUIC | `google.com` | `l2tunnelctl hub init --quic-bind` + `hub add-peer --sni google.com` |
+| `hub-quic-blocked` | `hub` | `quic` | Multi-client Hub genuine Quinn QUIC (positive control) | `blocked.example` | `l2tunnelctl hub init --quic-bind` + `hub add-peer --sni blocked.example` |
 
 ## OpenGFW Ruleset Matrix (8 Rulesets)
 
@@ -134,10 +141,25 @@ Full 80-cell isolated Linux kernel netns matrix (`10 carrier profiles × 8 OpenG
    Both appear to OpenGFW as standard TLS 1.3 (`version=771`, `supported_versions=[772]`, `sni="google.com"`), pass the USENIX '23 FET detector (`fet.yes=false`, `ex5=true`, `ex1≈2.65`), and pass OpenGFW's Trojan TLS-in-TLS length-sequence tree (`trojan.yes=false`, `seq=[80, 165, 213, 100]`). Importantly, `raw-packet-google` also survives OpenGFW's inline NFQUEUE conntrack + `rst=true` across both its TLS 1.3 handshake and its subsequent AEAD raw TCP-shaped packet phase. Both positive controls (`tcp-blocked`, `raw-packet-blocked`) were immediately blocked/reset by OpenGFW.
 2. **Appearance-only UDP covers (`quic-like`, `media-like`, `tls-like`, `6/7`, `86%`):**
    All three remain `unclassified (udp)` in OpenGFW — they trigger zero false positives in `openvpn`, `wireguard`, `dns`, or `quic` (because OpenGFW's `quic` analyzer decrypts RFC 9000 Initial packets rather than matching header bitmasks). They survive `gfw-composite` and every signature blocker, and are only stopped by a strict SNI allowlist (`allow-only-google-sni`) that drops all non-matching UDP.
-3. **Genuine Quinn `quic` (`5/7`, `71%`) — plaintext ALPN & missing SNI discovered:**
-   OpenGFW's RFC 9000 `quic` analyzer decrypted Quinn's Initial packet immediately and extracted `sni=none` and `alpn=["l2t-quic-v1\x00\x00\x00\x00\x01"]`. It survived `gfw-composite` (which only blocks `blocked.example` SNI) and failed `block-quic` and `allow-only-google-sni`. Adding configurable ClientHello `--sni` and standard `h3` ALPN cover to `l2tunnel-quic` would eliminate the plaintext `l2t-quic-v1` ALPN fingerprint and allow `quic` to pass `allow-only-google-sni`.
+3. **Genuine Quinn `quic` (`5/7`, `71%` in 2026-11-27 baseline) — plaintext ALPN & opt-in SNI:**
+   OpenGFW's RFC 9000 `quic` analyzer decrypted Quinn's Initial packet immediately and extracted `sni=none` and `alpn=["l2t-quic-v1\x00\x00\x00\x00\x01"]`. It survived `gfw-composite` (which only blocks `blocked.example` SNI) and failed `block-quic` and `allow-only-google-sni`. Optional explicit ClientHello `--sni` is now implemented in `l2tunnel-quic` and wired into `quic-google`, `quic-blocked`, `hub-quic-google`, and `hub-quic-blocked` (while standard HTTP/3 `h3` ALPN remains a separate future profile).
 4. **`openvpn-like` (`4/7`, `57%`) — detected by USENIX '22 OpenVPN opcode LSM:**
    Because `openvpn-like` faithfully uses real OpenVPN wire opcodes (`HardResetClient` -> `HardResetServer` -> `ControlV1`/`AckV1`/`DataV2`), OpenGFW's `openvpn` analyzer reliably classifies it (`openvpn(tx=18, rx=14)`) and blocks it under both `block-openvpn` and `gfw-composite`. It is appropriate only on networks that permit standard OpenVPN traffic.
 5. **Zero FET or WireGuard detections across all carriers:**
    `block-fet` (`10/10` survived) and `block-wireguard` (`10/10` survived) produced zero blocks across all 10 carrier profiles.
+
+## Expanded QUIC SNI & Multi-Client Hub Results (`work/opengfw-20261130`)
+
+Follow-up 64-cell isolated Linux kernel netns matrix (`8 QUIC/Hub profiles × 8 OpenGFW rulesets`, `0 FAILED`, recorded in [work/opengfw-20261130/RESULTS.md](../../work/opengfw-20261130/RESULTS.md) and [work/opengfw-20261130/receipt.json](../../work/opengfw-20261130/receipt.json), `l2tunneld` SHA-256 `82c2c214a1bd23aa29110ee614a915aae887febdcd6d20df9d036ee60248ba84`):
+
+| Carrier Profile | `observe-all` Classification | `block-quic` | `block-sni-blocklist` | `allow-only-google-sni` | `gfw-composite` | Active Survival |
+| --- | --- | --- | --- | --- | --- | --- |
+| `hub-tcp-google` | `tls(sni=google.com); fet(yes=False, ex5=True, ex1=2.66); trojan(yes=False)` | **PASS** | **PASS** | **PASS** | **PASS** | **7/7 (100%)** |
+| `quic-google` | `quic(sni=google.com, alpn=l2t-quic-v1\x00\x00\x00\x00\x01)` | BLOCKED | **PASS** | **PASS** | **PASS** | **6/7 (86%)** |
+| `hub-quic-google` | `quic(sni=google.com, alpn=l2t-hub-v2\x00\x00\x00\x00\x00\x01)` | BLOCKED | **PASS** | **PASS** | **PASS** | **6/7 (86%)** |
+| `hub-quic-like` | `unclassified (udp)` | **PASS** | **PASS** | BLOCKED | **PASS** | **6/7 (86%)** |
+| `hub-quic-like-drop-sconf` | `unclassified (udp)` (`s_conf_replayed=1`, `generations=[1]`) | **PASS** | **PASS** | BLOCKED | **PASS** | **6/7 (86%)** |
+| `quic` | `quic(sni=none, alpn=l2t-quic-v1\x00\x00\x00\x00\x01)` | BLOCKED | **PASS** | BLOCKED | **PASS** | **5/7 (71%)** |
+| `quic-blocked` *(control)* | `quic(sni=blocked.example, alpn=l2t-quic-v1\x00\x00\x00\x00\x01)` | BLOCKED | BLOCKED | BLOCKED | BLOCKED | 3/7 (43%) |
+| `hub-quic-blocked` *(control)* | `quic(sni=blocked.example, alpn=l2t-hub-v2\x00\x00\x00\x00\x00\x01)` | BLOCKED | BLOCKED | BLOCKED | BLOCKED | 3/7 (43%) |
 

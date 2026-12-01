@@ -48,7 +48,7 @@ rustls = { version = "=0.23.45", default-features = false, features = ["ring", "
 tokio = { version = "=1.53.1", features = ["net", "time", "rt-multi-thread", "io-util", "sync", "macros"] }
 tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 l2tunnel-platform-linux = { path = "../l2tunnel-platform-linux" }
 
 [target.'cfg(windows)'.dependencies]

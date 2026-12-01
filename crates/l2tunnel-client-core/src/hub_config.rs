@@ -14,9 +14,11 @@ use l2tunnel_identity::MemberPublicKey;
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
 use l2tunnel_quic::{ClientConfig as QuicClientConfig, ServerConfig as QuicServerConfig};
 use l2tunnel_router::ClientToClientMode;
+#[cfg(target_os = "linux")]
+use l2tunnel_runtime::hub::{HubClient, HubServer};
 use l2tunnel_runtime::hub::{
-    HubClient, HubClientCarrier, HubClientConfig, HubFabric, HubFabricMode, HubServer,
-    HubServerConfig, HubSnapshot, hub_quic_limits, hub_quic_profile,
+    HubClientCarrier, HubClientConfig, HubFabric, HubFabricMode, HubServerConfig, HubSnapshot,
+    hub_quic_limits, hub_quic_profile,
 };
 use l2tunnel_switch::{SwitchDomainConfig, SwitchStpPolicy};
 use l2tunnel_vxlan::Vni;
@@ -1041,13 +1043,19 @@ impl HubClientFileConfig {
                         .ok_or_else(|| invalid("missing tls_ca_der"))?,
                 );
                 let ca_der = read_bounded(&ca_path, MAX_CERT_DER_BYTES)?;
+                let sni = match &self.sni {
+                    Some(name) => ClientSni::named(name)
+                        .map_err(|e| invalid(format!("invalid sni '{name}': {e:?}")))?,
+                    None => ClientSni::default(),
+                };
                 let pin = self
                     .server_pin_sha256
                     .as_deref()
                     .map(|h| decode_hex_32(h, "server_pin_sha256").map(ServerIdentity))
                     .transpose()?;
-                let qcfg = QuicClientConfig::from_der_roots_with_pin(
+                let qcfg = QuicClientConfig::from_der_roots_with_policy(
                     &[ca_der],
+                    sni,
                     pin,
                     hub_quic_profile(),
                     hub_quic_limits(4, Duration::from_secs(self.handshake_timeout_secs)),
@@ -1163,6 +1171,27 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
             "link_local_passed": r.routing_link_local_admitted,
         })
     });
+    let udp = serde_json::json!({
+        "m1_received": snap.udp.m1_received,
+        "m1_rejected": snap.udp.m1_rejected,
+        "m1_replayed": snap.udp.m1_replayed,
+        "m2_sent": snap.udp.m2_sent,
+        "c_conf_received": snap.udp.c_conf_received,
+        "c_conf_rejected": snap.udp.c_conf_rejected,
+        "s_conf_sent": snap.udp.s_conf_sent,
+        "s_conf_replayed": snap.udp.s_conf_replayed,
+        "handshakes_expired": snap.udp.handshakes_expired,
+        "rx_datagrams": snap.udp.rx_datagrams,
+        "rx_peek_rejected": snap.udp.rx_peek_rejected,
+        "rx_unknown_session": snap.udp.rx_unknown_session,
+        "rx_cover_decode_errors": snap.udp.rx_cover_decode_errors,
+        "rx_aead_open_errors": snap.udp.rx_aead_open_errors,
+        "rx_forwarded_to_fabric": snap.udp.rx_forwarded_to_fabric,
+        "rx_max_datagram_bytes": snap.udp.rx_max_datagram_bytes,
+        "tx_datagrams": snap.udp.tx_datagrams,
+        "tx_send_errors": snap.udp.tx_send_errors,
+        "tx_max_datagram_bytes": snap.udp.tx_max_datagram_bytes,
+    });
     serde_json::json!({
         "ok": true,
         "mode": format!("{:?}", snap.mode),
@@ -1172,6 +1201,7 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
         "configured_peers": snap.configured_peers,
         "active_sessions": sessions,
         "routing_control_packets": snap.fabric.routing_control_packets,
+        "udp": udp,
         "l2": l2,
         "l3": l3,
         "fdb": fdb,
@@ -1366,7 +1396,31 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
         Some(dev_name) => Some(l2tunnel_platform_linux::TunTap::attach(dev_name, layer)?),
         None => None,
     };
-    let mut client = HubClient::connect(client_cfg).await?;
+    let connecting = serde_json::json!({
+        "event": "hub_connecting",
+        "layer": file_cfg.layer,
+        "carrier": file_cfg.carrier,
+        "remote": file_cfg.remote.to_string(),
+        "noise_profile": file_cfg.noise_profile,
+        "handshake_timeout_secs": file_cfg.handshake_timeout_secs,
+        "sni_enabled": file_cfg.sni.is_some(),
+    });
+    eprintln!("{connecting}");
+    let _ = io::stderr().flush();
+    let mut client = match HubClient::connect(client_cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            let err_event = serde_json::json!({
+                "event": "hub_error",
+                "carrier": file_cfg.carrier,
+                "remote": file_cfg.remote.to_string(),
+                "error": e.to_string(),
+            });
+            eprintln!("{err_event}");
+            let _ = io::stderr().flush();
+            return Err(e);
+        }
+    };
 
     let banner = assigned_debug_json(client.assigned_debug_info());
     println!("{banner}");

@@ -1104,6 +1104,7 @@ pub(super) fn prepare(
                             secure_udp::maintained::Transport::Quic(_) => {
                                 secure_udp::maintained::Client::Quic {
                                     roots: vec![bounded_file(required(options, "--ca")?, 65536)?],
+                                    sni: tls_frontend::policy(options)?,
                                     server_pin: tls_frontend::pin(options)?,
                                     server_name: name,
                                     member,

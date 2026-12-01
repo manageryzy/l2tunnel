@@ -217,6 +217,73 @@ async fn server_pin_allows_exact_leaf_and_rejects_mismatched_trusted_cert() -> T
     assert!(b.is_err(), "server must observe failed handshake");
     Ok(())
 }
+
+#[tokio::test]
+async fn named_sni_sends_wire_sni_while_verifying_server_name_and_pin() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let pin = l2tunnel_auth::ServerIdentity(
+        ring::digest::digest(&ring::digest::SHA256, &der)
+            .as_ref()
+            .try_into()?,
+    );
+    let key = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[key.public_key()])?;
+    let p = profile();
+    let limits = EndpointLimits::default();
+    let server = ServerEndpoint::bind(
+        "127.0.0.1:0".parse()?,
+        &ServerConfig::from_der(
+            std::slice::from_ref(&der),
+            cert.signing_key.serialize_der().as_slice(),
+            p,
+            limits,
+        )?,
+    )?;
+
+    // Wire SNI is "cover.example", while cert verification still validates "quic.test" + pin.
+    let sni_cfg = ClientConfig::from_der_roots_with_policy(
+        std::slice::from_ref(&der),
+        l2tunnel_auth::ClientSni::named("cover.example")?,
+        Some(pin),
+        p,
+        limits,
+    )?;
+    assert_eq!(
+        sni_cfg.sni(),
+        &l2tunnel_auth::ClientSni::Named("cover.example".to_owned())
+    );
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &sni_cfg)?;
+    let (a, b) = tokio::join!(
+        client.connect(
+            server.local_addr()?,
+            "quic.test",
+            &key,
+            base(PacketLayer::Ip)
+        ),
+        server.accept(&members, base(PacketLayer::Ip))
+    );
+    let _client_conn = a?;
+    let server_conn = b?;
+    assert_eq!(server_conn.peer_sni(), Some("cover.example"));
+
+    // Wrong verification server_name must still fail closed even when wire SNI is set.
+    let (a, b) = tokio::join!(
+        client.connect(
+            server.local_addr()?,
+            "wrong.test",
+            &key,
+            base(PacketLayer::Ip)
+        ),
+        server.accept(&members, base(PacketLayer::Ip))
+    );
+    assert!(
+        a.is_err(),
+        "wrong verification server_name must fail closed"
+    );
+    assert!(b.is_err(), "server must observe failed handshake");
+    Ok(())
+}
 fn unreachable_case() -> TestResult {
     Err("unreachable test case".into())
 }

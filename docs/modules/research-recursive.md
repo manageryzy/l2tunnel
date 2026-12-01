@@ -229,7 +229,9 @@ Python wire-byte/throughput gates remain open pending their full acceptance.
 
 ## Hole abandonment (owner decisions 2026-11-24)
 
-Status: **contract-tested** (RRP-04..07); native evidence (RRP-08) pending.
+Per-source debt and receiver abandonment are **contract-tested** (RRP-04 through RRP-06).
+Common status coverage remains open under RRP-07. All four native Linux UDP
+rows passed at 0% loss and recorded zero goodput at 15% loss (RRP-08).
 
 ### Problem
 
@@ -373,13 +375,13 @@ section supersedes for runtime behavior.
 
 ### Tasks
 
-- [ ] [RRP-04] Per-source sender and receiver debt: research sender and nested encoder follow the oldest unconfirmed source; the receiver's decoder uses sliding per-source debt. Test: continuous traffic for longer than `debt_ticks` with prompt receipts never expires; stopped receipts still expire at `debt_ticks`.
-- [ ] [RRP-05] Decoder abandonment: versioned `abandoned` flag, header count, prefix and handoff skip, `feedback_state`, late-decode discard, eviction cleanup. Tests: abandon a pivot and a free column; a later repair containing the abandoned column still recovers others; eviction with lingering rows; atomicity against a pending job.
-- [ ] [RRP-06] Research receiver abandon rule: `abandon_ticks` config field (validated, digest-bound), definite, projected and cap triggers, covering-repair rate. Tests per trigger and per profile family.
-- [ ] [RRP-07] Status and metrics: abandoned by reason, late decodes, hole age, rate, through Common status.
-- [ ] [RRP-08] Runtime and native evidence: a lossy Common research session longer than `debt_ticks` delivers with abandoned counts and no terminal; the four research rows rerun natively at 0% and 15%.
-- [ ] [RRP-09] Record-layer loss after abandonment: handoff-gap detection, `abandon_sources`, channel head skip, orphaned delta and fragment discard, `LossStatus` with rollback, configuration refusal of chained policies; research plan rows use `FixedAnchorIpHeaders`. Tests: codec loss and rollback cases; engine test under 15% loss with anchored and raw IP policies.
-- [ ] [RRP-10] Receipt repeats and trailing rate-limited receipts. Tests: bounded doubling repeat schedule; duplicates generate nothing; an abandonment inside the rate window is reported at its end.
+- [x] [RRP-04] Per-source sender and receiver debt: research sender and nested encoder follow the oldest unconfirmed source; the receiver's decoder uses sliding per-source debt. Test: continuous traffic for longer than `debt_ticks` with prompt receipts never expires; stopped receipts still expire at `debt_ticks`. Evidence: [sender debt regression](../../crates/l2tunnel-fec/src/research/sender_tests.rs), [receiver deadline and handoff tests](../../crates/l2tunnel-fec/src/research/receiver_tests.rs), and [continuous bidirectional Engine test](../../crates/l2tunnel/src/record_engine/research_tests.rs), passed in the 2026-11-29 local Linux workspace tests.
+- [x] [RRP-05] Decoder abandonment: versioned `abandoned` flag, header count, prefix and handoff skip, `feedback_state`, late-decode discard, eviction cleanup. Tests: abandon a pivot and a free column; a later repair containing the abandoned column still recovers others; eviction with lingering rows; atomicity against a pending job. Evidence: [decoder abandonment regressions](../../crates/l2tunnel-fec/src/rolling/decoder/abandon_tests.rs), passed in the 2026-11-29 local Linux workspace tests.
+- [x] [RRP-06] Research receiver abandon rule: `abandon_ticks` config field (validated, digest-bound), definite, projected and cap triggers, covering-repair rate. Tests per trigger and per profile family. Evidence: [descriptor decoder](../../crates/l2tunnel/src/record_configuration/research.rs), [receiver trigger tests](../../crates/l2tunnel-fec/src/research/abandon_tests.rs) (definite on recursive, projected and cap on accumulator, plus disabled abandonment), and [lossy Engine tests](../../crates/l2tunnel/src/record_engine/research_tests.rs) (recursive, fallback and accumulator), passed in the 2026-11-29 local Linux workspace tests.
+- [ ] [RRP-07] Status and metrics: abandoned by reason, late decodes, hole age, rate, through Common status. Progress: [Common status](../../crates/l2tunnel-client-core/src/secure_udp/common_status.rs) exposes abandon counts by reason, late originals, oldest-hole age and the covering-repair count. The public status still needs an explicit covering-repair rate and coverage for late decodes.
+- [ ] [RRP-08] Runtime and native evidence: a lossy Common research session longer than `debt_ticks` delivers with abandoned counts and no terminal; the four research rows rerun natively at 0% and 15%. Progress: the [Engine regression](../../crates/l2tunnel/src/record_engine/research_tests.rs) continues delivering beyond the configured 10 s debt limit under deterministic 15% loss with continuous input. The [four-row Linux UDP netns rerun](../../work/research-abandon-20261124b/RESULTS.md) passed all clean cells (31.1–56.8 Mbit/s). All four 15% cells reported zero goodput. Dense and fallback expired on unobserved tail loss. Accumulator and recursive stayed connected, but inner TCP stalled behind holes that mostly reached the 1 s cap. The handoff left the tail-loss policy and any change to the cap undecided.
+- [x] [RRP-09] Record-layer loss after abandonment: handoff-gap detection, `abandon_sources`, channel head skip, orphaned delta and fragment discard, `LossStatus` with rollback, configuration refusal of chained policies; research plan rows use `FixedAnchorIpHeaders`. Tests: codec loss and rollback cases; engine test under 15% loss with anchored and raw IP policies. Evidence: [codec loss and rollback tests](../../crates/l2tunnel-codec/src/aligned_receiver/fixed_anchor_tests.rs), [configuration guard](../../crates/l2tunnel/src/rolling_records/config.rs), [benchmark plans](../../crates/l2tunnel-client-core/examples/common_benchmark_plan.rs), and [lossy Engine test](../../crates/l2tunnel/src/record_engine/research_tests.rs), passed in the 2026-11-29 local Linux workspace tests.
+- [ ] [RRP-10] Receipt repeats and trailing rate-limited receipts. Tests: bounded doubling repeat schedule; duplicates generate nothing; an abandonment inside the rate window is reported at its end. Progress: [receiver tests](../../crates/l2tunnel-fec/src/research/abandon_tests.rs) pass the eight-repeat schedule and trailing abandonment receipt. The [existing duplicate test](../../crates/l2tunnel-fec/src/research/tests.rs) suppresses a duplicate inside the rate window but expects a new packet-triggered receipt from a duplicate after it. Reconcile that behavior with the stated duplicate requirement before closing this item.
 
 ## Component ledger
 
@@ -387,7 +389,7 @@ These component gates do not complete or narrow the parent P-* mode tasks.
 
 - [x] [RRP-01] Implement full-payload recursive taps/reset, periodic fresh-prefix fallback and repeated-lane accumulator using existing GF/storage/decoder capabilities; validate exact Python policy and coded-byte vectors. Evidence: [external scoped receipt](../../work/parallel-features-20261115/batch13-staging/recursive-fec/external-evidence/attempt-2/validation.json); root component validation passes in [Batch13](../../work/parallel-features-20261115/parallel-batch13-scoped-validation.json).
 - [x] [RRP-02] Implement charged 26/125 source-completion scheduling, immutable output/feedback custody, bounded original deadlines, exact replay checks and actual heap admission; validate loss, reorder, reset and failure paths. Evidence: [external scoped receipt](../../work/parallel-features-20261115/batch13-staging/recursive-fec/external-evidence/attempt-2/validation.json); root component validation passes in [Batch13](../../work/parallel-features-20261115/parallel-batch13-scoped-validation.json).
-- [ ] [RRP-03] Integrate the selected profiles with Common Engine/Bank/configuration, authenticated carrier/MUX accounting and completion callbacks; preserve all full P-* acceptance requirements.
+- [ ] [RRP-03] Integrate the selected profiles with Common Engine/Bank/configuration, authenticated carrier/MUX accounting and completion callbacks; preserve all full P-* acceptance requirements. Progress: [Common Engine/Bank](../../crates/l2tunnel/src/record_engine/research_tests.rs), [authenticated UDP service](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_research.rs) and [raw half-duplex service](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_raw_research.rs) pass finite custody and switching tests. The remaining qualification is listed below.
 
 ## Scoped verification and remaining integration
 
@@ -430,8 +432,8 @@ Complete qualification of Common configuration/capability binding, actual
 Engine/Bank/runtime/shared-service consumption, every authenticated carrier,
 shared admission/pacing, production feedback loss, resource/fault behavior and
 native execution remains open beyond the finite authored candidates. The three full P-* tasks and their end-to-end acceptance definitions are
-unchanged. The draft wire requires explicit future integration; no default or
-existing mode is switched by adding these components.
+unchanged. This component checkpoint predates the selected Common integrations
+recorded under RRP-03.
 
 
 ## Asynchronous carrier ordering composition

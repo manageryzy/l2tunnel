@@ -218,6 +218,17 @@ pub(super) fn bind(
     server: Option<quinn::ServerConfig>,
     limits: EndpointLimits,
 ) -> Result<(quinn::Endpoint, Owner), Error> {
+    let socket = std::net::UdpSocket::bind(local)?;
+    from_std_socket(socket, server, limits)
+}
+
+/// Adopt an already-bound `std::net::UdpSocket` (e.g. after `VpnService.protect()`)
+/// and attach its finite driver set inside the current Tokio runtime.
+pub(super) fn from_std_socket(
+    socket: std::net::UdpSocket,
+    server: Option<quinn::ServerConfig>,
+    limits: EndpointLimits,
+) -> Result<(quinn::Endpoint, Owner), Error> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Error::Configuration("QUIC requires Tokio runtime"))?;
     let limit = limits
@@ -227,7 +238,6 @@ pub(super) fn bind(
         .ok_or(Error::Configuration("QUIC driver capacity overflow"))?;
     let drivers = Arc::new(Drivers::new(limit));
     let owner = Owner(Arc::new(Lifetime(drivers.clone())));
-    let socket = std::net::UdpSocket::bind(local)?;
     socket.set_nonblocking(true)?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),

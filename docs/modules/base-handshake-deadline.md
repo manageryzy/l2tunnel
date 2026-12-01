@@ -1,7 +1,7 @@
 # Base TCP whole-handshake deadline
 
-Status: implemented with local loopback integration tests; independent integrator
-review and the required source-stable workspace aggregate remain separate gates.
+Status: implemented, independently reviewed under REVIEW-03, and exercised by
+the source-stable v0.2.1 workspace check.
 This corrects the existing shared base TCP/TLS lifecycle, including its active
 callers. It adds no carrier, wire protocol, timeout extension or reconnect policy.
 
@@ -32,7 +32,7 @@ socket helper used by the separate UDP bootstrap stays unchanged.
 - [x] [MOD-BASEDEADLINE-02] Carry one absolute deadline through all base TCP/TLS/member/pair phases with explicit pre/post late-ready rejection. Evidence: [base helpers](../../crates/l2tunnel-client-core/src/lib.rs), [focused tests](../../crates/l2tunnel-client-core/src/base_deadline_tests.rs), [scoped receipt](../../work/base-handshake-deadline20/validation.json).
 - [x] [MOD-BASEDEADLINE-03] Exercise real loopback Full/Half with TAP/TUN and None/LZ4, delayed first/second auth and pairing, first-accept timeout and listener reuse, cancellation, invalid configuration before I/O, late-ready output drop and original socket EOF on failure. Evidence: [11 focused tests](../../crates/l2tunnel-client-core/src/base_deadline_tests.rs), [scoped receipt](../../work/base-handshake-deadline20/validation.json).
 - [x] [MOD-BASEDEADLINE-04] Pass scoped formatting, strict Clippy, full client tests and freeze exact source/evidence for independent review. Evidence: [scoped receipt](../../work/base-handshake-deadline20/validation.json), 124 client unit tests (including 11 new deadline tests), 19 example tests, strict all-target Clippy, rustfmt, rustdoc and checklist checks; this is local Linux evidence.
-- [ ] [MOD-BASEDEADLINE-05] Integrate the reviewed bundle and pass required `python3 tools/check.py` on the stable composed source; local loopback tests do not replace workspace, remote CI or platform evidence.
+- [x] [MOD-BASEDEADLINE-05] Integrate the reviewed bundle and pass required `python3 tools/check.py` on the stable composed source; local loopback tests do not replace workspace, remote CI or platform evidence. Evidence: [base_deadline_tests.rs](../../crates/l2tunnel-client-core/src/base_deadline_tests.rs), [review-followups.md](../review-followups.md), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). All 11 retained root whole-attempt and socket-release regressions passed in the source-stable Linux workspace aggregate. The independent review accepted the integrated repair under REVIEW-03.
 
 Timing assertions include a finite scheduling-observation tolerance while always
 requiring TimedOut and rejecting every late successful admission. That tolerance

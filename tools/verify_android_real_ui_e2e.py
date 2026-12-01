@@ -117,14 +117,11 @@ def screencap(dev: str, out_path: Path) -> None:
         out_path.write_bytes(res.stdout)
 
 
-def dump_ui_nodes(dev: str) -> list[dict]:
-    adb(dev, "shell", "uiautomator dump /sdcard/l2t_ui.xml", check=False)
-    xml_res = adb(dev, "shell", "cat /sdcard/l2t_ui.xml", check=False)
-    text = xml_res.stdout
-    start = text.find("<hierarchy")
+def parse_ui_xml(xml_text: str) -> list[dict]:
+    start = xml_text.find("<hierarchy")
     if start < 0:
         return []
-    root = ET.fromstring(text[start:])
+    root = ET.fromstring(xml_text[start:])
     nodes = []
     for elem in root.iter("node"):
         bounds_s = elem.attrib.get("bounds", "")
@@ -133,6 +130,7 @@ def dump_ui_nodes(dev: str) -> list[dict]:
             continue
         x1, y1, x2, y2 = map(int, m.groups())
         nodes.append({
+            "resource_id": elem.attrib.get("resource-id", ""),
             "text": elem.attrib.get("text", ""),
             "desc": elem.attrib.get("content-desc", ""),
             "clickable": elem.attrib.get("clickable", "false") == "true",
@@ -141,6 +139,46 @@ def dump_ui_nodes(dev: str) -> list[dict]:
             "bounds": (x1, y1, x2, y2),
         })
     return nodes
+
+
+def find_node_by_tag(nodes: list[dict], tag: str) -> dict | None:
+    """Match a Compose `Modifier.testTag` exposed via `testTagsAsResourceId = true`."""
+    for n in nodes:
+        rid = n.get("resource_id", "")
+        if rid == tag or rid.endswith(f":id/{tag}") or rid.endswith(f"/{tag}"):
+            return n
+    return None
+
+
+def dump_ui_nodes(dev: str) -> list[dict]:
+    adb(dev, "shell", "uiautomator dump /sdcard/l2t_ui.xml", check=False)
+    xml_res = adb(dev, "shell", "cat /sdcard/l2t_ui.xml", check=False)
+    return parse_ui_xml(xml_res.stdout)
+
+
+def tap_tag(
+    dev: str,
+    tag: str,
+    *,
+    fallback_text: str | None = None,
+    retries: int = 8,
+    delay: float = 0.6,
+) -> bool:
+    for _ in range(retries):
+        nodes = dump_ui_nodes(dev)
+        hit = find_node_by_tag(nodes, tag)
+        if hit is not None:
+            adb(dev, "shell", "input", "tap", str(hit["cx"]), str(hit["cy"]))
+            time.sleep(0.5)
+            return True
+        if fallback_text:
+            for n in nodes:
+                if fallback_text.lower() in (n["text"] + " " + n["desc"]).lower():
+                    adb(dev, "shell", "input", "tap", str(n["cx"]), str(n["cy"]))
+                    time.sleep(0.5)
+                    return True
+        time.sleep(delay)
+    return False
 
 
 def tap_text(dev: str, match: str, exact: bool = False, retries: int = 8, delay: float = 0.6) -> bool:
@@ -158,12 +196,16 @@ def tap_text(dev: str, match: str, exact: bool = False, retries: int = 8, delay:
     return False
 
 
-def wait_ui_text(dev: str, needle: str, timeout_s: float = 15.0) -> bool:
+def wait_ui_text(dev: str, needle: str, timeout_s: float = 15.0, *, exact: bool = False) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         nodes = dump_ui_nodes(dev)
-        if any(needle.lower() in (n["text"] + " " + n["desc"]).lower() for n in nodes):
-            return True
+        if exact:
+            if any(n["text"] == needle or n["desc"] == needle for n in nodes):
+                return True
+        else:
+            if any(needle.lower() in (n["text"] + " " + n["desc"]).lower() for n in nodes):
+                return True
         time.sleep(0.6)
     return False
 
@@ -296,11 +338,148 @@ def start_server(
     return proc, srv_sock, log_path
 
 
-def main() -> int:
+def run_hub_e2e_step(
+    dev: str,
+    work: Path,
+    shots: Path,
+    *,
+    hub_carrier: str = "quic-like",
+    hub_port: int = 24481,
+    hub_sni: str | None = None,
+) -> dict:
+    """Drive real Android Compose UI through Hub v2 Share URI deep-link import -> Connect -> ping -> Disconnect."""
+    hub_dir = work / "hub-e2e"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    hub_sock = hub_dir / "hub.sock"
+    hub_tun = "l2t-hub-and"
+    hub_srv_ip = "192.168.237.1"
+    hub_cli_ip = "192.168.237.2"
+
+    init_argv = [
+        str(CTL), "hub", "init",
+        "--mode", "l3-shared-tun",
+        "--output", str(hub_dir),
+        "--host-tun", f"0:{hub_tun}",
+    ]
+    if hub_carrier == "tcp":
+        init_argv.extend(["--tcp-bind", f"{SERVER_WAN}:{hub_port}"])
+    elif hub_carrier == "quic":
+        init_argv.extend(["--quic-bind", f"{SERVER_WAN}:{hub_port}"])
+    else:
+        init_argv.extend(["--udp-bind", f"{SERVER_WAN}:{hub_port}"])
+    init_argv.append("--json")
+    sh(*init_argv)
+
+    peer_argv = [
+        str(CTL), "hub", "add-peer",
+        "--hub-dir", str(hub_dir),
+        "--name", "android-hub-e2e",
+        "--carrier", hub_carrier,
+        "--remote", f"{SERVER_WAN}:{hub_port}",
+        "--device", "tun0",
+        "--allowed-ips", f"{hub_cli_ip}/32",
+        "--assigned-ipv4", hub_cli_ip,
+        "--share-uri", "--include-secrets", "--json",
+    ]
+    if hub_sni:
+        peer_argv.extend(["--sni", hub_sni])
+    peer_out = json.loads(sh(*peer_argv).stdout)
+    share_uri = peer_out["share_uri"]
+    if "&tun=" not in share_uri:
+        share_uri += f"&tun={quote(f'{hub_cli_ip}/30', safe='')}&routes={quote('192.168.237.0/30', safe='')}"
+
+    # Ensure prior profile (if any) is disconnected and old android-hub-e2e directory is removed.
+    tap_tag(dev, "l2t_nav_tab_0", fallback_text="Overview", retries=3, delay=0.4)
+    tap_tag(dev, "l2t_overview_disconnect_btn", fallback_text="Disconnect", retries=2, delay=0.4)
+    wait_ui_text(dev, "Disconnected", timeout_s=8.0)
+    adb(dev, "shell", f"run-as {PKG} rm -rf no_backup/profiles/android-hub-e2e", check=False)
+
+    sh("sudo", "-n", "ip", "tuntap", "add", "dev", hub_tun, "mode", "tun")
+    sh("sudo", "-n", "ip", "link", "set", hub_tun, "mtu", "1500", "up")
+    sh("sudo", "-n", "ip", "addr", "add", f"{hub_srv_ip}/30", "dev", hub_tun)
+
+    srv_log = hub_dir / "hub-serve.log"
+    srv_fh = srv_log.open("w")
+    hub_proc = subprocess.Popen(
+        [
+            "sudo", "-n", str(DAEMON), "hub-serve",
+            "--config", str(hub_dir / "hub-server.json"),
+            "--control-socket", str(hub_sock),
+        ],
+        stdout=srv_fh, stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not hub_sock.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        adb(dev, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{share_uri}'", PKG)
+        wait_ui_text(dev, "Import Profile", timeout_s=12.0)
+        screencap(dev, shots / "hub_01_import_dialog.png")
+        imported = tap_tag(dev, "l2t_import_uri_confirm_btn", fallback_text="Import Profile")
+        time.sleep(1.5)
+        hub_files = adb(dev, "shell", f"run-as {PKG} ls no_backup/profiles/android-hub-e2e").stdout
+        hub_keystore_ok = ("hub.json" in hub_files and "noise-private.key.enc" in hub_files and "noise-private.key\n" not in hub_files)
+
+        tap_tag(dev, "l2t_nav_tab_0", fallback_text="Overview")
+        time.sleep(0.6)
+        tap_tag(dev, "l2t_overview_connect_btn", fallback_text="Connect")
+        ui_connected = wait_ui_text(dev, "Connected", timeout_s=15.0, exact=True)
+        screencap(dev, shots / "hub_02_connected.png")
+
+        ping_res = android_ping(dev, hub_srv_ip, count=5) if ui_connected else {"ok": False, "loss_pct": 100.0}
+        hub_status = json.loads(
+            sh("sudo", "-n", str(CTL), "hub", "status", "--control-socket", str(hub_sock), "--json").stdout
+        )
+        tap_tag(dev, "l2t_overview_disconnect_btn", fallback_text="Disconnect")
+        ui_disconnected = wait_ui_text(dev, "Disconnected", timeout_s=12.0, exact=True)
+
+        return {
+            "carrier": hub_carrier,
+            "sni": hub_sni,
+            "imported": imported,
+            "keystore_sealed": hub_keystore_ok,
+            "ui_connected": ui_connected,
+            "ping": ping_res,
+            "hub_udp_stats": hub_status.get("udp"),
+            "ui_disconnected": ui_disconnected,
+            "ok": bool(imported and hub_keystore_ok and ui_connected and ping_res.get("ok") and ui_disconnected),
+        }
+    finally:
+        hub_proc.terminate()
+        try:
+            hub_proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            hub_proc.kill()
+        srv_fh.close()
+        subprocess.run(["sudo", "-n", "ip", "link", "delete", hub_tun], capture_output=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--device", default="192.168.210.172:16448")
     ap.add_argument("--output", type=Path, required=True)
-    args = ap.parse_args()
+    ap.add_argument(
+        "--include-hub",
+        action="store_true",
+        help="Also run the multi-client Hub v2 Share URI deep-link import + live TUN E2E step.",
+    )
+    ap.add_argument(
+        "--hub-carrier",
+        default="quic-like",
+        choices=("quic-like", "media-like", "tls-like", "tcp", "quic"),
+        help="Carrier used for the --include-hub E2E step (default: quic-like).",
+    )
+    ap.add_argument(
+        "--hub-sni",
+        default=None,
+        help="Optional cover SNI for --include-hub when --hub-carrier is tcp or quic.",
+    )
+    return ap
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     dev = args.device
     out_dir = args.output.resolve()
@@ -339,7 +518,13 @@ def main() -> int:
 
         # Clean app state on emulator for a deterministic run
         adb(dev, "shell", "am force-stop", PKG, check=False)
-        adb(dev, "shell", f"run-as {PKG} rm -rf no_backup/profiles/e2e-live no_backup/profiles/e2e-jumbo", check=False)
+        adb(dev, "shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
+        adb(
+            dev,
+            "shell",
+            f"run-as {PKG} rm -rf no_backup/profiles/e2e-live no_backup/profiles/e2e-jumbo no_backup/profiles/android-hub-e2e",
+            check=False,
+        )
 
         # Phase 1: Start real server (1500/1500 base with live tuning choices) + NetBox HTTP
         port1 = 24471
@@ -409,9 +594,10 @@ def main() -> int:
         tap_text(dev, "Overview", exact=True)
         time.sleep(0.6)
         tap_text(dev, "Connect", exact=True)
-        # Accept system VPN permission dialog if it pops up
+        # Accept system VPN permission dialog if it pops up (works in any system locale via button1)
         time.sleep(1.0)
-        tap_text(dev, "OK", exact=True, retries=2, delay=0.4)
+        if not tap_tag(dev, "button1", fallback_text="OK", retries=2, delay=0.4):
+            tap_text(dev, "确定", exact=True, retries=1, delay=0.3)
         srv_ok, _ = wait_server_phase(srv_sock, "connected", timeout_s=20.0)
         ui_conn = wait_ui_text(dev, "Connected", timeout_s=15.0)
         screencap(dev, shots / "04_overview_connected.png")
@@ -473,10 +659,11 @@ def main() -> int:
 
         # Switch back to quic-like, then live-switch Capsule MTU to 1300 B (Internal 1500 > Capsule 1300!) in real UI!
         tap_text(dev, "QUIC-like", exact=True)
-        time.sleep(1.5)
-        cap_1300_tap = tap_text(dev, "1300 B", exact=True)
         time.sleep(2.0)
+        cap_1300_tap = tap_text(dev, "1300 B", exact=True)
+        time.sleep(2.5)
         seg_badge = wait_ui_text(dev, "Segmented: Internal > Capsule", timeout_s=8.0)
+        time.sleep(1.0)
         screencap(dev, shots / "06_connection_internal_gt_capsule.png")
         p_seg = android_ping(dev, SRV_IP, count=6, size=1472, df=True)
         dl_seg = run_tunnel_speed(srv_sock, "download", streams=4, seconds=3)
@@ -646,6 +833,18 @@ def main() -> int:
             f"Jumbo 4096>1300 verification failed: {receipt['steps']['jumbo_internal4096_over_capsule1300']}"
         )
 
+        if args.include_hub:
+            print(f"==> Running Hub v2 Android UI E2E step (carrier={args.hub_carrier}, sni={args.hub_sni})", flush=True)
+            hub_res = run_hub_e2e_step(
+                dev,
+                work,
+                shots,
+                hub_carrier=args.hub_carrier,
+                hub_sni=args.hub_sni,
+            )
+            receipt["steps"]["hub_v2_ui_e2e"] = hub_res
+            assert hub_res["ok"], f"Hub v2 Android UI E2E failed: {hub_res}"
+
         # Write receipt & Markdown report
         (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         uid_ok_count = sum(1 for v in uid_routing.values() if v["ok"])
@@ -665,12 +864,20 @@ def main() -> int:
             f"- Live Capsule MTU 1300 B switch (Internal 1500 B > Capsule 1300 B): **{'PASS' if receipt['steps']['live_capsule_mtu_1300']['ping_1500b_df_ok'] else 'FAIL'}**",
             f"- Dedicated Jumbo Internal MTU `{tun0_mtu}` B > Capsule MTU `1300` B (3528 B DF ping + max outer IP `{max_outer_ip}` B <= 1300 across `{len(ip_lens)}` captured UDP packets): **{'PASS' if receipt['steps']['jumbo_internal4096_over_capsule1300']['outer_wire_strictly_le_1300'] and p_jumbo['ok'] else 'FAIL'}**",
             f"- Reconnect & Disconnect teardown: **{'PASS' if receipt['steps']['reconnect_and_disconnect']['disconnected_cleanly'] else 'FAIL'}**",
+        ]
+        if "hub_v2_ui_e2e" in receipt["steps"]:
+            h = receipt["steps"]["hub_v2_ui_e2e"]
+            md.append(
+                f"- Hub v2 (`l2tunnel://v1/hub-connect`, `{h['carrier']}`) deep-link import, Keystore sealing, Overview `Connected` state, 5/5 TUN ping (`{h['ping'].get('avg_ms')} ms`), and Disconnect: "
+                f"**{'PASS' if h['ok'] else 'FAIL'}**"
+            )
+        md.extend([
             "",
             "## Android Speed Matrix (Real UI + Real `l2tunneld` Server)",
             "",
             "| Case | Cover | Internal MTU | Capsule MTU | Ping Avg (ms) | Loss (%) | Tunnel DL (Mbit/s) | Tunnel UL (Mbit/s) | Outer Max IP (B) |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
+        ])
         for row in receipt["android_speed_matrix"]:
             md.append(
                 f"| `{row['case']}` | `{row['cover']}` | {row['internal_mtu']} | {row['capsule_mtu']} | "

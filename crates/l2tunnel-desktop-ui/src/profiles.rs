@@ -280,7 +280,12 @@ pub fn section(ui: &mut egui::Ui, model: &mut Model, state: &mut ProfileState) -
                     } else {
                         "Delete"
                     };
-                    if ui.button(label).clicked() {
+                    let del_btn = if confirming {
+                        crate::pages::danger_button(label)
+                    } else {
+                        egui::Button::new(label)
+                    };
+                    if ui.add(del_btn).clicked() {
                         if confirming {
                             state.confirm = None;
                             commands.extend(model.change_profile(ProfileChange::Delete {
@@ -307,7 +312,10 @@ pub fn section(ui: &mut egui::Ui, model: &mut Model, state: &mut ProfileState) -
         {
             open_new(state);
         }
-        if ui.button("✨ Quick Setup Wizard…").clicked() {
+        if ui
+            .add(crate::pages::primary_button("✨ Quick Setup Wizard…"))
+            .clicked()
+        {
             state.wizard.open = true;
         }
         ui.separator();
@@ -436,8 +444,7 @@ fn import(model: &mut Model, state: &mut ProfileState) {
 
 /// Draw the editor, wizard, and file chooser windows (any page); returns exchanges.
 pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) -> Vec<Command> {
-    crate::wizard_panel::show(ctx, model, state);
-    let mut commands = Vec::new();
+    let mut commands = crate::wizard_panel::show(ctx, model, state);
     if let Some((target, path)) = browse::show(ctx, &mut state.browser) {
         let text = path.display().to_string();
         if target == "import" {
@@ -506,8 +513,11 @@ pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState)
                 ui.spinner();
                 return;
             }
+            let scroll_max = (ui.available_height() - 140.0)
+                .min(ctx.content_rect().height() - 220.0)
+                .max(200.0);
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 220.0).max(200.0))
+                .max_height(scroll_max)
                 .show(ui, |ui| {
                     form(ui, model, editor, &mut state.browser);
                 });
@@ -574,7 +584,7 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                     ui.label(text).on_hover_text(field.option);
                     let value = editor.values.entry(field.option.to_owned()).or_default();
                     input(ui, field, value, &devices, browser);
-                    ui.weak(field.help);
+                    ui.add(egui::Label::new(egui::RichText::new(field.help).weak()).wrap());
                     ui.end_row();
                 }
             });
@@ -743,9 +753,12 @@ fn footer(
     ui.horizontal_wrapped(|ui| {
         let ready =
             validation.errors.is_empty() && document.is_ok() && !model.busy() && !editor.saving;
-        if ui
-            .add_enabled(ready, egui::Button::new("💾 Save"))
-            .clicked()
+        let save_btn = if ready {
+            crate::pages::primary_button("💾 Save")
+        } else {
+            egui::Button::new("💾 Save")
+        };
+        if ui.add_enabled(ready, save_btn).clicked()
             && let Ok(document) = &document
         {
             editor.saving = true;

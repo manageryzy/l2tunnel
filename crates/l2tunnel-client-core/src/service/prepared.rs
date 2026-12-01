@@ -669,6 +669,7 @@ impl Prepared {
                         OuterTransport::Quic(profiles),
                         OuterClient::Quic {
                             roots,
+                            sni,
                             server_pin,
                             server_name,
                             ..
@@ -684,8 +685,9 @@ impl Prepared {
                             ));
                         }
                         for profile in profiles.into_iter().flatten() {
-                            l2tunnel_quic::ClientConfig::from_der_roots_with_pin(
+                            l2tunnel_quic::ClientConfig::from_der_roots_with_policy(
                                 roots,
+                                sni.clone(),
                                 *server_pin,
                                 profile,
                                 l2tunnel_quic::EndpointLimits::default(),

@@ -32,6 +32,12 @@ class FdBrokerServer(
     private val protectFd: (Int) -> Boolean,
     private val establishTun: () -> ParcelFileDescriptor?,
     private val onReady: () -> Unit,
+    /**
+     * When true (privileged root sessions launched via `su` or Shizuku UID 0), also accept
+     * connections whose `SO_PEERCRED` UID is `0` alongside our own app UID. The broker's
+     * abstract socket name always includes a 128-bit random nonce.
+     */
+    private val allowRootPeer: Boolean = false,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val server = LocalServerSocket(abstractName)
@@ -63,7 +69,8 @@ class FdBrokerServer(
         try {
             client.soTimeout = 4000
             val cred = client.peerCredentials
-            if (cred.uid != Process.myUid()) {
+            val allowed = cred.uid == Process.myUid() || (allowRootPeer && cred.uid == 0)
+            if (!allowed) {
                 Log.w(TAG, "Rejected FD broker connection from foreign UID ${cred.uid}")
                 return
             }

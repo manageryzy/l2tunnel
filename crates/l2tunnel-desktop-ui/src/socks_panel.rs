@@ -161,7 +161,7 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut SocksForm) -> Vec<
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let proxy_badge = if status.proxy_active {
-                    "needs: tcp-proxy profile ✓"
+                    "needs: tcp-proxy profile ✔"
                 } else {
                     "needs: tcp-proxy profile (inactive)"
                 };
@@ -376,7 +376,7 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut SocksForm) -> Vec<
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
                         for header in [
-                            "flow", "client", "target", "↑ sent", "↓ recv", "state", "detail",
+                            "flow", "client", "target", "TX sent", "RX recv", "state", "detail",
                         ] {
                             ui.strong(header);
                         }

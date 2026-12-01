@@ -54,6 +54,7 @@ pub(super) fn accepted(
                 "--path-mtu",
                 "--repair",
                 "--overhead-bytes",
+                "--layer",
             ],
             &["--force"],
         ),
@@ -89,6 +90,7 @@ pub(super) enum LocalToolCommand {
         path_mtu: u16,
         repair: Option<Repair>,
         overhead_bytes: Option<u16>,
+        tap_layer: bool,
         force: bool,
     },
 }
@@ -192,6 +194,19 @@ pub(super) fn parse(
                 ),
                 None => None,
             };
+            let tap_layer = match options
+                .get("--layer")
+                .map(|s| s.trim().to_ascii_lowercase())
+            {
+                None => false,
+                Some(s) if s == "tun" => false,
+                Some(s) if s == "tap" => true,
+                Some(other) => {
+                    return Err(usage(format!(
+                        "unsupported --layer '{other}' (expected tun or tap)"
+                    )));
+                }
+            };
             Ok(LocalToolCommand::PlanTune {
                 input,
                 output,
@@ -199,6 +214,7 @@ pub(super) fn parse(
                 path_mtu,
                 repair,
                 overhead_bytes,
+                tap_layer,
                 force: flag("--force"),
             })
         }
@@ -439,6 +455,7 @@ fn run_inner(command: LocalToolCommand, json: bool, out: &mut dyn Write) -> Resu
             path_mtu,
             repair,
             overhead_bytes,
+            tap_layer,
             force,
         } => tune_common_plan_file(
             Path::new(&input),
@@ -447,6 +464,7 @@ fn run_inner(command: LocalToolCommand, json: bool, out: &mut dyn Write) -> Resu
             path_mtu,
             repair,
             overhead_bytes,
+            tap_layer,
             force,
             json,
             out,
@@ -465,6 +483,7 @@ pub fn tune_common_plan_file(
     path_mtu: u16,
     repair: Option<Repair>,
     overhead_bytes: Option<u16>,
+    tap_layer: bool,
     force: bool,
     json: bool,
     out: &mut dyn Write,
@@ -522,6 +541,11 @@ pub fn tune_common_plan_file(
             )
             .map_err(|e| format!("overhead adjustment failed: {e}"))?;
         }
+    }
+    if tap_layer {
+        tuned = tuned
+            .with_tap_layer()
+            .map_err(|e| format!("TAP layer adjustment failed: {e}"))?;
     }
     let mut tuned_bytes = [0u8; DESCRIPTOR_BYTES];
     tuned

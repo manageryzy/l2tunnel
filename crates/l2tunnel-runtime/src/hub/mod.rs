@@ -52,6 +52,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -227,6 +228,103 @@ pub fn hub_quic_limits(max_connections: usize, handshake_timeout: Duration) -> Q
     }
 }
 
+/// Per-stage UDP handshake and data-plane diagnostic counters for [`HubServer`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HubUdpStatsSnapshot {
+    /// Total UDP `M1` handshake initiations received.
+    pub m1_received: u64,
+    /// UDP `M1` initiations rejected (capacity, malformed, or failed auth).
+    pub m1_rejected: u64,
+    /// Duplicate UDP `M1` initiations answered with cached `M2` bytes.
+    pub m1_replayed: u64,
+    /// Total UDP `M2` handshake responses transmitted (initial + replays).
+    pub m2_sent: u64,
+    /// Total UDP `C_CONF` confirmations received.
+    pub c_conf_received: u64,
+    /// UDP `C_CONF` confirmations rejected (unknown/expired or invalid MAC/digest).
+    pub c_conf_rejected: u64,
+    /// Total UDP `S_CONF` confirmations transmitted (initial + replays).
+    pub s_conf_sent: u64,
+    /// Duplicate UDP `C_CONF` confirmations answered with cached `S_CONF` without creating a second session.
+    pub s_conf_replayed: u64,
+    /// Pending UDP handshakes pruned on timeout before receiving `C_CONF`.
+    pub handshakes_expired: u64,
+    /// Total UDP datagrams received on the hub UDP socket.
+    pub rx_datagrams: u64,
+    /// Incoming UDP datagrams rejected by cover header peek.
+    pub rx_peek_rejected: u64,
+    /// Established-phase UDP datagrams referencing an unknown CID/SSRC.
+    pub rx_unknown_session: u64,
+    /// Established-phase UDP datagrams failing cover decode inside a peer worker.
+    pub rx_cover_decode_errors: u64,
+    /// Established-phase UDP datagrams failing AEAD authentication/replay open.
+    pub rx_aead_open_errors: u64,
+    /// Established-phase decrypted packets forwarded into the L2/L3 fabric.
+    pub rx_forwarded_to_fabric: u64,
+    /// Largest UDP datagram received on the hub socket (bytes).
+    pub rx_max_datagram_bytes: u64,
+    /// Established-phase UDP datagrams transmitted to peers.
+    pub tx_datagrams: u64,
+    /// UDP socket `send_to` errors (handshake or established data).
+    pub tx_send_errors: u64,
+    /// Largest UDP datagram transmitted by the hub socket (bytes).
+    pub tx_max_datagram_bytes: u64,
+}
+
+#[derive(Default)]
+struct HubUdpStats {
+    m1_received: AtomicU64,
+    m1_rejected: AtomicU64,
+    m1_replayed: AtomicU64,
+    m2_sent: AtomicU64,
+    c_conf_received: AtomicU64,
+    c_conf_rejected: AtomicU64,
+    s_conf_sent: AtomicU64,
+    s_conf_replayed: AtomicU64,
+    handshakes_expired: AtomicU64,
+    rx_datagrams: AtomicU64,
+    rx_peek_rejected: AtomicU64,
+    rx_unknown_session: AtomicU64,
+    rx_cover_decode_errors: AtomicU64,
+    rx_aead_open_errors: AtomicU64,
+    rx_forwarded_to_fabric: AtomicU64,
+    rx_max_datagram_bytes: AtomicU64,
+    tx_datagrams: AtomicU64,
+    tx_send_errors: AtomicU64,
+    tx_max_datagram_bytes: AtomicU64,
+}
+
+impl HubUdpStats {
+    fn observe_max(slot: &AtomicU64, value: usize) {
+        let val = u64::try_from(value).unwrap_or(u64::MAX);
+        slot.fetch_max(val, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> HubUdpStatsSnapshot {
+        HubUdpStatsSnapshot {
+            m1_received: self.m1_received.load(Ordering::Relaxed),
+            m1_rejected: self.m1_rejected.load(Ordering::Relaxed),
+            m1_replayed: self.m1_replayed.load(Ordering::Relaxed),
+            m2_sent: self.m2_sent.load(Ordering::Relaxed),
+            c_conf_received: self.c_conf_received.load(Ordering::Relaxed),
+            c_conf_rejected: self.c_conf_rejected.load(Ordering::Relaxed),
+            s_conf_sent: self.s_conf_sent.load(Ordering::Relaxed),
+            s_conf_replayed: self.s_conf_replayed.load(Ordering::Relaxed),
+            handshakes_expired: self.handshakes_expired.load(Ordering::Relaxed),
+            rx_datagrams: self.rx_datagrams.load(Ordering::Relaxed),
+            rx_peek_rejected: self.rx_peek_rejected.load(Ordering::Relaxed),
+            rx_unknown_session: self.rx_unknown_session.load(Ordering::Relaxed),
+            rx_cover_decode_errors: self.rx_cover_decode_errors.load(Ordering::Relaxed),
+            rx_aead_open_errors: self.rx_aead_open_errors.load(Ordering::Relaxed),
+            rx_forwarded_to_fabric: self.rx_forwarded_to_fabric.load(Ordering::Relaxed),
+            rx_max_datagram_bytes: self.rx_max_datagram_bytes.load(Ordering::Relaxed),
+            tx_datagrams: self.tx_datagrams.load(Ordering::Relaxed),
+            tx_send_errors: self.tx_send_errors.load(Ordering::Relaxed),
+            tx_max_datagram_bytes: self.tx_max_datagram_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Read-only status snapshot of a running multi-client [`HubServer`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HubSnapshot {
@@ -244,6 +342,8 @@ pub struct HubSnapshot {
     pub active_sessions: Vec<ActiveSession>,
     /// Data-plane fabric counters & FDB snapshot.
     pub fabric: FabricStatsSnapshot,
+    /// Per-stage UDP handshake and established data-plane counters.
+    pub udp: HubUdpStatsSnapshot,
 }
 
 /// Immutable server configuration for [`HubServer`].
@@ -288,6 +388,18 @@ struct PendingUdpHandshake {
     ssrc: SessionSsrc,
     client_cid: u64,
     remote_addr: SocketAddr,
+    m1_digest: [u8; 32],
+    m2_wire: Vec<u8>,
+    created: Instant,
+}
+
+/// Bounded confirmation replay entry retained after `C_CONF` activates a session,
+/// so a lost `S_CONF` can be retransmitted idempotently without creating a second session.
+struct CompletedUdpConfirmation {
+    c_conf_digest: [u8; 32],
+    s_conf_wire: Vec<u8>,
+    peer_id: HubPeerId,
+    generation: u64,
     created: Instant,
 }
 
@@ -323,6 +435,7 @@ pub struct HubServer {
     configured_peers: usize,
     sessions: Arc<Mutex<SessionTable>>,
     peer_cancels: PeerCancelMap,
+    udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -361,6 +474,7 @@ impl HubServer {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?,
         ));
         let peer_cancels: PeerCancelMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let udp_stats = Arc::new(HubUdpStats::default());
         let registry = Arc::new(config.registry);
         let peer_psks = Arc::new(config.peer_psks);
         let server_secret = Arc::new(config.server_noise_secret);
@@ -423,6 +537,7 @@ impl HubServer {
             let actual = socket.local_addr()?;
             let udp_sessions = Arc::clone(&sessions);
             let udp_cancels = Arc::clone(&peer_cancels);
+            let udp_stats_ref = Arc::clone(&udp_stats);
             let udp_registry = Arc::clone(&registry);
             let udp_psks = Arc::clone(&peer_psks);
             let udp_secret = Arc::clone(&server_secret);
@@ -442,6 +557,7 @@ impl HubServer {
                     udp_psks,
                     udp_sessions,
                     udp_cancels,
+                    udp_stats_ref,
                     udp_fabric_tx,
                     udp_timeout,
                     udp_shutdown,
@@ -613,6 +729,7 @@ impl HubServer {
             configured_peers: registry.len(),
             sessions,
             peer_cancels,
+            udp_stats,
             fabric_tx,
             shutdown_tx,
             tasks,
@@ -693,6 +810,7 @@ impl HubServer {
             configured_peers: self.configured_peers,
             active_sessions,
             fabric,
+            udp: self.udp_stats.snapshot(),
         })
     }
 
@@ -795,6 +913,7 @@ fn spawn_udp_peer_worker(
     mut ingress_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     sessions: Arc<Mutex<SessionTable>>,
     peer_cancels: PeerCancelMap,
+    udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     clock_origin: Instant,
     mut shutdown: watch::Receiver<bool>,
@@ -824,6 +943,7 @@ fn spawn_udp_peer_worker(
                         break;
                     };
                     let Ok(decoded) = cover.decode(&datagram) else {
+                        udp_stats.rx_cover_decode_errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Ok(opened) = receiver.open(
@@ -831,6 +951,7 @@ fn spawn_udp_peer_worker(
                         decoded.protected,
                         &mut plain_buf,
                     ) else {
+                        udp_stats.rx_aead_open_errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     if remote_addr != src_addr {
@@ -845,10 +966,15 @@ fn spawn_udp_peer_worker(
                             );
                         }
                     }
-                    let _ = fabric_tx.try_send(FabricCommand::ClientPacket {
-                        peer_id,
-                        packet: plain_buf[..opened.bytes].to_vec(),
-                    });
+                    if fabric_tx
+                        .try_send(FabricCommand::ClientPacket {
+                            peer_id,
+                            packet: plain_buf[..opened.bytes].to_vec(),
+                        })
+                        .is_ok()
+                    {
+                        udp_stats.rx_forwarded_to_fabric.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 maybe_out = vport.recv_from_fabric() => {
                     let Some(payload) = maybe_out else {
@@ -866,7 +992,15 @@ fn spawn_udp_peer_worker(
                             media_timestamp: MediaTimestamp(tx_pkt_num.wrapping_mul(160)),
                         };
                         if let Ok(wire_len) = cover.encode(meta, &seal_buf[..sealed.bytes], &mut wire_buf) {
-                            let _ = socket.send_to(&wire_buf[..wire_len], remote_addr).await;
+                            match socket.send_to(&wire_buf[..wire_len], remote_addr).await {
+                                Ok(_) => {
+                                    udp_stats.tx_datagrams.fetch_add(1, Ordering::Relaxed);
+                                    HubUdpStats::observe_max(&udp_stats.tx_max_datagram_bytes, wire_len);
+                                }
+                                Err(_) => {
+                                    udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                 }
@@ -887,6 +1021,7 @@ async fn run_udp_demux_loop(
     peer_psks: Arc<BTreeMap<HubPeerId, Zeroizing<[u8; 32]>>>,
     sessions: Arc<Mutex<SessionTable>>,
     peer_cancels: PeerCancelMap,
+    udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
@@ -895,6 +1030,7 @@ async fn run_udp_demux_loop(
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut wire_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut pending: BTreeMap<[u8; 16], PendingUdpHandshake> = BTreeMap::new();
+    let mut completed: BTreeMap<[u8; 16], CompletedUdpConfirmation> = BTreeMap::new();
     let mut active_udp: BTreeMap<HubPeerId, UdpPeerHandle> = BTreeMap::new();
 
     loop {
@@ -909,6 +1045,8 @@ async fn run_udp_demux_loop(
                 let Ok((len, src_addr)) = recv_res else {
                     continue;
                 };
+                udp_stats.rx_datagrams.fetch_add(1, Ordering::Relaxed);
+                HubUdpStats::observe_max(&udp_stats.rx_max_datagram_bytes, len);
                 let now_micros = u64::try_from(clock_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let datagram = &rx_buf[..len];
                 let Some(PeekedUdpCover {
@@ -919,6 +1057,7 @@ async fn run_udp_demux_loop(
                     ssrc: ssrc_opt,
                 }) = peek_udp_cover(datagram)
                 else {
+                    udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
 
@@ -934,18 +1073,30 @@ async fn run_udp_demux_loop(
                         }
                     });
                     let Some(sess) = matched else {
+                        udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     if let Some(handle) = active_udp.get(&sess.peer_id)
                         && handle.generation == sess.generation
                     {
                         let _ = handle.ingress_tx.try_send((src_addr, datagram.to_vec()));
+                    } else {
+                        udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
                     }
                     continue;
                 }
 
-                // Handshake phase: prune stale pending entries first.
+                // Handshake phase: prune stale pending & confirmation-replay entries first.
+                let before_pending = pending.len();
                 pending.retain(|_, p| p.created.elapsed() < handshake_timeout);
+                let expired = before_pending.saturating_sub(pending.len());
+                if expired > 0 {
+                    udp_stats
+                        .handshakes_expired
+                        .fetch_add(u64::try_from(expired).unwrap_or(u64::MAX), Ordering::Relaxed);
+                }
+                completed.retain(|_, c| c.created.elapsed() < handshake_timeout);
+
                 let bootstrap_cover = match cover_for_session(appearance, 0, 0, 0, 0) {
                     Ok(c) => c,
                     Err(_) => continue,
@@ -962,10 +1113,12 @@ async fn run_udp_demux_loop(
                     Err(_) => bootstrap_cover,
                 };
                 let Ok(decoded) = hs_cover.decode(datagram) else {
+                    udp_stats.rx_cover_decode_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 let body = decoded.protected;
                 if body.len() < 21 || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC {
+                    udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let msg_kind = body[4];
@@ -974,6 +1127,32 @@ async fn run_udp_demux_loop(
                 let payload = &body[21..];
 
                 if msg_kind == HUB_MSG_M1 {
+                    udp_stats.m1_received.fetch_add(1, Ordering::Relaxed);
+                    let m1_digest = policy_digest_from_metadata(payload);
+                    if let Some(existing) = pending.get(&sess_bytes) {
+                        if existing.m1_digest == m1_digest {
+                            match socket.send_to(&existing.m2_wire, src_addr).await {
+                                Ok(_) => {
+                                    udp_stats.m1_replayed.fetch_add(1, Ordering::Relaxed);
+                                    udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
+                                    HubUdpStats::observe_max(
+                                        &udp_stats.tx_max_datagram_bytes,
+                                        existing.m2_wire.len(),
+                                    );
+                                }
+                                Err(_) => {
+                                    udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    if completed.contains_key(&sess_bytes) {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let per_ip_pending = pending
                         .values()
                         .filter(|p| p.remote_addr.ip() == src_addr.ip())
@@ -982,6 +1161,7 @@ async fn run_udp_demux_loop(
                         || per_ip_pending >= MAX_PENDING_HANDSHAKES_PER_IP
                         || payload.len() < 12
                     {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let client_cid = u64::from_be_bytes([
@@ -1012,13 +1192,16 @@ async fn run_udp_demux_loop(
                         Time(now_micros),
                         &mut rng,
                     ) else {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
 
                     let Ok(cid_raw) = random_bytes::<8>() else {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Ok(ssrc_raw) = random_bytes::<4>() else {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let assigned_cid = SessionCid(u64::from_be_bytes(cid_raw).max(1));
@@ -1063,13 +1246,16 @@ async fn run_udp_demux_loop(
                         },
                     );
                     if read_res.is_err() {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let Some(peer_id) = resolved_peer else {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let mut m2_buf = [0u8; 512];
                     let Ok(f2) = responder.write_response(Time(now_micros), &mut m2_buf) else {
+                        udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let mut resp_body = Vec::with_capacity(21 + f2.bytes);
@@ -1086,7 +1272,10 @@ async fn run_udp_demux_loop(
                         client_ssrc,
                     ) {
                         Ok(c) => c,
-                        Err(_) => continue,
+                        Err(_) => {
+                            udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     };
                     let meta = PacketMeta {
                         phase: CoverPhase::Handshake,
@@ -1094,7 +1283,16 @@ async fn run_udp_demux_loop(
                         media_timestamp: MediaTimestamp(1),
                     };
                     if let Ok(n) = reply_cover.encode(meta, &resp_body, &mut wire_buf) {
-                        let _ = socket.send_to(&wire_buf[..n], src_addr).await;
+                        let m2_wire = wire_buf[..n].to_vec();
+                        match socket.send_to(&m2_wire, src_addr).await {
+                            Ok(_) => {
+                                udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
+                                HubUdpStats::observe_max(&udp_stats.tx_max_datagram_bytes, n);
+                            }
+                            Err(_) => {
+                                udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         pending.insert(
                             sess_bytes,
                             PendingUdpHandshake {
@@ -1106,12 +1304,42 @@ async fn run_udp_demux_loop(
                                 ssrc: assigned_ssrc,
                                 client_cid,
                                 remote_addr: src_addr,
+                                m1_digest,
+                                m2_wire,
                                 created: Instant::now(),
                             },
                         );
                     }
                 } else if msg_kind == HUB_MSG_C_CONF {
+                    udp_stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
+                    let c_conf_digest = policy_digest_from_metadata(payload);
+                    if let Some(done) = completed.get(&sess_bytes) {
+                        let still_active = sessions.lock().ok().is_some_and(|guard| {
+                            guard
+                                .get_peer(done.peer_id)
+                                .is_some_and(|s| s.generation == done.generation)
+                        });
+                        if done.c_conf_digest == c_conf_digest && still_active {
+                            match socket.send_to(&done.s_conf_wire, src_addr).await {
+                                Ok(_) => {
+                                    udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
+                                    udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
+                                    HubUdpStats::observe_max(
+                                        &udp_stats.tx_max_datagram_bytes,
+                                        done.s_conf_wire.len(),
+                                    );
+                                }
+                                Err(_) => {
+                                    udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
                     let Some(mut pend) = pending.remove(&sess_bytes) else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     if pend
@@ -1119,6 +1347,7 @@ async fn run_udp_demux_loop(
                         .read_confirmation(Time(now_micros), payload)
                         .is_err()
                     {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let mut sconf_buf = [0u8; 256];
@@ -1126,9 +1355,11 @@ async fn run_udp_demux_loop(
                         .responder
                         .write_confirmation(Time(now_micros), &mut sconf_buf)
                     else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Ok(est) = pend.responder.finish_with_confirmation(Time(now_micros)) else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let mut root = est.root;
@@ -1138,6 +1369,7 @@ async fn run_udp_demux_loop(
                         security_limits(),
                         Protection::ChaCha20Poly1305,
                     ) else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Ok(receiver) = root.receiver(
@@ -1146,14 +1378,17 @@ async fn run_udp_demux_loop(
                         security_limits(),
                         Protection::ChaCha20Poly1305,
                     ) else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Some(record) = registry.get(pend.peer_id).cloned() else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let Ok((vport, handle)) =
                         virtual_port_pair(mode.packet_layer(), HUB_PORT_QUEUE_CAPACITY)
                     else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let port_sender = handle.sender_clone();
@@ -1167,9 +1402,15 @@ async fn run_udp_demux_loop(
                             now_micros,
                         ) {
                             Ok((s, _displaced)) => s,
-                            Err(_) => continue,
+                            Err(_) => {
+                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                         },
-                        Err(_) => continue,
+                        Err(_) => {
+                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     };
                     let Ok(sess_cover) = cover_for_session(
                         pend.appearance,
@@ -1178,6 +1419,7 @@ async fn run_udp_demux_loop(
                         pend.ssrc.0,
                         pend.ssrc.0,
                     ) else {
+                        udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
                     let peer_id = pend.peer_id;
@@ -1208,17 +1450,19 @@ async fn run_udp_demux_loop(
                         sess_cover,
                         sender,
                         receiver,
-                        pend.remote_addr,
+                        src_addr,
                         vport,
                         ingress_rx,
                         Arc::clone(&sessions),
                         Arc::clone(&peer_cancels),
+                        Arc::clone(&udp_stats),
                         fabric_tx.clone(),
                         clock_origin,
                         shutdown.clone(),
                         cancel_rx,
                     );
-                    // Send server confirmation back to client.
+                    // Send server confirmation back to client and retain bounded replay entry
+                    // so duplicate C_CONF recovers a lost S_CONF without installing a 2nd session.
                     let mut conf_body = Vec::with_capacity(21 + fs.bytes);
                     conf_body.extend_from_slice(&HUB_UDP_HANDSHAKE_MAGIC);
                     conf_body.push(HUB_MSG_S_CONF);
@@ -1230,7 +1474,35 @@ async fn run_udp_demux_loop(
                         media_timestamp: MediaTimestamp(2),
                     };
                     if let Ok(n) = sess_cover.encode(meta, &conf_body, &mut wire_buf) {
-                        let _ = socket.send_to(&wire_buf[..n], src_addr).await;
+                        let s_conf_wire = wire_buf[..n].to_vec();
+                        completed.retain(|_, c| c.peer_id != peer_id);
+                        if completed.len() >= MAX_PENDING_HANDSHAKES_TOTAL
+                            && let Some(oldest_key) = completed
+                                .iter()
+                                .min_by_key(|(_, v)| v.created)
+                                .map(|(k, _)| *k)
+                        {
+                            completed.remove(&oldest_key);
+                        }
+                        completed.insert(
+                            sess_bytes,
+                            CompletedUdpConfirmation {
+                                c_conf_digest,
+                                s_conf_wire: s_conf_wire.clone(),
+                                peer_id,
+                                generation,
+                                created: Instant::now(),
+                            },
+                        );
+                        match socket.send_to(&s_conf_wire, src_addr).await {
+                            Ok(_) => {
+                                udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
+                                HubUdpStats::observe_max(&udp_stats.tx_max_datagram_bytes, n);
+                            }
+                            Err(_) => {
+                                udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -1727,10 +1999,51 @@ pub struct HubClient {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Optional Unix socket protector callback invoked before sending or connecting
+/// an outer hub client socket (used on Android for `VpnService.protect()`).
+#[cfg(unix)]
+pub type HubSocketProtector =
+    Arc<dyn Fn(std::os::fd::BorrowedFd<'_>) -> io::Result<()> + Send + Sync>;
+
+#[cfg(unix)]
+type MaybeProtector = Option<HubSocketProtector>;
+#[cfg(not(unix))]
+type MaybeProtector = ();
+
+#[cfg(unix)]
+fn apply_protector<T: std::os::fd::AsFd>(protector: &MaybeProtector, socket: &T) -> io::Result<()> {
+    if let Some(cb) = protector {
+        cb(socket.as_fd())?;
+    }
+    Ok(())
+}
+
 impl HubClient {
     /// Connect and authenticate to a multi-client [`HubServer`], returning the verified
     /// read-only [`AssignedDebugInfo`] (forced VNI, domain ID, VRF, IP, isolation).
     pub async fn connect(config: HubClientConfig) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::connect_inner(config, None).await
+        }
+        #[cfg(not(unix))]
+        {
+            Self::connect_inner(config, ()).await
+        }
+    }
+
+    /// Connect and authenticate to a multi-client [`HubServer`], protecting every
+    /// outer UDP/TCP/QUIC socket via `protector` before sending or connecting
+    /// (used on Android for `VpnService.protect()`).
+    #[cfg(unix)]
+    pub async fn connect_with_socket_protector(
+        config: HubClientConfig,
+        protector: Option<HubSocketProtector>,
+    ) -> io::Result<Self> {
+        Self::connect_inner(config, protector).await
+    }
+
+    async fn connect_inner(config: HubClientConfig, protector: MaybeProtector) -> io::Result<Self> {
         match config.carrier {
             HubClientCarrier::Udp { remote, appearance } => {
                 connect_hub_udp(
@@ -1743,6 +2056,7 @@ impl HubClient {
                     config.psk,
                     config.member_pkcs8,
                     config.handshake_timeout,
+                    protector,
                 )
                 .await
             }
@@ -1762,6 +2076,7 @@ impl HubClient {
                     config.psk,
                     config.member_pkcs8,
                     config.handshake_timeout,
+                    protector,
                 )
                 .await
             }
@@ -1781,6 +2096,7 @@ impl HubClient {
                     config.psk,
                     config.member_pkcs8,
                     config.handshake_timeout,
+                    protector,
                 )
                 .await
             }
@@ -1834,6 +2150,7 @@ async fn connect_hub_udp(
     psk: Option<Zeroizing<[u8; 32]>>,
     member_pkcs8: Zeroizing<Vec<u8>>,
     handshake_timeout: Duration,
+    protector: MaybeProtector,
 ) -> io::Result<HubClient> {
     let bind_addr: SocketAddr = if remote.is_ipv6() {
         "[::]:0".parse().map_err(io::Error::other)?
@@ -1841,6 +2158,10 @@ async fn connect_hub_udp(
         "0.0.0.0:0".parse().map_err(io::Error::other)?
     };
     let socket = UdpSocket::bind(bind_addr).await?;
+    #[cfg(unix)]
+    apply_protector(&protector, &socket)?;
+    #[cfg(not(unix))]
+    let _ = &protector;
     let session_id = SessionId(random_bytes::<16>()?);
     let client_cid = u64::from_be_bytes(random_bytes::<8>()?).max(1);
     let client_ssrc = u32::from_be_bytes(random_bytes::<4>()?).max(1);
@@ -1896,6 +2217,12 @@ async fn connect_hub_udp(
     m1_body.extend_from_slice(&client_ssrc.to_be_bytes());
     m1_body.extend_from_slice(&m1_buf[..f1.bytes]);
 
+    const HUB_UDP_RETRY_INITIAL: Duration = Duration::from_millis(250);
+    const HUB_UDP_RETRY_MAX: Duration = Duration::from_secs(2);
+
+    let started = Instant::now();
+    let overall_deadline = started + handshake_timeout;
+
     let hs_send_cover = cover_for_session(appearance, client_cid, 0, client_ssrc, 0)?;
     let mut wire_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let n1 = hs_send_cover
@@ -1909,40 +2236,89 @@ async fn connect_hub_udp(
             &mut wire_buf,
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    socket.send_to(&wire_buf[..n1], remote).await?;
+    let m1_wire = wire_buf[..n1].to_vec();
 
+    // Stage 1: M1 -> M2 with bounded deadline-driven retries.
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
-    let (n2, _) = tokio::time::timeout(handshake_timeout, socket.recv_from(&mut rx_buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub UDP M2 timeout"))??;
-    let peek2 = peek_udp_cover(&rx_buf[..n2])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid M2 cover"))?;
-    let hs_recv_cover = cover_for_session(
-        appearance,
-        client_cid,
-        peek2.src_cid.unwrap_or(0),
-        client_ssrc,
-        peek2.ssrc.unwrap_or(0),
-    )?;
-    let dec2 = hs_recv_cover
-        .decode(&rx_buf[..n2])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-    if dec2.protected.len() < 21
-        || dec2.protected[0..4] != HUB_UDP_HANDSHAKE_MAGIC
-        || dec2.protected[4] != HUB_MSG_M2
-        || dec2.protected[5..21] != session_id.0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bad M2 envelope",
-        ));
-    }
-    initiator
-        .read_response(Time(120), &dec2.protected[21..])
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+    let mut m1_attempts: u32 = 0;
+    let mut retry_delay = HUB_UDP_RETRY_INITIAL;
+    let assigned = 'm2_exchange: loop {
+        let now = Instant::now();
+        if now >= overall_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "hub UDP handshake failed at stage=m2_wait (remote={remote}, m1_attempts={m1_attempts}, elapsed_ms={})",
+                    started.elapsed().as_millis()
+                ),
+            ));
+        }
+        m1_attempts = m1_attempts.saturating_add(1);
+        socket.send_to(&m1_wire, remote).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("hub UDP handshake failed at stage=m1_send (remote={remote}, attempt={m1_attempts}): {e}"),
+            )
+        })?;
+        let step_deadline = (Instant::now() + retry_delay).min(overall_deadline);
+        loop {
+            let remaining = step_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((n2, _))) => {
+                    let Some(peek2) = peek_udp_cover(&rx_buf[..n2]) else {
+                        continue;
+                    };
+                    let Ok(hs_recv_cover) = cover_for_session(
+                        appearance,
+                        client_cid,
+                        peek2.src_cid.unwrap_or(0),
+                        client_ssrc,
+                        peek2.ssrc.unwrap_or(0),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(dec2) = hs_recv_cover.decode(&rx_buf[..n2]) else {
+                        continue;
+                    };
+                    if dec2.protected.len() < 21
+                        || dec2.protected[0..4] != HUB_UDP_HANDSHAKE_MAGIC
+                        || dec2.protected[4] != HUB_MSG_M2
+                        || dec2.protected[5..21] != session_id.0
+                    {
+                        continue;
+                    }
+                    initiator
+                        .read_response(Time(120), &dec2.protected[21..])
+                        .map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("hub UDP handshake failed at stage=m2_auth (remote={remote}): {e:?}"),
+                            )
+                        })?;
+                    let info =
+                        AssignedDebugInfo::decode(initiator.response_metadata()).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("hub UDP handshake failed at stage=m2_metadata: {e:?}"),
+                            )
+                        })?;
+                    break 'm2_exchange info;
+                }
+                Ok(Err(e)) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("hub UDP handshake failed at stage=m2_wait (remote={remote}): {e}"),
+                    ));
+                }
+                Err(_) => break,
+            }
+        }
+        retry_delay = retry_delay.saturating_mul(2).min(HUB_UDP_RETRY_MAX);
+    };
 
-    let assigned = AssignedDebugInfo::decode(initiator.response_metadata())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     let policy_digest = policy_digest_from_metadata(initiator.response_metadata());
     initiator
         .set_policy_digest(policy_digest)
@@ -1976,27 +2352,70 @@ async fn connect_hub_udp(
             &mut wire_buf,
         )
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    socket.send_to(&wire_buf[..nc], remote).await?;
+    let cconf_wire = wire_buf[..nc].to_vec();
 
-    let (ns, _) = tokio::time::timeout(handshake_timeout, socket.recv_from(&mut rx_buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub UDP S_CONF timeout"))??;
-    let decs = sess_cover
-        .decode(&rx_buf[..ns])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-    if decs.protected.len() < 21
-        || decs.protected[0..4] != HUB_UDP_HANDSHAKE_MAGIC
-        || decs.protected[4] != HUB_MSG_S_CONF
-        || decs.protected[5..21] != session_id.0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bad S_CONF envelope",
-        ));
+    // Stage 2: C_CONF -> S_CONF with bounded deadline-driven retries (recovers dropped C_CONF or S_CONF).
+    let mut cconf_attempts: u32 = 0;
+    let mut retry_delay = HUB_UDP_RETRY_INITIAL;
+    'sconf_exchange: loop {
+        let now = Instant::now();
+        if now >= overall_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "hub UDP handshake failed at stage=s_conf_wait (remote={remote}, c_conf_attempts={cconf_attempts}, elapsed_ms={})",
+                    started.elapsed().as_millis()
+                ),
+            ));
+        }
+        cconf_attempts = cconf_attempts.saturating_add(1);
+        socket.send_to(&cconf_wire, remote).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("hub UDP handshake failed at stage=c_conf_send (remote={remote}, attempt={cconf_attempts}): {e}"),
+            )
+        })?;
+        let step_deadline = (Instant::now() + retry_delay).min(overall_deadline);
+        loop {
+            let remaining = step_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((ns, _))) => {
+                    let Ok(decs) = sess_cover.decode(&rx_buf[..ns]) else {
+                        continue;
+                    };
+                    if decs.protected.len() < 21
+                        || decs.protected[0..4] != HUB_UDP_HANDSHAKE_MAGIC
+                        || decs.protected[4] != HUB_MSG_S_CONF
+                        || decs.protected[5..21] != session_id.0
+                    {
+                        continue;
+                    }
+                    initiator
+                        .read_confirmation(Time(140), &decs.protected[21..])
+                        .map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("hub UDP handshake failed at stage=s_conf_auth (remote={remote}): {e:?}"),
+                            )
+                        })?;
+                    break 'sconf_exchange;
+                }
+                Ok(Err(e)) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "hub UDP handshake failed at stage=s_conf_wait (remote={remote}): {e}"
+                        ),
+                    ));
+                }
+                Err(_) => break,
+            }
+        }
+        retry_delay = retry_delay.saturating_mul(2).min(HUB_UDP_RETRY_MAX);
     }
-    initiator
-        .read_confirmation(Time(140), &decs.protected[21..])
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
     let est = initiator
         .finish_with_confirmation(Time(150))
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -2039,7 +2458,16 @@ async fn connect_hub_udp(
                 }
                 Some(new_bind) = roam_rx.recv() => {
                     if let Ok(rebound) = UdpSocket::bind(new_bind).await {
-                        active_sock = rebound;
+                        #[cfg(unix)]
+                        let ok = apply_protector(&protector, &rebound).is_ok();
+                        #[cfg(not(unix))]
+                        let ok = {
+                            let _ = &protector;
+                            true
+                        };
+                        if ok {
+                            active_sock = rebound;
+                        }
                     }
                 }
                 maybe_out = vport.recv_from_fabric() => {
@@ -2093,10 +2521,39 @@ async fn connect_hub_tcp(
     psk: Option<Zeroizing<[u8; 32]>>,
     member_pkcs8: Zeroizing<Vec<u8>>,
     handshake_timeout: Duration,
+    protector: MaybeProtector,
 ) -> io::Result<HubClient> {
-    let tcp = tokio::time::timeout(handshake_timeout, TcpStream::connect(remote))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub TCP connect timeout"))??;
+    let tcp = {
+        #[cfg(unix)]
+        {
+            if let Some(cb) = &protector {
+                let sock = if remote.is_ipv6() {
+                    tokio::net::TcpSocket::new_v6()?
+                } else {
+                    tokio::net::TcpSocket::new_v4()?
+                };
+                cb(std::os::fd::AsFd::as_fd(&sock))?;
+                tokio::time::timeout(handshake_timeout, sock.connect(remote))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "hub TCP connect timeout")
+                    })??
+            } else {
+                tokio::time::timeout(handshake_timeout, TcpStream::connect(remote))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "hub TCP connect timeout")
+                    })??
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &protector;
+            tokio::time::timeout(handshake_timeout, TcpStream::connect(remote))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub TCP connect timeout"))??
+        }
+    };
     let member = MemberKey::from_pkcs8(&member_pkcs8)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
     let session_cfg = SessionConfig {
@@ -2243,13 +2700,19 @@ async fn connect_hub_quic(
     psk: Option<Zeroizing<[u8; 32]>>,
     member_pkcs8: Zeroizing<Vec<u8>>,
     handshake_timeout: Duration,
+    protector: MaybeProtector,
 ) -> io::Result<HubClient> {
     let bind_addr: SocketAddr = if remote.is_ipv6() {
         "[::]:0".parse().map_err(io::Error::other)?
     } else {
         "0.0.0.0:0".parse().map_err(io::Error::other)?
     };
-    let endpoint = QuicClientEndpoint::bind(bind_addr, &qcfg)
+    let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+    #[cfg(unix)]
+    apply_protector(&protector, &std_sock)?;
+    #[cfg(not(unix))]
+    let _ = &protector;
+    let endpoint = QuicClientEndpoint::from_std_socket(std_sock, &qcfg)
         .map_err(|e| io::Error::other(format!("hub QUIC client bind: {e}")))?;
     let member = MemberKey::from_pkcs8(&member_pkcs8)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;

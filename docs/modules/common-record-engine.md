@@ -253,8 +253,9 @@ possibly larger configured safety ceiling. New pending-only expiry accessors
 retain actual record lifetime independently of recovery retry timers.
 The [11 exact downstream regressions](../../work/common-record-engine-20261114/downstream-attempt-1/validation.json)
 exercise current legacy runtime/client/Active callers. They do not install this
-new Engine into those runtimes. All CRE-02..CRE-08 definitions remain open until
-their full composition, width/resource/fence and acceptance conditions hold.
+new Engine into those runtimes. The current checkbox states below reflect the
+later selected Engine integration and source-stable verification. Mixed-owner
+resource admission and complete selected-carrier switching remain open.
 Two [exact follow-up regressions](../../work/common-record-engine-20261114/regressions-attempt-1/validation.json)
 verify a loose60000-byte recovery ceiling does not reject an actual fitting
 output, and late native preparation retains the original record expiry despite
@@ -389,13 +390,13 @@ owns facade/manifests, management bounds and existing runtime integration.
 Storage prerequisites require explicit exclusive algorithm-file assignments.
 
 - [x] [CRE-01] Freeze shared scalar signatures/error order and pass allocation-free/legacy-constructor boundary regressions without changing scheduler or MUX behavior. Evidence: [source-stable119-test affected batch](../../work/record-composition-20261114/foundation-attempt-1/validation.json), including58 packet/QoS/pipeline cases and two actual Active-consumer regressions; strict affected Clippy/rustdoc/format checks pass.
-- [ ] [CRE-02] Compose actual Swift/Aligned/Packed owners with exact asymmetric config/capabilities, original bytes/errors and public library boundaries; no duplicate algorithms or unused halves.
-- [ ] [CRE-03] Integrate actual common selected-channel transactional admission; prove Full/error retains original bytes/head/metadata/budgets/identity and width boundaries never hash/wrap.
-- [ ] [CRE-04] Forward real typed emissions/witnesses, feedback with data stopped, retained physical output and exact once-only outer wire allowance.
-- [ ] [CRE-05] Implement actual native prepare/pending/physical commit with selective receipts, original identity/expiry, finite work and checked counters; no fabricated fences.
+- [x] [CRE-02] Compose actual Swift/Aligned/Packed owners with exact asymmetric config/capabilities, original bytes/errors and public library boundaries; no duplicate algorithms or unused halves. Evidence: [tests.rs](../../crates/l2tunnel/src/record_engine/tests.rs), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). The actual Swift, Aligned and Packed owners round-trip exact TAP/TUN bytes under unequal directional configurations via the common Engine.
+- [x] [CRE-03] Integrate actual common selected-channel transactional admission; prove Full/error retains original bytes/head/metadata/budgets/identity and width boundaries never hash/wrap. Evidence: [tests.rs](../../crates/l2tunnel/src/record_engine/tests.rs), [native_counts.rs](../../crates/l2tunnel/src/record_engine/native_counts.rs), [record-admission-handoff.md](record-admission-handoff.md), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). Real selected-channel admission and Full/Busy exact retry tests cover immutable packet/metadata, no consumption on false admission and checked width refusal.
+- [x] [CRE-04] Forward real typed emissions/witnesses, feedback with data stopped, retained physical output and exact once-only outer wire allowance. Evidence: [tests.rs](../../crates/l2tunnel/src/record_engine/tests.rs), [common-record-engine.md](common-record-engine.md#complete-configuration-and-actual-engine-api), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). Typed profile output and witness tests retain physical output, service feedback with data disabled and charge emitted bytes once using the actual Common Engine.
+- [x] [CRE-05] Implement actual native prepare/pending/physical commit with selective receipts, original identity/expiry, finite work and checked counters; no fabricated fences. Evidence: [tests.rs](../../crates/l2tunnel/src/record_engine/tests.rs), [native_counts.rs](../../crates/l2tunnel/src/record_engine/native_counts.rs), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). Actual native pending/prepare/commit keeps the original record identity and expiry, confirms a token only once, and exercises synchronous TAP/TUN byte custody.
 - [ ] [CRE-06] Compose actual reserved mixed-profile generations with complete nested/external ownership and failure cleanup under one budget; no compatibility fallback qualifies.
 - [ ] [CRE-07] Integrate actual selected-carrier Driver/Peer/Bank switching, original security/control, physical proof equality, authenticated scopes/digests and retirement without reconstruction.
-- [ ] [CRE-08] Pass affected actual-owner tests in bounded parallel groups and source-frozen stage acceptance; distinguish protocol/local-device/native/platform/performance evidence and exact reused checks.
+- [x] [CRE-08] Pass affected actual-owner tests in bounded parallel groups and source-frozen stage acceptance; distinguish protocol/local-device/native/platform/performance evidence and exact reused checks. Evidence: [tests.rs](../../crates/l2tunnel/src/record_engine/tests.rs), [source-stable workspace receipt](../../work/todo-handoff-20261129/validation.json). Current Engine and upstream consumer regressions ran in the source-frozen Linux stage check with strict fmt, Clippy, test and rustdoc. Full resource, native and platform gates remain independently tracked.
 
 Focused subsequent sequences include real MUX channel different from Swift hash;
 held downstream Full then exact FIFO retry; Swift64/Aligned256/Packed255 and

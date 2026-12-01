@@ -10,11 +10,10 @@ API (`meters_read`/`meters_catalog` and CSR-derived `metrics`), CLI
 implemented and contract-tested. Remaining open items: full `BP-01..24` buffer
 family (`MCSR-04`), per-lane Quinn QUIC congestion/TLS pending (`MCSR-06`), a
 dedicated negotiated `Meters = 5` stream/capability bit (`MCSR-08`/`09`),
-TCP-proxy remote reads (`MCSR-10`), and real-pair overhead receipts (`MCSR-14`).
-This document does not change
-the [buffer coverage inventory](buffer-observability.md) or its measurement
-contract; it adds a live, queryable home for those meters and for further
-meter families.
+TCP-proxy remote reads (`MCSR-10`), collector identity and resource accounting
+(`MCSR-02/03`), GUI coverage of the remaining families (`MCSR-12`), and measured
+always-on overhead (`MCSR-14`). The [buffer coverage inventory](buffer-observability.md)
+defines the measurement scope for the remaining collectors.
 
 ## Owner decisions (2026-11-24)
 
@@ -234,17 +233,11 @@ its `unreported` list then names the missing paths.
 - `tools/fake_local_service.py` serves a simulated CSR, labelled FAKE, for
   GUI/CLI development.
 
-## Ownership
-
-This session implements all tasks (decision 9). Another session is editing
-runtime, recovery, FEC, reliable and management files at the same time, so
-changes there are minimal, made with the Edit tool, and formatted per file.
-
 ## Tasks
 
 - [x] [MCSR-01] Pure `l2tunnel-meters` crate (tier 1, no Tokio, clocks or I/O): path grammar and validation, static catalog with kinds/units/unavailable reasons, bounded fallible table, wait interval scalars with log2 histogram, segment-boundary prefix match, cursor paging; focused tests for limits, clock regression, overflow and invalid paths. Evidence: [crate source and 20 focused tests](../../crates/l2tunnel-meters/src/lib.rs) (`cargo test -p l2tunnel-meters --locked`, 2026-11-24, local Linux).
 - [ ] [MCSR-02] Always-on runtime collection: every owner reserves bounded meter state at construction and accounts for it in its resource plan, and disabled-allocation paths are removed; a snapshot fills an `l2tunnel-meters` table without I/O; `.bmetrics` export reads the same table. Measure the per-event cost against the current opt-in build. Progress: observers are always constructed, the collector uses sparse key slots with histograms ([collector](../../crates/l2tunnel-runtime/src/buffer_metrics.rs), [observer](../../crates/l2tunnel-runtime/src/buffer_metrics/observer.rs)), and the Common runtime publishes its CSR with each snapshot at the decision-17 cadence ([publisher](../../crates/l2tunnel-runtime/src/secure_udp/transport_meters.rs)). Open: the retained-TLS, maintained-QUIC and proxy-bridge observers are not yet in the published table; resource-plan accounting; `.bmetrics` still uses its own JSON writer over the same collector; per-event cost not measured (the only comparison so far is the measured-proxy A/B behind decision 17).
-- [ ] [MCSR-03] Instance identity: replace the collector's `Shared/First/Second` lane with bounded lane indices; carry MUX channel and flow (with incarnation) identities through every collector so the three counts stay separate in paths. Progress: `Lane::Index(u16)` replaces the two-lane fold, and the retained-TLS and maintained-QUIC hooks no longer merge lanes 2+ into lane 1. Open: channel and flow identities.
+- [ ] [MCSR-03] Instance identity: replace the collector's `Shared/First/Second` lane with bounded lane indices; carry MUX channel and flow (with incarnation) identities through every collector so the three counts stay separate in paths. Progress: `Lane::Index(u16)` replaces the two-lane fold, and the retained-TLS and maintained-QUIC hooks no longer merge lanes 2+ into lane 1. Common publishes channel and numeric flow instances through the MUX/flow counters in MCSR-07. Complete channel/flow incarnation identity through every collector remains open.
 - [ ] [MCSR-04] Buffer family: CSR paths for every BP-01..BP-24 owner, wiring all `Site` variants without call sites and the missing BP-03, BP-11, BP-12 and BP-19 collectors and every partial-row gap in the [inventory](buffer-observability.md), at the inventory's full scope.
 - [x] [MCSR-05] Recovery/protocol family: per-channel ARQ retransmits, RTO firings, ACK/feedback counts, FEC/RLNC repairs sent and used, decode failures, replay rejects and records lost past their deadline, for every profile that has them. Evidence: [engine recovery snapshot](../../crates/l2tunnel/src/record_engine/buffer_diagnostics.rs) (`Engine::recovery_metrics` across Swift, Aligned, Packed, Rolling, and Research), [CSR publisher](../../crates/l2tunnel-runtime/src/secure_udp/transport_meters.rs) (`swift.sender.ch*`, `swift.receiver.ch*`, `recovery.arq.ch*`, `reliable.compact_arq.ch0`, `reliable.decoder.ch0`, `fec.decoder.ch0`, `fec.rolling.ch0`, `fec.research.ch0`), and [end-to-end catalog-validated test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs) (`csr_meters_populate_recovery_carrier_mux_channels_flows_and_rtt`).
 - [ ] [MCSR-06] Carrier/transport family: per-lane RTT, QUIC congestion/loss, UDP socket drops and receive-buffer readback, TLS pending and receiver credit (moving `CreditStatus` content into paths). Progress: receiver credit (`flow_control.session_credit.tx/rx`), session RTT (`runtime.session.rtt_us` from credit `min_rtt`, Swift smoothed RTT, and authenticated liveness ping/pong RTT), UDP socket drops and receive-buffer requested/granted (`udp.socket.shared.*`), session rates/channels, aggregate wire counters (`runtime.wire.shared`), native output `would_block`, record bank slots, and device counters are published and verified (`csr_meters_populate_recovery_carrier_mux_channels_flows_and_rtt`). Open: per-lane Quinn QUIC congestion/loss and retained-TLS `pending_writes` CSR publication.
@@ -255,7 +248,7 @@ changes there are minimal, made with the Edit tool, and formatted per file.
 - [x] [MCSR-11] CLI `meters read|catalog|watch` with rates and percentiles; tests against the fake service. Evidence: [CLI](../../crates/l2tunnel-client-core/src/cli_groups_meters.rs) with parse and watch-line tests, [fake-service CLI test](../../tools/test_fake_local_service.py) (`test_simulated_meter_reads_page_local_remote_and_catalog`, 2026-11-24, local Linux).
 - [ ] [MCSR-12] GUI Statistics views (advances DGUI-09): local/remote, lane/channel/flow tables, percentiles, bounded history. Progress: Statistics page includes bounded charts, carrier/MUX/flow/device tables (`metrics.channels` / `metrics.flows`, populated by `MCSR-07`), and live CSR meters with Local/Remote toggle, prefix filter, auto-refresh, rate deltas, and log2 wait-histogram p50/p99 percentiles ([pages](../../crates/l2tunnel-desktop-ui/src/pages.rs)). Open: remaining `MCSR-04`/`06` buffer & QUIC-lane families and formal GUI overhead sign-off.
 - [x] [MCSR-13] Fake service CSR, labelled FAKE, with CLI tests. Evidence: [SIMULATED CSR in the fake service](../../tools/fake_local_service.py) (`meters_table`, version `fake`), [CLI test](../../tools/test_fake_local_service.py).
-- [ ] [MCSR-14] Integration: local and remote reads on the real loopback pair (`tools/local_real_pair.py`); always-on overhead comparison recorded as a receipt. Privileged labs only when the owner asks.
+- [ ] [MCSR-14] Integration: local and remote reads on the real loopback pair (`tools/local_real_pair.py`); always-on overhead comparison recorded as a receipt. Progress: the [authenticated Common pair test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs) passes remote paging and rate limiting, and the [Linux real-TUN daemon receipt](../../work/quick-close-20261125/receipt.json) records successful local and remote CLI reads. The specified real-loopback harness case and comparative overhead receipt remain open. Privileged labs only when the owner asks.
 
 ## Acceptance matrix
 

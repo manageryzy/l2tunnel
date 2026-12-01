@@ -82,16 +82,14 @@ class ProfileStore(
             null to (e.message ?: e.javaClass.simpleName)
         }
         val draft = profile ?: try {
+            val hubFile = File(dir, "hub.json")
             val clientFile = File(dir, "client.json")
-            if (clientFile.isFile) {
-                val vpnFile = File(dir, "android_vpn.json")
-                AndroidVpnProfile.parse(
-                    dir,
-                    clientFile.readText(),
-                    if (vpnFile.isFile) vpnFile.readText() else null,
-                )
-            } else {
-                null
+            val vpnFile = File(dir, "android_vpn.json")
+            val vpnText = if (vpnFile.isFile) vpnFile.readText() else null
+            when {
+                hubFile.isFile -> AndroidVpnProfile.parseHub(dir, hubFile.readText(), vpnText)
+                clientFile.isFile -> AndroidVpnProfile.parse(dir, clientFile.readText(), vpnText)
+                else -> null
             }
         } catch (_: Exception) {
             null
@@ -108,7 +106,7 @@ class ProfileStore(
             File(dir, "$secret${KeystoreSecretStore.ENC_SUFFIX}").isFile || File(dir, secret).isFile
         }
         val present = buildSet {
-            for (name in listOf("client.json", "android_vpn.json", "common.json", "noise-peer.pub", "noise-client.pub", "member.pub")) {
+            for (name in listOf("client.json", "hub.json", "server.cert.der", "android_vpn.json", "common.json", "noise-peer.pub", "noise-client.pub", "member.pub")) {
                 if (File(dir, name).isFile) add(name)
             }
             for (secret in secrets) add(secret)
@@ -222,14 +220,54 @@ class ProfileStore(
     }
 
     /**
-     * Builds a canonical `l2tunnel://v1/connect?...` share URI for profile `id`.
+     * Builds a canonical `l2tunnel://v1/connect?...` (1-to-1 Common) or
+     * `l2tunnel://v1/hub-connect?...` (Multi-Client Hub v2) share URI for profile `id`.
      * Omits all private keys unless `includeSecrets = true`.
      */
     fun exportShareUri(id: String, includeSecrets: Boolean = false): String {
         val dir = profileDir(id)
         val summary = summarize(dir)
         val prof = summary.editableProfile
-            ?: throw IOException("Profile '$id' has no valid client.json to share")
+            ?: throw IOException("Profile '$id' has no valid manifest to share")
+        if (prof.isHub) {
+            val serverPubHex = prof.hubServerPubHex
+                ?: throw IOException("Hub profile '$id' is missing server_noise_public_hex")
+            val serverPub = parseHex32(serverPubHex)
+            val serverPin = prof.hubServerPinSha256?.let { parseHex32(it) }
+            val caFile = File(dir, "server.cert.der")
+            val caDer = if (caFile.isFile) caFile.readBytes() else null
+            val secrets = if (includeSecrets) {
+                HubShareSecrets(
+                    noisePrivate = readOptionalSecret(dir, "noise-private.key"),
+                    memberPk8 = readOptionalSecret(dir, "member.pk8"),
+                    noisePsk = if (prof.noiseProfile == "ikpsk2") readOptionalSecret(dir, "noise-psk.key") else null,
+                )
+            } else {
+                HubShareSecrets()
+            }
+            try {
+                return HubShareUri(
+                    name = id,
+                    layer = prof.layer,
+                    carrier = prof.cover,
+                    remote = prof.udpPeer,
+                    noise = prof.noiseProfile,
+                    serverPub = serverPub,
+                    device = prof.tapDevice,
+                    sni = prof.hubSni,
+                    serverName = prof.hubServerName,
+                    serverPin = serverPin,
+                    caDer = caDer,
+                    handshakeSeconds = prof.handshakeSeconds,
+                    tun = "${prof.tunAddress}/${prof.tunPrefixLength}",
+                    routes = prof.routes.map { "${it.first}/${it.second}" },
+                    dns = prof.dnsServers,
+                    secrets = secrets,
+                ).encode()
+            } finally {
+                secrets.zeroize()
+            }
+        }
         val peerPubFile = File(dir, "noise-peer.pub")
         val peerPub = if (peerPubFile.isFile) {
             val bytes = peerPubFile.readBytes()
@@ -247,13 +285,22 @@ class ProfileStore(
         } else {
             ShareSecrets()
         }
+        val serverPin = prof.rawServerPinSha256?.let { parseHex32(it) }
+        val caFile = File(dir, "server.cert.der")
+        val caDer = if (prof.isRawPacketCarrier && caFile.isFile) caFile.readBytes() else null
         try {
             return ShareProfileUri(
                 name = id,
+                layer = if (prof.isTapLayer) "tap" else null,
+                carrier = if (prof.isRawPacketCarrier) "raw-packet" else null,
                 peer = prof.udpPeer,
                 cover = prof.cover,
                 noise = prof.noiseProfile,
                 peerPub = peerPub,
+                sni = prof.rawSni,
+                serverName = prof.rawServerName,
+                serverPin = serverPin,
+                caDer = caDer,
                 tunMtu = prof.tunMtu,
                 pathMtu = prof.pathMtu,
                 handshakeSeconds = prof.handshakeSeconds,
@@ -271,34 +318,60 @@ class ProfileStore(
     }
 
     /**
-     * Imports a canonical `l2tunnel://v1/connect?...` share URI into a Keystore-sealed profile.
+     * Imports either a 1-to-1 `l2tunnel://v1/connect?...` or multi-client Hub v2
+     * `l2tunnel://v1/hub-connect?...` (TUN L3) share URI into a Keystore-sealed profile.
      * - Seals any embedded private keys directly into AndroidKeyStore AES-256-GCM.
      * - If private keys were omitted (safe public URI) and `nativeBinary` is provided,
      *   auto-generates fresh Keystore-sealed client keys so the profile is ready to pair.
-     * - Writes bundled `defaultCommonPlanBytes` to `common.json` if provided.
      */
     fun importShareUri(
         uriText: String,
         overrideName: String? = null,
         nativeBinary: File? = null,
         defaultCommonPlanBytes: ByteArray? = null,
+        defaultTapCommonPlanBytes: ByteArray? = null,
+    ): StoredProfileSummary = when (val any = AnyShareUri.decode(uriText)) {
+        is AnyShareUri.Common -> importCommonShareUri(
+            any.profile,
+            overrideName,
+            nativeBinary,
+            defaultCommonPlanBytes,
+            defaultTapCommonPlanBytes,
+        )
+        is AnyShareUri.Hub -> importHubShareUri(any.profile, overrideName, nativeBinary)
+    }
+
+    private fun importCommonShareUri(
+        parsed: ShareProfileUri,
+        overrideName: String?,
+        nativeBinary: File?,
+        defaultCommonPlanBytes: ByteArray?,
+        defaultTapCommonPlanBytes: ByteArray?,
     ): StoredProfileSummary {
-        val parsed = ShareProfileUri.decode(uriText)
         try {
             val safeId = sanitizeProfileId(overrideName?.takeIf { it.isNotBlank() } ?: parsed.name ?: "shared")
             val dir = profileDir(safeId)
+            File(dir, "hub.json").delete()
             val profile = parsed.toAndroidVpnProfile(dir)
-            saveEditedProfile(safeId, profile)
-            if (defaultCommonPlanBytes != null && defaultCommonPlanBytes.isNotEmpty() && !File(dir, "common.json").isFile) {
-                KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "common.json"), defaultCommonPlanBytes)
+            val chosenPlan = if (profile.isTapLayer) {
+                defaultTapCommonPlanBytes ?: defaultCommonPlanBytes
+            } else {
+                defaultCommonPlanBytes
+            }
+            saveEditedProfile(safeId, profile, defaultCommonPlanBytes, defaultTapCommonPlanBytes)
+            if (chosenPlan != null && chosenPlan.isNotEmpty() && !File(dir, "common.json").isFile) {
+                KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "common.json"), chosenPlan)
             }
             parsed.peerPub?.let { pub ->
                 KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "noise-peer.pub"), pub)
             }
+            if (parsed.caDer != null) {
+                KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "server.cert.der"), parsed.caDer)
+            }
             // Generate missing local client keys first if needed, then overlay any URI-supplied secrets.
             val missingClientKey = parsed.secrets.noisePrivate == null || parsed.secrets.memberPk8 == null || parsed.secrets.admission == null
             if (missingClientKey && nativeBinary != null && nativeBinary.isFile && nativeBinary.canExecute()) {
-                generateKeysIntoKeystore(safeId, nativeBinary, defaultCommonPlanBytes)
+                generateKeysIntoKeystore(safeId, nativeBinary, chosenPlan)
             }
             parsed.secrets.admission?.let { secretStore.writeEncryptedSecret(dir, "admission.key", it) }
             parsed.secrets.noisePrivate?.let {
@@ -309,6 +382,46 @@ class ProfileStore(
             parsed.secrets.memberPk8?.let {
                 secretStore.writeEncryptedSecret(dir, "member.pk8", it)
                 // Remove any stale public key left over from an earlier local keygen.
+                File(dir, "member.pub").delete()
+            }
+            parsed.secrets.noisePsk?.let { secretStore.writeEncryptedSecret(dir, "noise-psk.key", it) }
+            setActiveProfile(safeId)
+            return summarize(dir)
+        } finally {
+            parsed.secrets.zeroize()
+        }
+    }
+
+    private fun importHubShareUri(
+        parsed: HubShareUri,
+        overrideName: String?,
+        nativeBinary: File?,
+    ): StoredProfileSummary {
+        try {
+            val safeId = sanitizeProfileId(overrideName?.takeIf { it.isNotBlank() } ?: parsed.name ?: "hub-client")
+            val dir = profileDir(safeId)
+            dir.mkdirs()
+            KeystoreSecretStore.setOwnerOnlyDir(dir)
+            // Ensure no stale 1-to-1 client.json confuses profile detection.
+            File(dir, "client.json").delete()
+            val profile = parsed.toAndroidVpnProfile(dir)
+            saveEditedProfile(safeId, profile)
+            KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "noise-peer.pub"), parsed.serverPub)
+            if (parsed.caDer != null) {
+                KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "server.cert.der"), parsed.caDer)
+            } else {
+                File(dir, "server.cert.der").delete()
+            }
+            val missingClientKey = parsed.secrets.noisePrivate == null || parsed.secrets.memberPk8 == null
+            if (missingClientKey && nativeBinary != null && nativeBinary.isFile && nativeBinary.canExecute()) {
+                generateKeysIntoKeystore(safeId, nativeBinary, null)
+            }
+            parsed.secrets.noisePrivate?.let {
+                secretStore.writeEncryptedSecret(dir, "noise-private.key", it)
+                File(dir, "noise-client.pub").delete()
+            }
+            parsed.secrets.memberPk8?.let {
+                secretStore.writeEncryptedSecret(dir, "member.pk8", it)
                 File(dir, "member.pub").delete()
             }
             parsed.secrets.noisePsk?.let { secretStore.writeEncryptedSecret(dir, "noise-psk.key", it) }
@@ -333,15 +446,35 @@ class ProfileStore(
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    fun saveEditedProfile(id: String, updated: AndroidVpnProfile): StoredProfileSummary {
+    fun saveEditedProfile(
+        id: String,
+        updated: AndroidVpnProfile,
+        defaultTunPlanBytes: ByteArray? = null,
+        defaultTapPlanBytes: ByteArray? = null,
+    ): StoredProfileSummary {
         val dir = profileDir(id)
         dir.mkdirs()
         KeystoreSecretStore.setOwnerOnlyDir(dir)
+        val vpnJson = updated.toAndroidVpnJson()
+        if (updated.isHub) {
+            val hubJson = updated.toHubJson()
+            AndroidVpnProfile.parseHub(dir, hubJson, vpnJson)
+            KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "hub.json"), hubJson.toByteArray(Charsets.UTF_8))
+            KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "android_vpn.json"), vpnJson.toByteArray(Charsets.UTF_8))
+            return summarize(dir)
+        }
         // Re-validate before writing so invalid configs are never persisted.
         val clientJson = updated.toClientJson()
-        val vpnJson = updated.toAndroidVpnJson()
         val parsed = AndroidVpnProfile.parse(dir, clientJson, vpnJson)
-        AndroidVpnProfile.validateAgainstCommonPlan(parsed, File(dir, "common.json"))
+        val commonFile = File(dir, "common.json")
+        if (defaultTunPlanBytes != null && defaultTapPlanBytes != null) {
+            val desired = if (parsed.isTapLayer) defaultTapPlanBytes else defaultTunPlanBytes
+            val opposite = if (parsed.isTapLayer) defaultTunPlanBytes else defaultTapPlanBytes
+            if (!commonFile.isFile || commonFile.readBytes().contentEquals(opposite)) {
+                KeystoreSecretStore.writeOwnerOnlyBytes(commonFile, desired)
+            }
+        }
+        AndroidVpnProfile.validateAgainstCommonPlan(parsed, commonFile)
         KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "client.json"), clientJson.toByteArray(Charsets.UTF_8))
         KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "android_vpn.json"), vpnJson.toByteArray(Charsets.UTF_8))
         return summarize(dir)
@@ -466,8 +599,11 @@ class ProfileStore(
         const val MAX_SINGLE_FILE_BYTES = 512 * 1024
         val ALLOWED_PROFILE_FILES: Set<String> = setOf(
             "client.json",
+            "hub.json",
             "android_vpn.json",
             "common.json",
+            "raw_policy.json",
+            "server.cert.der",
             "noise-peer.pub",
             "noise-client.pub",
             "member.pub",

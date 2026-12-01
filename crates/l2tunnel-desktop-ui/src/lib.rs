@@ -13,6 +13,8 @@ mod app;
 mod browse;
 #[cfg(test)]
 mod fixture;
+#[cfg(all(test, any(unix, windows)))]
+mod gui_tests;
 pub mod model;
 #[cfg(any(unix, windows))]
 mod pages;

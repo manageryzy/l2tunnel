@@ -715,10 +715,11 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     }
 
     // 5. Materialize matching tuned Common plan (and maintained-policy.json for tcp/quic).
-    let plan_bytes = if req.device_mtu == 1500 && req.path_mtu == 1500 {
+    let is_tap = req.layer.eq_ignore_ascii_case("tap");
+    let plan_bytes = if req.device_mtu == 1500 && req.path_mtu == 1500 && !is_tap {
         share_uri::DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
     } else {
-        share_uri::tune_default_plan_json(req.device_mtu, req.path_mtu)
+        share_uri::tune_default_plan_json_for_layer(req.device_mtu, req.path_mtu, is_tap)
             .map_err(|e| invalid(e.to_string()))?
     };
     let srv_plan_path = server_dir.join("common-plan.json");
@@ -911,6 +912,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     };
     let mut share_profile = ShareProfile {
         name: Some(req.name.trim().to_owned()),
+        layer: (req.layer == "tap").then(|| "tap".to_owned()),
         carrier: share_carrier,
         peer: req.server_endpoint.to_string(),
         cover: cover.clone(),

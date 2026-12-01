@@ -3,9 +3,9 @@
 Jetpack Compose + Material 3 (Material You) Android `VpnService` client backed
 by the shared Rust `l2tunnel-android-service` runtime (`CL-28`..`CL-31`).
 
-> **Layer contract:** Standard Android `VpnService` is strictly **TUN (L3)**.
-> TAP and VXLAN L2 attachments (including `layer=tap` share URIs and archives)
-> are explicitly refused with `UnsupportedLayerException`.
+> **Layer & privilege contract:**
+> - **Unprivileged (`VpnService`):** L3 **TUN** (`layer=tun`) over UDP covers (`quic-like`/`media-like`/`tls-like`) and Hub v2 (`quic-like`/`media-like`/`tls-like`/`tcp`/`quic`), plus driverless **VXLAN L2** (`layer=tap` with `vxlan_bind`/`vxlan_peer`/`vxlan_vni` over UDP covers).
+> - **Rooted (`su` or Shizuku in Root UID 0 mode):** Kernel **L2 TAP** (`layer=tap`, `IFF_TAP | IFF_NO_PI` via `/dev/tun` + `rtnetlink` MAC/MTU/IP/anti-loop routes, both 1-to-1 Common and Hub v2) and **Fake TCP (`carrier=raw-packet`)** (real TLS 1.3 bootstrap + `SOCK_RAW` IPv4/TCP with scoped exact-tuple `iptables` RST suppression and high-byte `SO_MARK` `0x12000000/0xff000000` preserving Android `netd` `VpnService.protect()` bits `0..23`). Shizuku in ADB shell mode (UID 2000) is explicitly refused with an actionable error.
 
 ## Contents
 
@@ -25,9 +25,9 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
 
 | Tab | Capabilities |
 | --- | --- |
-| **Overview** | Hero Connect/Disconnect/Reconnect card, profile switcher, peer/cover/RTT/TX/RX telemetry tiles, Keystore status indicator, and live TX sparkline. |
+| **Overview** | Hero Connect/Disconnect/Reconnect card, profile switcher, peer/cover/RTT/TX/RX telemetry tiles, Keystore status indicator, live Root / Shizuku capability card (`Grant Shizuku` / `Refresh Root`), and live TX sparkline. |
 | **Connection** | Live make-before-break UDP cover switcher (`quic-like` / `media-like` / `tls-like`), live FEC / Internal TUN MTU / Capsule Path MTU tuning (`tuning_get` / `tuning_switch`, with `"Segmented: Internal > Capsule"` indicator when `internal_mtu > capsule_mtu`), live wire speed budget (`rate_budget_set`), and in-process `TunnelTestV1` ping/speed tests. |
-| **Profiles & Keys** | Multi-profile store under `noBackupFilesDir`, safe `.zip` bundle importer, `l2tunnel://v1/connect` share URI import/export & deep-link handler, one-tap **New Profile** (native `--keygen` + bundled `default_common_plan.json`), typed L3 TUN editor with `common.json` `path_mtu` validation, 64-hex key paste & copyable client public keys, **Redirect Rules** dialog (GeoIP country/region, ASN, Continent, CIDR, Private/LAN presets + live IP tester compiled into `VpnService.Builder` routes with mandatory peer anti-loop bypass), per-app split tunneling (`all` / `exclude` / `include` with mandatory self-exclusion), and `AndroidKeyStore` AES-256-GCM sealing. |
+| **Profiles & Keys** | Multi-profile store under `noBackupFilesDir`, safe `.zip` bundle importer, `l2tunnel://v1/connect` & `l2tunnel://v1/hub-connect` (TUN + Root L2 TAP + Fake TCP `raw-packet`) share URI import/export & deep-link handler, one-tap **New Profile** (native `--keygen` + bundled `default_common_plan.json`), typed profile editor supporting Layer (`TUN L3` / `TAP L2 (Root)` / `VXLAN L2`), Carrier (`UDP Cover` / `Fake TCP (Root)`), Privilege Backend (`Auto (Shizuku -> su)` / `Shizuku (Root)` / `su (Root)`), `common.json` `path_mtu` validation, 64-hex key paste & copyable client public keys, **Redirect Rules** dialog (GeoIP country/region, ASN, Continent, CIDR, Private/LAN presets + live IP tester compiled into `VpnService.Builder` routes with mandatory peer anti-loop bypass), per-app split tunneling (`all` / `exclude` / `include` with mandatory self-exclusion), and `AndroidKeyStore` AES-256-GCM sealing. |
 | **Stats & Logs** | Rolling 60-sample TX & RTT area charts, transport/TUN counters, local CSR meters (`meters_read`), bounded redacted event log, and SAF redacted diagnostics JSON export (`CL-16`). |
 
 ---
@@ -44,10 +44,12 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
   keys by default; importing generates fresh local keys sealed in
   `AndroidKeyStore`.
 - **`HubShareUri` (`l2tunnel://v1/hub-connect?...`) & `AnyShareUri`:**
-  byte-exact multi-client Hub v2 codec (with `requireAndroidTunLayer()`
-  guarding `layer=tap` for `VpnService`). Legacy `ShareProfileUri.decode`
-  explicitly identifies `v1/hub-connect` URIs with a clear message instead of
-  mis-parsing them.
+  full multi-client Hub v2 TUN (`layer=tun`) and Root L2 TAP (`layer=tap`)
+  import, Keystore AES-256-GCM sealing (`hub.json` + sealed keys + optional
+  `server.cert.der`), export, and native `HubClient` runtime execution across
+  UDP, TCP/TLS, and QUIC carriers (`layer=tun` uses `VpnService.protect()`,
+  while `layer=tap` attaches a kernel `IFF_TAP` interface via `su` or Shizuku
+  UID 0).
 
 ---
 
@@ -72,6 +74,16 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
 - **Network transitions (`NetworkChangeCoordinator`):** Debounced (`1.5 s`),
   battery-aware sliding-window capped (`6` / `5 min`) Local API v5 reconnect on
   default-network changes (`ConnectivityManager.NetworkCallback`).
+- **Privilege engine (`PrivilegeManager` / `RootRunnerUserService`):**
+  - Unprivileged L3 TUN and driverless VXLAN L2 launch directly as the app UID.
+  - Root-required L2 TAP and Fake TCP (`raw-packet`) profiles launch
+    `libl2tunnel_android_service.so` as UID 0 via **Shizuku v13.1.5**
+    (`Shizuku.bindUserService` + `IRootRunnerService.aidl`, zero reflection,
+    strict UID 0 verification) or **`su`** (Magisk / KernelSU / APatch with
+    strict POSIX single-quoted `exec` and control-char rejection).
+  - The root owner aligns `service.sock` ownership (`chown` to app UID, mode
+    `0600`) and authenticates `FdBrokerServer` via `--broker-uid` + 128-bit
+    CSPRNG broker name.
 
 ---
 
@@ -94,8 +106,12 @@ ANDROID_HOME="$HOME/Android/Sdk" gradle testDebugUnitTest assembleDebug
 ## Qualification Boundary
 
 Cross-compilation of `arm64-v8a`/`x86_64` native binaries, host Rust broker and
-socket-protection tests, JVM unit tests, debug APK assembly, and unprivileged
+socket-protection tests, JVM unit tests, debug APK assembly, unprivileged
 Android 12 (API 32) / Android 15 (API 35) x86_64 emulator verification
-([work/android-e2e-20261126/RESULTS.md](../../work/android-e2e-20261126/RESULTS.md))
-do not substitute for physical Android device qualification (`CL-35`,
-`TEST-14`).
+([work/android-e2e-20261126/RESULTS.md](../../work/android-e2e-20261126/RESULTS.md)),
+and rooted Android 15 (API 35) KernelSU (`su`) emulator verification covering
+Common L2 TAP, Hub v2 L2 TAP, unprivileged VXLAN L2, Hybrid Fake TCP (`raw-packet`) +
+`VpnService` TUN (`81.75 Mbit/s`), and Combined Fake TCP + L2 TAP
+([work/android-mumu-root-l2-raw-20261201/RESULTS.md](../../work/android-mumu-root-l2-raw-20261201/RESULTS.md))
+do not substitute for physical ARM64 Android device qualification (`CL-35`,
+`TEST-14`) or physical-device Shizuku UID 0 execution.

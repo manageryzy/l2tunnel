@@ -4,9 +4,23 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use tokio::io::DuplexStream;
+
+/// High-byte `SO_MARK` mask reserved for Android root `raw-packet` ownership.
+///
+/// Android `netd` places `netId` (bits 0..15), `explicitlySelected` (bit 16),
+/// `protectedFromVpn` (bit 17), and permission/billing bits in bits 0..23;
+/// keeping raw-packet ownership in bits 24..31 lets `VpnService.protect()` and
+/// exact-tuple `iptables -m mark ! --mark ...` RST suppression coexist without
+/// clobbering either side.
+pub const ANDROID_RAW_MARK_MASK: u32 = 0xFF00_0000;
+
+/// Default non-zero high-byte `SO_MARK` prefix for Android root `raw-packet`.
+pub const ANDROID_RAW_MARK_VALUE: u32 = 0x1200_0000;
 
 /// Original nonblocking raw descriptor and its unmarked TCP port reservation.
 ///
@@ -57,6 +71,154 @@ pub fn open_marked(
 /// Errors drop all partially created descriptors and never select a fallback.
 pub fn open_packet_marked(config: Config, role: Role, mark: u32) -> io::Result<RawSocket> {
     prepare_socket(config, role, Some(owned_mark(mark)?))
+}
+
+/// Resolve the platform `iptables` executable path (`/system/bin/iptables` on
+/// Android, `/usr/sbin/iptables` or `/sbin/iptables` on Linux).
+pub fn android_iptables_binary() -> &'static str {
+    let candidates: &[&str] = if cfg!(target_os = "android") {
+        &[
+            "/system/bin/iptables",
+            "/sbin/iptables",
+            "/usr/sbin/iptables",
+        ]
+    } else {
+        &[
+            "/usr/sbin/iptables",
+            "/sbin/iptables",
+            "/system/bin/iptables",
+        ]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or(if cfg!(target_os = "android") {
+            "/system/bin/iptables"
+        } else {
+            "/usr/sbin/iptables"
+        })
+}
+
+/// Compose an Android-compatible `SO_MARK` that preserves `netd` bits `0..23`
+/// (`netId`, `explicitlySelected`, `protectedFromVpn`) while asserting a
+/// nonzero ownership tag in bits `24..31`.
+pub fn compose_android_mark(base_mark: u32, mark_prefix: u32) -> io::Result<u32> {
+    let high = mark_prefix & ANDROID_RAW_MARK_MASK;
+    if high == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Android raw mark prefix must be nonzero in bits 24..31 (0xFF000000)",
+        ));
+    }
+    Ok((base_mark & !ANDROID_RAW_MARK_MASK) | high)
+}
+
+/// Build the canonical exact-tuple `iptables` OUTPUT rule match arguments for
+/// Android root `raw-packet` kernel-RST suppression (without action verb `-I`/`-C`/`-D`).
+pub fn android_rst_rule_args(
+    local: SocketAddrV4,
+    peer: SocketAddrV4,
+    mark_prefix: u32,
+) -> io::Result<Vec<String>> {
+    let high = mark_prefix & ANDROID_RAW_MARK_MASK;
+    if high == 0 || local.port() == 0 || peer.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Android RST rule requires nonzero ports and high-byte mark",
+        ));
+    }
+    Ok(vec![
+        "-s".into(),
+        format!("{}/32", local.ip()),
+        "-d".into(),
+        format!("{}/32", peer.ip()),
+        "-p".into(),
+        "tcp".into(),
+        "--sport".into(),
+        local.port().to_string(),
+        "--dport".into(),
+        peer.port().to_string(),
+        "--tcp-flags".into(),
+        "RST".into(),
+        "RST".into(),
+        "-m".into(),
+        "mark".into(),
+        "!".into(),
+        "--mark".into(),
+        format!("{high:#010x}/{ANDROID_RAW_MARK_MASK:#010x}"),
+        "-j".into(),
+        "DROP".into(),
+    ])
+}
+
+/// Borrowed callback invoked to protect a newly created raw socket FD via
+/// Android `VpnService.protect()` before applying the high-byte raw ownership mark.
+pub type AndroidSocketProtector<'a> = &'a dyn Fn(BorrowedFd<'_>) -> io::Result<()>;
+
+/// Open a marked raw IPv4/TCP socket for rooted Android (`su` or Shizuku UID 0).
+///
+/// Unlike [`open_packet_marked`] (which requires a pristine isolated Linux
+/// network namespace), Android's root network namespace already contains
+/// `netd`-owned `OUTPUT` chains. This entrypoint still enforces:
+/// 1. Full [`TcpEngine`] parameter validation before any external inspection.
+/// 2. Presence of the exact-tuple kernel-RST suppression rule matching
+///    [`android_rst_rule_args`] (`PermissionDenied` if absent; never installs
+///    or modifies firewall rules itself).
+/// 3. Optional `VpnService.protect()` handoff BEFORE setting the high-byte
+///    ownership mark so `netd` `fwmark` bits `0..23` stay intact.
+/// 4. Verified `SO_MARK` readback, `IP_HDRINCL`, nonblocking mode, bounded
+///    socket buffers, and an unmarked TCP port reservation.
+pub fn open_android_packet_marked(
+    config: Config,
+    role: Role,
+    mark_prefix: u32,
+    protect: Option<AndroidSocketProtector<'_>>,
+) -> io::Result<RawSocket> {
+    let _validated = TcpEngine::new(config, role, Millis(0)).map_err(io::Error::other)?;
+    let rule_args = android_rst_rule_args(config.local, config.peer, mark_prefix)?;
+    let mut check_args = vec!["-w".into(), "2".into(), "-C".into(), "OUTPUT".into()];
+    check_args.extend(rule_args);
+    let policy = Command::new(android_iptables_binary())
+        .args(&check_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !policy.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "missing owned exact-tuple Android RST suppression rule",
+        ));
+    }
+    let reservation = reserve_port(config.local)?;
+    let raw = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::TCP))?;
+    if let Some(protect_fn) = protect {
+        protect_fn(raw.as_fd())?;
+    }
+    let base_mark = raw.mark().unwrap_or(0);
+    let effective_mark = compose_android_mark(base_mark, mark_prefix)?;
+    raw.set_mark(effective_mark)?;
+    if raw.mark()? != effective_mark {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "owned Android raw mark readback differs",
+        ));
+    }
+    raw.set_header_included_v4(true)?;
+    raw.set_nonblocking(true)?;
+    raw.set_recv_buffer_size((config.mtu * config.packet_slots).min(4_194_304))?;
+    raw.set_send_buffer_size((config.mtu * config.packet_slots).min(4_194_304))?;
+    raw.bind(&SockAddr::from(SocketAddr::V4(SocketAddrV4::new(
+        *config.local.ip(),
+        0,
+    ))))?;
+    let peer = SockAddr::from(SocketAddr::V4(SocketAddrV4::new(*config.peer.ip(), 0)));
+    Ok(RawSocket {
+        raw,
+        peer,
+        ports: (config.local.port(), config.peer.port()),
+        _reservation: reservation,
+    })
 }
 
 fn owned_mark(mark: u32) -> io::Result<NonZeroU32> {
@@ -330,6 +492,37 @@ mod policy_tests {
         ] {
             assert!(check(&changed).is_err(), "accepted {changed}");
         }
+    }
+
+    #[test]
+    fn android_mark_composition_preserves_netd_bits_and_enforces_high_byte() -> io::Result<()> {
+        // Typical Android netd fwmark: protectedFromVpn (0x20000) | explicitlySelected (0x10000) | netId (0x64).
+        let netd_mark = 0x0003_0064_u32;
+        let composed = compose_android_mark(netd_mark, ANDROID_RAW_MARK_VALUE)?;
+        assert_eq!(composed & 0x00FF_FFFF, netd_mark);
+        assert_eq!(composed & ANDROID_RAW_MARK_MASK, ANDROID_RAW_MARK_VALUE);
+        assert_eq!(composed, 0x1203_0064);
+
+        // Standalone root (no VpnService protect): base_mark == 0 still gets high-byte mark.
+        assert_eq!(
+            compose_android_mark(0, ANDROID_RAW_MARK_VALUE)?,
+            ANDROID_RAW_MARK_VALUE
+        );
+        // Zero high byte is refused.
+        assert!(compose_android_mark(netd_mark, 0x0000_0001).is_err());
+
+        let local: SocketAddrV4 = "192.168.1.50:41234"
+            .parse()
+            .map_err(|_| io::Error::other("local"))?;
+        let peer: SocketAddrV4 = "203.0.113.10:443"
+            .parse()
+            .map_err(|_| io::Error::other("peer"))?;
+        let args = android_rst_rule_args(local, peer, ANDROID_RAW_MARK_VALUE)?;
+        assert_eq!(
+            args.join(" "),
+            "-s 192.168.1.50/32 -d 203.0.113.10/32 -p tcp --sport 41234 --dport 443 --tcp-flags RST RST -m mark ! --mark 0x12000000/0xff000000 -j DROP"
+        );
+        Ok(())
     }
 }
 

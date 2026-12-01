@@ -151,10 +151,12 @@ fn invalid(message: &'static str) -> io::Error {
 pub enum Client {
     /// Existing own-server TLS verification and independently configured SNI.
     Tls(crate::service::Client),
-    /// Genuine QUIC verifies this name against these own trust roots; independent SNI is unsupported.
+    /// Genuine QUIC verifies this name against these own trust roots with optional ClientHello SNI.
     Quic {
         /// Bounded DER trust anchors consumed by maintained Quinn configuration.
         roots: Vec<Vec<u8>>,
+        /// Explicit ClientHello SNI policy (defaults to [`l2tunnel_auth::ClientSni::Disabled`]).
+        sni: l2tunnel_auth::ClientSni,
         /// Optional pinned SHA-256 leaf server certificate digest (`CONN-02`).
         server_pin: Option<l2tunnel_auth::ServerIdentity>,
         /// Own-server certificate verification identity.

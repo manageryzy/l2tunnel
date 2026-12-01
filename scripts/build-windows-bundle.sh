@@ -122,6 +122,16 @@ EOF
 
 (cd "$OUT_DIR" && sha256sum l2tunnel-windows.exe l2tunnel-windows-gui.exe l2tunnelctl.exe wintun.dll Install-L2Tunnel.ps1 Uninstall-L2Tunnel.ps1 Verify-L2TunnelWindows.ps1 > SHA256SUMS.txt)
 
+if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then
+    echo "==> Auditing Windows PE DLL imports..."
+    for exe in "$OUT_DIR"/*.exe; do
+        if x86_64-w64-mingw32-objdump -p "$exe" | grep -iE 'DLL Name:.*(libunwind|libgcc|libwinpthread|libc\+\+|libstdc\+\+|vcruntime|msvcp)' ; then
+            echo "ERROR: $exe imports a non-system runtime DLL!" >&2
+            exit 1
+        fi
+    done
+fi
+
 rm -f "$ZIP_PATH"
 (cd "$(dirname "$OUT_DIR")" && python3 -m zipfile -c "$ZIP_PATH" "$(basename "$OUT_DIR")")
 

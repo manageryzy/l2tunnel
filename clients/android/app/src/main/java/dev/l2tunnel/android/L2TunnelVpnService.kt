@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -74,6 +75,9 @@ data class VpnUiState(
     val sendRateBytesPerSec: Long? = null,
     val receiveRateBytesPerSec: Long? = null,
     val profileName: String? = null,
+    val effectiveLayer: String? = null,
+    val effectiveCarrier: String? = null,
+    val effectivePrivilege: String? = null,
     val recoveryAttempt: Int = 0,
     val recoveryMaxAttempts: Int = 0,
     val tuning: TuningViewSnapshot? = null,
@@ -105,7 +109,7 @@ class L2TunnelVpnService : VpnService() {
     private val secretStore = KeystoreSecretStore()
 
     private var broker: FdBrokerServer? = null
-    private var childProcess: Process? = null
+    private var childProcess: ManagedNativeProcess? = null
     private var apiClient: LocalApiV5Client? = null
     private var apiSocketFile: File? = null
     private var ephemeralRuntimeDir: File? = null
@@ -217,23 +221,6 @@ class L2TunnelVpnService : VpnService() {
                 Log.i(TAG, "Ignoring duplicate start request while tunnel is active")
                 return
             }
-            // Always invoke VpnService.prepare() so ConnectivityService binds this package as the
-            // active prepared VPN app before any VpnService.protect() or Builder.establish() call.
-            if (VpnService.prepare(this) != null) {
-                active.set(false)
-                Log.w(TAG, "VPN permission not granted; user authorization via MainActivity required")
-                publishState(
-                    _uiState.value.copy(
-                        running = false,
-                        phase = "failed",
-                        headline = "VPN permission required",
-                        detail = "Grant VPN authorization in the app before connecting.",
-                        profileName = profileDir.name,
-                    ),
-                )
-                stopForegroundIfCurrent(token)
-                return
-            }
             val profile = try {
                 AndroidVpnProfile.loadFromDirectory(profileDir)
             } catch (e: Exception) {
@@ -250,10 +237,31 @@ class L2TunnelVpnService : VpnService() {
                 stopForegroundIfCurrent(token)
                 return
             }
+            // Only invoke VpnService.prepare() when this profile uses Android's L3 TUN VpnService
+            // (including Hybrid Root Fake TCP + TUN). Root L2 TAP and Driverless VXLAN L2 do not
+            // create an Android VpnService TUN interface.
+            if (profile.usesVpnServiceTun && VpnService.prepare(this) != null) {
+                active.set(false)
+                Log.w(TAG, "VPN permission not granted; user authorization via MainActivity required")
+                publishState(
+                    _uiState.value.copy(
+                        running = false,
+                        phase = "failed",
+                        headline = "VPN permission required",
+                        detail = "Grant VPN authorization in the app before connecting.",
+                        profileName = profileDir.name,
+                    ),
+                )
+                stopForegroundIfCurrent(token)
+                return
+            }
             activeProfile = profile
             lastEventCursor = 0L
             lastRustOutput.set(null)
-            appendEvent("android", "Starting profile '${profileDir.name}' (${profile.cover})")
+            appendEvent(
+                "android",
+                "Starting profile '${profileDir.name}' (${profile.layerDisplayLabel()} · ${profile.carrierDisplayLabel()})",
+            )
             updateNotification("Connecting to ${profile.udpPeer}…")
             publishState(
                 VpnUiState(
@@ -263,6 +271,13 @@ class L2TunnelVpnService : VpnService() {
                     peer = profile.udpPeer,
                     cover = profile.cover,
                     profileName = profileDir.name,
+                    effectiveLayer = profile.layerDisplayLabel(),
+                    effectiveCarrier = profile.carrierDisplayLabel(),
+                    effectivePrivilege = if (profile.requiresRoot) {
+                        "Acquiring root (${profile.privilegeBackend.label})…"
+                    } else {
+                        "Unprivileged VpnService"
+                    },
                     events = _uiState.value.events,
                 ),
             )
@@ -300,17 +315,22 @@ class L2TunnelVpnService : VpnService() {
             }
             ephemeralRuntimeDir = materializedDir
 
-            val brokerName = "l2tunnel-vpn-${AndroidProcess.myPid()}-${BROKER_SEQ.incrementAndGet()}"
+            val nonceBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val nonceHex = nonceBytes.joinToString("") { "%02x".format(it) }
+            val brokerName = "l2tunnel-vpn-${AndroidProcess.myPid()}-${BROKER_SEQ.incrementAndGet()}-$nonceHex"
             val fdBroker = FdBrokerServer(
                 abstractName = brokerName,
                 protectFd = { rawFd -> protect(rawFd) },
-                establishTun = { buildTunInterface(profile) },
+                establishTun = {
+                    if (profile.usesVpnServiceTun) buildTunInterface(profile) else null
+                },
                 onReady = {
                     // Rust has already read all keys into memory; zero and delete plaintext copies now.
                     scrubEphemeralSecrets()
                     appendEvent("android", "Tunnel established; ephemeral secret staging wiped")
                     updateNotification("Connected · ${profile.udpPeer}")
                 },
+                allowRootPeer = profile.requiresRoot,
             )
             broker = fdBroker
             fdBroker.start()
@@ -327,23 +347,53 @@ class L2TunnelVpnService : VpnService() {
                 return
             }
 
+            val nativeArgs = ArrayList<String>().apply {
+                add(materializedDir.absolutePath)
+                add(sockFile.absolutePath)
+                add(brokerName)
+                if (profile.requiresRoot) {
+                    add("--broker-uid")
+                    add(AndroidProcess.myUid().toString())
+                    add("--privileged")
+                }
+                if (!profile.usesVpnServiceTun) {
+                    add("--no-vpn-broker")
+                }
+            }
+
             try {
-                val proc = ProcessBuilder(
-                    binary.absolutePath,
-                    materializedDir.absolutePath,
-                    sockFile.absolutePath,
-                    brokerName,
+                val managed: ManagedNativeProcess = if (profile.requiresRoot) {
+                    PrivilegeManager.launchPrivileged(
+                        context = this,
+                        requested = profile.privilegeBackend,
+                        binaryPath = binary.absolutePath,
+                        args = nativeArgs,
+                    )
+                } else {
+                    val proc = ProcessBuilder(listOf(binary.absolutePath) + nativeArgs)
+                        .redirectErrorStream(true)
+                        .start()
+                    UnprivilegedNativeProcess(proc)
+                }
+                childProcess = managed
+                appendEvent("android", "Launched native owner via ${managed.backendLabel}")
+                publishState(
+                    _uiState.value.copy(
+                        effectivePrivilege = managed.backendLabel,
+                    ),
                 )
-                    .redirectErrorStream(true)
-                    .start()
-                childProcess = proc
                 registerNetworkCallback()
-                startSupervisionLoops(proc, profile, token)
+                startSupervisionLoops(managed, profile, token)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start Rust Android service: ${e.message}")
+                val headline = if (profile.requiresRoot && e is SecurityException) {
+                    "Root required (su or Shizuku UID 0)"
+                } else {
+                    "Service launch failed"
+                }
                 teardownLocked(
                     expectedToken = token,
-                    reason = "Service launch failed",
+                    reason = headline,
                     failed = true,
                     detail = e.message,
                     stopService = true,
@@ -412,29 +462,19 @@ class L2TunnelVpnService : VpnService() {
         }
     }
 
-    private fun startSupervisionLoops(proc: Process, profile: AndroidVpnProfile, token: Long) {
+    private fun startSupervisionLoops(proc: ManagedNativeProcess, profile: AndroidVpnProfile, token: Long) {
         pollJob?.cancel()
         pollJob = serviceScope.launch {
-            val stderrJob = launch {
-                try {
-                    proc.inputStream.bufferedReader().forEachLine { line ->
-                        val trimmed = line.trim()
-                        if (trimmed.isNotEmpty()) {
-                            lastRustOutput.set(trimmed)
-                            appendEvent("rust", trimmed)
-                        }
-                        Log.i("L2TunnelRust", line)
-                    }
-                } catch (_: Exception) {
+            fun flushOutput() {
+                for (line in proc.drainOutputLines()) {
+                    lastRustOutput.set(line)
+                    appendEvent("rust", line)
                 }
             }
             launch {
-                val exit = proc.waitFor()
-                try {
-                    // Let the stdout/stderr reader drain the final error line before publishing.
-                    kotlinx.coroutines.withTimeoutOrNull(250L) { stderrJob.join() }
-                } catch (_: Exception) {
-                }
+                val exit = proc.waitForExit()
+                delay(150L)
+                flushOutput()
                 if (sessionToken.get() == token && active.get()) {
                     val rustMsg = lastRustOutput.get()
                     Log.w(TAG, "Rust Android service exited unexpectedly (code=$exit): $rustMsg")
@@ -454,6 +494,7 @@ class L2TunnelVpnService : VpnService() {
             var prevRecvPkts: Long? = null
             var prevTimeMs: Long? = null
             while (isActive && active.get() && sessionToken.get() == token) {
+                flushOutput()
                 val client = apiClient
                 if (client != null && apiSocketFile?.exists() == true) {
                     try {
@@ -753,14 +794,8 @@ class L2TunnelVpnService : VpnService() {
 
         childProcess?.let { proc ->
             try {
-                if (!proc.waitFor(1500L, TimeUnit.MILLISECONDS)) {
-                    proc.destroy()
-                    if (!proc.waitFor(500L, TimeUnit.MILLISECONDS)) {
-                        proc.destroyForcibly()
-                    }
-                }
+                proc.stop()
             } catch (_: Exception) {
-                proc.destroyForcibly()
             }
         }
         childProcess = null

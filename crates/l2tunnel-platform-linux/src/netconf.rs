@@ -172,6 +172,18 @@ impl Netconf {
             .await
             .map_err(netlink)
     }
+    /// Set the hardware Ethernet MAC address on a link (e.g. TAP interface).
+    pub async fn set_link_mac(&self, index: u32, mac: [u8; 6]) -> io::Result<()> {
+        let message = LinkUnspec::new_with_index(index)
+            .address(mac.to_vec())
+            .build();
+        self.handle
+            .link()
+            .set(message)
+            .execute()
+            .await
+            .map_err(netlink)
+    }
     /// Delete an interface (a persistent TUN/TAP device included).
     pub async fn delete_link(&self, index: u32) -> io::Result<()> {
         self.handle

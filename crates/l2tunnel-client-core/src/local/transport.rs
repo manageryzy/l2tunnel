@@ -47,6 +47,16 @@ impl Server {
             listener: Listener::bind(path.as_ref())?,
         })
     }
+
+    /// Unix: bind inside a private `0700` directory owned by `owner_uid` and
+    /// authorize peer connections from `owner_uid` (requires UID 0 when
+    /// `owner_uid != geteuid()`).
+    #[cfg(unix)]
+    pub fn bind_for_owner(path: impl AsRef<Path>, owner_uid: u32) -> io::Result<Self> {
+        Ok(Self {
+            listener: Listener::bind_for_owner(path.as_ref(), owner_uid)?,
+        })
+    }
     /// Serve authenticated local requests, at most [`CONCURRENT_CONNECTIONS`]
     /// at a time inside this task; further connections are closed without a
     /// reply. Disconnect does not undo a handler's submitted peer transaction.

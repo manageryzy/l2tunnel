@@ -37,6 +37,7 @@ data class ShareSecrets(
 
 data class ShareProfileUri(
     val name: String? = null,
+    val layer: String? = null,
     val carrier: String? = null,
     val peer: String,
     val cover: String = "quic-like",
@@ -65,6 +66,9 @@ data class ShareProfileUri(
         validate()
         val pairs = ArrayList<Pair<String, String>>()
         if (!name.isNullOrBlank()) pairs.add("name" to percentEncode(name))
+        if (!layer.isNullOrBlank() && !layer.equals("tun", ignoreCase = true)) {
+            pairs.add("layer" to layer.lowercase())
+        }
         if (!carrier.isNullOrBlank() && carrier != "udp") pairs.add("carrier" to carrier)
         pairs.add("peer" to percentEncode(peer))
         pairs.add("cover" to cover)
@@ -94,6 +98,11 @@ data class ShareProfileUri(
     }
 
     fun validate() {
+        if (layer != null) {
+            if (!layer.equals("tun", ignoreCase = true) && !layer.equals("tap", ignoreCase = true)) {
+                throw UnsupportedLayerException("Unsupported share URI layer: $layer (expected tun or tap)")
+            }
+        }
         if (carrier != null) {
             require(carrier in SUPPORTED_CARRIERS) { "Unsupported share URI carrier: $carrier" }
         }
@@ -152,10 +161,12 @@ data class ShareProfileUri(
         } else {
             AndroidVpnProfile.DEFAULT_ROUTES
         }
+        val effectiveLayer = layer?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "tun"
+        val effectiveCarrier = if (carrier.equals("raw-packet", ignoreCase = true)) "raw-packet" else "udp"
         return AndroidVpnProfile(
             profileDir = profileDir,
             cover = cover,
-            udpBind = "0.0.0.0:0",
+            udpBind = clientBind ?: "0.0.0.0:0",
             udpPeer = peer,
             pathMtu = pathMtu,
             tunMtu = tunMtu,
@@ -168,6 +179,12 @@ data class ShareProfileUri(
             tunPrefixLength = tunPrefix,
             routes = parsedRoutes,
             dnsServers = dns,
+            layer = effectiveLayer,
+            carrier = effectiveCarrier,
+            tapDevice = if (effectiveLayer == "tap") AndroidVpnProfile.DEFAULT_TAP_DEVICE else null,
+            rawSni = sni,
+            rawServerName = serverName,
+            rawServerPinSha256 = serverPin?.let { hexEncode(it) },
         )
     }
 
@@ -176,7 +193,7 @@ data class ShareProfileUri(
         const val MAX_URI_BYTES = 16_384
         const val MAX_MEMBER_DER_BYTES = 256
         const val MAX_CA_DER_BYTES = 4_096
-        private val SUPPORTED_CARRIERS = setOf("udp", "openvpn-like", "tcp", "quic")
+        private val SUPPORTED_CARRIERS = setOf("udp", "openvpn-like", "tcp", "quic", "raw-packet")
         private val KNOWN_KEYS = setOf(
             "name", "carrier", "peer", "cover", "noise", "peer_pub", "sni", "server_name",
             "pin", "ca", "bind", "mtu", "path_mtu", "hs", "tun", "routes", "dns",
@@ -217,10 +234,12 @@ data class ShareProfileUri(
                 require(!map.containsKey(key)) { "Duplicate query parameter: $key" }
                 map[key] = value
             }
-            val layer = map["layer"]
-            if (layer != null && !layer.equals("tun", ignoreCase = true)) {
-                throw UnsupportedLayerException(
-                    "layer=\"$layer\" is unsupported on Android VpnService (TUN L3 only)",
+            val rawLayer = map["layer"]?.trim()?.lowercase()
+            val layer = when {
+                rawLayer.isNullOrEmpty() || rawLayer == "tun" -> null
+                rawLayer == "tap" -> "tap"
+                else -> throw UnsupportedLayerException(
+                    "layer=\"$rawLayer\" is unsupported in share URIs (expected tun or tap)",
                 )
             }
             val peer = map["peer"] ?: throw IllegalArgumentException("Missing required peer=host:port")
@@ -271,6 +290,7 @@ data class ShareProfileUri(
             )
             val parsed = ShareProfileUri(
                 name = name,
+                layer = layer,
                 carrier = carrier,
                 peer = peer,
                 cover = cover,
@@ -408,6 +428,48 @@ data class HubShareUri(
                 "layer=\"$layer\" is unsupported on Android VpnService (TUN L3 only)",
             )
         }
+    }
+
+    /** Convert a validated TUN (`layer="tun"`) or root TAP (`layer="tap"`) Hub Share URI into an [`AndroidVpnProfile`]. */
+    fun toAndroidVpnProfile(profileDir: File): AndroidVpnProfile {
+        val normLayer = layer.trim().lowercase()
+        if (normLayer !in AndroidVpnProfile.SUPPORTED_LAYERS) {
+            throw UnsupportedLayerException("Unsupported Hub layer \"$layer\" (expected tun or tap)")
+        }
+        val (tunAddr, tunPrefix) = if (!tun.isNullOrBlank()) {
+            val parts = tun.split('/')
+            parts[0] to parts[1].toInt()
+        } else {
+            AndroidVpnProfile.DEFAULT_TUN_ADDRESS to AndroidVpnProfile.DEFAULT_TUN_PREFIX
+        }
+        val parsedRoutes = if (routes.isNotEmpty()) {
+            AndroidVpnProfile.parseCidrsText(routes.joinToString(","))
+        } else {
+            AndroidVpnProfile.DEFAULT_ROUTES
+        }
+        return AndroidVpnProfile(
+            profileDir = profileDir,
+            cover = carrier,
+            udpBind = "0.0.0.0:0",
+            udpPeer = remote,
+            pathMtu = 1500,
+            tunMtu = 1500,
+            noiseProfile = noise,
+            handshakeSeconds = handshakeSeconds,
+            tuneRepair = null,
+            tunAddress = tunAddr,
+            tunPrefixLength = tunPrefix,
+            routes = parsedRoutes,
+            dnsServers = dns,
+            layer = normLayer,
+            carrier = carrier,
+            tapDevice = if (normLayer == "tap") device ?: AndroidVpnProfile.DEFAULT_TAP_DEVICE else null,
+            isHub = true,
+            hubServerPubHex = ShareProfileUri.hexEncode(serverPub),
+            hubSni = sni,
+            hubServerName = serverName,
+            hubServerPinSha256 = serverPin?.let { ShareProfileUri.hexEncode(it) },
+        )
     }
 
     fun validate() {

@@ -46,6 +46,11 @@ fn explicit_sni_selects_only_actual_wired_tls_readers_and_client_roles() -> io::
     ] {
         assert!(preflight(command, &named).is_err());
     }
+    let mut quic_sni = named.clone();
+    quic_sni.insert("--carrier".into(), "quic".into());
+    quic_sni.insert("--record-profile".into(), "common".into());
+    quic_sni.insert("--maintained-policy".into(), "/missing/policy.json".into());
+    preflight("connect", &quic_sni)?;
     for unsupported in ["udp", "quic", "quic-like", "media-like", "openvpn-like"] {
         let mut selected = named.clone();
         selected.insert("--carrier".into(), unsupported.into());
@@ -136,7 +141,7 @@ fn server_pin_preflight_validates_hex_carrier_and_client_role() -> io::Result<()
     preflight("connect", &tcp)?;
     assert!(preflight("serve", &tcp).is_err());
 
-    // Maintained QUIC accepts --server-pin (unlike --sni).
+    // Maintained QUIC accepts both --server-pin and --sni.
     let mut quic = tcp.clone();
     quic.insert("--carrier".into(), "quic".into());
     quic.insert("--record-profile".into(), "common".into());

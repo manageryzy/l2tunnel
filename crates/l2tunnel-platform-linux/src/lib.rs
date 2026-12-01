@@ -1,8 +1,8 @@
-//! Linux-only nonblocking TAP/TUN adapter with one isolated ioctl boundary.
+//! Linux and Android nonblocking TAP/TUN adapter with one isolated ioctl boundary.
 //! `TunTap::attach` changes no routes, bridges, sysctls or persistence flags.
 //! The service-owned device and route operations (CL-22/CL-23) are separate:
 //! `TunTap::create_persistent` and the netlink [`netconf`] module.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
 /// Service-side netlink configuration of links, addresses and routes.
 pub mod netconf;
@@ -67,7 +67,7 @@ fn attach_ioctl(fd: RawFd, name: &str, layer: PacketLayer) -> io::Result<String>
         PacketLayer::Ip => libc::IFF_TUN,
     }) | libc::IFF_NO_PI) as libc::c_short;
     // SAFETY: request is a valid mutable ifreq throughout ioctl; fd is live and open.
-    let result = unsafe { libc::ioctl(fd, libc::TUNSETIFF, &mut request) };
+    let result = unsafe { libc::ioctl(fd, libc::TUNSETIFF as _, &mut request) };
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -85,6 +85,36 @@ fn attach_ioctl(fd: RawFd, name: &str, layer: PacketLayer) -> io::Result<String>
     })
 }
 
+fn open_tun_device_node() -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    // Android kernels expose `/dev/tun` directly (sometimes with `/dev/net/tun` symlinked);
+    // desktop Linux uses `/dev/net/tun`.
+    let candidates: [&str; 2] = if cfg!(target_os = "android") {
+        ["/dev/tun", "/dev/net/tun"]
+    } else {
+        ["/dev/net/tun", "/dev/tun"]
+    };
+    let mut last_err = None;
+    for path in candidates {
+        match opts.open(path) {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing /dev/net/tun and /dev/tun device nodes",
+        )
+    }))
+}
+
 /// Owned device descriptor in the current network namespace.
 pub struct TunTap {
     file: File,
@@ -95,11 +125,7 @@ impl TunTap {
     /// Attach/create an explicitly named device; requires kernel permission.
     pub fn attach(name: &str, layer: PacketLayer) -> io::Result<Self> {
         validate_name(name)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open("/dev/net/tun")?;
+        let file = open_tun_device_node()?;
         let name = attach_ioctl(file.as_raw_fd(), name, layer)?;
         Ok(Self { file, name, layer })
     }
@@ -128,10 +154,10 @@ impl TunTap {
 // SAFETY REVIEW: TUNSETOWNER and TUNSETPERSIST take their argument by value;
 // no pointer crosses the boundary and the FD stays owned by the caller.
 #[allow(unsafe_code)]
-fn value_ioctl(fd: RawFd, request: libc::c_ulong, value: libc::c_ulong) -> io::Result<()> {
-    // SAFETY: fd is a live /dev/net/tun descriptor attached by TUNSETIFF; both
+fn value_ioctl(fd: RawFd, request: libc::Ioctl, value: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: fd is a live /dev/net/tun or /dev/tun descriptor attached by TUNSETIFF; both
     // requests read only the integer argument.
-    let result = unsafe { libc::ioctl(fd, request as _, value) };
+    let result = unsafe { libc::ioctl(fd, request, value) };
     if result < 0 {
         return Err(io::Error::last_os_error());
     }

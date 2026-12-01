@@ -39,8 +39,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.l2tunnel.android.ui.ConnectionScreen
@@ -48,10 +52,13 @@ import dev.l2tunnel.android.ui.L2TunnelTheme
 import dev.l2tunnel.android.ui.OverviewScreen
 import dev.l2tunnel.android.ui.ProfilesScreen
 import dev.l2tunnel.android.ui.StatsScreen
+import dev.l2tunnel.android.ui.UiTestTags
+import rikka.shizuku.Shizuku
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Jetpack Compose + Material 3 (Material You) Android client host (CL-28..CL-31).
@@ -68,8 +75,23 @@ class MainActivity : ComponentActivity() {
     private var overviewErrorState by mutableStateOf<String?>(null)
     private var profileBannerState by mutableStateOf<String?>(null)
     private var pendingIncomingUri by mutableStateOf<String?>(null)
+    private var privilegeStatusState by mutableStateOf(PrivilegeStatus())
     private var pendingKeyTarget: Pair<String, String>? = null
     private var pendingDiagnosticsRedact: Boolean = true
+    private val probeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "l2t-priv-probe").apply { isDaemon = true }
+    }
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        refreshPrivilegeStatusAsync()
+    }
+    private val shizukuDeadListener = Shizuku.OnBinderDeadListener {
+        refreshPrivilegeStatusAsync()
+    }
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+        if (requestCode == PrivilegeManager.SHIZUKU_PERMISSION_REQUEST_CODE) {
+            refreshPrivilegeStatusAsync()
+        }
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -119,6 +141,13 @@ class MainActivity : ComponentActivity() {
         )
         reloadProfiles()
         captureDeepLink(intent)
+        try {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+            Shizuku.addBinderDeadListener(shizukuDeadListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        } catch (_: Throwable) {
+        }
+        refreshPrivilegeStatusAsync()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -149,9 +178,33 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         reloadProfiles()
+        refreshPrivilegeStatusAsync()
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
+    override fun onDestroy() {
+        try {
+            Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+            Shizuku.removeBinderDeadListener(shizukuDeadListener)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+        } catch (_: Throwable) {
+        }
+        probeExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun refreshPrivilegeStatusAsync() {
+        try {
+            probeExecutor.execute {
+                val probed = PrivilegeManager.probe(applicationContext)
+                runOnUiThread {
+                    privilegeStatusState = probed
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
     @Composable
     private fun L2TunnelAppRoot() {
         val vpnState by L2TunnelVpnService.uiState.collectAsStateWithLifecycle()
@@ -172,6 +225,7 @@ class MainActivity : ComponentActivity() {
         val isWide = config.orientation == Configuration.ORIENTATION_LANDSCAPE || config.screenWidthDp >= 600
 
         Scaffold(
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             topBar = {
                 if (!isWide) {
                     TopAppBar(
@@ -193,6 +247,7 @@ class MainActivity : ComponentActivity() {
                     NavigationBar {
                         tabs.forEach { (label, icon, index) ->
                             NavigationBarItem(
+                                modifier = Modifier.testTag(UiTestTags.navTab(index)),
                                 selected = selectedTab == index,
                                 onClick = { selectedTab = index },
                                 icon = { Icon(icon, contentDescription = label) },
@@ -212,6 +267,7 @@ class MainActivity : ComponentActivity() {
                     NavigationRail(modifier = Modifier.fillMaxHeight()) {
                         tabs.forEach { (label, icon, index) ->
                             NavigationRailItem(
+                                modifier = Modifier.testTag(UiTestTags.navTab(index)),
                                 selected = selectedTab == index,
                                 onClick = { selectedTab = index },
                                 icon = { Icon(icon, contentDescription = label) },
@@ -233,11 +289,27 @@ class MainActivity : ComponentActivity() {
                             activeProfile = activeSummary,
                             inlineError = overviewErrorState,
                             isWideLayout = isWide,
+                            privilegeStatus = privilegeStatusState,
                             onSelectProfile = { id -> selectProfile(id) },
                             onConnect = { requestVpnAndStart() },
                             onReconnect = { sendServiceAction(L2TunnelVpnService.ACTION_RECONNECT) },
                             onDisconnect = { sendServiceAction(L2TunnelVpnService.ACTION_STOP) },
                             onOpenProfilesTab = { selectedTab = 2 },
+                            onRequestShizukuPermission = {
+                                if (!PrivilegeManager.requestShizukuPermission()) {
+                                    overviewErrorState = "Shizuku service is not running. Start Shizuku with Root first."
+                                }
+                                refreshPrivilegeStatusAsync()
+                            },
+                            onOpenRootManager = { pkg ->
+                                val launch = packageManager.getLaunchIntentForPackage(pkg)
+                                if (launch != null) {
+                                    startActivity(launch)
+                                } else {
+                                    overviewErrorState = "Could not open root manager ($pkg)."
+                                }
+                            },
+                            onRefreshPrivilege = { refreshPrivilegeStatusAsync() },
                         )
                         1 -> ConnectionScreen(
                             state = vpnState,
@@ -303,24 +375,41 @@ class MainActivity : ComponentActivity() {
                             },
                             onImportShareUri = { uriText, customName ->
                                 try {
-                                    val parsedPreview = ShareProfileUri.decode(uriText)
-                                    val hasFullClientSecrets = parsedPreview.secrets.admission != null &&
-                                        parsedPreview.secrets.noisePrivate != null &&
-                                        parsedPreview.secrets.memberPk8 != null
-                                    parsedPreview.secrets.zeroize()
+                                    val (isHub, hasFullClientSecrets) = when (val any = AnyShareUri.decode(uriText)) {
+                                        is AnyShareUri.Common -> {
+                                            val full = any.profile.secrets.admission != null &&
+                                                any.profile.secrets.noisePrivate != null &&
+                                                any.profile.secrets.memberPk8 != null
+                                            any.profile.secrets.zeroize()
+                                            false to full
+                                        }
+                                        is AnyShareUri.Hub -> {
+                                            val full = any.profile.secrets.noisePrivate != null &&
+                                                any.profile.secrets.memberPk8 != null &&
+                                                (any.profile.noise != "ikpsk2" || any.profile.secrets.noisePsk != null)
+                                            any.profile.secrets.zeroize()
+                                            true to full
+                                        }
+                                    }
                                     val nativeBin = File(applicationInfo.nativeLibraryDir, "libl2tunnel_android_service.so")
                                     val defaultPlan = resources.openRawResource(R.raw.default_common_plan).use { it.readBytes() }
+                                    val defaultTapPlan = resources.openRawResource(R.raw.default_common_plan_tap).use { it.readBytes() }
                                     val imported = profileStore.importShareUri(
                                         uriText = uriText,
                                         overrideName = customName,
                                         nativeBinary = nativeBin,
                                         defaultCommonPlanBytes = defaultPlan,
+                                        defaultTapCommonPlanBytes = defaultTapPlan,
                                     )
                                     reloadProfiles()
                                     overviewErrorState = null
                                     profileBannerState = when {
                                         !imported.isValid ->
                                             "Imported '${imported.id}' from Share URI (${imported.validationError})."
+                                        isHub && hasFullClientSecrets ->
+                                            "Imported Hub profile '${imported.id}' from Full Provisioning URI (Keystore AES-GCM sealed, ready to connect)."
+                                        isHub ->
+                                            "Imported Hub profile '${imported.id}' from Public URI with new local keys — register noise-client.pub & member.pub in hub-server.json before connecting."
                                         hasFullClientSecrets ->
                                             "Imported '${imported.id}' from Full Provisioning URI (Keystore AES-GCM sealed, ready to connect)."
                                         else ->
@@ -382,7 +471,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onSaveProfile = { id, updated ->
                                 try {
-                                    profileStore.saveEditedProfile(id, updated)
+                                    val defaultPlan = resources.openRawResource(R.raw.default_common_plan).use { it.readBytes() }
+                                    val defaultTapPlan = resources.openRawResource(R.raw.default_common_plan_tap).use { it.readBytes() }
+                                    profileStore.saveEditedProfile(id, updated, defaultPlan, defaultTapPlan)
                                     reloadProfiles()
                                     profileBannerState = "Saved profile '$id'."
                                 } catch (e: Exception) {
@@ -457,12 +548,15 @@ class MainActivity : ComponentActivity() {
             return
         }
         overviewErrorState = null
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            startVpnServiceForActiveProfile()
+        val usesVpnTun = activeSummary.profile?.usesVpnServiceTun != false
+        if (usesVpnTun) {
+            val prepareIntent = VpnService.prepare(this)
+            if (prepareIntent != null) {
+                vpnPermissionLauncher.launch(prepareIntent)
+                return
+            }
         }
+        startVpnServiceForActiveProfile()
     }
 
     private fun startVpnServiceForActiveProfile() {
@@ -518,9 +612,9 @@ class MainActivity : ComponentActivity() {
         try {
             val active = profilesState.firstOrNull { it.id == activeProfileIdState }
             val version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.2.1"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.0"
             } catch (_: Exception) {
-                "0.2.1"
+                "0.3.0"
             }
             val json = DiagnosticsExporter.buildReportJson(
                 appVersion = version,

@@ -47,7 +47,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import dev.l2tunnel.android.PrivilegeStatus
 import dev.l2tunnel.android.SplitTunnelMode
 import dev.l2tunnel.android.StoredProfileSummary
 import dev.l2tunnel.android.VpnUiState
@@ -64,6 +66,10 @@ fun OverviewScreen(
     onReconnect: () -> Unit,
     onDisconnect: () -> Unit,
     onOpenProfilesTab: () -> Unit,
+    privilegeStatus: PrivilegeStatus = PrivilegeStatus(),
+    onRequestShizukuPermission: () -> Unit = {},
+    onOpenRootManager: (String) -> Unit = {},
+    onRefreshPrivilege: () -> Unit = {},
 ) {
     val scroll = rememberScrollState()
 
@@ -96,8 +102,13 @@ fun OverviewScreen(
                         onOpenProfilesTab = onOpenProfilesTab,
                     )
                     CapabilitySecurityCard(
+                        state = state,
                         activeProfile = activeProfile,
+                        privilegeStatus = privilegeStatus,
                         onOpenProfilesTab = onOpenProfilesTab,
+                        onRequestShizukuPermission = onRequestShizukuPermission,
+                        onOpenRootManager = onOpenRootManager,
+                        onRefreshPrivilege = onRefreshPrivilege,
                     )
                 }
                 Column(
@@ -123,8 +134,13 @@ fun OverviewScreen(
             LiveMetricsGrid(state = state, activeProfile = activeProfile)
             LiveSparklineCard(state = state)
             CapabilitySecurityCard(
+                state = state,
                 activeProfile = activeProfile,
+                privilegeStatus = privilegeStatus,
                 onOpenProfilesTab = onOpenProfilesTab,
+                onRequestShizukuPermission = onRequestShizukuPermission,
+                onOpenRootManager = onOpenRootManager,
+                onRefreshPrivilege = onRefreshPrivilege,
             )
         }
     }
@@ -182,10 +198,19 @@ private fun HeroConnectionCard(
                             text = state.headline,
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag(UiTestTags.OVERVIEW_HEADLINE),
                         )
+                        val isRawPacket = (state.effectiveCarrier == "raw-packet") ||
+                            (activeProfile?.profile?.isRawPacketCarrier == true) ||
+                            (state.cover == "raw-packet")
+                        val coverBadge = when {
+                            isRawPacket -> "Fake TCP (${activeProfile?.profile?.cover ?: "tls-like"})"
+                            state.cover != null -> state.cover
+                            else -> null
+                        }
                         Text(
                             text = "Phase: ${state.phase}" +
-                                (if (state.cover != null) " · ${state.cover}" else ""),
+                                (if (coverBadge != null) " · $coverBadge" else ""),
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
@@ -193,6 +218,7 @@ private fun HeroConnectionCard(
 
                 Box {
                     AssistChip(
+                        modifier = Modifier.testTag(UiTestTags.OVERVIEW_PROFILE_CHIP),
                         onClick = { profileMenuOpen = true },
                         label = {
                             Text(
@@ -251,7 +277,11 @@ private fun HeroConnectionCard(
                     ) {
                         Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(text = inlineError, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = inlineError,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag(UiTestTags.OVERVIEW_ERROR),
+                        )
                     }
                 }
             } else if (!state.detail.isNullOrBlank()) {
@@ -263,7 +293,12 @@ private fun HeroConnectionCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (!state.running) {
-                    Button(onClick = onConnect, modifier = Modifier.weight(1f)) {
+                    Button(
+                        onClick = onConnect,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.OVERVIEW_CONNECT_BTN),
+                    ) {
                         Icon(Icons.Filled.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Connect")
@@ -271,7 +306,9 @@ private fun HeroConnectionCard(
                 } else {
                     Button(
                         onClick = onDisconnect,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.OVERVIEW_DISCONNECT_BTN),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError,
@@ -281,7 +318,10 @@ private fun HeroConnectionCard(
                         Spacer(Modifier.width(8.dp))
                         Text("Disconnect")
                     }
-                    FilledTonalButton(onClick = onReconnect) {
+                    FilledTonalButton(
+                        onClick = onReconnect,
+                        modifier = Modifier.testTag(UiTestTags.OVERVIEW_RECONNECT_BTN),
+                    ) {
                         Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Reconnect")
@@ -302,17 +342,35 @@ private fun LiveMetricsGrid(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val effectiveCarrier = state.effectiveCarrier
+                ?: activeProfile?.profile?.carrier
+                ?: "udp"
+            val isRawPacket = effectiveCarrier == "raw-packet" ||
+                activeProfile?.profile?.isRawPacketCarrier == true ||
+                state.cover == "raw-packet"
+            val endpointSub = when {
+                state.carrierSwitches > 0 -> "${state.carrierSwitches} cover switch(es)"
+                isRawPacket -> "Fake TCP · Raw IPv4"
+                effectiveCarrier == "tcp" -> "TCP · TLS 1.3"
+                effectiveCarrier == "quic" -> "QUIC · TLS 1.3"
+                else -> "UDP · Dynamic NAT"
+            }
+            val rttSub = when {
+                isRawPacket -> "Bootstrap cover: ${activeProfile?.profile?.cover ?: "tls-like"}"
+                effectiveCarrier == "tcp" || effectiveCarrier == "quic" -> "Carrier: ${effectiveCarrier.uppercase()}"
+                else -> "UDP cover: ${state.cover ?: activeProfile?.profile?.cover ?: "—"}"
+            }
             MetricTile(
                 modifier = Modifier.weight(1f),
                 label = "Peer Endpoint",
                 value = state.peer ?: activeProfile?.profile?.udpPeer ?: "—",
-                sub = if (state.carrierSwitches > 0) "${state.carrierSwitches} cover switch(es)" else "UDP · Dynamic NAT",
+                sub = endpointSub,
             )
             MetricTile(
                 modifier = Modifier.weight(1f),
                 label = "Session RTT",
                 value = Formatters.rttMicros(state.rttMicros),
-                sub = "UDP cover: ${state.cover ?: activeProfile?.profile?.cover ?: "—"}",
+                sub = rttSub,
             )
         }
         Row(
@@ -375,10 +433,19 @@ private fun LiveSparklineCard(state: VpnUiState) {
 
 @Composable
 private fun CapabilitySecurityCard(
+    state: VpnUiState,
     activeProfile: StoredProfileSummary?,
+    privilegeStatus: PrivilegeStatus,
     onOpenProfilesTab: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onOpenRootManager: (String) -> Unit,
+    onRefreshPrivilege: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(UiTestTags.OVERVIEW_PRIVILEGE_CARD),
+    ) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -392,7 +459,7 @@ private fun CapabilitySecurityCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Android VpnService Capability & Security",
+                    text = "Android Capability, Root & Security",
                     style = MaterialTheme.typography.titleSmall,
                 )
             }
@@ -404,9 +471,17 @@ private fun CapabilitySecurityCard(
                     SplitTunnelMode.INCLUDE -> "Only ${prof.splitTunnelApps.size} app(s)"
                 }
                 Text(
-                    text = "TUN ${prof.tunAddress}/${prof.tunPrefixLength} · MTU ${prof.tunMtu} · Split: $splitDesc",
+                    text = "${prof.layerDisplayLabel()} · ${prof.carrierDisplayLabel()} · ${prof.tunAddress}/${prof.tunPrefixLength} · MTU ${prof.tunMtu}",
                     style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
                 )
+                if (prof.usesVpnServiceTun) {
+                    Text(
+                        text = "Split tunnel: $splitDesc",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
                     text = if (activeProfile.keystoreSealed) {
                         "Private keys encrypted at rest with Android Keystore (AES-256-GCM)."
@@ -426,8 +501,43 @@ private fun CapabilitySecurityCard(
                     Text("Open Profiles & Keys")
                 }
             }
+            val effectivePrivText = state.effectivePrivilege
+                ?: privilegeStatus.summaryLabel()
             Text(
-                text = "Layer: TUN (L3) only · VpnService.protect() active on initial, reconnect, and standby sockets. TAP/VXLAN L2 is unsupported on standard Android VpnService.",
+                text = "Privilege: $effectivePrivText",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (prof?.requiresRoot == true && !privilegeStatus.hasAnyRoot) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+            )
+            if (prof?.requiresRoot == true || privilegeStatus.shizukuInstalled || privilegeStatus.hasAnyRoot || privilegeStatus.rootManagerPackage != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (privilegeStatus.shizukuNeedsPermission) {
+                        FilledTonalButton(
+                            modifier = Modifier.testTag(UiTestTags.OVERVIEW_GRANT_SHIZUKU_BTN),
+                            onClick = onRequestShizukuPermission,
+                        ) {
+                            Text("Grant Shizuku")
+                        }
+                    } else if (!privilegeStatus.suAvailable && privilegeStatus.rootManagerPackage != null) {
+                        FilledTonalButton(
+                            onClick = { onOpenRootManager(privilegeStatus.rootManagerPackage) },
+                        ) {
+                            Text("Open ${privilegeStatus.rootManagerName ?: "Root Manager"}")
+                        }
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.testTag(UiTestTags.OVERVIEW_REFRESH_ROOT_BTN),
+                        onClick = onRefreshPrivilege,
+                    ) {
+                        Text("Refresh Root")
+                    }
+                }
+            }
+            Text(
+                text = "TUN (L3) & VXLAN (L2) work unprivileged. Kernel TAP (L2) and Fake TCP (raw-packet) run via Root (Shizuku UID 0 or su) with scoped iptables RST suppression.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

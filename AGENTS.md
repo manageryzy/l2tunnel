@@ -63,3 +63,9 @@ platform or simulator mode as implemented or natively qualified.
   Windows/Android builds, privileged labs, and real-device tests.
 - `tools/netns_lab.py` is dry-run by default. Privileged tests must stay in their
   owned namespaces; never modify the host's existing routes, bridges, or qdiscs.
+- After finishing protocol, transport, or runtime changes, rebuild release
+  `l2tunneld` / `l2tunnelctl` and run both the isolated OpenGFW regression
+  (`sudo python3 tools/opengfw_lab.py --run-matrix ...`) and the isolated speed
+  test regression (`python3 tools/benchmark_protocol_matrix.py --output ...`),
+  confirming zero failed cells, no unexpected throughput regression, and zero
+  leaked namespaces (record honestly if running in an unprivileged environment).

@@ -242,10 +242,12 @@ pub fn show(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let ready = connected && !model.busy() && changed && ok;
-            if ui
-                .add_enabled(ready, egui::Button::new("Apply tuning"))
-                .clicked()
-            {
+            let btn = if ready {
+                crate::pages::primary_button("Apply tuning")
+            } else {
+                egui::Button::new("Apply tuning")
+            };
+            if ui.add_enabled(ready, btn).clicked() {
                 commands.extend(model.tune(chosen.clone()));
             }
             if changed && ui.button("Reset").clicked() {
@@ -360,10 +362,12 @@ fn speed_budget(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let ready = connected && dirty && !busy;
-        if ui
-            .add_enabled(ready, egui::Button::new("Apply budget"))
-            .clicked()
-        {
+        let btn = if ready {
+            crate::pages::primary_button("Apply budget")
+        } else {
+            egui::Button::new("Apply budget")
+        };
+        if ui.add_enabled(ready, btn).clicked() {
             let send_rate = u64::from(up).saturating_mul(125_000);
             let receive_rate = u64::from(down).saturating_mul(125_000);
             commands.extend(model.set_rate_budget(send_rate, receive_rate));

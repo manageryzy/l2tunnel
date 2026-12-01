@@ -564,6 +564,46 @@ impl Descriptor {
     pub fn sender_channels(&self, sender: Role) -> u16 {
         self.direction(sender).channels()
     }
+    /// Derive a validated Ethernet L2 TAP descriptor from a Swift descriptor,
+    /// preserving system TCP/QoS ownership (`TapSystem`) and all pacing/MTU bounds.
+    pub fn with_tap_layer(&self) -> Result<Self, Error> {
+        let Profile::Swift {
+            mut forward,
+            mut reverse,
+        } = self.profile
+        else {
+            return Err(Error::Profile);
+        };
+        forward.layer = records::Layer::Ethernet;
+        reverse.layer = records::Layer::Ethernet;
+        let to_tap = |common: CommonDirection| -> Result<CommonDirection, Error> {
+            let mut pipeline = common.pipeline;
+            pipeline.profile = pipeline::Profile::TapSystem;
+            // L2 TAP interfaces emit simultaneous bidirectional multicast/broadcast
+            // frames (e.g. IPv6 MLDv2 `:: -> ff02::16`, mDNS, ARP) whose identical
+            // FlowKeys would collide under ConnectionRoundRobinLearned. Use
+            // deterministic symmetric Crc32 mapping so both ends agree without races.
+            pipeline.flows.mapping = Mapping::Crc32;
+            CommonDirection::new(
+                traffic::TrafficPolicy {
+                    layer: traffic::NetworkLayer::Tap,
+                    tcp: traffic::TcpControl::System,
+                    qos: traffic::Qos::System,
+                },
+                pipeline,
+                common.bytes_per_second,
+                common.burst_bytes,
+                common.native_window,
+            )
+        };
+        Self::new(
+            self.path_mtu,
+            self.duplex,
+            to_tap(self.forward)?,
+            to_tap(self.reverse)?,
+            Profile::Swift { forward, reverse },
+        )
+    }
     /// Allocation-free represented-field validation, separate from runtime support.
     pub fn validate(&self) -> Result<(), Error> {
         if !(256..=65_535).contains(&self.path_mtu) {

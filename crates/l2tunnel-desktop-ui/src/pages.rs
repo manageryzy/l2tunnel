@@ -110,6 +110,8 @@ pub struct UiState {
     pub revoke: String,
     /// Diagnostic export destination.
     pub export: String,
+    /// Whether `export` was initialized with a default path (so clearing it manually won't snap back).
+    pub export_initialized: bool,
     /// Elevated service start form.
     pub start: crate::start::StartForm,
     /// Detected older-service warning and install action (from startup check).
@@ -152,6 +154,7 @@ impl Default for UiState {
             profiles: crate::profiles::ProfileState::default(),
             revoke: String::new(),
             export: String::new(),
+            export_initialized: false,
             start: crate::start::StartForm::default(),
             service_update: None,
             include_addresses: false,
@@ -580,13 +583,23 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
             }
             if names.is_empty() {
                 if model.capability(Feature::Profiles).is_ok() {
-                    ui.label("No profile yet.");
+                    ui.label("No profile yet — pick the easiest way to get started:");
+                    if ui.add(primary_button("✨ Quick Setup Wizard…")).clicked() {
+                        state.profiles.wizard.open = true;
+                        state.goto = Some(Page::Management);
+                    }
+                    if ui.button("🔗 Import Share URI").clicked() {
+                        state.goto = Some(Page::Management);
+                    }
                     if ui.button("➕ Create a profile").clicked() {
                         crate::profiles::open_new(&mut state.profiles);
                         state.goto = Some(Page::Management);
                     }
                 }
-                if !connected && status.phase == "failed" && ui.button("Reconnect").clicked() {
+                if !connected
+                    && status.phase == "failed"
+                    && ui.add(primary_button("Reconnect")).clicked()
+                {
                     commands.extend(model.act(Action::Reconnect));
                 }
                 return;
@@ -610,7 +623,12 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
                 (false, true) => "▶ Start listening",
                 (false, false) => "▶ Connect",
             };
-            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+            let btn = if connected {
+                egui::Button::new(label)
+            } else {
+                primary_button(label)
+            };
+            if ui.add_enabled(!busy, btn).clicked() {
                 commands.extend(model.connect_profile(state.profiles.choice.clone(), connected));
             }
             if connected {
@@ -635,6 +653,26 @@ fn dot(ui: &mut egui::Ui, tone: Tone) {
 /// Colour dot for the top bar.
 pub fn tone_dot(ui: &mut egui::Ui, tone: Tone) {
     dot(ui, tone);
+}
+
+/// High-contrast primary call-to-action button (`Connect`, `Save`, `Apply`).
+pub(crate) fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(label.into())
+            .color(egui::Color32::WHITE)
+            .strong(),
+    )
+    .fill(egui::Color32::from_rgb(38, 108, 182))
+}
+
+/// Destructive / danger action button (`Disconnect`, `Confirm delete`, `Stop service`).
+pub(crate) fn danger_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(label.into())
+            .color(egui::Color32::WHITE)
+            .strong(),
+    )
+    .fill(egui::Color32::from_rgb(176, 52, 52))
 }
 
 fn rows(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)]) {
@@ -1034,136 +1072,150 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
-        ui.strong("Protocol catalog");
         if let Err(reason) = model.capability(Feature::Catalog) {
+            ui.strong("Protocol catalog");
             ui.weak(format!("Unavailable: {reason}"));
             return;
         }
         let Some(common) = common else {
+            ui.strong("Protocol catalog");
             ui.weak("Connect first; the choices come from the running session's plan.");
             return;
         };
-        if let Some(error) = model.catalog_error().map(str::to_owned) {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Protocol choices unavailable: {error}"),
-                );
-                if ui.button("Retry").clicked() {
-                    commands.extend(model.retry_catalog());
+        // When Live tuning already exposes the tunable catalog above, keep the raw
+        // per-entry Protocol catalog collapsed by default so Connection stays compact.
+        let tuning_covers_catalog = model.tuning().is_some_and(|t| t.entries.len() > 1);
+        egui::CollapsingHeader::new("Protocol catalog")
+            .id_salt("connection-protocol-catalog")
+            .default_open(!tuning_covers_catalog)
+            .show(ui, |ui| {
+                if let Some(error) = model.catalog_error().map(str::to_owned) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Protocol choices unavailable: {error}"),
+                        );
+                        if ui.button("Retry").clicked() {
+                            commands.extend(model.retry_catalog());
+                        }
+                    });
+                    return;
                 }
-            });
-            return;
-        }
-        if model.catalog_stale() {
-            commands.extend(model.catalog_page(0));
-        }
-        let Some(catalog) = model.catalog().filter(|_| !model.catalog_stale()).cloned() else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Loading the protocol choices…");
-            });
-            return;
-        };
-        if usize::from(catalog.total) <= crate::model::CATALOG_ALL
-            && let Some(next) = catalog.next
-        {
-            commands.extend(model.catalog_page(next));
-        }
-        let current = common.current.clone();
-        if catalog.total <= 1 {
-            ui.weak(
-                "This profile's plan allows only the protocol in use. Use a multi-protocol plan to \
-                 switch live.",
-            );
-        }
-        let mut target = model.target().cloned();
-        for (index, entry) in catalog.entries.iter().enumerate() {
-            let number = u32::from(catalog.offset) + index as u32 + 1;
-            let is_current = current.as_ref() == Some(entry);
-            let is_requested = common.requested.as_ref() == Some(entry) && !is_current;
-            ui.horizontal(|ui| {
-                let label = format!("{number}. {}", local::configuration_summary(entry));
-                if catalog.total <= 1 {
-                    ui.label(label);
-                } else {
-                    let selected =
-                        target.as_ref() == Some(entry) || (target.is_none() && is_current);
-                    if ui.radio(selected, label).clicked() {
-                        target = (!is_current).then(|| entry.clone());
-                        // Picking a catalog member clears any unsaved live-tuning draft so the
-                        // two controls never disagree.
-                        state.tune.chosen = None;
-                    }
+                if model.catalog_stale() {
+                    commands.extend(model.catalog_page(0));
                 }
-                if is_current {
-                    dot(ui, Tone::Good);
-                    ui.colored_label(egui::Color32::from_rgb(90, 190, 110), "in use");
-                } else if is_requested {
-                    ui.spinner();
-                    ui.weak("switching…");
-                }
-            });
-        }
-        if target.as_ref() != model.target() {
-            model.select_target(target.clone());
-        }
-        if usize::from(catalog.total) > crate::model::CATALOG_ALL {
-            ui.horizontal(|ui| {
-                let first = u32::from(catalog.offset) + 1;
-                let last = u32::from(catalog.offset) + catalog.entries.len() as u32;
-                ui.weak(format!("{first}–{last} of {}", catalog.total));
-                if ui
-                    .add_enabled(catalog.offset > 0, egui::Button::new("< Previous"))
-                    .clicked()
-                {
-                    let offset = catalog.offset.saturating_sub(local::CATALOG_LIMIT);
-                    commands.extend(model.catalog_page(offset));
-                }
-                if let Some(next) = catalog.next
-                    && ui.button("Next >").clicked()
+                let Some(catalog) = model.catalog().filter(|_| !model.catalog_stale()).cloned() else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Loading the protocol choices…");
+                    });
+                    return;
+                };
+                if usize::from(catalog.total) <= crate::model::CATALOG_ALL
+                    && let Some(next) = catalog.next
                 {
                     commands.extend(model.catalog_page(next));
                 }
+                let current = common.current.clone();
+                if catalog.total <= 1 {
+                    ui.weak(
+                        "This profile's plan allows only the protocol in use. Use a multi-protocol plan to \
+                         switch live.",
+                    );
+                }
+                let mut target = model.target().cloned();
+                for (index, entry) in catalog.entries.iter().enumerate() {
+                    let number = u32::from(catalog.offset) + index as u32 + 1;
+                    let is_current = current.as_ref() == Some(entry);
+                    let is_requested = common.requested.as_ref() == Some(entry) && !is_current;
+                    ui.horizontal(|ui| {
+                        let label = format!("{number}. {}", local::configuration_summary(entry));
+                        if catalog.total <= 1 {
+                            ui.label(label);
+                        } else {
+                            let selected =
+                                target.as_ref() == Some(entry) || (target.is_none() && is_current);
+                            if ui.radio(selected, label).clicked() {
+                                target = (!is_current).then(|| entry.clone());
+                                // Picking a catalog member clears any unsaved live-tuning draft so the
+                                // two controls never disagree.
+                                state.tune.chosen = None;
+                            }
+                        }
+                        if is_current {
+                            dot(ui, Tone::Good);
+                            ui.colored_label(egui::Color32::from_rgb(90, 190, 110), "in use");
+                        } else if is_requested {
+                            ui.spinner();
+                            ui.weak("switching…");
+                        }
+                    });
+                }
+                if target.as_ref() != model.target() {
+                    model.select_target(target.clone());
+                }
+                if usize::from(catalog.total) > crate::model::CATALOG_ALL {
+                    ui.horizontal(|ui| {
+                        let first = u32::from(catalog.offset) + 1;
+                        let last = u32::from(catalog.offset) + catalog.entries.len() as u32;
+                        ui.weak(format!("{first}–{last} of {}", catalog.total));
+                        if ui
+                            .add_enabled(catalog.offset > 0, egui::Button::new("< Previous"))
+                            .clicked()
+                        {
+                            let offset = catalog.offset.saturating_sub(local::CATALOG_LIMIT);
+                            commands.extend(model.catalog_page(offset));
+                        }
+                        if let Some(next) = catalog.next
+                            && ui.button("Next >").clicked()
+                        {
+                            commands.extend(model.catalog_page(next));
+                        }
+                    });
+                }
+                if catalog.total > 1 {
+                    ui.add_space(4.0);
+                    let ready = connected
+                        && !model.busy()
+                        && target.is_some()
+                        && target.as_ref() != current.as_ref();
+                    ui.horizontal_wrapped(|ui| {
+                        let btn = if ready {
+                            primary_button("Switch protocol")
+                        } else {
+                            egui::Button::new("Switch protocol")
+                        };
+                        let button = ui.add_enabled(ready, btn);
+                        if button.clicked() {
+                            commands.extend(model.act(Action::Switch));
+                        }
+                        if target.is_some() && ui.button("Reset").clicked() {
+                            model.select_target(None);
+                        }
+                        if !connected {
+                            ui.weak("Connect to switch.");
+                        } else if model.busy() {
+                            ui.weak("Switching… progress shows in the top bar and Events.");
+                        } else if target.is_none() {
+                            ui.weak("Select another protocol above to switch live.");
+                        }
+                    });
+                }
             });
-        }
-        if catalog.total > 1 {
-            ui.add_space(4.0);
-            let ready = connected
-                && !model.busy()
-                && target.is_some()
-                && target.as_ref() != current.as_ref();
-            ui.horizontal_wrapped(|ui| {
-                let button = ui.add_enabled(ready, egui::Button::new("Switch protocol"));
-                if button.clicked() {
-                    commands.extend(model.act(Action::Switch));
-                }
-                if target.is_some() && ui.button("Reset").clicked() {
-                    model.select_target(None);
-                }
-                if !connected {
-                    ui.weak("Connect to switch.");
-                } else if model.busy() {
-                    ui.weak("Switching… progress shows in the top bar and Events.");
-                } else if target.is_none() {
-                    ui.weak("Select another protocol above to switch live.");
-                }
-            });
-        }
 
         ui.add_space(6.0);
         egui::CollapsingHeader::new("Session details")
             .id_salt("connection-details")
             .show(ui, |ui| {
                 let mut list = vec![("Requested carrier", common.carrier.clone())];
-                if let Some(current) = &current {
+                if let Some(current) = &common.current {
                     list.push((
                         "Current configuration",
                         local::configuration_summary(current),
                     ));
                 }
                 if let Some(requested) = &common.requested
-                    && Some(requested) != current.as_ref()
+                    && Some(requested) != common.current.as_ref()
                 {
                     list.push((
                         "Requested configuration",
@@ -1175,7 +1227,8 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
                     common.epoch.map_or("—".into(), |epoch| epoch.to_string()),
                 ));
                 list.push(("Generation", common.generation.to_string()));
-                list.push(("Catalog members", catalog.total.to_string()));
+                let total_members = model.catalog().map_or(common.catalog_members, |c| c.total);
+                list.push(("Catalog members", total_members.to_string()));
                 if let (Some(send), Some(recv)) = (common.send_rate, common.receive_rate) {
                     list.push((
                         "Configured rate cap",
@@ -1237,7 +1290,7 @@ fn carrier_switch_section(
         state.carrier_target = current_id.to_owned();
     }
     ui.weak(format!(
-        "Active: {} · {} → {} · {} live switches (make-before-break, keeps session & inner flows)",
+        "Active: {} · {} -> {} · {} live switches (make-before-break, keeps session & inner flows)",
         current_id, view.local, view.peer, view.switches
     ));
     ui.add_space(4.0);
@@ -1271,10 +1324,12 @@ fn carrier_switch_section(
         && !model.carrier_switch_busy();
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(can_switch, egui::Button::new("Switch carrier live"))
-            .clicked()
-        {
+        let btn = if can_switch {
+            primary_button("Switch carrier live")
+        } else {
+            egui::Button::new("Switch carrier live")
+        };
+        if ui.add_enabled(can_switch, btn).clicked() {
             commands.extend(model.switch_carrier(state.carrier_target.clone()));
         }
         if state.carrier_target != current_id && ui.button("Reset").clicked() {
@@ -2090,10 +2145,12 @@ fn management(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
                 } else {
                     "Stop service"
                 };
-                if ui
-                    .add_enabled(!model.busy(), egui::Button::new(label))
-                    .clicked()
-                {
+                let btn = if confirming {
+                    danger_button(label)
+                } else {
+                    egui::Button::new(label)
+                };
+                if ui.add_enabled(!model.busy(), btn).clicked() {
                     if confirming {
                         state.confirm = None;
                         stop = true;
@@ -2272,10 +2329,12 @@ fn events(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Comm
     let mut commands = Vec::new();
     if let Some(Ok(_)) = model.take_exported() {
         state.export = default_export_path();
+        state.export_initialized = true;
     }
     ui.strong("Diagnostic export");
-    if state.export.is_empty() {
+    if !state.export_initialized && state.export.is_empty() {
         state.export = default_export_path();
+        state.export_initialized = true;
     }
     ui.horizontal(|ui| {
         ui.label("File");

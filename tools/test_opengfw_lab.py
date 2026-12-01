@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
@@ -27,6 +28,80 @@ class OpenGfwLabTests(unittest.TestCase):
         self.assertEqual(doc["opengfw"]["commit"], opengfw_lab.OPENGFW_COMMIT)
         self.assertEqual(doc["topology"]["host_changes"], "none")
         self.assertEqual(doc["total_cells"], len(opengfw_lab.CARRIER_CASES) * len(opengfw_lab.RULESET_SPECS))
+        by_id = {c["id"]: c for c in doc["carriers"]}
+        for expected in (
+            "quic-google",
+            "quic-blocked",
+            "hub-quic-like",
+            "hub-quic-like-drop-sconf",
+            "hub-tcp-google",
+            "hub-quic-google",
+            "hub-quic-blocked",
+        ):
+            self.assertIn(expected, by_id)
+        self.assertEqual(by_id["quic-blocked"]["runtime"], "common")
+        self.assertEqual(by_id["quic-blocked"]["sni"], "blocked.example")
+        self.assertEqual(by_id["hub-quic-like"]["runtime"], "hub")
+        self.assertEqual(by_id["hub-quic-like-drop-sconf"]["drop_s2c_udp_packets"], [2])
+        self.assertEqual(by_id["hub-quic-blocked"]["sni"], "blocked.example")
+
+    def test_generate_quic_sni_and_hub_bundles_wire_flags_without_netns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Common genuine QUIC with explicit SNI control (`quic-blocked`).
+            seen_cmds: list[list[str]] = []
+
+            def fake_run_common(argv: list[str], *, timeout: float = 30.0) -> str:
+                seen_cmds.append(argv)
+                if "wizard" in argv:
+                    out_dir = Path(argv[argv.index("--output") + 1])
+                    for role in ("server", "client"):
+                        (out_dir / role).mkdir(parents=True, exist_ok=True)
+                        (out_dir / role / "common-plan.json").write_text("{}")
+                        (out_dir / role / "profile.json").write_text(
+                            json.dumps({"options": {"--carrier": "quic", "--record-profile": "common"}})
+                        )
+                return ""
+
+            with (
+                mock.patch.object(opengfw_lab, "run_cmd", side_effect=fake_run_common),
+                mock.patch.object(opengfw_lab, "tune_common_plan_for_carrier"),
+            ):
+                bundle = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["quic-blocked"],
+                    root / "quic-blocked",
+                    ctl_bin=Path("/bin/true"),
+                )
+            self.assertEqual(bundle["runtime"], "common")
+            self.assertIn("--sni", bundle["client_argv"])
+            sni_idx = bundle["client_argv"].index("--sni")
+            self.assertEqual(bundle["client_argv"][sni_idx + 1], "blocked.example")
+
+            # 2) Hub UDP drop-first-S_CONF bundle routes via local fault proxy.
+            hub_cmds: list[list[str]] = []
+            with mock.patch.object(opengfw_lab, "run_cmd", side_effect=lambda argv, timeout=30.0: hub_cmds.append(argv) or ""):
+                hub_drop = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["hub-quic-like-drop-sconf"],
+                    root / "hub-drop",
+                    ctl_bin=Path("/bin/true"),
+                )
+                hub_quic = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["hub-quic-blocked"],
+                    root / "hub-quic",
+                    ctl_bin=Path("/bin/true"),
+                )
+            self.assertEqual(hub_drop["runtime"], "hub")
+            self.assertIsNotNone(hub_drop["udp_fault_proxy"])
+            self.assertEqual(hub_drop["udp_fault_proxy"]["drop_s2c"], [2])
+            self.assertEqual(hub_drop["udp_fault_proxy"]["listen"], f"{opengfw_lab.SERVER_WAN_IP}:{opengfw_lab.SERVER_PORT}")
+            self.assertIn("--udp-bind", hub_cmds[0])
+            self.assertIn(f"127.0.0.1:{opengfw_lab.SERVER_PORT + 10}", hub_cmds[0])
+
+            self.assertEqual(hub_quic["runtime"], "hub")
+            self.assertIsNone(hub_quic["udp_fault_proxy"])
+            self.assertIn("--quic-bind", hub_cmds[2])
+            self.assertIn("--sni", hub_cmds[3])
+            self.assertEqual(hub_cmds[3][hub_cmds[3].index("--sni") + 1], "blocked.example")
 
     def test_observe_all_references_every_analyzer(self) -> None:
         obs = opengfw_lab.RULESET_BY_ID["observe-all"]

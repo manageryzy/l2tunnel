@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.l2tunnel.android.DiagnosticsExporter
 import dev.l2tunnel.android.VpnUiState
@@ -227,13 +228,20 @@ private fun DiagnosticsAndEventsCard(
                 fontWeight = FontWeight.SemiBold,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = redactEndpoints, onCheckedChange = onToggleRedact)
+                Checkbox(
+                    checked = redactEndpoints,
+                    onCheckedChange = onToggleRedact,
+                    modifier = Modifier.testTag(UiTestTags.STATS_REDACT_CHECKBOX),
+                )
                 Text(
                     text = "Redact IP endpoints (private keys are always excluded)",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Button(onClick = { onExportDiagnostics(redactEndpoints) }) {
+            Button(
+                modifier = Modifier.testTag(UiTestTags.STATS_EXPORT_BTN),
+                onClick = { onExportDiagnostics(redactEndpoints) },
+            ) {
                 Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Export Diagnostics JSON")

@@ -53,6 +53,7 @@ pub(super) fn preflight(command: &str, options: &BTreeMap<String, String>) -> io
                 (!inspection && records == "frame")
                     || (records == "common" && options.contains_key("--maintained-policy"))
             }
+            "quic" => records == "common" && options.contains_key("--maintained-policy"),
             "raw-packet" if records == "common" => {
                 options.contains_key("--common-transaction-plan")
             }

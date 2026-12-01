@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.l2tunnel.android.TuningSettingSnapshot
 import dev.l2tunnel.android.VpnUiState
@@ -162,6 +163,7 @@ private fun UdpCoverSwitchCard(
                 covers.forEachIndexed { idx, (id, label) ->
                     val active = state.cover == id
                     SegmentedButton(
+                        modifier = Modifier.testTag(UiTestTags.coverButton(id)),
                         selected = active,
                         onClick = { if (connected && !active) onSwitchCover(id) },
                         enabled = connected,
@@ -224,6 +226,7 @@ private fun LiveTuningCard(
                             it.repair == repair && it.deviceMtu == cur.deviceMtu
                         } ?: tuning.entries.firstOrNull { it.repair == repair }
                         FilterChip(
+                            modifier = Modifier.testTag(UiTestTags.repairChip(repair)),
                             selected = cur.repair == repair,
                             enabled = connected && target != null,
                             onClick = { if (target != null) onTuningSwitch(target) },
@@ -241,6 +244,7 @@ private fun LiveTuningCard(
                                 it.repair == cur.repair && it.deviceMtu == mtu
                             } ?: tuning.entries.firstOrNull { it.deviceMtu == mtu }
                             FilterChip(
+                                modifier = Modifier.testTag(UiTestTags.deviceMtuChip(mtu)),
                                 selected = cur.deviceMtu == mtu,
                                 enabled = connected && target != null,
                                 onClick = { if (target != null) onTuningSwitch(target) },
@@ -259,6 +263,7 @@ private fun LiveTuningCard(
                                 it.repair == cur.repair && it.pathMtu == pmtu
                             } ?: tuning.entries.firstOrNull { it.pathMtu == pmtu }
                             FilterChip(
+                                modifier = Modifier.testTag(UiTestTags.pathMtuChip(pmtu)),
                                 selected = cur.pathMtu == pmtu,
                                 enabled = connected && target != null,
                                 onClick = { if (target != null) onTuningSwitch(target) },
@@ -287,7 +292,7 @@ private fun SpeedBudgetCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Live Wire Speed Budget (RateBudgetV1)",
+                text = "Live Wire Speed Budget",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -301,6 +306,7 @@ private fun SpeedBudgetCard(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ratePresetsMbps.forEach { mbps ->
                     FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.ratePresetChip(mbps)),
                         selected = selectedRateMbps == mbps,
                         enabled = connected,
                         onClick = { onSelectRate(mbps) },
@@ -326,7 +332,7 @@ private fun TunnelTestCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "In-Process Tunnel Test (TunnelTestV1)",
+                text = "In-Process Tunnel Test",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -344,27 +350,36 @@ private fun TunnelTestCard(
                 FilledTonalButton(
                     onClick = { onTestPing(5) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(UiTestTags.TEST_PING_BTN),
                 ) {
                     Text("Ping (5)")
                 }
                 Button(
                     onClick = { onTestSpeed("download", 4, 4000) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(UiTestTags.TEST_DOWNLOAD_BTN),
                 ) {
                     Text("Download")
                 }
                 FilledTonalButton(
                     onClick = { onTestSpeed("upload", 4, 4000) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(UiTestTags.TEST_UPLOAD_BTN),
                 ) {
                     Text("Upload")
                 }
             }
             if (test != null && testRunning) {
-                OutlinedButton(onClick = { onTestCancel(test.id) }) {
+                OutlinedButton(
+                    onClick = { onTestCancel(test.id) },
+                    modifier = Modifier.testTag(UiTestTags.TEST_CANCEL_BTN),
+                ) {
                     Text("Cancel Test #${test.id}")
                 }
             }

@@ -357,7 +357,7 @@ epoch switching between Swift and the other record profiles over stable control.
 - [ ] [UDP-10] Run ARQ/FEC and control-switch tests over both original UDP covers,
   the new minimal media cover and each supported duplex mode; account for all
   cover/auth/control overhead in parity reports.
-- [ ] [UDP-11] Preserve separate receipts for custom cover tests and any future genuine
+- [x] [UDP-11] Preserve separate receipts for custom cover tests and any future genuine Evidence: [opengfw-lab.md](modules/opengfw-lab.md), [maintained-common-carriers.md](modules/maintained-common-carriers.md), [openvpn-wire-carrier.md](modules/openvpn-wire-carrier.md), [opengfw-20261127 receipt](../work/opengfw-20261127/receipt.json). The published qualification records separate the custom UDP appearances, the real outer OpenVPN handshake, and real Quinn QUIC. Standard OpenVPN endpoint interoperability has its own open gate.
   OpenVPN/QUIC interoperability; never infer one from the other.
 - [ ] [UDP-12] Specify and integrate the common lightweight WireGuard-like inner
   authentication/key-exchange/replay/rekey/control contract over every selected cover,

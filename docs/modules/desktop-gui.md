@@ -478,6 +478,53 @@ TUN/TAP interfaces" as down with no address, and the demo TUNs were down.
   covers the address rewrite and that the printed commands only create owned
   objects.
 
+## Automated Linux GUI testing (2026-12-01)
+
+Linux desktop GUI (`l2tunnel-linux-gui` / `l2tunnel-desktop-ui`) now has two
+complementary automated UI verification layers:
+
+1. **Headless `egui` + AccessKit & Live-IPC tests (`crates/l2tunnel-desktop-ui/src/gui_tests.rs`):**
+   Runs under `cargo test --locked -p l2tunnel-desktop-ui` with zero display
+   server required (50 unit/GUI tests). Covers all 8 sidebar pages across
+   offline/disconnected/connected states, the full `App` shell (persistent top
+   bar, `Change service…`, update banner dismiss, sidebar navigation, `Escape`
+   confirmation clearing), live UDP carrier switching, live FEC/MTU tuning,
+   speed budget presets, protocol catalog hot switch, tunnel speed/ping tests,
+   Devices create/configure/two-click delete, Routes add/remove/default toggle
+   + Redirect Rules policy panel, SOCKS5 apply, Statistics CSR meters,
+   Management profile editor/file chooser/Quick Setup Wizard/local key
+   generation/Share URI import/two-click service stop, Server role session
+   kick & member revoke, Events redacted export, and a live `App` + `Worker`
+   round-trip over a real local API v5 Unix socket. Caught and fixed a real
+   layout bug in `profiles.rs` where the Profile Editor `ScrollArea` could
+   exceed its initial window height on tall displays and clip the `Save` footer.
+2. **Real-Binary Isolated X11 / AT-SPI2 / XTest E2E runner (`tools/verify_linux_real_ui_e2e.py`):**
+   Drives the unmodified release `l2tunnel-linux-gui` binary inside a private
+   `Xvfb` + private session `dbus-daemon` + `at-spi-bus-launcher` + `openbox`
+   session via real AT-SPI2 accessibility inspection and `libXtst` pointer,
+   wheel, clipboard, and keyboard input, capturing PNG screenshots and writing
+   `receipt.json` and `RESULTS.md`:
+   - `--suite fake` (100% unprivileged): Client role across all 8 pages +
+     Quick Setup Wizard + Profile Editor + File Chooser + Share URI + local key
+     generation + Connect/Disconnect + Tunnel tests + Devices + Routes/Policy +
+     SOCKS5 + Statistics/CSR + Events 0600 export; Server role (`--server`)
+     with live session kick; Offline `Start service…` panel with fake `pkexec`.
+   - `--suite real-tunnel` (isolated owned Linux netns, zero host mutation):
+     Real `l2tunneld serve` + NetBox HTTP server + unprivileged `l2tunneld
+     daemon` (`setpriv` with `CAP_NET_ADMIN` only, matching the systemd unit)
+     driven through the real GUI from `--import-uri` deep-link through live
+     Connect, real kernel TUN ICMP ping & HTTP transfer across 3 live UDP cover
+     switches (`quic-like` -> `media-like` -> `tls-like` -> `quic-like` on the
+     same generation), live FEC hot switch (`epoch 1 -> 2`), live speed budget
+     (`500/500 Mb/s`), live in-process `TunnelTestV1` ping & speed test,
+     Statistics/CSR meters, Devices/Routes netlink inspection, Events 0600
+     export, Disconnect (verifying TUN stops forwarding) -> Reconnect
+     (generation advances & TUN resumes) -> Disconnect -> Stop service.
+   - Helper unit tests live in `tools/test_verify_linux_real_ui_e2e.py` and run
+     in `tools/check.py`.
+   - Verified receipt: `work/linux-gui-e2e-20261201/RESULTS.md` (`4/4` suites
+     passed, 25 screenshots, zero leaked namespaces).
+
 ## Executed checks (2026-11-24, local Linux)
 
 Usability slice:

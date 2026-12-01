@@ -89,7 +89,9 @@ impl fmt::Debug for ShareSecrets {
 pub struct ShareProfile {
     /// Optional suggested profile name (`[a-z0-9._-]`).
     pub name: Option<String>,
-    /// Optional carrier (`None` or `"udp"` for direct UDP covers; `"openvpn-like"`, `"tcp"`, `"quic"`).
+    /// Optional layer (`None` or `"tun"` for L3 TUN; `"tap"` for L2 TAP).
+    pub layer: Option<String>,
+    /// Optional carrier (`None` or `"udp"` for direct UDP covers; `"openvpn-like"`, `"tcp"`, `"quic"`, `"raw-packet"`).
     pub carrier: Option<String>,
     /// Remote `l2tunneld` endpoint (`host:port`).
     pub peer: String,
@@ -146,8 +148,18 @@ impl ShareProfile {
         if let Some(name) = &self.name {
             validate_profile_name(name).map_err(err)?;
         }
+        if let Some(layer) = &self.layer
+            && !matches!(layer.as_str(), "tun" | "tap")
+        {
+            return Err(err(format!(
+                "unsupported share URI layer: {layer} (expected tun or tap)"
+            )));
+        }
         if let Some(carrier) = &self.carrier
-            && !matches!(carrier.as_str(), "udp" | "openvpn-like" | "tcp" | "quic")
+            && !matches!(
+                carrier.as_str(),
+                "udp" | "openvpn-like" | "tcp" | "quic" | "raw-packet"
+            )
         {
             return Err(err(format!("unsupported share URI carrier: {carrier}")));
         }
@@ -220,6 +232,11 @@ impl ShareProfile {
         let mut pairs: Vec<(&str, String)> = Vec::new();
         if let Some(name) = &self.name {
             pairs.push(("name", percent_encode(name)));
+        }
+        if let Some(layer) = &self.layer
+            && layer != "tun"
+        {
+            pairs.push(("layer", layer.clone()));
         }
         if let Some(carrier) = &self.carrier
             && carrier != "udp"
@@ -343,13 +360,16 @@ impl ShareProfile {
                 return Err(err(format!("duplicate query parameter: {key}")));
             }
         }
-        if let Some(layer) = map.get("layer")
-            && !layer.eq_ignore_ascii_case("tun")
-        {
-            return Err(err(format!(
-                "layer=\"{layer}\" is unsupported in share URIs (TUN L3 only)"
-            )));
-        }
+        let layer = match map.get("layer").map(|s| s.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s.is_empty() || s == "tun" => None,
+            Some(ref s) if s == "tap" => Some("tap".to_owned()),
+            Some(other) => {
+                return Err(err(format!(
+                    "layer=\"{other}\" is unsupported in share URIs (expected tun or tap)"
+                )));
+            }
+        };
         for known_only in map.keys() {
             if !matches!(
                 known_only.as_str(),
@@ -456,6 +476,7 @@ impl ShareProfile {
         };
         let parsed = Self {
             name,
+            layer,
             carrier,
             peer,
             cover,
@@ -496,23 +517,26 @@ impl ShareProfile {
         include_secrets: bool,
     ) -> Result<Self, ShareUriError> {
         let opt = |k: &str| doc.options.get(k).map(String::as_str);
-        if let Some(layer) = opt("--layer")
-            && !layer.eq_ignore_ascii_case("tun")
-        {
-            return Err(err(format!(
-                "only TUN (L3) profiles can be shared via l2tunnel:// URIs (got --layer {layer})"
-            )));
-        }
+        let layer = match opt("--layer").map(|s| s.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s.is_empty() || s == "tun" => None,
+            Some(ref s) if s == "tap" => Some("tap".to_owned()),
+            Some(other) => {
+                return Err(err(format!(
+                    "unsupported --layer {other} for l2tunnel:// share URI (expected tun or tap)"
+                )));
+            }
+        };
         let raw_carrier = opt("--carrier").unwrap_or("quic-like").to_owned();
         let (carrier, cover) = match raw_carrier.as_str() {
             "quic-like" | "media-like" | "tls-like" => (None, raw_carrier),
-            "openvpn-like" | "tcp" | "quic" => (
+            "openvpn-like" | "tcp" | "quic" | "raw-packet" => (
                 Some(raw_carrier),
                 opt("--udp-cover").unwrap_or("tls-like").to_owned(),
             ),
             other => {
                 return Err(err(format!(
-                    "share URIs support quic-like/media-like/tls-like/openvpn-like/tcp/quic, got {other}"
+                    "share URIs support quic-like/media-like/tls-like/openvpn-like/tcp/quic/raw-packet, got {other}"
                 )));
             }
         };
@@ -603,6 +627,7 @@ impl ShareProfile {
 
         let share = Self {
             name: name.map(str::to_owned),
+            layer,
             carrier,
             peer,
             cover,
@@ -638,22 +663,35 @@ impl ShareProfile {
         self.validate()?;
         let effective_carrier = self.effective_carrier();
         let is_maintained = matches!(effective_carrier, "tcp" | "quic");
-        let is_outer_tls = matches!(effective_carrier, "openvpn-like" | "tcp" | "quic");
+        let is_outer_tls = matches!(
+            effective_carrier,
+            "openvpn-like" | "tcp" | "quic" | "raw-packet"
+        );
 
         let mut options = BTreeMap::new();
         options.insert("--record-profile".into(), "common".into());
         options.insert("--carrier".into(), effective_carrier.to_owned());
         options.insert("--duplex".into(), "full".into());
         options.insert("--compression".into(), "off".into());
-        options.insert("--layer".into(), "tun".into());
-        options.insert("--device".into(), "l2t0".into());
+        options.insert(
+            "--layer".into(),
+            self.layer.as_deref().unwrap_or("tun").to_owned(),
+        );
+        options.insert(
+            "--device".into(),
+            if self.layer.as_deref() == Some("tap") {
+                "l2t-tap0".into()
+            } else {
+                "l2t0".into()
+            },
+        );
         if is_maintained {
             options.insert("--remote".into(), self.peer.clone());
             options.insert("--udp-cover".into(), self.cover.clone());
         } else {
             options.insert("--udp-bind".into(), "0.0.0.0:0".into());
             options.insert("--udp-peer".into(), self.peer.clone());
-            if effective_carrier == "openvpn-like" {
+            if matches!(effective_carrier, "openvpn-like" | "raw-packet") {
                 options.insert("--udp-cover".into(), self.cover.clone());
             }
         }
@@ -661,9 +699,7 @@ impl ShareProfile {
             if let Some(sn) = &self.server_name {
                 options.insert("--server-name".into(), sn.clone());
             }
-            if let Some(sni) = &self.sni
-                && effective_carrier != "quic"
-            {
+            if let Some(sni) = &self.sni {
                 options.insert("--sni".into(), sni.clone());
             }
             if let Some(pin) = &self.server_pin {
@@ -689,7 +725,11 @@ impl ShareProfile {
         if let Some(dir) = key_dir {
             std::fs::create_dir_all(dir)
                 .map_err(|e| err(format!("cannot create {}: {e}", dir.display())))?;
-            let plan_path = materialize_common_plan(dir, self.tun_mtu, self.path_mtu)?;
+            let is_tap = self
+                .layer
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("tap"));
+            let plan_path = materialize_common_plan(dir, self.tun_mtu, self.path_mtu, is_tap)?;
             options.insert(
                 "--common-transaction-plan".into(),
                 plan_path.display().to_string(),
@@ -1380,11 +1420,12 @@ fn materialize_common_plan(
     dir: &Path,
     tun_mtu: u16,
     path_mtu: u16,
+    tap_layer: bool,
 ) -> Result<PathBuf, ShareUriError> {
-    let plan_bytes = if tun_mtu == 1500 && path_mtu == 1500 {
+    let plan_bytes = if tun_mtu == 1500 && path_mtu == 1500 && !tap_layer {
         DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
     } else {
-        tune_default_plan_json(tun_mtu, path_mtu)?
+        tune_default_plan_json_for_layer(tun_mtu, path_mtu, tap_layer)?
     };
     let path = dir.join("common-plan.json");
     let mut file = std::fs::OpenOptions::new()
@@ -1399,9 +1440,10 @@ fn materialize_common_plan(
     Ok(path)
 }
 
-pub(crate) fn tune_default_plan_json(
+pub(crate) fn tune_default_plan_json_for_layer(
     tun_mtu: u16,
     path_mtu: u16,
+    tap_layer: bool,
 ) -> Result<Vec<u8>, ShareUriError> {
     use l2tunnel::live_tuning::{self, Setting};
     use l2tunnel::record_configuration::{DESCRIPTOR_BYTES, Descriptor};
@@ -1422,7 +1464,7 @@ pub(crate) fn tune_default_plan_json(
     let base = Descriptor::decode(&base_bytes)
         .map_err(|e| err(format!("invalid bundled base descriptor: {e}")))?;
     let base_setting = live_tuning::setting(&base).map_err(|e| err(e.to_string()))?;
-    let tuned = live_tuning::tune(
+    let mut tuned = live_tuning::tune(
         &base,
         Setting {
             repair: base_setting.repair,
@@ -1435,6 +1477,11 @@ pub(crate) fn tune_default_plan_json(
             "cannot tune plan for mtu={tun_mtu}, pmtu={path_mtu}: {e}"
         ))
     })?;
+    if tap_layer {
+        tuned = tuned
+            .with_tap_layer()
+            .map_err(|e| err(format!("cannot adapt plan descriptor for TAP layer: {e}")))?;
+    }
     let mut tuned_bytes = [0u8; DESCRIPTOR_BYTES];
     tuned
         .encode_into(&mut tuned_bytes)
@@ -1645,6 +1692,7 @@ mod tests {
     fn canonical_public_and_full_share_uri_round_trip() -> Result<(), ShareUriError> {
         let public = ShareProfile {
             name: Some("office".into()),
+            layer: None,
             carrier: None,
             peer: "192.168.210.108:24461".into(),
             cover: "quic-like".into(),
@@ -1690,9 +1738,20 @@ mod tests {
     }
 
     #[test]
-    fn refuses_tap_oversize_duplicate_and_malformed_uris() {
+    fn accepts_tap_and_raw_packet_and_refuses_bad_layer_oversize_duplicate_and_malformed_uris()
+    -> Result<(), ShareUriError> {
+        let tap_raw = ShareProfile::decode(
+            "l2tunnel://v1/connect?name=root-tap&layer=tap&carrier=raw-packet&peer=192.168.1.1%3A443&cover=tls-like&sni=www.google.com",
+        )?;
+        assert_eq!(tap_raw.layer.as_deref(), Some("tap"));
+        assert_eq!(tap_raw.carrier.as_deref(), Some("raw-packet"));
+        let reencoded = tap_raw.encode()?;
+        assert!(reencoded.contains("layer=tap"));
+        assert!(reencoded.contains("carrier=raw-packet"));
+        assert_eq!(ShareProfile::decode(&reencoded)?, tap_raw);
+
         assert!(
-            ShareProfile::decode("l2tunnel://v1/connect?peer=192.168.1.1%3A24461&layer=tap")
+            ShareProfile::decode("l2tunnel://v1/connect?peer=192.168.1.1%3A24461&layer=l4")
                 .is_err()
         );
         assert!(
@@ -1713,6 +1772,7 @@ mod tests {
             ))
             .is_err()
         );
+        Ok(())
     }
 
     #[test]

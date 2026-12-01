@@ -203,12 +203,18 @@ impl WizardState {
 }
 
 /// Render the Quick Setup Wizard modal when `state.wizard.open` is true.
-pub fn show(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) {
+pub fn show(
+    ctx: &egui::Context,
+    model: &mut Model,
+    state: &mut ProfileState,
+) -> Vec<crate::model::Command> {
+    let mut commands = Vec::new();
     state.wizard.poll_background(ctx);
     if !state.wizard.open {
-        return;
+        return commands;
     }
     let mut open = state.wizard.open;
+    let mut save_client_now: Option<(String, l2tunnel_client_core::local::ProfileDocument)> = None;
     let mut load_client: Option<(String, l2tunnel_client_core::local::ProfileDocument)> = None;
     let mut load_server: Option<(String, l2tunnel_client_core::local::ProfileDocument)> = None;
     let mut copy_notice: Option<String> = None;
@@ -317,10 +323,12 @@ pub fn show(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Generate Server Config & Client Link"))
-                    .clicked()
-                {
+                let gen_btn = if !busy {
+                    crate::pages::primary_button("Generate Server Config & Client Link")
+                } else {
+                    egui::Button::new("Generate Server Config & Client Link")
+                };
+                if ui.add_enabled(!busy, gen_btn).clicked() {
                     state.wizard.start_generate(ctx);
                 }
                 if busy {
@@ -380,6 +388,22 @@ pub fn show(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) {
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal_wrapped(|ui| {
+                    let can_save_direct = model
+                        .capability(l2tunnel_client_core::local::Feature::Profiles)
+                        .is_ok()
+                        && !model.busy();
+                    let save_btn = if can_save_direct {
+                        crate::pages::primary_button("💾 Save Client Profile")
+                    } else {
+                        egui::Button::new("💾 Save Client Profile")
+                    };
+                    if ui
+                        .add_enabled(can_save_direct, save_btn)
+                        .on_hover_text("Save this client profile directly to the service in one click")
+                        .clicked()
+                    {
+                        save_client_now = Some((res.name.clone(), res.client_profile.clone()));
+                    }
                     if ui.button("Copy Client Link").clicked() {
                         ctx.copy_text(res.share_uri.clone());
                         copy_notice = Some("Copied full provisioning client share link.".into());
@@ -418,7 +442,16 @@ pub fn show(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) {
     if let Some(notice) = copy_notice {
         model.notice = notice;
     }
-    if let Some((name, doc)) = load_client {
+    if let Some((name, doc)) = save_client_now {
+        commands.extend(
+            model.change_profile(l2tunnel_client_core::local::ProfileChange::Save {
+                name,
+                document: doc,
+                expected_revision: None,
+            }),
+        );
+        state.wizard.open = false;
+    } else if let Some((name, doc)) = load_client {
         state.editor = Some(Editor::from_document(name, doc));
         state.wizard.open = false;
         model.notice = "Loaded generated client profile into editor; click Save to install.".into();
@@ -427,4 +460,5 @@ pub fn show(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState) {
         state.wizard.open = false;
         model.notice = "Loaded generated server profile into editor; click Save to install.".into();
     }
+    commands
 }

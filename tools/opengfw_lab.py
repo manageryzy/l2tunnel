@@ -72,6 +72,8 @@ class CarrierCase:
     sni: str | None = None
     strip_sni: bool = False
     raw_suite: str = "aead"
+    runtime: str = "common"
+    drop_s2c_udp_packets: tuple[int, ...] = ()
 
 
 CARRIER_CASES: tuple[CarrierCase, ...] = (
@@ -118,7 +120,19 @@ CARRIER_CASES: tuple[CarrierCase, ...] = (
     CarrierCase(
         id="quic",
         carrier="quic",
-        description="Genuine maintained Quinn QUIC (RFC 9000)",
+        description="Genuine maintained Quinn QUIC (RFC 9000, no SNI)",
+    ),
+    CarrierCase(
+        id="quic-google",
+        carrier="quic",
+        description="Genuine maintained Quinn QUIC (RFC 9000) with ClientHello SNI google.com",
+        sni="google.com",
+    ),
+    CarrierCase(
+        id="quic-blocked",
+        carrier="quic",
+        description="Genuine maintained Quinn QUIC (RFC 9000) with blocked SNI (positive control)",
+        sni="blocked.example",
     ),
     CarrierCase(
         id="raw-packet-google",
@@ -133,6 +147,40 @@ CARRIER_CASES: tuple[CarrierCase, ...] = (
         description="TCP/TLS 1.3 (blocked SNI) -> AEAD raw TCP phase (control)",
         sni="blocked.example",
         raw_suite="aead",
+    ),
+    CarrierCase(
+        id="hub-quic-like",
+        carrier="quic-like",
+        description="Multi-client Hub runtime (l3-shared-tun) over UDP quic-like cover",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-quic-like-drop-sconf",
+        carrier="quic-like",
+        description="Multi-client Hub runtime over UDP quic-like with first S_CONF dropped (confirmation replay recovery)",
+        runtime="hub",
+        drop_s2c_udp_packets=(2,),
+    ),
+    CarrierCase(
+        id="hub-tcp-google",
+        carrier="tcp",
+        description="Multi-client Hub runtime (l3-shared-tun) over TCP/TLS 1.3 (SNI google.com)",
+        sni="google.com",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-quic-google",
+        carrier="quic",
+        description="Multi-client Hub runtime (l3-shared-tun) over genuine Quinn QUIC (SNI google.com)",
+        sni="google.com",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-quic-blocked",
+        carrier="quic",
+        description="Multi-client Hub runtime (l3-shared-tun) over genuine Quinn QUIC with blocked SNI (positive control)",
+        sni="blocked.example",
+        runtime="hub",
     ),
 )
 
@@ -635,7 +683,9 @@ def plan_document(
             {
                 "id": c.id,
                 "carrier": c.carrier,
+                "runtime": c.runtime,
                 "sni": c.sni,
+                "drop_s2c_udp_packets": list(c.drop_s2c_udp_packets),
                 "description": c.description,
             }
             for c in carriers
@@ -828,6 +878,8 @@ def generate_carrier_bundle(
 ) -> dict[str, Any]:
     """Generate ephemeral server/client configs & credentials for a carrier case."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
+    if case.runtime == "hub":
+        return _generate_hub_bundle(case, bundle_dir, ctl_bin=ctl_bin)
     if case.carrier == "raw-packet":
         return _generate_raw_packet_bundle(case, bundle_dir, ctl_bin=ctl_bin)
 
@@ -873,14 +925,90 @@ def generate_carrier_bundle(
 
     if case.strip_sni:
         cli_opts.pop("--sni", None)
-    elif case.sni and case.carrier in ("tcp", "openvpn-like"):
+    elif case.sni and case.carrier in ("tcp", "openvpn-like", "quic"):
         cli_opts["--sni"] = case.sni
 
     return {
+        "runtime": "common",
         "server_argv": ["serve", *options_to_argv(srv_opts)],
         "client_argv": ["connect", *options_to_argv(cli_opts)],
         "needs_raw_rst_drop": False,
         "expected_proto": "tcp" if case.carrier == "tcp" else "udp",
+        "udp_fault_proxy": None,
+    }
+
+
+def _generate_hub_bundle(
+    case: CarrierCase,
+    bundle_dir: Path,
+    *,
+    ctl_bin: Path,
+) -> dict[str, Any]:
+    """Provision an isolated multi-client Hub v2 (l3-shared-tun) server & peer bundle."""
+    init_argv = [
+        str(ctl_bin),
+        "hub",
+        "init",
+        "--mode",
+        "l3-shared-tun",
+        "--output",
+        str(bundle_dir),
+        "--host-tun",
+        "0:tun0",
+    ]
+    udp_fault_proxy: dict[str, Any] | None = None
+    if case.carrier in ("quic-like", "media-like", "tls-like"):
+        if case.drop_s2c_udp_packets:
+            upstream = f"127.0.0.1:{SERVER_PORT + 10}"
+            init_argv.extend(["--udp-bind", upstream])
+            udp_fault_proxy = {
+                "listen": f"{SERVER_WAN_IP}:{SERVER_PORT}",
+                "upstream": upstream,
+                "drop_s2c": list(case.drop_s2c_udp_packets),
+            }
+        else:
+            init_argv.extend(["--udp-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    elif case.carrier == "tcp":
+        init_argv.extend(["--tcp-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    elif case.carrier == "quic":
+        init_argv.extend(["--quic-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    else:
+        raise ValueError(f"unsupported hub carrier: {case.carrier}")
+    init_argv.append("--json")
+    run_cmd(init_argv, timeout=30.0)
+
+    peer_argv = [
+        str(ctl_bin),
+        "hub",
+        "add-peer",
+        "--hub-dir",
+        str(bundle_dir),
+        "--name",
+        "client",
+        "--carrier",
+        case.carrier,
+        "--remote",
+        f"{SERVER_WAN_IP}:{SERVER_PORT}",
+        "--device",
+        "tun0",
+        "--allowed-ips",
+        f"{TUN_CLIENT_IP}/32",
+        "--assigned-ipv4",
+        TUN_CLIENT_IP,
+    ]
+    if case.sni and not case.strip_sni:
+        peer_argv.extend(["--sni", case.sni])
+    peer_argv.append("--json")
+    run_cmd(peer_argv, timeout=30.0)
+
+    return {
+        "runtime": "hub",
+        "hub_server_config": str(bundle_dir / "hub-server.json"),
+        "server_argv": ["hub-serve", "--config", str(bundle_dir / "hub-server.json")],
+        "client_argv": ["hub-connect", "--config", str(bundle_dir / "client-client.json")],
+        "needs_raw_rst_drop": False,
+        "expected_proto": "tcp" if case.carrier == "tcp" else "udp",
+        "udp_fault_proxy": udp_fault_proxy,
     }
 
 
@@ -959,11 +1087,50 @@ def _generate_raw_packet_bundle(
         cli_opts.pop("--sni", None)
 
     return {
+        "runtime": "common",
         "server_argv": ["serve", *options_to_argv(srv_opts)],
         "client_argv": ["connect", *options_to_argv(cli_opts)],
         "needs_raw_rst_drop": True,
         "expected_proto": "tcp",
+        "udp_fault_proxy": None,
     }
+
+
+def _udp_fault_proxy_script() -> str:
+    return (
+        "import json, selectors, socket, sys\n"
+        "l_host, l_port = sys.argv[1].rsplit(':', 1)\n"
+        "u_host, u_port = sys.argv[2].rsplit(':', 1)\n"
+        "drop_s2c = {int(x) for x in sys.argv[3].split(',') if x.strip()}\n"
+        "front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "front.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "front.bind((l_host, int(l_port)))\n"
+        "front.setblocking(False)\n"
+        "back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "back.bind(('127.0.0.1', 0))\n"
+        "back.setblocking(False)\n"
+        "upstream = (u_host, int(u_port))\n"
+        "sel = selectors.DefaultSelector()\n"
+        "sel.register(front, selectors.EVENT_READ, 'front')\n"
+        "sel.register(back, selectors.EVENT_READ, 'back')\n"
+        "last_client = None\n"
+        "s2c_seq = 0\n"
+        "print('READY', flush=True)\n"
+        "while True:\n"
+        "    for key, _ in sel.select(timeout=0.5):\n"
+        "        if key.data == 'front':\n"
+        "            data, addr = front.recvfrom(65535)\n"
+        "            last_client = addr\n"
+        "            back.sendto(data, upstream)\n"
+        "        else:\n"
+        "            data, _ = back.recvfrom(65535)\n"
+        "            s2c_seq += 1\n"
+        "            if s2c_seq in drop_s2c:\n"
+        "                print(json.dumps({'event': 'dropped_s2c', 'seq': s2c_seq, 'bytes': len(data)}), flush=True)\n"
+        "                continue\n"
+        "            if last_client is not None:\n"
+        "                front.sendto(data, last_client)\n"
+    )
 
 
 def _tcp_probe_script() -> str:
@@ -1054,6 +1221,7 @@ def run_single_cell(
     opengfw_bin: Path,
     daemon_bin: Path,
     state_dir: Path,
+    ctl_bin: Path | None = None,
     handshake_timeout: float = 8.0,
 ) -> dict[str, Any]:
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -1068,6 +1236,8 @@ def run_single_cell(
     ogfw_log = cell_dir / "opengfw.jsonl"
     srv_log = cell_dir / "server.log"
     cli_log = cell_dir / "client.log"
+    proxy_log = cell_dir / "udp-fault-proxy.log"
+    hub_ctrl_sock = cell_dir / "hub.sock"
     probe_script = cell_dir / "tcp_probe.py"
     probe_script.write_text(_tcp_probe_script())
 
@@ -1083,6 +1253,8 @@ def run_single_cell(
     tcp_bytes = 0
     tcp_error = ""
     nft_counters = ""
+    hub_udp_stats: dict[str, Any] | None = None
+    hub_peer_generations: list[int] = []
     cell_error = ""
 
     try:
@@ -1171,16 +1343,50 @@ def run_single_cell(
                 f"{ogfw_log.read_text(errors='replace')}"
             )
 
+        # Optional deterministic UDP fault proxy inside endpoint_b (e.g. drop 1st S_CONF).
+        fault_cfg = bundle.get("udp_fault_proxy")
+        if fault_cfg:
+            fault_script = cell_dir / "udp_fault_proxy.py"
+            fault_script.write_text(_udp_fault_proxy_script())
+            proxy_fh = proxy_log.open("w")
+            handles.append(proxy_fh)
+            drop_csv = ",".join(str(i) for i in fault_cfg["drop_s2c"])
+            proxy_proc = subprocess.Popen(
+                [
+                    "ip",
+                    "netns",
+                    "exec",
+                    ns["endpoint_b"],
+                    sys.executable,
+                    str(fault_script),
+                    fault_cfg["listen"],
+                    fault_cfg["upstream"],
+                    drop_csv,
+                ],
+                stdout=proxy_fh,
+                stderr=subprocess.STDOUT,
+            )
+            processes.append(proxy_proc)
+            if not wait_for_text(proxy_proc, proxy_log, "READY", timeout=5.0):
+                raise RuntimeError(f"UDP fault proxy failed to bind:\n{proxy_log.read_text(errors='replace')}")
+
         # Launch server and client inside endpoint_b and endpoint_a.
+        server_argv = list(bundle["server_argv"])
+        if bundle.get("runtime") == "hub":
+            server_argv.extend(["--control-socket", str(hub_ctrl_sock)])
         srv_fh = srv_log.open("w")
         handles.append(srv_fh)
         srv_proc = subprocess.Popen(
-            ["ip", "netns", "exec", ns["endpoint_b"], str(daemon_bin), *bundle["server_argv"]],
+            ["ip", "netns", "exec", ns["endpoint_b"], str(daemon_bin), *server_argv],
             stdout=srv_fh,
             stderr=subprocess.STDOUT,
         )
         processes.append(srv_proc)
-        time.sleep(0.35)
+        if bundle.get("runtime") == "hub":
+            if not wait_for_text(srv_proc, srv_log, "hub_ready", timeout=5.0):
+                raise RuntimeError(f"hub-serve failed to become ready:\n{srv_log.read_text(errors='replace')}")
+        else:
+            time.sleep(0.35)
 
         cli_fh = cli_log.open("w")
         handles.append(cli_fh)
@@ -1297,6 +1503,42 @@ def run_single_cell(
             else:
                 tcp_error = "TCP probe listener failed to bind"
 
+        # Query hub status counters (per-stage UDP telemetry + generation check) when running hub runtime.
+        if bundle.get("runtime") == "hub" and ctl_bin is not None and hub_ctrl_sock.exists():
+            st_res = subprocess.run(
+                [
+                    "ip",
+                    "netns",
+                    "exec",
+                    ns["endpoint_b"],
+                    str(ctl_bin),
+                    "hub",
+                    "status",
+                    "--control-socket",
+                    str(hub_ctrl_sock),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if st_res.returncode == 0 and st_res.stdout.strip():
+                hub_status = json.loads(st_res.stdout)
+                hub_udp_stats = hub_status.get("udp")
+                hub_peer_generations = [
+                    int(p["generation"])
+                    for p in hub_status.get("active_sessions", [])
+                    if isinstance(p, dict) and p.get("generation") is not None
+                ]
+                if case.drop_s2c_udp_packets and ping_ok and tcp_ok:
+                    replayed = int((hub_udp_stats or {}).get("s_conf_replayed", 0))
+                    if replayed < 1:
+                        cell_error = f"expected hub udp.s_conf_replayed >= 1 after S_CONF drop, got {hub_udp_stats}"
+                    elif hub_peer_generations != [1]:
+                        cell_error = (
+                            f"expected single peer generation [1] after S_CONF replay, got {hub_peer_generations}"
+                        )
+
         # Capture nftables packet/byte counters inside router netns before stopping OpenGFW.
         nft_res = subprocess.run(
             ["ip", "netns", "exec", ns["router"], "nft", "list", "table", "inet", "opengfw"],
@@ -1331,7 +1573,9 @@ def run_single_cell(
     return {
         "carrier_id": case.id,
         "carrier": case.carrier,
+        "runtime": case.runtime,
         "sni": case.sni,
+        "drop_s2c_udp_packets": list(case.drop_s2c_udp_packets),
         "ruleset_id": ruleset.id,
         "lab_id": lab_id,
         "verdict": verdict,
@@ -1345,6 +1589,8 @@ def run_single_cell(
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "opengfw_summary": summarize_classification(parsed_ogfw),
         "opengfw": parsed_ogfw,
+        "hub_udp_stats": hub_udp_stats,
+        "hub_peer_generations": hub_peer_generations,
         "nft_counters": nft_counters,
     }
 
@@ -1489,6 +1735,7 @@ def run_matrix(
                 bundle=bundles[case.id],
                 opengfw_bin=opengfw_bin,
                 daemon_bin=daemon_bin,
+                ctl_bin=ctl_bin,
                 state_dir=state_dir,
                 handshake_timeout=handshake_timeout,
             )
@@ -1514,7 +1761,14 @@ def run_matrix(
             "l2tunnelctl_sha256": file_sha256(ctl_bin),
         },
         "carriers": [
-            {"id": c.id, "carrier": c.carrier, "sni": c.sni, "description": c.description}
+            {
+                "id": c.id,
+                "carrier": c.carrier,
+                "runtime": c.runtime,
+                "sni": c.sni,
+                "drop_s2c_udp_packets": list(c.drop_s2c_udp_packets),
+                "description": c.description,
+            }
             for c in carriers
         ],
         "rulesets": [
@@ -1547,7 +1801,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--carriers",
         default=None,
-        help="Comma-separated carrier profile IDs to include (default: all 10).",
+        help=f"Comma-separated carrier profile IDs to include (default: all {len(CARRIER_CASES)}).",
     )
     p.add_argument(
         "--rulesets",

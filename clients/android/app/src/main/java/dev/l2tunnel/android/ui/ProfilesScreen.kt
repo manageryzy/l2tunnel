@@ -60,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -68,6 +69,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import dev.l2tunnel.android.AndroidVpnProfile
+import dev.l2tunnel.android.AnyShareUri
+import dev.l2tunnel.android.PrivilegeBackend
 import dev.l2tunnel.android.ShareProfileUri
 import dev.l2tunnel.android.SplitTunnelMode
 import dev.l2tunnel.android.StoredProfileSummary
@@ -130,12 +133,12 @@ fun ProfilesScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Profiles & Android Keystore (CL-31)",
+                    text = "Profiles & Keystore",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Private keys (noise-private.key, member.pk8, admission.key, psk.key) are sealed at rest under AndroidKeyStore AES-256-GCM inside noBackupFilesDir and scrubbed from ephemeral runtime staging immediately after tunnel start.",
+                    text = "Import a share link or profile archive. Private keys are sealed at rest with Android Keystore (AES-256-GCM) and scrubbed from runtime staging after connect.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -143,22 +146,27 @@ fun ProfilesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(onClick = onImportZip) {
-                        Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Import .zip")
-                    }
-                    FilledTonalButton(
+                    Button(
+                        modifier = Modifier.testTag(UiTestTags.PROFILES_IMPORT_URI_BTN),
                         onClick = {
                             importUriDraft = ""
                             importUriDialogOpen = true
                         },
                     ) {
-                        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Import URI")
                     }
                     FilledTonalButton(
+                        onClick = onImportZip,
+                        modifier = Modifier.testTag(UiTestTags.PROFILES_IMPORT_ZIP_BTN),
+                    ) {
+                        Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Import .zip")
+                    }
+                    FilledTonalButton(
+                        modifier = Modifier.testTag(UiTestTags.PROFILES_NEW_BTN),
                         onClick = {
                             newProfileName = "profile-${profiles.size + 1}"
                             createDialogOpen = true
@@ -180,7 +188,8 @@ fun ProfilesScreen(
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(10.dp),
+                                .padding(10.dp)
+                                .testTag(UiTestTags.PROFILES_STATUS_BANNER),
                         )
                     }
                 }
@@ -252,7 +261,8 @@ fun ProfilesScreen(
                                         val prof = summary.profile
                                         Text(
                                             text = if (prof != null) {
-                                                "${prof.udpPeer} · ${prof.cover} · TUN ${prof.tunAddress}/${prof.tunPrefixLength}"
+                                                val rootTag = if (prof.requiresRoot) " · Root" else ""
+                                                "${prof.udpPeer} · ${prof.layerDisplayLabel()} · ${prof.carrierDisplayLabel()}$rootTag"
                                             } else {
                                                 "Incomplete: ${summary.validationError}"
                                             },
@@ -263,16 +273,21 @@ fun ProfilesScreen(
                                 }
                                 Row {
                                     IconButton(
+                                        modifier = Modifier.testTag(UiTestTags.profileShareBtn(summary.id)),
                                         onClick = { sharingProfileId = summary.id },
                                         enabled = editable != null,
                                     ) {
                                         Icon(Icons.Filled.Share, contentDescription = "Share profile URI")
                                     }
                                     // Always enabled so incomplete profiles can attach missing common.json/keys!
-                                    IconButton(onClick = { editingProfileId = summary.id }) {
+                                    IconButton(
+                                        modifier = Modifier.testTag(UiTestTags.profileEditBtn(summary.id)),
+                                        onClick = { editingProfileId = summary.id },
+                                    ) {
                                         Icon(Icons.Filled.Edit, contentDescription = "Edit profile")
                                     }
                                     IconButton(
+                                        modifier = Modifier.testTag(UiTestTags.profileDuplicateBtn(summary.id)),
                                         onClick = {
                                             duplicateTargetFor = summary.id
                                             duplicateName = "${summary.id}-copy"
@@ -280,7 +295,10 @@ fun ProfilesScreen(
                                     ) {
                                         Icon(Icons.Filled.ContentCopy, contentDescription = "Duplicate profile")
                                     }
-                                    IconButton(onClick = { deleteConfirmId = summary.id }) {
+                                    IconButton(
+                                        modifier = Modifier.testTag(UiTestTags.profileDeleteBtn(summary.id)),
+                                        onClick = { deleteConfirmId = summary.id },
+                                    ) {
                                         Icon(Icons.Filled.Delete, contentDescription = "Delete profile")
                                     }
                                 }
@@ -302,6 +320,7 @@ fun ProfilesScreen(
                                     }
                                     summary.presentSecrets.isNotEmpty() -> {
                                         AssistChip(
+                                            modifier = Modifier.testTag(UiTestTags.profileSealBtn(summary.id)),
                                             onClick = { onSealKeystore(summary.id) },
                                             leadingIcon = {
                                                 Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -311,6 +330,7 @@ fun ProfilesScreen(
                                     }
                                     else -> {
                                         AssistChip(
+                                            modifier = Modifier.testTag(UiTestTags.profileGenKeysBtn(summary.id)),
                                             onClick = { onGenerateKeystoreKeys(summary.id) },
                                             leadingIcon = {
                                                 Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -326,6 +346,7 @@ fun ProfilesScreen(
                                         SplitTunnelMode.INCLUDE -> "Only ${editable.splitTunnelApps.size}"
                                     }
                                     AssistChip(
+                                        modifier = Modifier.testTag(UiTestTags.profileSplitBtn(summary.id)),
                                         onClick = { splitEditingProfileId = summary.id },
                                         leadingIcon = {
                                             Icon(Icons.Filled.Apps, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -339,6 +360,7 @@ fun ProfilesScreen(
                                         "Redirect Rules"
                                     }
                                     AssistChip(
+                                        modifier = Modifier.testTag(UiTestTags.profileRedirectBtn(summary.id)),
                                         onClick = { redirectEditingProfileId = summary.id },
                                         leadingIcon = {
                                             Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -356,7 +378,10 @@ fun ProfilesScreen(
                             )
 
                             if (!isActive) {
-                                FilledTonalButton(onClick = { onSelectProfile(summary.id) }) {
+                                FilledTonalButton(
+                                    modifier = Modifier.testTag(UiTestTags.profileActivateBtn(summary.id)),
+                                    onClick = { onSelectProfile(summary.id) },
+                                ) {
                                     Text("Set Active")
                                 }
                             }
@@ -479,6 +504,10 @@ fun ProfilesScreen(
     if (createDialogOpen) {
         AlertDialog(
             onDismissRequest = { createDialogOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth(if (isWideLayout) 0.56f else 0.90f)
+                .widthIn(max = 520.dp),
             title = { Text("New Keystore Profile") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -492,11 +521,15 @@ fun ProfilesScreen(
                         onValueChange = { newProfileName = it },
                         label = { Text("Profile name") },
                         singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag(UiTestTags.NEW_PROFILE_NAME_INPUT),
                     )
                 }
             },
             confirmButton = {
                 Button(
+                    modifier = Modifier.testTag(UiTestTags.NEW_PROFILE_CONFIRM_BTN),
                     onClick = {
                         val createdId = onCreateProfile(newProfileName)
                         createDialogOpen = false
@@ -516,6 +549,10 @@ fun ProfilesScreen(
     duplicateTargetFor?.let { sourceId ->
         AlertDialog(
             onDismissRequest = { duplicateTargetFor = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth(if (isWideLayout) 0.56f else 0.90f)
+                .widthIn(max = 520.dp),
             title = { Text("Duplicate '$sourceId'") },
             text = {
                 OutlinedTextField(
@@ -523,10 +560,14 @@ fun ProfilesScreen(
                     onValueChange = { duplicateName = it },
                     label = { Text("New profile name") },
                     singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.DUP_PROFILE_NAME_INPUT),
                 )
             },
             confirmButton = {
                 Button(
+                    modifier = Modifier.testTag(UiTestTags.DUP_PROFILE_CONFIRM_BTN),
                     onClick = {
                         onDuplicateProfile(sourceId, duplicateName)
                         duplicateTargetFor = null
@@ -543,10 +584,15 @@ fun ProfilesScreen(
     deleteConfirmId?.let { id ->
         AlertDialog(
             onDismissRequest = { deleteConfirmId = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth(if (isWideLayout) 0.56f else 0.90f)
+                .widthIn(max = 520.dp),
             title = { Text("Delete profile '$id'?") },
             text = { Text("All configuration and Keystore-encrypted key files for '$id' will be securely wiped.") },
             confirmButton = {
                 Button(
+                    modifier = Modifier.testTag(UiTestTags.DEL_PROFILE_CONFIRM_BTN),
                     onClick = {
                         onDeleteProfile(id)
                         deleteConfirmId = null
@@ -593,7 +639,27 @@ private fun ProfileEditorDialog(
     val clipboard = LocalClipboardManager.current
     val presentFiles = summary.presentFiles
     var udpPeer by remember(profileId) { mutableStateOf(initial.udpPeer) }
+    var layerMode by remember(profileId) {
+        mutableStateOf(
+            when {
+                initial.isVxlanL2 -> "vxlan"
+                initial.isTapLayer -> "tap"
+                else -> "tun"
+            },
+        )
+    }
+    var carrier by remember(profileId) { mutableStateOf(initial.carrier) }
     var cover by remember(profileId) { mutableStateOf(initial.cover) }
+    var privilegeBackend by remember(profileId) { mutableStateOf(initial.privilegeBackend) }
+    var tapDevice by remember(profileId) { mutableStateOf(initial.tapDevice ?: AndroidVpnProfile.DEFAULT_TAP_DEVICE) }
+    var tapMac by remember(profileId) { mutableStateOf(initial.tapMac ?: "") }
+    var vxlanBind by remember(profileId) { mutableStateOf(initial.vxlanBind ?: "0.0.0.0:4789") }
+    var vxlanPeer by remember(profileId) { mutableStateOf(initial.vxlanPeer ?: "") }
+    var vxlanVni by remember(profileId) { mutableStateOf(initial.vxlanVni?.toString() ?: "100") }
+    var rawSuite by remember(profileId) { mutableStateOf(initial.rawSuite) }
+    var rawSni by remember(profileId) { mutableStateOf(initial.rawSni ?: initial.hubSni ?: "") }
+    var rawServerName by remember(profileId) { mutableStateOf(initial.rawServerName ?: initial.hubServerName ?: "l2tunnel.internal") }
+    var rawServerPin by remember(profileId) { mutableStateOf(initial.rawServerPinSha256 ?: initial.hubServerPinSha256 ?: "") }
     var noiseProfile by remember(profileId) { mutableStateOf(initial.noiseProfile) }
     var tunMtu by remember(profileId) { mutableStateOf(initial.tunMtu.toString()) }
     var pathMtu by remember(profileId) { mutableStateOf(initial.pathMtu.toString()) }
@@ -611,6 +677,8 @@ private fun ProfileEditorDialog(
     var copiedNotice by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
+    val needsRoot = layerMode == "tap" || (!initial.isHub && carrier == "raw-packet")
+
     val leftFields: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
@@ -620,9 +688,162 @@ private fun ProfileEditorDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("Initial UDP Cover", style = MaterialTheme.typography.labelMedium)
+            Text("Layer", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AndroidVpnProfile.SUPPORTED_COVERS.forEach { c ->
+                FilterChip(
+                    modifier = Modifier.testTag(UiTestTags.EDITOR_LAYER_TUN),
+                    selected = layerMode == "tun",
+                    onClick = { layerMode = "tun" },
+                    label = { Text("TUN (L3)") },
+                )
+                FilterChip(
+                    modifier = Modifier.testTag(UiTestTags.EDITOR_LAYER_TAP),
+                    selected = layerMode == "tap",
+                    onClick = { layerMode = "tap" },
+                    label = { Text("TAP (L2 · Root)") },
+                )
+                if (!initial.isHub) {
+                    FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.EDITOR_LAYER_VXLAN),
+                        selected = layerMode == "vxlan",
+                        onClick = { layerMode = "vxlan" },
+                        label = { Text("VXLAN (L2)") },
+                    )
+                }
+            }
+            if (!initial.isHub) {
+                Text("Carrier", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.EDITOR_CARRIER_UDP),
+                        selected = carrier == "udp",
+                        onClick = { carrier = "udp" },
+                        label = { Text("UDP Cover") },
+                    )
+                    FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.EDITOR_CARRIER_RAW_TCP),
+                        selected = carrier == "raw-packet",
+                        onClick = {
+                            carrier = "raw-packet"
+                            cover = "tls-like"
+                        },
+                        label = { Text("Fake TCP (Root)") },
+                    )
+                }
+            }
+            if (needsRoot) {
+                Text("Root Privilege Backend", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PrivilegeBackend.entries.forEach { backend ->
+                        FilterChip(
+                            modifier = Modifier.testTag(UiTestTags.editorPrivilegeChip(backend.wire)),
+                            selected = privilegeBackend == backend,
+                            onClick = { privilegeBackend = backend },
+                            label = { Text(backend.label) },
+                        )
+                    }
+                }
+            }
+            if (layerMode == "tap") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tapDevice,
+                        onValueChange = { tapDevice = it },
+                        label = { Text("TAP Device") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_TAP_DEVICE_INPUT),
+                    )
+                    OutlinedTextField(
+                        value = tapMac,
+                        onValueChange = { tapMac = it },
+                        label = { Text("TAP MAC (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_TAP_MAC_INPUT),
+                    )
+                }
+            }
+            if (layerMode == "vxlan") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = vxlanBind,
+                        onValueChange = { vxlanBind = it },
+                        label = { Text("VXLAN Bind") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_VXLAN_BIND_INPUT),
+                    )
+                    OutlinedTextField(
+                        value = vxlanPeer,
+                        onValueChange = { vxlanPeer = it },
+                        label = { Text("VXLAN Peer") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_VXLAN_PEER_INPUT),
+                    )
+                }
+                OutlinedTextField(
+                    value = vxlanVni,
+                    onValueChange = { vxlanVni = it },
+                    label = { Text("VXLAN VNI (0..16777215)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.EDITOR_VXLAN_VNI_INPUT),
+                )
+            }
+            if (!initial.isHub && carrier == "raw-packet") {
+                Text("Fake TCP Suite & TLS Bootstrap", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AndroidVpnProfile.SUPPORTED_RAW_SUITES.forEach { suite ->
+                        FilterChip(
+                            selected = rawSuite == suite,
+                            onClick = { rawSuite = suite },
+                            label = { Text(suite.uppercase()) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = rawSni,
+                        onValueChange = { rawSni = it },
+                        label = { Text("Cover SNI (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_RAW_SNI_INPUT),
+                    )
+                    OutlinedTextField(
+                        value = rawServerName,
+                        onValueChange = { rawServerName = it },
+                        label = { Text("TLS Server Name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.EDITOR_RAW_SERVER_NAME_INPUT),
+                    )
+                }
+                OutlinedTextField(
+                    value = rawServerPin,
+                    onValueChange = { rawServerPin = it },
+                    label = { Text("Server Cert SHA-256 Pin (64 hex, optional)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.EDITOR_RAW_PIN_INPUT),
+                )
+            }
+            Text(
+                if (!initial.isHub && carrier == "raw-packet") "Inner Cover Framing" else "Initial UDP Cover",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                (if (initial.isHub) AndroidVpnProfile.SUPPORTED_HUB_CARRIERS else AndroidVpnProfile.SUPPORTED_COVERS).forEach { c ->
                     FilterChip(
                         selected = cover == c,
                         onClick = { cover = c },
@@ -644,7 +865,7 @@ private fun ProfileEditorDialog(
                 OutlinedTextField(
                     value = tunAddress,
                     onValueChange = { tunAddress = it },
-                    label = { Text("TUN IP") },
+                    label = { Text(if (layerMode == "tap") "TAP IP" else "TUN IP") },
                     singleLine = true,
                     modifier = Modifier.weight(2f),
                 )
@@ -660,7 +881,7 @@ private fun ProfileEditorDialog(
                 OutlinedTextField(
                     value = tunMtu,
                     onValueChange = { tunMtu = it },
-                    label = { Text("TUN MTU") },
+                    label = { Text(if (layerMode == "tun") "TUN MTU" else "L2 MTU") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -789,7 +1010,7 @@ private fun ProfileEditorDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                listOf("common.json", "noise-peer.pub", "noise-private.key", "member.pk8", "admission.key").forEach { f ->
+                listOf("common.json", "server.cert.der", "noise-peer.pub", "noise-private.key", "member.pk8", "admission.key").forEach { f ->
                     val present = f in presentFiles
                     OutlinedButton(onClick = { onReplaceKeyFile(f) }) {
                         Icon(
@@ -820,9 +1041,15 @@ private fun ProfileEditorDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Layer: TUN (L3) — TAP/VXLAN L2 attachments are unsupported on standard Android VpnService.",
+                    text = if (needsRoot) {
+                        "Privileged mode: kernel TAP (L2) and Fake TCP (raw-packet) run via Root (Shizuku UID 0 or su)."
+                    } else if (layerMode == "vxlan") {
+                        "Driverless VXLAN (L2): encapsulates Ethernet frames over UDP VTEP without root."
+                    } else {
+                        "Standard TUN (L3): runs unprivileged via Android VpnService."
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (needsRoot) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (isWideLayout) {
                     Row(
@@ -848,6 +1075,7 @@ private fun ProfileEditorDialog(
         },
         confirmButton = {
             Button(
+                modifier = Modifier.testTag(UiTestTags.EDITOR_SAVE_BTN),
                 onClick = {
                     try {
                         val parsedTunMtu = tunMtu.trim().toInt()
@@ -857,8 +1085,17 @@ private fun ProfileEditorDialog(
                         val parsedDns = dnsText.split(',', ';')
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
+                        val effLayer = if (layerMode == "tun") "tun" else "tap"
+                        val effVxlanVni = if (layerMode == "vxlan") {
+                            vxlanVni.trim().toIntOrNull()
+                                ?: throw IllegalArgumentException("Invalid VXLAN VNI")
+                        } else {
+                            null
+                        }
                         val updated = initial.copy(
                             udpPeer = udpPeer.trim(),
+                            layer = effLayer,
+                            carrier = if (initial.isHub) cover else carrier,
                             cover = cover,
                             noiseProfile = noiseProfile,
                             tunMtu = parsedTunMtu,
@@ -870,16 +1107,34 @@ private fun ProfileEditorDialog(
                             tuneRepair = tuneRepair.trim().ifEmpty { null },
                             tuneDeviceMtu = tuneDeviceMtu.trim().ifEmpty { null },
                             tunePathMtu = tunePathMtu.trim().ifEmpty { null },
+                            tapDevice = if (layerMode == "tap") tapDevice.trim().ifEmpty { AndroidVpnProfile.DEFAULT_TAP_DEVICE } else null,
+                            tapMac = if (layerMode == "tap") tapMac.trim().ifEmpty { null } else null,
+                            vxlanBind = if (layerMode == "vxlan") vxlanBind.trim() else null,
+                            vxlanPeer = if (layerMode == "vxlan") vxlanPeer.trim() else null,
+                            vxlanVni = effVxlanVni,
+                            rawSuite = rawSuite,
+                            rawSni = if (!initial.isHub) rawSni.trim().ifEmpty { null } else initial.rawSni,
+                            rawServerName = if (!initial.isHub) rawServerName.trim().ifEmpty { null } else initial.rawServerName,
+                            rawServerPinSha256 = if (!initial.isHub) rawServerPin.trim().ifEmpty { null } else initial.rawServerPinSha256,
+                            privilegeBackend = privilegeBackend,
                         )
-                        val parsedUpdated = AndroidVpnProfile.parse(
-                            initial.profileDir,
-                            updated.toClientJson(),
-                            updated.toAndroidVpnJson(),
-                        )
-                        AndroidVpnProfile.validateAgainstCommonPlan(
-                            parsedUpdated,
-                            File(initial.profileDir, "common.json"),
-                        )
+                        if (updated.isHub) {
+                            AndroidVpnProfile.parseHub(
+                                initial.profileDir,
+                                updated.toHubJson(),
+                                updated.toAndroidVpnJson(),
+                            )
+                        } else {
+                            val parsedUpdated = AndroidVpnProfile.parse(
+                                initial.profileDir,
+                                updated.toClientJson(),
+                                updated.toAndroidVpnJson(),
+                            )
+                            AndroidVpnProfile.validateAgainstCommonPlan(
+                                parsedUpdated,
+                                File(initial.profileDir, "common.json"),
+                            )
+                        }
                         if (peerPubHex.isNotBlank()) {
                             val err = onSaveHexKey("noise-peer.pub", peerPubHex)
                             if (err != null) {
@@ -954,16 +1209,19 @@ private fun AppSplitTunnelDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.SPLIT_MODE_ALL),
                         selected = mode == SplitTunnelMode.ALL,
                         onClick = { mode = SplitTunnelMode.ALL },
                         label = { Text("All Apps") },
                     )
                     FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.SPLIT_MODE_EXCLUDE),
                         selected = mode == SplitTunnelMode.EXCLUDE,
                         onClick = { mode = SplitTunnelMode.EXCLUDE },
                         label = { Text("Exclude Selected") },
                     )
                     FilterChip(
+                        modifier = Modifier.testTag(UiTestTags.SPLIT_MODE_INCLUDE),
                         selected = mode == SplitTunnelMode.INCLUDE,
                         onClick = { mode = SplitTunnelMode.INCLUDE },
                         label = { Text("Only Selected") },
@@ -1022,7 +1280,10 @@ private fun AppSplitTunnelDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(mode, selected.sorted()) }) {
+            Button(
+                modifier = Modifier.testTag(UiTestTags.SPLIT_SAVE_BTN),
+                onClick = { onSave(mode, selected.sorted()) },
+            ) {
                 Text("Save Split Rules")
             }
         },
@@ -1046,7 +1307,8 @@ private fun ImportShareUriDialog(
 
     val preview = remember(uriText) {
         if (uriText.isBlank()) null else try {
-            Result.success(ShareProfileUri.decode(uriText))
+            val decoded = AnyShareUri.decode(uriText)
+            Result.success(decoded)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1057,7 +1319,8 @@ private fun ImportShareUriDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
         modifier = Modifier
             .fillMaxWidth(if (isWideLayout) 0.72f else 0.94f)
-            .widthIn(max = 680.dp),
+            .widthIn(max = 680.dp)
+            .testTag(UiTestTags.IMPORT_URI_DIALOG),
         title = { Text("Import l2tunnel:// Share URI") },
         text = {
             Column(
@@ -1086,38 +1349,75 @@ private fun ImportShareUriDialog(
                         uriText = it
                         errorText = null
                     },
-                    label = { Text("l2tunnel://v1/connect?...") },
+                    label = { Text("l2tunnel://v1/connect?... or l2tunnel://v1/hub-connect?...") },
                     minLines = 3,
                     maxLines = 5,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.IMPORT_URI_INPUT),
                 )
                 OutlinedTextField(
                     value = customName,
                     onValueChange = { customName = it },
                     label = { Text("Profile name override (optional)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.IMPORT_URI_NAME_INPUT),
                 )
-                preview?.onSuccess { p ->
+                preview?.onSuccess { any ->
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.testTag(UiTestTags.IMPORT_URI_PREVIEW),
                     ) {
                         Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
-                            Text(
-                                text = "Peer: ${p.peer} · Cover: ${p.cover} · Noise: ${p.noise.uppercase()} · MTU: ${p.tunMtu}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = if (p.secrets.isEmpty) {
-                                    "Public URI (no client secrets) — fresh keys will be generated locally. Register noise-client.pub, member.pub & admission.key on the server before connecting, or paste a Full Provisioning URI."
-                                } else {
-                                    "Full provisioning URI — embedded admission/Noise/member secrets will be sealed directly into Android Keystore AES-GCM."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+                            when (any) {
+                                is AnyShareUri.Common -> {
+                                    val p = any.profile
+                                    val layerLabel = if (p.layer.equals("tap", ignoreCase = true)) "L2 TAP" else "TUN"
+                                    val rootNote = if (p.layer.equals("tap", ignoreCase = true) || p.carrier.equals("raw-packet", ignoreCase = true)) {
+                                        " · Root (su/Shizuku)"
+                                    } else {
+                                        ""
+                                    }
+                                    Text(
+                                        text = "1-to-1 ($layerLabel$rootNote) · Peer: ${p.peer} · Carrier: ${p.effectiveCarrier} · Noise: ${p.noise.uppercase()} · MTU: ${p.tunMtu}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = if (p.secrets.isEmpty) {
+                                            "Public URI (no client secrets) — fresh keys will be generated locally. Register noise-client.pub, member.pub & admission.key on the server before connecting, or paste a Full Provisioning URI."
+                                        } else {
+                                            "Full provisioning URI — embedded admission/Noise/member secrets will be sealed directly into Android Keystore AES-GCM."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                is AnyShareUri.Hub -> {
+                                    val h = any.profile
+                                    val layerLabel = if (h.layer.equals("tap", ignoreCase = true)) {
+                                        "L2 TAP · Root (su/Shizuku)"
+                                    } else {
+                                        "TUN"
+                                    }
+                                    Text(
+                                        text = "Hub v2 ($layerLabel) · Remote: ${h.remote} · Carrier: ${h.carrier} · Noise: ${h.noise.uppercase()}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = if (h.secrets.isEmpty) {
+                                            "Public Hub URI (no client secrets) — fresh local keys will be generated. Register noise-client.pub & member.pub in hub-server.json before connecting, or paste a Full Provisioning URI."
+                                        } else {
+                                            "Full Hub provisioning URI — embedded Noise/member${if (h.secrets.noisePsk != null) "/PSK" else ""} secrets will be sealed directly into Android Keystore AES-GCM."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
                         }
                     }
                 }?.onFailure { e ->
@@ -1125,6 +1425,7 @@ private fun ImportShareUriDialog(
                         text = e.message ?: "Invalid URI",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag(UiTestTags.IMPORT_URI_ERROR),
                     )
                 }
                 if (!errorText.isNullOrBlank()) {
@@ -1132,12 +1433,14 @@ private fun ImportShareUriDialog(
                         text = errorText!!,
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag(UiTestTags.IMPORT_URI_ERROR),
                     )
                 }
             }
         },
         confirmButton = {
             Button(
+                modifier = Modifier.testTag(UiTestTags.IMPORT_URI_CONFIRM_BTN),
                 enabled = preview?.isSuccess == true,
                 onClick = {
                     val err = onImport(uriText, customName.trim().ifEmpty { null })
@@ -1146,7 +1449,10 @@ private fun ImportShareUriDialog(
             ) { Text("Import Profile") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(
+                modifier = Modifier.testTag(UiTestTags.IMPORT_URI_CANCEL_BTN),
+                onClick = onDismiss,
+            ) { Text("Cancel") }
         },
     )
 }
@@ -1203,6 +1509,7 @@ private fun ShareProfileUriDialog(
                     }
                     Spacer(Modifier.width(10.dp))
                     Switch(
+                        modifier = Modifier.testTag(UiTestTags.SHARE_SECRETS_SWITCH),
                         checked = includeSecrets,
                         onCheckedChange = {
                             includeSecrets = it
@@ -1243,7 +1550,10 @@ private fun ShareProfileUriDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 built.getOrNull()?.let { uri ->
-                    OutlinedButton(onClick = { onSystemShare(uri) }) {
+                    OutlinedButton(
+                        modifier = Modifier.testTag(UiTestTags.SHARE_SYSTEM_BTN),
+                        onClick = { onSystemShare(uri) },
+                    ) {
                         Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Share…")

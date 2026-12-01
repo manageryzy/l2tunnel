@@ -20,9 +20,18 @@ and the v1 handshake unchanged.
      server-assigned 64-bit `SessionCid` or 32-bit `SessionSsrc`, sharded onto
      dedicated per-peer AEAD/cover Tokio worker tasks for multi-core scaling,
      with a bounded per-source-IP pending handshake cap of 8), TCP/TLS 1.3
-     (`--sni` + `--server-pin`), and genuine Quinn `quic` (ALPN + `--server-pin`,
-     recording the real remote `SocketAddr`) into the exact same L2/VXLAN or L3
-     fabric via bounded drop-tail `VirtualPort`s.
+     (`--sni` + `--server-pin`), and genuine Quinn `quic` (ALPN + optional
+     `--sni` + `--server-pin`, recording the real remote `SocketAddr`) into the
+     exact same L2/VXLAN or L3 fabric via bounded drop-tail `VirtualPort`s.
+   - **Recoverable UDP handshake & per-stage telemetry:** `connect_hub_udp`
+     retries `M1 -> M2` and `C_CONF -> S_CONF` with bounded deadline-driven
+     exponential backoff, while the hub caches `M2` and bounded authenticated
+     `S_CONF` confirmations so duplicate `M1`/`C_CONF` datagrams replay cleanly
+     without installing a second session generation. `l2tunnelctl hub status --json`
+     exposes per-stage `udp.*` counters (handshake receipt/rejection/replay/expiry,
+     peek/session/cover/AEAD/forwarding errors, and max datagram sizes), and
+     `l2tunneld hub-connect` emits structured non-secret `hub_connecting` and
+     `hub_error` JSON events to `stderr`.
    - Authenticated UDP NAT roaming updates a peer's remote endpoint only after
      AEAD verification succeeds. Reconnecting an existing peer atomically
      replaces its previous session generation and immediately cancels the old
@@ -134,7 +143,13 @@ The Desktop GUI's **Import Share URI** bar accepts both
 `l2tunnel://v1/hub-connect?...` (materialized directly into
 `~/.local/share/l2tunnel/hub-clients/<name>/client-<name>.json` with `0600`
 permissions). Android's `ShareUri.kt` also includes byte-exact `HubShareUri` /
-`AnyShareUri` codecs (explicitly guarding `layer=tap` for `VpnService`).
+`AnyShareUri` codecs (explicitly guarding `layer=tap` for `VpnService`) with a
+[Rust/Kotlin canonical-vector test](../../clients/android/app/src/test/java/dev/l2tunnel/android/AndroidUiCoreTest.kt).
+In v0.2.1, Android profile import and deep links use the Common URI decoder.
+Hub TUN profile import and VpnService connection still need qualification.
+The four Linux hub runtime scenarios below qualify the hub fabric and carriers.
+Share URI provisioning is covered separately by the
+[Rust codec and materialization tests](../../crates/l2tunnel-client-core/src/local/share_uri.rs).
 
 Start the server (with optional live Unix control socket) and clients with `l2tunneld`:
 

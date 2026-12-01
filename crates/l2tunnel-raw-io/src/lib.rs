@@ -10,10 +10,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 /// Opt-in counted bridge freeze and original packet-owner handoff.
 pub mod handoff;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::{RawSocket, open, open_marked, open_packet_marked};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use linux::{
+    ANDROID_RAW_MARK_MASK, ANDROID_RAW_MARK_VALUE, AndroidSocketProtector, RawSocket,
+    android_iptables_binary, android_rst_rule_args, compose_android_mark, open,
+    open_android_packet_marked, open_marked, open_packet_marked,
+};
 
 /// Atomic nonblocking packet I/O; used by the driver and finite test links.
 pub trait PacketIo {

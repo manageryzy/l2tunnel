@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use l2tunnel_auth::{Direction, ServerIdentity, SessionConfig};
+use l2tunnel_auth::{ClientSni, Direction, ServerIdentity, SessionConfig};
 use l2tunnel_core::ConfigDigest;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 use super::{Error, HEADER, hash};
 
@@ -235,10 +235,14 @@ pub fn session_config(base: SessionConfig, profile: Profile) -> Result<SessionCo
         digest: ConfigDigest(hash(&bytes)),
     })
 }
-/// Verified QUIC client TLS settings; no SNI, early data or resumption.
+/// Verified QUIC client TLS settings; no early data or resumption, optional explicit SNI.
 #[derive(Clone)]
 pub struct ClientConfig {
     pub(super) inner: quinn::ClientConfig,
+    roots: Arc<rustls::RootCertStore>,
+    sni: ClientSni,
+    server_pin: Option<ServerIdentity>,
+    transport: Arc<quinn::TransportConfig>,
     pub(super) profile: Profile,
     pub(super) limits: EndpointLimits,
 }
@@ -251,19 +255,40 @@ pub struct ServerConfig {
     pub(super) limits: EndpointLimits,
 }
 impl ClientConfig {
-    /// Build TLS 1.3 certificate/name verification from bounded DER trust roots.
+    /// Build TLS 1.3 certificate/name verification from bounded DER trust roots (SNI disabled).
     pub fn from_der_roots(
         certificates: &[Vec<u8>],
         profile: Profile,
         limits: EndpointLimits,
     ) -> Result<Self, Error> {
-        Self::from_der_roots_with_pin(certificates, None, profile, limits)
+        Self::from_der_roots_with_policy(certificates, ClientSni::Disabled, None, profile, limits)
     }
 
     /// Build TLS 1.3 certificate/name verification from bounded DER trust roots
-    /// plus an optional pinned server leaf certificate SHA-256 digest (`CONN-02`).
+    /// plus an optional pinned server leaf certificate SHA-256 digest (`CONN-02`, SNI disabled).
     pub fn from_der_roots_with_pin(
         certificates: &[Vec<u8>],
+        server_pin: Option<ServerIdentity>,
+        profile: Profile,
+        limits: EndpointLimits,
+    ) -> Result<Self, Error> {
+        Self::from_der_roots_with_policy(
+            certificates,
+            ClientSni::Disabled,
+            server_pin,
+            profile,
+            limits,
+        )
+    }
+
+    /// Build TLS 1.3 certificate/name verification from bounded DER trust roots
+    /// with explicit ClientHello SNI policy (`ClientSni`) and optional server leaf
+    /// certificate SHA-256 pin. When `ClientSni::Named(host)` is set, the QUIC
+    /// Initial TLS ClientHello carries `host` in SNI while certificate verification
+    /// still strictly validates the connection's `server_name` and optional `server_pin`.
+    pub fn from_der_roots_with_policy(
+        certificates: &[Vec<u8>],
+        sni: ClientSni,
         server_pin: Option<ServerIdentity>,
         profile: Profile,
         limits: EndpointLimits,
@@ -271,6 +296,10 @@ impl ClientConfig {
         profile.validate()?;
         limits.validate()?;
         validate_certs(certificates, 64)?;
+        if let ClientSni::Named(ref name) = sni {
+            let _ = ClientSni::named(name)
+                .map_err(|_| Error::Configuration("invalid QUIC ClientHello SNI DNS name"))?;
+        }
         let mut roots = rustls::RootCertStore::empty();
         for certificate in certificates {
             roots
@@ -278,47 +307,101 @@ impl ClientConfig {
                 .map_err(|_| Error::Configuration("invalid root certificate"))?;
         }
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = if let Some(pin) = server_pin {
-            let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
-                roots,
-                provider.clone(),
-            )
-            .build()
-            .map_err(|_| Error::Configuration("QUIC TLS server verifier"))?;
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinnedVerifier { delegate, pin }))
-                .with_no_client_auth()
-        } else {
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        };
-        tls.enable_sni = false;
-        tls.enable_early_data = false;
-        tls.resumption = rustls::client::Resumption::disabled();
-        tls.alpn_protocols = vec![profile.application_id.to_vec()];
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-            .map_err(|_| Error::Configuration("QUIC TLS provider"))?;
-        let mut inner = quinn::ClientConfig::new(Arc::new(crypto));
-        inner.transport_config(Arc::new(transport(profile, false)?));
+        let transport_cfg = Arc::new(transport(profile, false)?);
+        let inner = build_quinn_client_config(
+            Arc::clone(&roots),
+            false,
+            None,
+            server_pin,
+            profile,
+            Arc::clone(&transport_cfg),
+        )?;
         Ok(Self {
             inner,
+            roots,
+            sni,
+            server_pin,
+            transport: transport_cfg,
             profile,
             limits,
         })
     }
+
+    /// Return the effective [`ClientSni`] policy configured on this QUIC client.
+    pub fn sni(&self) -> &ClientSni {
+        &self.sni
+    }
+
+    pub(super) fn connect_config(
+        &self,
+        verification_name: &str,
+    ) -> Result<(quinn::ClientConfig, String), Error> {
+        match &self.sni {
+            ClientSni::Disabled => Ok((self.inner.clone(), verification_name.to_owned())),
+            ClientSni::Named(wire_name) => {
+                let verify = ServerName::try_from(verification_name.to_owned())
+                    .map_err(|_| Error::Configuration("invalid QUIC verification server_name"))?;
+                let cfg = build_quinn_client_config(
+                    Arc::clone(&self.roots),
+                    true,
+                    Some(verify),
+                    self.server_pin,
+                    self.profile,
+                    Arc::clone(&self.transport),
+                )?;
+                Ok((cfg, wire_name.clone()))
+            }
+        }
+    }
+}
+
+fn build_quinn_client_config(
+    roots: Arc<rustls::RootCertStore>,
+    enable_sni: bool,
+    verification_name: Option<ServerName<'static>>,
+    server_pin: Option<ServerIdentity>,
+    profile: Profile,
+    transport_cfg: Arc<quinn::TransportConfig>,
+) -> Result<quinn::ClientConfig, Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = if verification_name.is_some() || server_pin.is_some() {
+        let delegate =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()
+                .map_err(|_| Error::Configuration("QUIC TLS server verifier"))?;
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
+                delegate,
+                verification_name,
+                pin: server_pin,
+            }))
+            .with_no_client_auth()
+    } else {
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    tls.enable_sni = enable_sni;
+    tls.enable_early_data = false;
+    tls.resumption = rustls::client::Resumption::disabled();
+    tls.alpn_protocols = vec![profile.application_id.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|_| Error::Configuration("QUIC TLS provider"))?;
+    let mut inner = quinn::ClientConfig::new(Arc::new(crypto));
+    inner.transport_config(transport_cfg);
+    Ok(inner)
 }
 
 #[derive(Debug)]
 struct PinnedVerifier {
     delegate: Arc<rustls::client::WebPkiServerVerifier>,
-    pin: ServerIdentity,
+    verification_name: Option<ServerName<'static>>,
+    pin: Option<ServerIdentity>,
 }
 
 #[derive(Debug)]
@@ -341,22 +424,27 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let effective_name = self.verification_name.as_ref().unwrap_or(server_name);
         let verified = self.delegate.verify_server_cert(
             end_entity,
             intermediates,
-            server_name,
+            effective_name,
             ocsp_response,
             now,
         )?;
-        let actual = hash(end_entity.as_ref());
-        let diff = actual
-            .iter()
-            .zip(self.pin.0.iter())
-            .fold(0_u8, |acc, (a, b)| acc | (a ^ b));
-        if diff != 0 {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Other(rustls::OtherError(Arc::new(QuicPinMismatchError))),
-            ));
+        if let Some(pin) = self.pin {
+            let actual = hash(end_entity.as_ref());
+            let diff = actual
+                .iter()
+                .zip(pin.0.iter())
+                .fold(0_u8, |acc, (a, b)| acc | (a ^ b));
+            if diff != 0 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                        QuicPinMismatchError,
+                    ))),
+                ));
+            }
         }
         Ok(verified)
     }

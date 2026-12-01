@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import dev.l2tunnel.android.AndroidVpnProfile
@@ -119,7 +120,11 @@ fun RedirectRulesDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                        modifier = Modifier.testTag(UiTestTags.REDIRECT_ENABLE_SWITCH),
+                    )
                 }
 
                 Text("Quick Presets", style = MaterialTheme.typography.labelMedium)
@@ -129,6 +134,7 @@ fun RedirectRulesDialog(
                 ) {
                     RedirectPolicy.PRESET_NAMES.forEach { (id, label) ->
                         OutlinedButton(
+                            modifier = Modifier.testTag(UiTestTags.redirectPresetBtn(id)),
                             onClick = {
                                 val p = RedirectPolicy.preset(id)
                                 enabled = p.enabled
@@ -168,7 +174,9 @@ fun RedirectRulesDialog(
                         },
                         label = { Text("Rule (geoip:CN, asn:13335, continent:EU, 10.0.0.0/8, lan)") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(UiTestTags.REDIRECT_RULE_INPUT),
                     )
                     FilterChip(
                         selected = true,
@@ -182,6 +190,7 @@ fun RedirectRulesDialog(
                         label = { Text(newAction.wire.uppercase()) },
                     )
                     Button(
+                        modifier = Modifier.testTag(UiTestTags.REDIRECT_ADD_RULE_BTN),
                         onClick = {
                             try {
                                 val matcher = RuleMatcher.parseShorthand(newMatcherText)
@@ -201,7 +210,12 @@ fun RedirectRulesDialog(
                     }
                 }
                 if (!addError.isNullOrBlank()) {
-                    Text(addError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        addError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag(UiTestTags.REDIRECT_RULE_ERROR),
+                    )
                 }
 
                 // Ordered rules list
@@ -260,21 +274,22 @@ fun RedirectRulesDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text("Live IP Lookup & Rule Tester", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
+                        OutlinedTextField(
+                            value = testIpText,
+                            onValueChange = { testIpText = it },
+                            label = { Text("Test IPv4") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag(UiTestTags.REDIRECT_TEST_IP_INPUT),
+                        )
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            OutlinedTextField(
-                                value = testIpText,
-                                onValueChange = { testIpText = it },
-                                label = { Text("Test IPv4") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
                             listOf("114.114.114.114", "1.1.1.1", "8.8.8.8", "192.168.1.1").forEach { sample ->
                                 OutlinedButton(onClick = { testIpText = sample }) {
-                                    Text(sample.substringBefore('.') + "…", style = MaterialTheme.typography.labelSmall)
+                                    Text(sample, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                         }
@@ -286,6 +301,7 @@ fun RedirectRulesDialog(
                                 text = "Decision: ${d.action.wire.uppercase()} via ${d.matchedBy} (${d.matchedRuleId}) | $geoStr",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.testTag(UiTestTags.REDIRECT_TEST_DECISION),
                             )
                         }
                         compiled?.let { c ->
@@ -300,7 +316,10 @@ fun RedirectRulesDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(draftPolicy) }) { Text("Save Redirect Rules") }
+            Button(
+                modifier = Modifier.testTag(UiTestTags.REDIRECT_SAVE_BTN),
+                onClick = { onSave(draftPolicy) },
+            ) { Text("Save Redirect Rules") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

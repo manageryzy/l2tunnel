@@ -164,7 +164,7 @@ class KeystoreSecretStore(
         runtimeDir.mkdirs()
         setOwnerOnlyDir(runtimeDir)
 
-        for (name in listOf("client.json", "common.json", "noise-peer.pub", "android_vpn.json")) {
+        for (name in listOf("client.json", "hub.json", "common.json", "noise-peer.pub", "server.cert.der", "raw_policy.json", "android_vpn.json")) {
             val src = File(profileDir, name)
             if (src.isFile) {
                 writeOwnerOnlyBytes(File(runtimeDir, name), src.readBytes())
@@ -185,10 +185,16 @@ class KeystoreSecretStore(
         return runtimeDir
     }
 
-    fun isKeystoreSealed(profileDir: File): Boolean =
-        AndroidVpnProfile.REQUIRED_SECRET_FILES.all { secret ->
+    fun isKeystoreSealed(profileDir: File): Boolean {
+        val required = if (File(profileDir, "hub.json").isFile) {
+            AndroidVpnProfile.REQUIRED_HUB_SECRET_FILES
+        } else {
+            AndroidVpnProfile.REQUIRED_SECRET_FILES
+        }
+        return required.all { secret ->
             File(profileDir, "$secret$ENC_SUFFIX").isFile && !File(profileDir, secret).exists()
         }
+    }
 
     companion object {
         const val ENC_SUFFIX = ".enc"

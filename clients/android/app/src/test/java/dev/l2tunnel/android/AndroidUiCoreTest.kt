@@ -135,7 +135,22 @@ class AndroidUiCoreTest {
             } catch (_: IOException) {
             }
 
-            // Explicitly refuse TAP/VXLAN archive
+            // Explicitly refuse invalid layer ("l4") archive while accepting L2 TAP archive
+            val badLayerZip = buildZip(
+                mapOf(
+                    "client.json" to validClientJson().replace("\"tun\"", "\"l4\"").toByteArray(),
+                    "common.json" to "{}".toByteArray(),
+                    "noise-peer.pub" to ByteArray(32) { 1 },
+                    "noise-private.key" to ByteArray(32) { 2 },
+                    "member.pk8" to ByteArray(48) { 3 },
+                    "admission.key" to ByteArray(32) { 4 },
+                ),
+            )
+            try {
+                ProfileZipImporter.readValidatedBundle(ByteArrayInputStream(badLayerZip))
+                fail("Invalid layer archive must throw UnsupportedLayerException")
+            } catch (_: UnsupportedLayerException) {
+            }
             val tapZip = buildZip(
                 mapOf(
                     "client.json" to validClientJson().replace("\"tun\"", "\"tap\"").toByteArray(),
@@ -146,11 +161,8 @@ class AndroidUiCoreTest {
                     "admission.key" to ByteArray(32) { 4 },
                 ),
             )
-            try {
-                ProfileZipImporter.readValidatedBundle(ByteArrayInputStream(tapZip))
-                fail("TAP layer archive must throw UnsupportedLayerException")
-            } catch (_: UnsupportedLayerException) {
-            }
+            val tapBundle = ProfileZipImporter.readValidatedBundle(ByteArrayInputStream(tapZip))
+            assertTrue(tapBundle.containsKey("client.json"))
         } finally {
             tmpRoot.deleteRecursively()
         }
@@ -187,7 +199,7 @@ class AndroidUiCoreTest {
     @Test
     fun diagnosticsRedactsEndpointsAndNeverLeaksSecrets() {
         val report = DiagnosticsExporter.buildReportJson(
-            appVersion = "0.2.1",
+            appVersion = "0.3.0",
             state = VpnUiState(
                 running = true,
                 phase = "connected",
@@ -294,10 +306,18 @@ class AndroidUiCoreTest {
         assertEquals("quic-like", decoded.cover)
         assertEquals(canonical, decoded.encode())
 
-        // TAP layer must be explicitly refused
+        // Root L2 TAP + Fake TCP (raw-packet) share URI round-trips cleanly; invalid layers throw
+        val tapRawUri = ShareProfileUri.decode(
+            "l2tunnel://v1/connect?name=root-tap&layer=tap&carrier=raw-packet&peer=192.168.1.1%3A443&cover=tls-like&sni=www.google.com",
+        )
+        assertEquals("tap", tapRawUri.layer)
+        assertEquals("raw-packet", tapRawUri.carrier)
+        val reencodedTapRaw = tapRawUri.encode()
+        assertTrue(reencodedTapRaw.contains("layer=tap"))
+        assertTrue(reencodedTapRaw.contains("carrier=raw-packet"))
         try {
-            ShareProfileUri.decode("l2tunnel://v1/connect?peer=192.168.1.1%3A24461&layer=tap")
-            fail("TAP share URI must throw UnsupportedLayerException")
+            ShareProfileUri.decode("l2tunnel://v1/connect?peer=192.168.1.1%3A24461&layer=l4")
+            fail("Invalid layer share URI must throw UnsupportedLayerException")
         } catch (_: UnsupportedLayerException) {
         }
 
@@ -508,5 +528,60 @@ class AndroidUiCoreTest {
         assertArrayEquals(hubFull.secrets.noisePsk, decodedFull.secrets.noisePsk)
         assertFalse(decodedFull.secrets.toString().contains("2222"))
         assertFalse(decodedFull.secrets.toString().contains("4444"))
+
+        // 4. End-to-end ProfileStore import, Keystore sealing, runtime staging, and export of Hub v2 TUN URI
+        val tmpRoot = Files.createTempDirectory("l2t-hub-android-test-").toFile()
+        try {
+            val secretStore = KeystoreSecretStore(InMemoryAesKeyProvider())
+            val profileStore = ProfileStore(File(tmpRoot, "profiles"), secretStore = secretStore)
+
+            // Root L2 TAP Hub URI now imports cleanly as a root-requiring TAP profile
+            val tapImported = profileStore.importShareUri(rustCanonicalHubTap)
+            assertEquals("branch-a", tapImported.id)
+            assertEquals("tap", tapImported.editableProfile?.layer)
+            assertEquals("tap0", tapImported.editableProfile?.tapDevice)
+            assertTrue(tapImported.editableProfile?.requiresRoot == true)
+
+            // TUN TCP/TLS + ikpsk2 Full Hub URI imports cleanly and seals secrets in Keystore
+            val imported = profileStore.importShareUri(hubFullUri)
+            assertEquals("laptop-1", imported.id)
+            assertTrue("Expected valid Hub profile, got error: ${imported.validationError}", imported.isValid)
+            assertTrue(imported.keystoreSealed)
+            assertTrue(imported.profile?.isHub == true)
+            assertEquals("tcp", imported.profile?.cover)
+            assertEquals("203.0.113.10:8443", imported.profile?.udpPeer)
+            assertTrue(File(imported.directory, "hub.json").isFile)
+            assertTrue(File(imported.directory, "server.cert.der").isFile)
+            assertFalse(File(imported.directory, "client.json").exists())
+            assertFalse(File(imported.directory, "noise-private.key").exists())
+            assertTrue(File(imported.directory, "noise-private.key.enc").isFile)
+            assertTrue(File(imported.directory, "member.pk8.enc").isFile)
+            assertTrue(File(imported.directory, "noise-psk.key.enc").isFile)
+
+            // Runtime staging materializes hub.json + server.cert.der + decrypted keys, then scrubs cleanly
+            val runtimeDir = File(tmpRoot, "runtime/hub-run-1")
+            secretStore.materializeRuntimeDirectory(imported.directory, runtimeDir)
+            assertTrue(File(runtimeDir, "hub.json").isFile)
+            assertTrue(File(runtimeDir, "server.cert.der").isFile)
+            assertArrayEquals(hubFull.secrets.noisePrivate, File(runtimeDir, "noise-private.key").readBytes())
+            assertArrayEquals(hubFull.secrets.memberPk8, File(runtimeDir, "member.pk8").readBytes())
+            assertArrayEquals(hubFull.secrets.noisePsk, File(runtimeDir, "noise-psk.key").readBytes())
+            KeystoreSecretStore.scrubDirectory(runtimeDir)
+            assertFalse(runtimeDir.exists())
+
+            // Export defaults to public Hub URI (no secrets), opt-in exports full Hub URI
+            val exportedPub = profileStore.exportShareUri("laptop-1", includeSecrets = false)
+            assertTrue(exportedPub.startsWith("l2tunnel://v1/hub-connect?"))
+            assertFalse(exportedPub.contains("&key="))
+            assertFalse(exportedPub.contains("&member="))
+            assertFalse(exportedPub.contains("&psk="))
+            val exportedFull = profileStore.exportShareUri("laptop-1", includeSecrets = true)
+            assertTrue(exportedFull.startsWith("l2tunnel://v1/hub-connect?"))
+            assertTrue(exportedFull.contains("&key=2222"))
+            assertTrue(exportedFull.contains("&member="))
+            assertTrue(exportedFull.contains("&psk=4444"))
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
     }
 }

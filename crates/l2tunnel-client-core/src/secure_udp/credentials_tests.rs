@@ -166,6 +166,14 @@ mod files {
         assert!(private_permissions(1000, 0o100600, 1000));
         assert!(!private_permissions(1001, 0o100600, 1000));
         assert!(!private_permissions(1000, 0o100640, 1000));
+        let euid = rustix::process::geteuid().as_raw();
+        assert_eq!(*read_secret_owned_by(&path, euid)?, [7; 32]);
+        if euid != 0 {
+            assert!(matches!(
+                read_secret_owned_by(&path, euid.saturating_add(1)),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
         Ok(())
     }
 

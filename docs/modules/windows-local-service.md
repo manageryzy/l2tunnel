@@ -280,9 +280,12 @@ DACLs (native Windows logon verification remains open).
 - [ ] [WLS-07] `l2tunnel-windows-gui` against the installed service from a nonelevated interactive session.
 - [ ] [WLS-08] Concurrent interactive sessions, user switching, squatting attempts before service start, and checks that the installation directory, profile and DLL directories are administrator-only (CL-25).
 
-WLS-01 has passed on Linux and under Wine, but its box stays open until the
-owner confirms the proposed DACL, because the DACL constant is part of that
-deliverable.
+The portable name, DACL constant and option tests passed on Linux and under
+Wine. The native service host and UAC installer are implemented, with a finite
+live Windows x64 Wintun connection recorded. WLS-01 and WLS-03 still require
+confirmation of the proposed DACL. WLS-02 and WLS-04 through WLS-08 still require
+the matching formal Windows receipts, including nonelevated CLI/GUI and
+concurrent interactive sessions. See the [Windows verification harness](../../apps/l2tunnel-windows/README.md).
 
 ## Acceptance matrix
 

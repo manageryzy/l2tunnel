@@ -19,7 +19,7 @@ tokio-rustls = { version = "=0.26.5", default-features = false, features = ["rin
 l2tunnel-raw-tcp = { path = "../l2tunnel-raw-tcp" }
 tokio = { version = "=1.53.1", features = ["io-util", "macros", "rt", "time"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 socket2 = { version = "=0.6.5", features = ["all"] }
 
 [dev-dependencies]

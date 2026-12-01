@@ -861,3 +861,222 @@ async fn l3_shared_tun_userspace_hairpin_forwards_client_to_client_with_rpf() ->
     server.shutdown().await;
     Ok(())
 }
+
+/// Fault-injecting UDP relay proxy that deterministically drops specific packet
+/// indices (1-based) in client->server (`drop_c2s`) and server->client (`drop_s2c`)
+/// directions so handshake retry & idempotent confirmation replay can be verified.
+async fn spawn_fault_udp_proxy(
+    server_addr: SocketAddr,
+    drop_c2s: Vec<usize>,
+    drop_s2c: Vec<usize>,
+) -> io::Result<(SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+    let front = UdpSocket::bind("127.0.0.1:0").await?;
+    let front_addr = front.local_addr()?;
+    let back = UdpSocket::bind("127.0.0.1:0").await?;
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let handle = tokio::spawn(async move {
+        let mut client_addr: Option<SocketAddr> = None;
+        let mut c2s_count = 0usize;
+        let mut s2c_count = 0usize;
+        let mut buf_c = vec![0u8; MAX_HUB_DATAGRAM];
+        let mut buf_s = vec![0u8; MAX_HUB_DATAGRAM];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                res = front.recv_from(&mut buf_c) => {
+                    let Ok((n, src)) = res else { continue; };
+                    client_addr = Some(src);
+                    c2s_count += 1;
+                    if drop_c2s.contains(&c2s_count) {
+                        continue;
+                    }
+                    let _ = back.send_to(&buf_c[..n], server_addr).await;
+                }
+                res = back.recv_from(&mut buf_s) => {
+                    let Ok((n, _)) = res else { continue; };
+                    s2c_count += 1;
+                    if drop_s2c.contains(&s2c_count) {
+                        continue;
+                    }
+                    if let Some(dst) = client_addr {
+                        let _ = front.send_to(&buf_s[..n], dst).await;
+                    }
+                }
+            }
+        }
+    });
+    Ok((front_addr, stop_tx, handle))
+}
+
+#[tokio::test]
+async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_session()
+-> io::Result<()> {
+    let server_noise_secret = Zeroizing::new([0x61; 32]);
+    let server_noise_pub = LocalSecret::new(server_noise_secret.clone()).public_key();
+    let alice_noise = Zeroizing::new([0x62; 32]);
+    let bob_noise = Zeroizing::new([0x63; 32]);
+    let alice_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+    let bob_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+
+    let ip_a = Ipv4Addr::new(10, 236, 0, 10);
+    let ip_b = Ipv4Addr::new(10, 236, 0, 11);
+    let mut registry = PeerRegistry::new(8).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    for (id, name, noise, mem, ip) in [
+        (1, "alice-loss", &alice_noise, &alice_member, ip_a),
+        (2, "bob-loss", &bob_noise, &bob_member, ip_b),
+    ] {
+        let npub = LocalSecret::new(noise.clone()).public_key();
+        let mpub = MemberKey::from_pkcs8(mem)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?
+            .public_key();
+        let prefix = IpPrefix::v4(ip, 32).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        registry
+            .insert(PeerRecord {
+                id: HubPeerId(id),
+                name: name.to_owned(),
+                noise_key: NoiseKey(npub.0),
+                member_key: mpub,
+                l2: None,
+                l3: Some(PeerL3Policy {
+                    allowed_ips: vec![prefix],
+                    assigned_ipv4: Some(ip),
+                    assigned_ipv6: None,
+                    vrf_id: 0,
+                    routing_link_local_allow: false,
+                }),
+                quotas: PeerQuotas::default(),
+            })
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    }
+
+    let fabric = HubFabric::new(HubFabricMode::L3SharedTun(
+        ClientToClientMode::UserspaceHairpin,
+    ))?;
+    let server = HubServer::start(
+        HubServerConfig {
+            mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
+            server_noise_secret,
+            noise_profile: NoiseProfile::Ik,
+            registry,
+            peer_psks: BTreeMap::new(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            server_tls: None,
+            quic_bind: None,
+            quic_server_config: None,
+            max_sessions: 8,
+            handshake_timeout: Duration::from_secs(5),
+        },
+        fabric,
+    )
+    .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("no udp"))?;
+
+    // 1. Alice drops first S_CONF (2nd S->C datagram) AND first M1 (1st C->S datagram).
+    // Server must replay cached S_CONF without creating a second session (generation == 1).
+    let (proxy_a, stop_a, task_a) = spawn_fault_udp_proxy(udp_addr, vec![1], vec![2]).await?;
+    let mut alice = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Udp {
+            remote: proxy_a,
+            appearance: Appearance::QuicLike,
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: alice_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: alice_member,
+        handshake_timeout: Duration::from_secs(5),
+    })
+    .await?;
+
+    // 2. Bob drops first M2 (1st S->C datagram) AND first C_CONF (3rd C->S datagram).
+    let (proxy_b, stop_b, task_b) = spawn_fault_udp_proxy(udp_addr, vec![3], vec![1]).await?;
+    let mut bob = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Udp {
+            remote: proxy_b,
+            appearance: Appearance::QuicLike,
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: bob_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: bob_member,
+        handshake_timeout: Duration::from_secs(5),
+    })
+    .await?;
+
+    let snap = server.snapshot().await?;
+    assert_eq!(snap.active_sessions.len(), 2);
+    let mut generations: Vec<u64> = snap.active_sessions.iter().map(|s| s.generation).collect();
+    generations.sort_unstable();
+    assert_eq!(
+        generations,
+        vec![1, 2],
+        "each peer must activate exactly one session (no duplicate generation on S_CONF replay)"
+    );
+    assert!(
+        snap.udp.s_conf_replayed >= 1,
+        "expected S_CONF replay counter >= 1, got {:?}",
+        snap.udp
+    );
+    assert!(
+        snap.udp.m1_replayed >= 1,
+        "expected M1 replay counter >= 1, got {:?}",
+        snap.udp
+    );
+
+    // Bidirectional data flows cleanly through both fault-recovered sessions.
+    let pkt_ab = ipv4_pkt(ip_a, ip_b, 1, 64, 0);
+    assert!(alice.send_packet(pkt_ab.clone()));
+    let got_b = tokio::time::timeout(Duration::from_secs(2), bob.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bob missed pkt"))?
+        .ok_or_else(|| io::Error::other("bob closed"))?;
+    assert_eq!(got_b, pkt_ab);
+
+    let pkt_ba = ipv4_pkt(ip_b, ip_a, 1, 64, 0);
+    assert!(bob.send_packet(pkt_ba.clone()));
+    let got_a = tokio::time::timeout(Duration::from_secs(2), alice.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alice missed pkt"))?
+        .ok_or_else(|| io::Error::other("alice closed"))?;
+    assert_eq!(got_a, pkt_ba);
+
+    // Probe diagnostic error counters: bogus non-cover datagram + unknown established CID.
+    let probe = UdpSocket::bind("127.0.0.1:0").await?;
+    let _ = probe.send_to(&[0x00, 0x01, 0x02], udp_addr).await;
+    let mut bogus_est = vec![0x43; 32];
+    bogus_est[1..9].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_be_bytes());
+    let _ = probe.send_to(&bogus_est, udp_addr).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let snap2 = server.snapshot().await?;
+    assert!(snap2.udp.rx_peek_rejected >= 1);
+    assert!(snap2.udp.rx_unknown_session >= 1);
+    assert!(snap2.udp.rx_forwarded_to_fabric >= 2);
+    assert!(snap2.udp.tx_datagrams >= 2);
+    assert!(snap2.udp.rx_max_datagram_bytes > 0);
+    assert!(snap2.udp.tx_max_datagram_bytes > 0);
+
+    alice.close().await;
+    bob.close().await;
+    let _ = stop_a.send(true);
+    let _ = stop_b.send(true);
+    let _ = task_a.await;
+    let _ = task_b.await;
+    server.shutdown().await;
+    Ok(())
+}

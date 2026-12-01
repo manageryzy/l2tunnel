@@ -134,19 +134,37 @@ impl App {
                 {
                     self.act(Action::Cancel);
                 }
-                if ui
-                    .add_enabled(view.disconnect, egui::Button::new("Disconnect"))
-                    .clicked()
-                {
+                let disconnect_btn = if view.disconnect {
+                    pages::danger_button("Disconnect")
+                } else {
+                    egui::Button::new("Disconnect")
+                };
+                if ui.add_enabled(view.disconnect, disconnect_btn).clicked() {
                     self.act(Action::Disconnect);
                 }
-                let tooltip = if view.connect_label == "Reconnect" {
+                // On a profile-managed daemon with zero stored profiles and no active/last
+                // session, disable the global Connect button so users aren't sent into a
+                // dead-end `reconnect refused: state` error.
+                let empty_daemon = self.model.profiles().is_some_and(<[_]>::is_empty)
+                    && self
+                        .model
+                        .status()
+                        .is_some_and(|s| s.profile.is_none() && s.generation.is_none());
+                let can_connect = view.connect && !empty_daemon;
+                let tooltip = if empty_daemon {
+                    "Create or import a profile first"
+                } else if view.connect_label == "Reconnect" {
                     "Reconnect using the running session's plan"
                 } else {
                     "Connect using the service's last plan"
                 };
+                let connect_btn = if can_connect && view.connect_label == "Connect" {
+                    pages::primary_button(view.connect_label)
+                } else {
+                    egui::Button::new(view.connect_label)
+                };
                 if ui
-                    .add_enabled(view.connect, egui::Button::new(view.connect_label))
+                    .add_enabled(can_connect, connect_btn)
                     .on_hover_text(tooltip)
                     .clicked()
                 {
@@ -194,6 +212,15 @@ impl App {
 }
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.step_logic(ctx);
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+}
+
+impl App {
+    pub(crate) fn step_logic(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         while let Ok(message) = self.worker.messages.try_recv() {
             let commands = self.model.handle(message);
@@ -283,7 +310,7 @@ impl eframe::App for App {
         let next_wake = self.sample_at.saturating_duration_since(now);
         ctx.request_repaint_after(next_wake);
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub(crate) fn draw_ui(&mut self, ui: &mut egui::Ui) {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.clear_confirmations();
         }
@@ -348,5 +375,25 @@ impl eframe::App for App {
         if let Some(page) = self.ui.goto.take() {
             self.switch_page(page);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> Page {
+        self.page
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model(&self) -> &Model {
+        &self.model
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ui_state_mut(&mut self) -> &mut pages::UiState {
+        &mut self.ui
+    }
+
+    #[cfg(test)]
+    pub(crate) fn socket_path(&self) -> &str {
+        &self.socket
     }
 }

@@ -450,6 +450,7 @@ async fn quic_lanes(
             outer:
                 OuterClient::Quic {
                     roots,
+                    sni,
                     server_pin,
                     server_name,
                     member,
@@ -458,8 +459,9 @@ async fn quic_lanes(
         } => {
             let mut endpoints = Vec::with_capacity(count);
             for (path, profile) in paths.into_iter().flatten().zip(expected) {
-                let config = l2tunnel_quic::ClientConfig::from_der_roots_with_pin(
+                let config = l2tunnel_quic::ClientConfig::from_der_roots_with_policy(
                     roots,
+                    sni.clone(),
                     *server_pin,
                     profile,
                     limits,

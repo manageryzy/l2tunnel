@@ -115,6 +115,20 @@ impl ClientEndpoint {
             owner,
         })
     }
+    /// Adopt an already-bound UDP socket (e.g. after Android `VpnService.protect()`).
+    pub fn from_std_socket(
+        socket: std::net::UdpSocket,
+        config: &ClientConfig,
+    ) -> Result<Self, Error> {
+        let (mut endpoint, owner) = owned_endpoint::from_std_socket(socket, None, config.limits)?;
+        endpoint.set_default_client_config(config.inner.clone());
+        Ok(Self {
+            endpoint,
+            config: config.clone(),
+            permits: Arc::new(Semaphore::new(config.limits.max_connections)),
+            owner,
+        })
+    }
     /// Actual local UDP endpoint, including an assigned ephemeral port.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         Ok(self.endpoint.local_addr()?)
@@ -136,14 +150,15 @@ impl ClientEndpoint {
         let profile = self.config.profile;
         let cfg = session_config(base, profile)?;
         timeout(self.config.limits.handshake_timeout, async {
+            let (conn_cfg, wire_name) = self.config.connect_config(name)?;
             let connection = self
                 .endpoint
-                .connect(peer, name)
+                .connect_with(conn_cfg, peer, &wire_name)
                 .map_err(|_| Error::Configuration("invalid peer or verification name"))?
                 .await
                 .map_err(|_| Error::Transport)?;
             let mut guard = CloseGuard(Some(connection.clone()));
-            check_alpn(&connection, profile)?;
+            let observed_sni = check_alpn(&connection, profile)?;
             let identity = connection
                 .peer_identity()
                 .and_then(|x| {
@@ -172,7 +187,7 @@ impl ClientEndpoint {
                 (self.endpoint.clone(), self.owner.clone(), permit),
                 stream,
                 profile,
-                info,
+                (info, observed_sni),
                 Direction::ClientToServer,
                 tokens,
             )?;
@@ -224,7 +239,7 @@ impl ServerEndpoint {
             return timeout(self.config.limits.handshake_timeout, async {
                 let connection = incoming.await.map_err(|_| Error::Transport)?;
                 let mut guard = CloseGuard(Some(connection.clone()));
-                check_alpn(&connection, profile)?;
+                let observed_sni = check_alpn(&connection, profile)?;
                 let binding = channel_binding(&connection, self.config.identity)?;
                 let (send, recv) = connection.accept_bi().await.map_err(|_| Error::Transport)?;
                 let mut stream = Stream { send, recv };
@@ -247,7 +262,7 @@ impl ServerEndpoint {
                     (self.endpoint.clone(), self.owner.clone(), permit),
                     stream,
                     profile,
-                    info,
+                    (info, observed_sni),
                     Direction::ServerToClient,
                     tokens,
                 )?;
@@ -273,17 +288,15 @@ fn validate_peer(peer: SocketAddr, local: SocketAddr) -> Result<(), Error> {
     }
     Ok(())
 }
-fn check_alpn(connection: &quinn::Connection, profile: Profile) -> Result<(), Error> {
+fn check_alpn(connection: &quinn::Connection, profile: Profile) -> Result<Option<String>, Error> {
     let data = connection
         .handshake_data()
         .and_then(|x| x.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .ok_or(Error::Protocol("missing TLS handshake data"))?;
-    if data.protocol.as_deref() != Some(profile.application_id.as_slice())
-        || data.server_name.is_some()
-    {
-        return Err(Error::Protocol("unexpected ALPN or SNI"));
+    if data.protocol.as_deref() != Some(profile.application_id.as_slice()) {
+        return Err(Error::Protocol("unexpected ALPN"));
     }
-    Ok(())
+    Ok(data.server_name)
 }
 fn channel_binding(
     connection: &quinn::Connection,
@@ -410,6 +423,7 @@ struct Session {
     info: SessionInfo,
     profile: Profile,
     send_direction: Direction,
+    observed_sni: Option<String>,
 }
 impl Session {
     fn close(&self) {
@@ -448,6 +462,10 @@ impl AuthenticatedConnection {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         Ok(self.control.session._endpoint.local_addr()?)
     }
+    /// ClientHello SNI hostname observed on the server side (always `None` on clients or when SNI is disabled).
+    pub fn peer_sni(&self) -> Option<&str> {
+        self.control.session.observed_sni.as_deref()
+    }
     /// Transfer exclusive traffic owners; dropping Control closes all data operations.
     pub fn into_parts(self) -> (Control, DatagramSender, DatagramReceiver) {
         (self.control, self.sender, self.receiver)
@@ -458,10 +476,11 @@ fn finish_connection(
     resources: (quinn::Endpoint, owned_endpoint::Owner, OwnedSemaphorePermit),
     stream: Stream,
     profile: Profile,
-    info: SessionInfo,
+    peer: (SessionInfo, Option<String>),
     send_direction: Direction,
     tokens: Tokens,
 ) -> Result<AuthenticatedConnection, Error> {
+    let (info, observed_sni) = peer;
     if connection
         .max_datagram_size()
         .is_none_or(|max| max < profile.maximum_carrier_bytes())
@@ -477,6 +496,7 @@ fn finish_connection(
         info,
         profile,
         send_direction,
+        observed_sni,
     });
     Ok(AuthenticatedConnection {
         control: Control {
