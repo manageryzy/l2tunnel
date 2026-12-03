@@ -1,5 +1,5 @@
 //! Endpoint-scoped driver ownership; transport clocks/I/O remain maintained Quinn.
-use super::{EndpointLimits, Error};
+use super::{EndpointLimits, Error, QuicWireDefense};
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, TokioRuntime};
 use std::{
     fmt,
@@ -72,23 +72,28 @@ impl Drop for Lifetime {
     }
 }
 #[derive(Debug)]
-struct OwnedRuntime(Arc<Drivers>);
+struct OwnedRuntime {
+    drivers: Arc<Drivers>,
+    wire_defense: QuicWireDefense,
+    is_server: bool,
+}
 impl Runtime for OwnedRuntime {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn AsyncTimer>> {
         TokioRuntime.new_timer(at)
     }
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        TokioRuntime.wrap_udp_socket(socket)
+        let base = TokioRuntime.wrap_udp_socket(socket)?;
+        crate::obfs_socket::DefenseUdpSocket::wrap(base, &self.wire_defense, self.is_server)
     }
     fn now(&self) -> Instant {
         TokioRuntime.now()
     }
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        let Ok(mut state) = self.0.state.lock() else {
+        let Ok(mut state) = self.drivers.state.lock() else {
             return;
         };
         while state.tasks.try_join_next().is_some() {}
-        if !state.closed && state.tasks.len() < self.0.limit {
+        if !state.closed && state.tasks.len() < self.drivers.limit {
             let endpoint = !state.endpoint_registered;
             state.endpoint_registered = true;
             if !endpoint {
@@ -99,10 +104,10 @@ impl Runtime for OwnedRuntime {
             }
             state.tasks.spawn(Driver {
                 future: Some(future),
-                drivers: self.0.clone(),
+                drivers: self.drivers.clone(),
                 endpoint,
                 final_polled: false,
-                notice: Box::pin(self.0.shutdown.clone().notified_owned()),
+                notice: Box::pin(self.drivers.shutdown.clone().notified_owned()),
             });
         }
         // Runtime::spawn has no error channel. Dropping an excess driver makes
@@ -217,9 +222,10 @@ pub(super) fn bind(
     local: SocketAddr,
     server: Option<quinn::ServerConfig>,
     limits: EndpointLimits,
+    wire_defense: QuicWireDefense,
 ) -> Result<(quinn::Endpoint, Owner), Error> {
     let socket = std::net::UdpSocket::bind(local)?;
-    from_std_socket(socket, server, limits)
+    from_std_socket(socket, server, limits, wire_defense)
 }
 
 /// Adopt an already-bound `std::net::UdpSocket` (e.g. after `VpnService.protect()`)
@@ -228,6 +234,7 @@ pub(super) fn from_std_socket(
     socket: std::net::UdpSocket,
     server: Option<quinn::ServerConfig>,
     limits: EndpointLimits,
+    wire_defense: QuicWireDefense,
 ) -> Result<(quinn::Endpoint, Owner), Error> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Error::Configuration("QUIC requires Tokio runtime"))?;
@@ -236,14 +243,27 @@ pub(super) fn from_std_socket(
         .checked_add(limits.pending_connections)
         .and_then(|n| n.checked_add(1))
         .ok_or(Error::Configuration("QUIC driver capacity overflow"))?;
+    let is_server = server.is_some();
     let drivers = Arc::new(Drivers::new(limit));
     let owner = Owner(Arc::new(Lifetime(drivers.clone())));
     socket.set_nonblocking(true)?;
+    let mut endpoint_cfg = quinn::EndpointConfig::default();
+    if matches!(wire_defense, QuicWireDefense::DummyPrelude { .. }) {
+        // RFC 9287 Fixed-Bit greasing randomly clears bit 6 (0x40) on 50% of 1-RTT
+        // Short Header packets, colliding with DummyPrelude's `(byte[0] & 0xC0) == 0x00`
+        // discriminator on the server. Disable Fixed-Bit greasing under DummyPrelude so
+        // every genuine QUIC packet keeps bit 6 set and prelude stripping has 0% drops.
+        endpoint_cfg.grease_quic_bit(false);
+    }
     let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+        endpoint_cfg,
         server,
         socket,
-        Arc::new(OwnedRuntime(drivers)),
+        Arc::new(OwnedRuntime {
+            drivers,
+            wire_defense,
+            is_server,
+        }),
     )?;
     Ok((endpoint, owner))
 }
@@ -269,7 +289,11 @@ mod tests {
     async fn bounded_driver_set_rejects_excess_and_post_abandonment_spawns() -> io::Result<()> {
         let drivers = Arc::new(Drivers::new(1));
         let owner = Owner(Arc::new(Lifetime(drivers.clone())));
-        let runtime = OwnedRuntime(drivers.clone());
+        let runtime = OwnedRuntime {
+            drivers: drivers.clone(),
+            wire_defense: QuicWireDefense::Standard,
+            is_server: false,
+        };
         let drops = Arc::new(AtomicUsize::new(0));
         runtime.spawn(pending(drops.clone()));
         runtime.spawn(pending(drops.clone()));
@@ -316,7 +340,11 @@ mod tests {
         let drivers = Arc::new(Drivers::new(2));
         drivers.endpoint_first.store(true, Ordering::SeqCst);
         let owner = Owner(Arc::new(Lifetime(drivers.clone())));
-        let runtime = OwnedRuntime(drivers.clone());
+        let runtime = OwnedRuntime {
+            drivers: drivers.clone(),
+            wire_defense: QuicWireDefense::Standard,
+            is_server: false,
+        };
         let endpoint_polls = Arc::new(AtomicUsize::new(0));
         let connection_polls = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));

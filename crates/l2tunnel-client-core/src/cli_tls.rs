@@ -53,7 +53,7 @@ pub(super) fn preflight(command: &str, options: &BTreeMap<String, String>) -> io
                 (!inspection && records == "frame")
                     || (records == "common" && options.contains_key("--maintained-policy"))
             }
-            "quic" => records == "common" && options.contains_key("--maintained-policy"),
+            "quic" | "https" => records == "common" && options.contains_key("--maintained-policy"),
             "raw-packet" if records == "common" => {
                 options.contains_key("--common-transaction-plan")
             }
@@ -75,7 +75,7 @@ pub(super) fn preflight(command: &str, options: &BTreeMap<String, String>) -> io
                 (!inspection && records == "frame")
                     || (records == "common" && options.contains_key("--maintained-policy"))
             }
-            "quic" => records == "common" && options.contains_key("--maintained-policy"),
+            "quic" | "https" => records == "common" && options.contains_key("--maintained-policy"),
             "raw-packet" if records == "common" => {
                 options.contains_key("--common-transaction-plan")
             }
@@ -140,7 +140,14 @@ pub(super) fn from_roots(
     options: &BTreeMap<String, String>,
     roots: &[Vec<u8>],
 ) -> io::Result<ClientTls> {
+    let fragment = options.get("--tls-fragment-hello").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
     ClientTls::from_der_roots_with_policy(roots, policy(options)?, pin(options)?)
+        .map(|tls| tls.with_fragment_hello(fragment))
         .map_err(auth_error)
 }
 

@@ -113,6 +113,7 @@ pub struct Parts {
     pub deadline: Instant,
     /// Non-secret authenticated status.
     pub info: Info,
+    pub(in crate::secure_udp) udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
 }
 
 struct MemberState<R: RawBacking = NoRaw> {
@@ -131,8 +132,9 @@ impl MemberState {
         let establish::InitialMaterial::Legacy(root) = self.material else {
             return Err(invalid("selected member custody is not a legacy root"));
         };
+        let (socket, udp_obfs) = self.socket.into_udp_with_obfs()?;
         Ok(Authenticated(Parts {
-            socket: self.socket.into_udp()?,
+            socket,
             root,
             cover: self.cover,
             bootstrap: self.bootstrap,
@@ -140,6 +142,7 @@ impl MemberState {
             next_outer: self.next_outer,
             deadline: self.deadline,
             info: self.info,
+            udp_obfs,
         }))
     }
 }
@@ -1058,7 +1061,7 @@ async fn send_backing<R: RawBacking>(
     deadline: Instant,
 ) -> io::Result<()> {
     match socket {
-        establish::SocketBacking::Udp(socket) => send(socket, packet).await,
+        establish::SocketBacking::Udp(udp) => send_udp(udp, packet).await,
         establish::SocketBacking::Carrier(_)
         | establish::SocketBacking::Raw(_)
         | establish::SocketBacking::Maintained(_) => socket.send_control(packet, deadline).await,
@@ -1069,7 +1072,7 @@ async fn receive_backing<R: RawBacking>(
     output: &mut [u8],
 ) -> io::Result<usize> {
     match socket {
-        establish::SocketBacking::Udp(socket) => receive(socket, output).await,
+        establish::SocketBacking::Udp(udp) => receive(udp, output).await,
         establish::SocketBacking::Carrier(_)
         | establish::SocketBacking::Raw(_)
         | establish::SocketBacking::Maintained(_) => socket.recv(output).await,
@@ -1081,10 +1084,18 @@ async fn send_acceptance_backing<R: RawBacking>(
     deadline: Instant,
 ) -> io::Result<()> {
     match socket {
-        establish::SocketBacking::Udp(socket) => send_acceptance(socket, packet).await,
+        establish::SocketBacking::Udp(udp) => send_acceptance(udp, packet).await,
         establish::SocketBacking::Carrier(_)
         | establish::SocketBacking::Raw(_)
         | establish::SocketBacking::Maintained(_) => socket.send_control(packet, deadline).await,
+    }
+}
+async fn send_udp(udp: &establish::UdpBacking, packet: &[u8]) -> io::Result<()> {
+    if udp.obfs.is_none() {
+        send(&udp.socket, packet).await
+    } else {
+        let sealed = udp.seal_packet(packet)?;
+        send(&udp.socket, &sealed).await
     }
 }
 async fn send(socket: &UdpSocket, packet: &[u8]) -> io::Result<()> {
@@ -1113,7 +1124,7 @@ async fn send(socket: &UdpSocket, packet: &[u8]) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
-async fn receive(socket: &UdpSocket, output: &mut [u8]) -> io::Result<usize> {
+async fn receive(socket: &establish::UdpBacking, output: &mut [u8]) -> io::Result<usize> {
     #[cfg(test)]
     if RECEIVE_PATH_ERRORS
         .try_with(|remaining| {
@@ -1125,9 +1136,20 @@ async fn receive(socket: &UdpSocket, output: &mut [u8]) -> io::Result<usize> {
     {
         return Err(io::Error::from(io::ErrorKind::NetworkUnreachable));
     }
-    socket.recv(output).await
+    if socket.obfs.is_none() {
+        socket.socket.recv(output).await
+    } else {
+        let mut raw = vec![
+            0u8;
+            output
+                .len()
+                .saturating_add(security::udp_obfs::OBFS_SALT_BYTES)
+        ];
+        let n = socket.socket.recv(&mut raw).await?;
+        Ok(socket.open_packet(&raw[..n], output))
+    }
 }
-async fn send_acceptance(socket: &UdpSocket, packet: &[u8]) -> io::Result<()> {
+async fn send_acceptance(socket: &establish::UdpBacking, packet: &[u8]) -> io::Result<()> {
     #[cfg(test)]
     if DROP_FIRST_ACCEPTANCE
         .try_with(|drop| drop.replace(false))
@@ -1135,7 +1157,7 @@ async fn send_acceptance(socket: &UdpSocket, packet: &[u8]) -> io::Result<()> {
     {
         return Ok(());
     }
-    send(socket, packet).await
+    send_udp(socket, packet).await
 }
 #[cfg(test)]
 tokio::task_local! {

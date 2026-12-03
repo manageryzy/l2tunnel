@@ -27,6 +27,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::{TlsAcceptor, TlsStream};
 use zeroize::Zeroizing;
 
+pub mod fragment;
 pub mod https_request;
 
 const AUTH_VERSION: u8 = 1;
@@ -53,6 +54,8 @@ pub enum ChannelTransport {
     OpenVpnLikeTls,
     /// Genuine verified TLS with HTTP/2 POST streaming on the same connection.
     HttpsH2,
+    /// Genuine QUIC TLS 1.3 with HTTP/3 (`h3`) masquerade admission.
+    QuicH3,
 }
 
 impl ChannelTransport {
@@ -63,6 +66,7 @@ impl ChannelTransport {
             Self::QuicTls => b"EXPORTER-l2tunnel-quic-member-proof-v1",
             Self::OpenVpnLikeTls => b"EXPORTER-l2tunnel-openvpn-like-member-proof-v1",
             Self::HttpsH2 => b"EXPORTER-l2tunnel-https-h2-member-proof-v1",
+            Self::QuicH3 => b"EXPORTER-l2tunnel-quic-h3-member-proof-v1",
         }
     }
 
@@ -72,6 +76,7 @@ impl ChannelTransport {
             Self::QuicTls => b"l2tunnel/member-auth/quic/v1\0",
             Self::OpenVpnLikeTls => b"l2tunnel/member-auth/openvpn-like/v1\0",
             Self::HttpsH2 => b"l2tunnel/member-auth/https-h2/v1\0",
+            Self::QuicH3 => b"l2tunnel/member-auth/quic-h3/v1\0",
         }
     }
 }
@@ -281,13 +286,14 @@ mod sni;
 pub use sni::ClientSni;
 
 /// Private, verified TLS 1.3 client configuration with explicit SNI, optional
-/// leaf SHA-256 pin verification, and no early data.
+/// leaf SHA-256 pin verification, optional ClientHello fragmentation, and no early data.
 #[derive(Clone)]
 pub struct ClientTls(
     Arc<ClientConfig>,
     ClientSni,
     Option<Arc<rustls::client::WebPkiServerVerifier>>,
     Option<ServerIdentity>,
+    bool,
 );
 
 impl ClientTls {
@@ -348,7 +354,18 @@ impl ClientTls {
         config.enable_sni = matches!(&sni, ClientSni::Named(_));
         config.enable_early_data = false;
         config.resumption = rustls::client::Resumption::disabled();
-        Ok(Self(Arc::new(config), sni, verifier, server_pin))
+        Ok(Self(Arc::new(config), sni, verifier, server_pin, false))
+    }
+
+    /// Enable or disable TLS `ClientHello` record fragmentation across the SNI offset.
+    pub fn with_fragment_hello(mut self, enabled: bool) -> Self {
+        self.4 = enabled;
+        self
+    }
+
+    /// Whether TLS `ClientHello` record fragmentation is enabled.
+    pub const fn fragment_hello(&self) -> bool {
+        self.4
     }
 
     /// Requested public SNI policy; server trust remains separately configured.
@@ -910,13 +927,16 @@ async fn write_frame<S: AsyncWrite + Unpin>(
     }
     let len =
         u16::try_from(body.len()).map_err(|_| Error::Protocol("authentication body too large"))?;
-    let mut header = [0; 8];
-    header[..4].copy_from_slice(b"L2AU");
-    header[4] = AUTH_VERSION;
-    header[5] = kind;
-    header[6..].copy_from_slice(&len.to_be_bytes());
-    stream.write_all(&header).await.map_err(Error::Io)?;
-    stream.write_all(body).await.map_err(Error::Io)?;
+    let mut frame = [0u8; 8 + MAX_BODY];
+    frame[..4].copy_from_slice(b"L2AU");
+    frame[4] = AUTH_VERSION;
+    frame[5] = kind;
+    frame[6..8].copy_from_slice(&len.to_be_bytes());
+    frame[8..8 + body.len()].copy_from_slice(body);
+    stream
+        .write_all(&frame[..8 + body.len()])
+        .await
+        .map_err(Error::Io)?;
     stream.flush().await.map_err(Error::Io)
 }
 

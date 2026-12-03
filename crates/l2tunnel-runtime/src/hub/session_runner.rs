@@ -1958,3 +1958,325 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     }
     telemetry.update(pipeline.metrics(), pipeline.negotiated());
 }
+
+/// High-speed Hub obfuscated UDP (`udp-obfs`) per-peer server session runner.
+///
+/// Ingress datagrams delivered over `ingress_rx` have already been unmasked by
+/// [`l2tunnel_security::udp_obfs::UdpObfs`] and CID-demuxed by the listener loop;
+/// outbound frames are sealed with `obfs` before sending so zero cleartext magic or
+/// header bytes appear on the wire.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_udp_obfs_server_peer_session<F, T>(
+    socket: Arc<UdpSocket>,
+    obfs: Arc<l2tunnel_security::udp_obfs::UdpObfs>,
+    peer_id: HubPeerId,
+    generation: u64,
+    cid: u64,
+    mut pipeline: HubSessionPipeline,
+    mut crypto: HubDataCrypto,
+    mut remote_addr: SocketAddr,
+    mut vport: VirtualPort,
+    mut ingress_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    sessions: Arc<Mutex<SessionTable>>,
+    mut deliver_packet: F,
+    mut on_tx_datagram: T,
+    telemetry: SharedPeerTelemetry,
+    clock_origin: Instant,
+    mut shutdown: watch::Receiver<bool>,
+    mut cancel: watch::Receiver<bool>,
+) -> u64
+where
+    F: FnMut(Vec<u8>),
+    T: FnMut(usize),
+{
+    use crate::hub::obfs_carrier::seal_obfs_data;
+
+    let now_us = || u64::try_from(clock_origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut plain_buf = vec![0u8; 4096];
+    let mut seal_buf = vec![0u8; 4096];
+    let mut inner_buf = Vec::with_capacity(4096);
+    let mut wire_buf = vec![0u8; 4096];
+    let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut rx_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(64);
+    let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
+    let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
+    let mut rpc = ControlRpcState::default();
+    let mut last_telemetry_us = 0u64;
+    let mut aead_open_errs = 0u64;
+
+    loop {
+        let now = now_us();
+        if pipeline.is_idle_expired(now) {
+            break;
+        }
+        rpc.drive_speed_generators(now, &mut pipeline);
+
+        let mut sent = 0usize;
+        while sent < 128 {
+            let Some(frame) = pipeline.poll_outbound(now) else {
+                break;
+            };
+            sent += 1;
+            let need = frame.bytes.len() + 128;
+            if seal_buf.len() < need {
+                seal_buf.resize(need, 0);
+            }
+            if let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf)
+                && let Ok(wlen) =
+                    seal_obfs_data(&obfs, cid, &seal_buf[..slen], &mut inner_buf, &mut wire_buf)
+                && (socket.try_send_to(&wire_buf[..wlen], remote_addr).is_ok()
+                    || socket.send_to(&wire_buf[..wlen], remote_addr).await.is_ok())
+            {
+                on_tx_datagram(wlen);
+            }
+        }
+
+        if now.saturating_sub(last_telemetry_us) >= 50_000 {
+            last_telemetry_us = now;
+            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+        }
+
+        if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+
+        let wait_dur = if rpc.has_active_generator() {
+            Duration::from_micros(500)
+        } else {
+            pipeline
+                .next_wait_duration(now)
+                .unwrap_or(Duration::from_millis(250))
+                .min(Duration::from_millis(250))
+        };
+        let sleep_fut = tokio::time::sleep(wait_dur);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = cancel.changed() => {
+                if *cancel.borrow() {
+                    break;
+                }
+            }
+            n = ingress_rx.recv_many(&mut rx_batch, 64) => {
+                if n == 0 {
+                    break;
+                }
+                let now = now_us();
+                delivered.clear();
+                events.clear();
+                for (src_addr, protected) in rx_batch.drain(..) {
+                    if plain_buf.len() < protected.len() + 64 {
+                        plain_buf.resize(protected.len() + 64, 0);
+                    }
+                    let Ok((plen, strong)) = crypto.open(&protected, &mut plain_buf) else {
+                        aead_open_errs = aead_open_errs.saturating_add(1);
+                        continue;
+                    };
+                    if remote_addr != src_addr {
+                        remote_addr = src_addr;
+                        if let Ok(mut guard) = sessions.lock() {
+                            let _ = guard.record_authenticated_roam(
+                                peer_id,
+                                generation,
+                                src_addr,
+                                now,
+                            );
+                        }
+                    }
+                    pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
+                }
+                for pkt in delivered.drain(..) {
+                    deliver_packet(pkt);
+                }
+                let mut no_cover = |_| false;
+                for ev in events.drain(..) {
+                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
+                }
+            }
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+                if n == 0 {
+                    break;
+                }
+                let now = now_us();
+                for pkt in tx_batch.drain(..) {
+                    pipeline.enqueue_inner_packet(now, &pkt);
+                }
+            }
+            _ = &mut sleep_fut => {}
+        }
+    }
+    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    aead_open_errs
+}
+
+/// High-speed Hub obfuscated UDP (`udp-obfs`) client session runner.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_udp_obfs_client_session<P>(
+    mut active_sock: UdpSocket,
+    remote: SocketAddr,
+    obfs: Arc<l2tunnel_security::udp_obfs::UdpObfs>,
+    server_cid: u64,
+    mut pipeline: HubSessionPipeline,
+    mut crypto: HubDataCrypto,
+    mut vport: VirtualPort,
+    mut protect_socket: P,
+    telemetry: SharedPeerTelemetry,
+    mut cmd_rx: mpsc::Receiver<HubClientCommand>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    P: FnMut(&UdpSocket) -> io::Result<()>,
+{
+    use crate::hub::obfs_carrier::{OpenedObfsPacket, open_obfs_packet, seal_obfs_data};
+
+    let origin = Instant::now();
+    let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let mut seal_buf = vec![0u8; 4096];
+    let mut inner_buf = Vec::with_capacity(4096);
+    let mut wire_buf = vec![0u8; 4096];
+    let mut rx_buf = vec![0u8; MAX_HUB_FRAME_BYTES];
+    let mut open_buf = vec![0u8; 4096];
+    let mut plain_buf = vec![0u8; 4096];
+    let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
+    let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
+    let mut rpc = ControlRpcState::default();
+    let mut last_telemetry_us = 0u64;
+    let mut pending_roam_bind: Option<SocketAddr> = None;
+
+    loop {
+        if let Some(new_bind) = pending_roam_bind.take()
+            && let Ok(rebound) = UdpSocket::bind(new_bind).await
+        {
+            tune_udp_socket_buffers(
+                &rebound,
+                crate::hub::session_pipeline::HUB_CLIENT_UDP_RCVBUF,
+                crate::hub::session_pipeline::HUB_CLIENT_UDP_SNDBUF,
+            );
+            if protect_socket(&rebound).is_ok() {
+                active_sock = rebound;
+            }
+        }
+
+        let now = now_us();
+        if pipeline.is_idle_expired(now) {
+            break;
+        }
+        rpc.drive_speed_generators(now, &mut pipeline);
+
+        let mut sent = 0usize;
+        while sent < 128 {
+            let Some(frame) = pipeline.poll_outbound(now) else {
+                break;
+            };
+            sent += 1;
+            let need = frame.bytes.len() + 128;
+            if seal_buf.len() < need {
+                seal_buf.resize(need, 0);
+            }
+            if let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf)
+                && let Ok(wlen) = seal_obfs_data(
+                    &obfs,
+                    server_cid,
+                    &seal_buf[..slen],
+                    &mut inner_buf,
+                    &mut wire_buf,
+                )
+                && active_sock.try_send_to(&wire_buf[..wlen], remote).is_err()
+            {
+                let _ = active_sock.send_to(&wire_buf[..wlen], remote).await;
+            }
+        }
+
+        if now.saturating_sub(last_telemetry_us) >= 50_000 {
+            last_telemetry_us = now;
+            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+        }
+
+        if sent == 128 && pipeline.has_immediate_outbound(now) {
+            tokio::task::yield_now().await;
+            continue;
+        }
+
+        let wait_dur = if rpc.has_active_generator() {
+            Duration::from_micros(500)
+        } else {
+            pipeline
+                .next_wait_duration(now)
+                .unwrap_or(Duration::from_millis(250))
+                .min(Duration::from_millis(250))
+        };
+        let sleep_fut = tokio::time::sleep(wait_dur);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                if let Some(cmd) = maybe_cmd {
+                    let now = now_us();
+                    let mut roam_cb = |bind: SocketAddr| {
+                        pending_roam_bind = Some(bind);
+                        Ok(())
+                    };
+                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
+                }
+            }
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+                if n == 0 {
+                    break;
+                }
+                let now = now_us();
+                for pkt in tx_batch.drain(..) {
+                    pipeline.enqueue_inner_packet(now, &pkt);
+                }
+            }
+            in_res = active_sock.recv_from(&mut rx_buf) => {
+                let Ok((first_n, _)) = in_res else {
+                    continue;
+                };
+                let now = now_us();
+                delivered.clear();
+                events.clear();
+                let mut cur_n = first_n;
+                for batch_idx in 0..64 {
+                    if batch_idx > 0 {
+                        match active_sock.try_recv_from(&mut rx_buf) {
+                            Ok((n, _)) => cur_n = n,
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(OpenedObfsPacket::Data { cid, protected }) =
+                        open_obfs_packet(&obfs, &rx_buf[..cur_n], &mut open_buf)
+                        && cid == server_cid
+                    {
+                        if plain_buf.len() < protected.len() + 64 {
+                            plain_buf.resize(protected.len() + 64, 0);
+                        }
+                        if let Ok((plen, strong)) = crypto.open(protected, &mut plain_buf) {
+                            pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
+                        }
+                    }
+                }
+                for pkt in delivered.drain(..) {
+                    let _ = vport.try_send_to_fabric(pkt);
+                }
+                let mut no_cover = |_| false;
+                for ev in events.drain(..) {
+                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
+                }
+            }
+            _ = &mut sleep_fut => {}
+        }
+    }
+    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+}

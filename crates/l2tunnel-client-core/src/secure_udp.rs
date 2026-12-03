@@ -381,12 +381,13 @@ pub async fn connect_observed(
         .inspect_err(|_| configuration_failure(observe))?;
     connect_effective_observed(
         socket, settings, effective, identity, member, admission, deadline, entropy, observe, None,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn connect_common_observed(
+pub(crate) async fn connect_common_observed_with_obfs(
     socket: UdpSocket,
     profile: &common_transaction_profile::Profile,
     identity: establish::Identity,
@@ -395,6 +396,7 @@ pub(crate) async fn connect_common_observed(
     deadline: Instant,
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
+    udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
 ) -> io::Result<Session> {
     observe(diagnostics::Observation::new(
         diagnostics::Stage::Configuration,
@@ -416,7 +418,7 @@ pub(crate) async fn connect_common_observed(
         live_tuning::proposal(profile).inspect_err(|_| configuration_failure(observe))?;
     connect_effective_observed(
         socket, settings, effective, identity, member, admission, deadline, entropy, observe,
-        proposal,
+        proposal, udp_obfs,
     )
     .await
 }
@@ -435,6 +437,7 @@ async fn connect_effective_observed(
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
     proposal: Option<live_tuning::Proposal>,
+    udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
 ) -> io::Result<Session> {
     let tuning = match &proposal {
         Some(proposal) => establish::Tuning::Propose {
@@ -443,8 +446,8 @@ async fn connect_effective_observed(
         },
         None => establish::Tuning::Off,
     };
-    let established = establish::connect_tuned(
-        socket, effective, identity, admission, deadline, entropy, observe, tuning,
+    let established = establish::connect_tuned_with_obfs(
+        socket, effective, identity, admission, deadline, entropy, observe, tuning, udp_obfs,
     )
     .await
     .map_err(runtime_error)?;
@@ -527,6 +530,18 @@ impl Server {
             admission,
             common: None,
         })
+    }
+
+    /// Attach or clear full-packet [`security::udp_obfs::UdpObfs`] wire masking on this server.
+    pub fn set_udp_obfs(&mut self, obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>) {
+        self.admission.set_udp_obfs(obfs);
+    }
+
+    /// Configure or disable wall-clock `HelloV2` replay protection on this server.
+    pub fn set_replay_policy(&mut self, policy: Option<gate::HelloReplayPolicy>) -> io::Result<()> {
+        self.admission
+            .set_replay_policy(policy)
+            .map_err(runtime_error)
     }
 
     /// Complete the same original socket's Noise and fixed-member proof.

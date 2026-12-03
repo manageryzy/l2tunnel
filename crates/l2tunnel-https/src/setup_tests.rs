@@ -21,9 +21,9 @@ async fn ordinary_get_missing_malformed_nonmember_and_wrong_target_have_identica
     let chain = vec![cert.cert.der().to_vec()];
     let ct = ClientTls::from_der_roots(&chain)?;
     let st = ServerTls::from_der(&chain, &cert.signing_key.serialize_der())?;
-    assert!(!ct.0.enable_sni);
-    assert!(!ct.0.enable_early_data);
-    assert_eq!(ct.0.alpn_protocols, [b"h2".to_vec()]);
+    assert!(!ct.base.enable_sni);
+    assert!(!ct.base.enable_early_data);
+    assert_eq!(ct.base.alpn_protocols, [b"h2".to_vec()]);
     assert_eq!(st.config.alpn_protocols, [b"h2".to_vec()]);
     assert_eq!(st.config.send_tls13_tickets, 0);
     assert_eq!(st.config.max_early_data_size, 0);
@@ -36,7 +36,7 @@ async fn ordinary_get_missing_malformed_nonmember_and_wrong_target_have_identica
         let config = config()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let client = async {
-            let tls: TlsStream<_> = TlsConnector::from(ct.0.clone())
+            let tls: TlsStream<_> = TlsConnector::from(ct.base.clone())
                 .connect(
                     ServerName::try_from("lab.invalid")
                         .map_err(io::Error::other)?
@@ -53,7 +53,7 @@ async fn ordinary_get_missing_malformed_nonmember_and_wrong_target_have_identica
                 &config.request,
             )
             .map_err(io::Error::other)?;
-            let mut builder = client_builder();
+            let mut builder = client_builder(DEFAULT_H2_WINDOW);
             if case == 5 {
                 builder.initial_stream_id(3);
             }
@@ -149,7 +149,7 @@ async fn wrong_alpn_and_untrusted_certificate_never_start_http_membership() -> R
     for wrong_alpn in [true, false] {
         let mut ct = ClientTls::from_der_roots(&chain)?;
         if wrong_alpn {
-            Arc::make_mut(&mut ct.0).alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::make_mut(&mut ct.base).alpn_protocols = vec![b"http/1.1".to_vec()];
         } else {
             let other = rcgen::generate_simple_self_signed(vec!["lab.invalid".into()])?;
             ct = ClientTls::from_der_roots(&[other.cert.der().to_vec()])?;

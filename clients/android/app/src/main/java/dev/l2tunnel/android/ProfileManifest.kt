@@ -292,7 +292,7 @@ data class AndroidVpnProfile(
         val SUPPORTED_RAW_SUITES: List<String> = listOf("aead", "integrity")
         val SUPPORTED_COVERS: List<String> = listOf("quic-like", "media-like", "tls-like")
         val SUPPORTED_HUB_CARRIERS: List<String> = listOf(
-            "quic-like", "media-like", "tls-like", "openvpn-like", "tcp", "quic", "raw-packet",
+            "quic-like", "media-like", "tls-like", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
         )
         val SUPPORTED_HUB_ENGINES: List<String> = listOf("swift-fec", "swift-arq", "direct", "legacy")
         val SUPPORTED_NOISE: List<String> = listOf("ik", "ikpsk2")

@@ -471,7 +471,11 @@ async fn preauth_datagrams_are_discarded_and_captured_proof_fails_new_quic_sessi
     let raw = async {
         let (connection, mut stream) = raw_connect(&client, &server).await?;
         connection.send_datagram(Bytes::from(vec![0; HEADER + 10]))?;
-        let binding = channel_binding(&connection, server.config.identity)?;
+        let binding = channel_binding(
+            &connection,
+            server.config.identity,
+            ChannelTransport::QuicTls,
+        )?;
         stream.write_all(PRELUDE).await?;
         let mut recording = Recording {
             stream,
@@ -849,5 +853,298 @@ async fn hub_high_throughput_tuning_bbr_raw_datagram_and_parallel_accept() -> Te
     bt.try_send_raw(Bytes::from_static(b"hub-datagram-reply"))?;
     let rx2 = ar.receive_raw().await?;
     assert_eq!(&rx2[..], b"hub-datagram-reply");
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_dummy_prelude_emits_non_quic_first_packet_and_transfers_datagrams() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let defense = QuicWireDefense::default_prelude();
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(defense.clone())?;
+    let ccfg = ClientConfig::from_der_roots(&[der], prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(defense)?;
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let server_addr = server.local_addr()?;
+
+    // Capturing UDP relay to inspect exact first packet on wire.
+    let relay_front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_addr = relay_front.local_addr()?;
+    let c2s_pkts: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client_addr: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let c2s_ref = Arc::clone(&c2s_pkts);
+    let caddr_ref = Arc::clone(&client_addr);
+    let rf = Arc::clone(&relay_front);
+    let rb = Arc::clone(&relay_back);
+    let relay = tokio::spawn(async move {
+        let mut fbuf = vec![0u8; 4096];
+        let mut bbuf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                res = rf.recv_from(&mut fbuf) => if let Ok((n, src)) = res {
+                    if let Ok(mut g) = caddr_ref.lock() { *g = Some(src); }
+                    if let Ok(mut v) = c2s_ref.lock() { v.push(fbuf[..n].to_vec()); }
+                    let _ = rb.send_to(&fbuf[..n], server_addr).await;
+                },
+                res = rb.recv_from(&mut bbuf) => if let Ok((n, _)) = res {
+                    let dst = caddr_ref.lock().ok().and_then(|g| *g);
+                    if let Some(dst) = dst { let _ = rf.send_to(&bbuf[..n], dst).await; }
+                },
+            }
+        }
+    });
+
+    let (client, sport_ok) = ClientEndpoint::bind_for_remote(relay_addr, true, &ccfg)?;
+    if relay_addr.port() > 1024 {
+        assert!(
+            sport_ok,
+            "expected sport <= dport when remote port {} > 1024",
+            relay_addr.port()
+        );
+    }
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let (a, b) = tokio::try_join!(
+        client.connect(relay_addr, "quic.test", &member, base_cfg),
+        server.accept(&members, base_cfg),
+    )?;
+    let (_ac, at, _ar) = a.into_parts();
+    let (_bc, _bt, br) = b.into_parts();
+    // Send 40 consecutive 1-RTT datagrams to guarantee zero false-positive drops from
+    // RFC 9287 Fixed-Bit greasing (`grease_quic_bit(false)` must hold under DummyPrelude).
+    for seq in 0u32..40 {
+        let msg = format!("prelude-quic-ok-{seq:02}");
+        at.send_raw_wait(Bytes::from(msg.clone())).await?;
+        let rx = tokio::time::timeout(Duration::from_secs(2), br.receive_raw()).await??;
+        assert_eq!(&rx[..], msg.as_bytes());
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = relay.await;
+    let captured = c2s_pkts
+        .lock()
+        .map_err(|_| io::Error::other("lock"))?
+        .clone();
+    assert!(captured.len() >= 2, "expected prelude + QUIC Initial");
+    let first = &captured[0];
+    assert!(
+        (DEFAULT_PRELUDE_MIN_BYTES..=DEFAULT_PRELUDE_MAX_BYTES).contains(&first.len()),
+        "unexpected prelude length {}",
+        first.len()
+    );
+    assert_eq!(
+        first[0] & 0xC0,
+        0x00,
+        "first packet must be non-QUIC dummy prelude (bits 7..6 clear)"
+    );
+    // Second packet should be Quinn's genuine QUIC Long Header Initial (bit 7 set).
+    assert_ne!(
+        captured[1][0] & 0x80,
+        0,
+        "second packet should be genuine QUIC Initial"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_keyed_obfs_masks_all_wire_bytes_and_preserves_bbr_raw_datagram() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let defense = QuicWireDefense::KeyedObfs {
+        key: Zeroizing::new([0x9Bu8; 32]),
+    };
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(defense.clone())?;
+    let ccfg = ClientConfig::from_der_roots_with_policy(
+        &[der],
+        auth::ClientSni::named("secret-sni.example")?,
+        None,
+        prof,
+        limits,
+    )?
+    .with_transport_tuning(tuning)?
+    .with_wire_defense(defense)?;
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let server_addr = server.local_addr()?;
+
+    let relay_front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_addr = relay_front.local_addr()?;
+    let wire_pkts: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client_addr: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let w_ref = Arc::clone(&wire_pkts);
+    let c_ref = Arc::clone(&client_addr);
+    let rf = Arc::clone(&relay_front);
+    let rb = Arc::clone(&relay_back);
+    let relay = tokio::spawn(async move {
+        let mut fbuf = vec![0u8; 4096];
+        let mut bbuf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                res = rf.recv_from(&mut fbuf) => if let Ok((n, src)) = res {
+                    if let Ok(mut g) = c_ref.lock() { *g = Some(src); }
+                    if let Ok(mut v) = w_ref.lock() { v.push(fbuf[..n].to_vec()); }
+                    let _ = rb.send_to(&fbuf[..n], server_addr).await;
+                },
+                res = rb.recv_from(&mut bbuf) => if let Ok((n, _)) = res {
+                    if let Ok(mut v) = w_ref.lock() { v.push(bbuf[..n].to_vec()); }
+                    let dst = c_ref.lock().ok().and_then(|g| *g);
+                    if let Some(dst) = dst { let _ = rf.send_to(&bbuf[..n], dst).await; }
+                },
+            }
+        }
+    });
+
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let (a, b) = tokio::try_join!(
+        client.connect(relay_addr, "quic.test", &member, base_cfg),
+        server.accept(&members, base_cfg),
+    )?;
+    assert_eq!(b.peer_sni(), Some("secret-sni.example"));
+    let (_ac, at, ar) = a.into_parts();
+    let (_bc, bt, br) = b.into_parts();
+    at.send_raw_wait(Bytes::from(vec![0xAB; 1100])).await?;
+    assert_eq!(&br.receive_raw().await?[..], &[0xAB; 1100]);
+    bt.try_send_raw(Bytes::from_static(b"obfs-quic-pong"))?;
+    assert_eq!(&ar.receive_raw().await?[..], b"obfs-quic-pong");
+
+    let _ = stop_tx.send(true);
+    let _ = relay.await;
+    let captured = wire_pkts
+        .lock()
+        .map_err(|_| io::Error::other("lock"))?
+        .clone();
+    assert!(captured.len() >= 4);
+    let mut salts = std::collections::HashSet::new();
+    for pkt in &captured {
+        assert!(pkt.len() > 8);
+        assert!(
+            !pkt.windows(b"secret-sni.example".len())
+                .any(|w| w == b"secret-sni.example"),
+            "cleartext SNI leaked on KeyedObfs QUIC wire!"
+        );
+        let mut salt = [0u8; 8];
+        salt.copy_from_slice(&pkt[..8]);
+        assert!(salts.insert(salt), "duplicate salt on KeyedObfs QUIC wire!");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_http3_masquerade_authenticates_members_and_serves_404_decoy_to_probes() -> TestResult
+{
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    let limits = EndpointLimits::default();
+    let h3 = QuicDisguise::Http3Masquerade(Http3MasqueradeConfig::new(
+        "allowed.example",
+        "/api/v1/stream",
+    )?);
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(TransportTuning::high_throughput_hub())?
+        .with_disguise(h3.clone())?;
+    let ccfg = ClientConfig::from_der_roots(std::slice::from_ref(&der), prof, limits)?
+        .with_transport_tuning(TransportTuning::high_throughput_hub())?
+        .with_disguise(h3)?;
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let server_addr = server.local_addr()?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    // 1. Authorized client connects over ALPN = h3 and exchanges raw DATAGRAMs.
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let (a, b) = tokio::try_join!(
+        client.connect(server_addr, "quic.test", &member, base_cfg),
+        server.accept(&members, base_cfg),
+    )?;
+    let (_ac, at, _ar) = a.into_parts();
+    let (_bc, _bt, br) = b.into_parts();
+    at.send_raw_wait(Bytes::from_static(b"h3-datagram-ok"))
+        .await?;
+    assert_eq!(&br.receive_raw().await?[..], b"h3-datagram-ok");
+
+    // 2. Unauthenticated HTTP/3 prober sending GET / receives genuine HTTP/3 404 decoy
+    // and zero tunnel challenge/prelude bytes.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(der))?;
+    let mut probe_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    probe_tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+    let probe_qcfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(probe_tls)?,
+    ));
+    let mut probe_ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    probe_ep.set_default_client_config(probe_qcfg);
+
+    let accept_probe = server.accept(&members, base_cfg);
+    let probe_fut = async {
+        let conn = probe_ep.connect(server_addr, "quic.test")?.await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        // RFC 9114 HEADERS frame carrying QPACK static GET / (index 17 = :method GET, index 1 = :path /).
+        let get_req = [0x01u8, 0x04, 0x00, 0x00, 0xC0 | 17, 0xC0 | 1];
+        send.write_all(&get_req).await?;
+        send.finish()?;
+        let resp = recv.read_to_end(4096).await?;
+        Ok::<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>(resp)
+    };
+    let (srv_res, probe_res) = tokio::join!(accept_probe, probe_fut);
+    assert!(
+        matches!(srv_res, Err(Error::Authentication(_))),
+        "unauthenticated h3 probe must be rejected"
+    );
+    let resp_bytes = probe_res?;
+    // Verify genuine HTTP/3 HEADERS frame (0x01) + :status 404 (0xDB) + DATA frame with decoy body,
+    // and zero tunnel magic bytes.
+    assert!(!resp_bytes.is_empty());
+    assert_eq!(resp_bytes[0], 0x01, "expected HTTP/3 HEADERS frame");
+    assert!(
+        resp_bytes
+            .windows(b"404 page not found\n".len())
+            .any(|w| w == b"404 page not found\n"),
+        "expected HTTP/3 decoy 404 body in response"
+    );
+    assert!(
+        !resp_bytes.windows(4).any(|w| w == b"L2QC" || w == b"L2H2"),
+        "tunnel magic leaked to unauthenticated HTTP/3 prober"
+    );
     Ok(())
 }

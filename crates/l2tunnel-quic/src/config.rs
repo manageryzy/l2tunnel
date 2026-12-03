@@ -5,7 +5,8 @@ use l2tunnel_auth::{ClientSni, Direction, ServerIdentity, SessionConfig};
 use l2tunnel_core::ConfigDigest;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-use super::{Error, HEADER, hash};
+use super::{Error, HEADER, QuicDisguise, QuicWireDefense, hash};
+use zeroize::Zeroizing;
 
 /// Permitted application DATAGRAM direction; control always remains bidirectional.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,6 +327,10 @@ pub struct ClientConfig {
     sni: ClientSni,
     server_pin: Option<ServerIdentity>,
     transport: Arc<quinn::TransportConfig>,
+    tuning: TransportTuning,
+    pub(super) disguise: QuicDisguise,
+    pub(super) wire_defense: QuicWireDefense,
+    prefer_low_sport: bool,
     pub(super) profile: Profile,
     pub(super) limits: EndpointLimits,
 }
@@ -333,7 +338,12 @@ pub struct ClientConfig {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub(super) inner: quinn::ServerConfig,
+    certificates: Vec<Vec<u8>>,
+    key: Zeroizing<Vec<u8>>,
     crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    tuning: TransportTuning,
+    pub(super) disguise: QuicDisguise,
+    pub(super) wire_defense: QuicWireDefense,
     pub(super) identity: ServerIdentity,
     pub(super) profile: Profile,
     pub(super) limits: EndpointLimits,
@@ -391,13 +401,22 @@ impl ClientConfig {
                 .map_err(|_| Error::Configuration("invalid root certificate"))?;
         }
         let roots = Arc::new(roots);
-        let transport_cfg = Arc::new(transport(profile, false)?);
+        let tuning = TransportTuning::default();
+        let disguise = QuicDisguise::Legacy;
+        let wire_defense = QuicWireDefense::Standard;
+        let transport_cfg = Arc::new(transport_tuned(
+            profile,
+            false,
+            tuning,
+            &disguise,
+            &wire_defense,
+        )?);
         let inner = build_quinn_client_config(
             Arc::clone(&roots),
             false,
             None,
             server_pin,
-            profile,
+            disguise.alpn(&profile.application_id),
             Arc::clone(&transport_cfg),
         )?;
         Ok(Self {
@@ -406,6 +425,10 @@ impl ClientConfig {
             sni,
             server_pin,
             transport: transport_cfg,
+            tuning,
+            disguise,
+            wire_defense,
+            prefer_low_sport: false,
             profile,
             limits,
         })
@@ -416,20 +439,72 @@ impl ClientConfig {
         &self.sni
     }
 
-    /// Apply local QUIC transport tuning (e.g. BBR congestion control, larger
-    /// flow-control/DATAGRAM buffers) without changing the authenticated profile digest.
-    pub fn with_transport_tuning(mut self, tuning: TransportTuning) -> Result<Self, Error> {
-        let transport_cfg = Arc::new(transport_tuned(self.profile, false, tuning)?);
+    /// Return the active [`QuicDisguise`] mode configured on this QUIC client.
+    pub fn disguise(&self) -> &QuicDisguise {
+        &self.disguise
+    }
+
+    /// Return the active [`QuicWireDefense`] mode configured on this QUIC client.
+    pub fn wire_defense(&self) -> &QuicWireDefense {
+        &self.wire_defense
+    }
+
+    /// Configure whether client socket binding should sample local source ports `sport <= dport`.
+    pub const fn with_prefer_low_sport(mut self, enabled: bool) -> Self {
+        self.prefer_low_sport = enabled;
+        self
+    }
+
+    /// Whether `sport <= dport` client port sampling is preferred.
+    pub const fn prefer_low_sport(&self) -> bool {
+        self.prefer_low_sport
+    }
+
+    fn rebuild_inner(&mut self) -> Result<(), Error> {
+        let transport_cfg = Arc::new(transport_tuned(
+            self.profile,
+            false,
+            self.tuning,
+            &self.disguise,
+            &self.wire_defense,
+        )?);
         let inner = build_quinn_client_config(
             Arc::clone(&self.roots),
             false,
             None,
             self.server_pin,
-            self.profile,
+            self.disguise.alpn(&self.profile.application_id),
             Arc::clone(&transport_cfg),
         )?;
         self.transport = transport_cfg;
         self.inner = inner;
+        Ok(())
+    }
+
+    /// Apply local QUIC transport tuning (e.g. BBR congestion control, larger
+    /// flow-control/DATAGRAM buffers) without changing the authenticated profile digest.
+    pub fn with_transport_tuning(mut self, tuning: TransportTuning) -> Result<Self, Error> {
+        tuning.validate()?;
+        self.tuning = tuning;
+        self.rebuild_inner()?;
+        Ok(self)
+    }
+
+    /// Configure application-layer QUIC disguise ([`QuicDisguise::Legacy`] or
+    /// [`QuicDisguise::Http3Masquerade`] with `ALPN = h3` and browser-closer stream parameters).
+    pub fn with_disguise(mut self, disguise: QuicDisguise) -> Result<Self, Error> {
+        disguise.validate()?;
+        self.disguise = disguise;
+        self.rebuild_inner()?;
+        Ok(self)
+    }
+
+    /// Configure outer UDP wire defense ([`QuicWireDefense::Standard`],
+    /// [`QuicWireDefense::DummyPrelude`], or [`QuicWireDefense::KeyedObfs`]).
+    pub fn with_wire_defense(mut self, defense: QuicWireDefense) -> Result<Self, Error> {
+        defense.validate()?;
+        self.wire_defense = defense;
+        self.rebuild_inner()?;
         Ok(self)
     }
 
@@ -447,7 +522,7 @@ impl ClientConfig {
                     true,
                     Some(verify),
                     self.server_pin,
-                    self.profile,
+                    self.disguise.alpn(&self.profile.application_id),
                     Arc::clone(&self.transport),
                 )?;
                 Ok((cfg, wire_name.clone()))
@@ -461,7 +536,7 @@ fn build_quinn_client_config(
     enable_sni: bool,
     verification_name: Option<ServerName<'static>>,
     server_pin: Option<ServerIdentity>,
-    profile: Profile,
+    alpn: Vec<u8>,
     transport_cfg: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig, Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -490,7 +565,7 @@ fn build_quinn_client_config(
     tls.enable_sni = enable_sni;
     tls.enable_early_data = false;
     tls.resumption = rustls::client::Resumption::disabled();
-    tls.alpn_protocols = vec![profile.application_id.to_vec()];
+    tls.alpn_protocols = vec![alpn];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|_| Error::Configuration("QUIC TLS provider"))?;
     let mut inner = quinn::ClientConfig::new(Arc::new(crypto));
@@ -594,51 +669,126 @@ impl ServerConfig {
         if key.is_empty() || key.len() > 65536 {
             return Err(Error::Configuration("invalid key length"));
         }
-        let private = PrivateKeyDer::try_from(key.to_vec())
-            .map_err(|_| Error::Configuration("invalid private key"))?;
-        let chain = certificates
-            .iter()
-            .cloned()
-            .map(CertificateDer::from)
-            .collect();
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
-        .with_no_client_auth()
-        .with_single_cert(chain, private)
-        .map_err(|_| Error::Configuration("invalid TLS certificate/key"))?;
-        tls.max_early_data_size = 0;
-        tls.send_tls13_tickets = 0;
-        tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        tls.alpn_protocols = vec![profile.application_id.to_vec()];
-        let crypto = Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-                .map_err(|_| Error::Configuration("QUIC TLS provider"))?,
-        );
+        let disguise = QuicDisguise::Legacy;
+        let wire_defense = QuicWireDefense::Standard;
+        let tuning = TransportTuning::default();
+        let crypto =
+            build_server_crypto(certificates, key, disguise.alpn(&profile.application_id))?;
         let inner = build_quinn_server_config(
             Arc::clone(&crypto),
             profile,
             limits,
-            TransportTuning::default(),
+            tuning,
+            &disguise,
+            &wire_defense,
         )?;
         Ok(Self {
             inner,
+            certificates: certificates.to_vec(),
+            key: Zeroizing::new(key.to_vec()),
             crypto,
+            tuning,
+            disguise,
+            wire_defense,
             identity: ServerIdentity(hash(&certificates[0])),
             profile,
             limits,
         })
     }
 
+    /// Return the active [`QuicDisguise`] mode configured on this QUIC server.
+    pub fn disguise(&self) -> &QuicDisguise {
+        &self.disguise
+    }
+
+    /// Return the active [`QuicWireDefense`] mode configured on this QUIC server.
+    pub fn wire_defense(&self) -> &QuicWireDefense {
+        &self.wire_defense
+    }
+
     /// Apply local QUIC transport tuning (e.g. BBR congestion control, larger
     /// flow-control/DATAGRAM buffers, migration) without changing the authenticated profile digest.
     pub fn with_transport_tuning(mut self, tuning: TransportTuning) -> Result<Self, Error> {
-        self.inner =
-            build_quinn_server_config(Arc::clone(&self.crypto), self.profile, self.limits, tuning)?;
+        tuning.validate()?;
+        self.tuning = tuning;
+        self.inner = build_quinn_server_config(
+            Arc::clone(&self.crypto),
+            self.profile,
+            self.limits,
+            self.tuning,
+            &self.disguise,
+            &self.wire_defense,
+        )?;
         Ok(self)
     }
+
+    /// Configure application-layer QUIC disguise ([`QuicDisguise::Legacy`] or
+    /// [`QuicDisguise::Http3Masquerade`] with `ALPN = h3`, browser-closer limits, and decoy `404`).
+    pub fn with_disguise(mut self, disguise: QuicDisguise) -> Result<Self, Error> {
+        disguise.validate()?;
+        let crypto = build_server_crypto(
+            &self.certificates,
+            &self.key,
+            disguise.alpn(&self.profile.application_id),
+        )?;
+        self.disguise = disguise;
+        self.crypto = crypto;
+        self.inner = build_quinn_server_config(
+            Arc::clone(&self.crypto),
+            self.profile,
+            self.limits,
+            self.tuning,
+            &self.disguise,
+            &self.wire_defense,
+        )?;
+        Ok(self)
+    }
+
+    /// Configure outer UDP wire defense ([`QuicWireDefense::Standard`],
+    /// [`QuicWireDefense::DummyPrelude`], or [`QuicWireDefense::KeyedObfs`]).
+    pub fn with_wire_defense(mut self, defense: QuicWireDefense) -> Result<Self, Error> {
+        defense.validate()?;
+        self.wire_defense = defense;
+        self.inner = build_quinn_server_config(
+            Arc::clone(&self.crypto),
+            self.profile,
+            self.limits,
+            self.tuning,
+            &self.disguise,
+            &self.wire_defense,
+        )?;
+        Ok(self)
+    }
+}
+
+fn build_server_crypto(
+    certificates: &[Vec<u8>],
+    key: &[u8],
+    alpn: Vec<u8>,
+) -> Result<Arc<quinn::crypto::rustls::QuicServerConfig>, Error> {
+    let private = PrivateKeyDer::try_from(key.to_vec())
+        .map_err(|_| Error::Configuration("invalid private key"))?;
+    let chain = certificates
+        .iter()
+        .cloned()
+        .map(CertificateDer::from)
+        .collect();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| Error::Configuration("TLS 1.3 configuration"))?
+    .with_no_client_auth()
+    .with_single_cert(chain, private)
+    .map_err(|_| Error::Configuration("invalid TLS certificate/key"))?;
+    tls.max_early_data_size = 0;
+    tls.send_tls13_tickets = 0;
+    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    tls.alpn_protocols = vec![alpn];
+    Ok(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|_| Error::Configuration("QUIC TLS provider"))?,
+    ))
 }
 
 fn build_quinn_server_config(
@@ -646,9 +796,17 @@ fn build_quinn_server_config(
     profile: Profile,
     limits: EndpointLimits,
     tuning: TransportTuning,
+    disguise: &QuicDisguise,
+    wire_defense: &QuicWireDefense,
 ) -> Result<quinn::ServerConfig, Error> {
     let mut inner = quinn::ServerConfig::with_crypto(crypto);
-    inner.transport_config(Arc::new(transport_tuned(profile, true, tuning)?));
+    inner.transport_config(Arc::new(transport_tuned(
+        profile,
+        true,
+        tuning,
+        disguise,
+        wire_defense,
+    )?));
     inner.migration(tuning.allow_migration);
     inner.max_incoming(limits.pending_connections);
     inner.incoming_buffer_size(65536);
@@ -671,18 +829,27 @@ fn validate_certs(certs: &[Vec<u8>], max: usize) -> Result<(), Error> {
     }
     Ok(())
 }
-fn transport(profile: Profile, server: bool) -> Result<quinn::TransportConfig, Error> {
-    transport_tuned(profile, server, TransportTuning::default())
-}
 fn transport_tuned(
     profile: Profile,
     server: bool,
     tuning: TransportTuning,
+    disguise: &QuicDisguise,
+    wire_defense: &QuicWireDefense,
 ) -> Result<quinn::TransportConfig, Error> {
     tuning.validate()?;
     let mut config = quinn::TransportConfig::default();
-    config.max_concurrent_bidi_streams(u32::from(server).into());
-    config.max_concurrent_uni_streams(0u32.into());
+    match disguise {
+        QuicDisguise::Legacy => {
+            config.max_concurrent_bidi_streams(u32::from(server).into());
+            config.max_concurrent_uni_streams(0u32.into());
+            config.allow_spin(false);
+        }
+        QuicDisguise::Http3Masquerade(_) => {
+            config.max_concurrent_bidi_streams(100u32.into());
+            config.max_concurrent_uni_streams(3u32.into());
+            config.allow_spin(true);
+        }
+    }
     let window = tuning.stream_window_bytes.unwrap_or(
         u32::try_from(profile.control_window_bytes)
             .map_err(|_| Error::Configuration("control window overflow"))?,
@@ -696,15 +863,19 @@ fn transport_tuned(
             .try_into()
             .map_err(|_| Error::Configuration("idle timeout overflow"))?,
     ));
-    config.initial_mtu(profile.udp_payload_ceiling);
-    config.min_mtu(profile.udp_payload_ceiling);
+    let obfs_overhead = u16::try_from(wire_defense.wire_overhead_bytes()).unwrap_or(8);
+    let mtu = profile
+        .udp_payload_ceiling
+        .saturating_sub(obfs_overhead)
+        .max(1200);
+    config.initial_mtu(mtu);
+    config.min_mtu(mtu);
     if tuning.enable_plpmtud {
         config.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     } else {
         config.mtu_discovery_config(None);
     }
     config.crypto_buffer_size(65536);
-    config.allow_spin(false);
     // Disable UDP GSO so each QUIC DATAGRAM travels as an independent UDP packet rather
     // than coalescing 4-10 Swift symbols into one super-SKB that suffers correlated burst drops.
     config.enable_segmentation_offload(false);

@@ -15,6 +15,8 @@ pub mod swift_v2;
 
 /// Explicit fresh-DH key lifecycle with continuing packet/replay ownership.
 pub mod refresh;
+/// Keyed per-datagram ChaCha20 XOR UDP obfuscation (wire masking only).
+pub mod udp_obfs;
 
 pub use context::{
     ConfigDigest, Direction, Epoch, LaneId, Limits, Metadata, Protection, Purpose, Role,

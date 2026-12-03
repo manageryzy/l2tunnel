@@ -193,7 +193,9 @@ data class ShareProfileUri(
         const val MAX_URI_BYTES = 16_384
         const val MAX_MEMBER_DER_BYTES = 256
         const val MAX_CA_DER_BYTES = 4_096
-        private val SUPPORTED_CARRIERS = setOf("udp", "openvpn-like", "tcp", "quic", "raw-packet")
+        private val SUPPORTED_CARRIERS = setOf(
+            "udp", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
+        )
         private val KNOWN_KEYS = setOf(
             "name", "carrier", "peer", "cover", "noise", "peer_pub", "sni", "server_name",
             "pin", "ca", "bind", "mtu", "path_mtu", "hs", "tun", "routes", "dns",
@@ -550,13 +552,15 @@ data class HubShareUri(
         const val PREFIX = "l2tunnel://v1/hub-connect"
         private val SUPPORTED_LAYERS = setOf("tap", "tun")
         private val SUPPORTED_CARRIERS = setOf(
-            "quic-like", "media-like", "tls-like", "openvpn-like", "tcp", "quic", "raw-packet",
+            "quic-like", "media-like", "tls-like", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
         )
         private val SUPPORTED_NOISE = setOf("ik", "ikpsk2")
         private val KNOWN_KEYS = setOf(
             "name", "layer", "carrier", "remote", "noise", "server_pub", "device",
             "sni", "server_name", "pin", "ca", "hs", "tun", "routes", "dns",
             "engine", "fec", "comp", "mtu", "path_mtu", "quic_dg", "quic_cc",
+            "obfs_key", "https_authority", "https_path", "frag_hello",
+            "quic_disguise", "quic_defense", "quic_low_sport", "tcp_capsule",
             "key", "member", "psk",
         )
 

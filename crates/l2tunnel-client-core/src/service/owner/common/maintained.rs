@@ -297,6 +297,11 @@ async fn establish_outer(
             let link = tls_lanes(shared, plan, accepted, deadline, settings, base).await?;
             maintained_io::Carrier::tls(link, limits, request, base, capacity)?
         }
+        Transport::Https(limits) => {
+            let (link, lane_cfg) =
+                https_lane(shared, plan, accepted, deadline, settings, base).await?;
+            maintained_io::Carrier::https(link, limits, request, base, lane_cfg, capacity)?
+        }
         Transport::Quic(profiles) => {
             let values =
                 quic_lanes(shared, plan, accepted, deadline, settings, profiles, base).await?;
@@ -330,6 +335,7 @@ async fn tls_lanes(
         }
     };
     let paths = [Some(settings.first), settings.second];
+    let allow_capsule = plan.hardening.tcp_raw_capsule != l2tunnel_hub::TcpRawCapsuleMode::Off;
     let mut lanes = Vec::with_capacity(if settings.second.is_some() { 2 } else { 1 });
     let mut capsule_config: Option<retained_tls::RawCapsuleConfig> = None;
     match &plan.data.endpoint {
@@ -337,6 +343,41 @@ async fn tls_lanes(
             outer: OuterClient::Tls(credentials),
             ..
         } => {
+            if settings.second.is_none() && credentials.tls.fragment_hello() {
+                let path = settings.first;
+                check(deadline)?;
+                let socket = tls_client_socket(path.client)?;
+                setup::stage(shared, accepted.operation, SetupStage::SocketBind);
+                socket.bind(path.client).inspect_err(|error| {
+                    trace_socket_error("client-bind", path.client, path.server, error);
+                })?;
+                setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
+                let stream = socket.connect(path.server).await.inspect_err(|error| {
+                    trace_socket_error("client-connect", path.client, path.server, error);
+                })?;
+                check(deadline)?;
+                let local_addr = stream.local_addr()?;
+                let peer_addr = stream.peer_addr()?;
+                if local_addr != path.client || peer_addr != path.server {
+                    return Err(invalid("actual TLS client endpoints differ"));
+                }
+                stream.set_nodelay(true)?;
+                let frag = l2tunnel_auth::fragment::FragmentingIo::new(stream, true);
+                let connection = l2tunnel_auth::client_connect_io(
+                    frag,
+                    &credentials.tls,
+                    &credentials.server_name,
+                    &credentials.member,
+                    base,
+                    remaining(deadline)?,
+                )
+                .await
+                .map_err(io::Error::other)?;
+                check(deadline)?;
+                return retained_tls::Link::full_generic(
+                    connection, local_addr, peer_addr, None, deadline, limits,
+                );
+            }
             for path in paths.into_iter().flatten() {
                 check(deadline)?;
                 let socket = tls_client_socket(path.client)?;
@@ -353,7 +394,7 @@ async fn tls_lanes(
                     return Err(invalid("actual TLS client endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
-                if settings.second.is_none() && capsule_config.is_none() {
+                if allow_capsule && settings.second.is_none() && capsule_config.is_none() {
                     capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
                         true,
                         path.client,
@@ -405,7 +446,7 @@ async fn tls_lanes(
                     return Err(invalid("actual TLS server endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
-                if settings.second.is_none() && capsule_config.is_none() {
+                if allow_capsule && settings.second.is_none() && capsule_config.is_none() {
                     capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
                         false,
                         path.server,
@@ -449,6 +490,150 @@ async fn tls_lanes(
         }
     }
 }
+async fn https_lane(
+    shared: &Arc<Shared>,
+    plan: &Prepared,
+    accepted: Accepted,
+    deadline: Instant,
+    settings: Settings,
+    base: l2tunnel_auth::SessionConfig,
+) -> io::Result<(retained_tls::Link, l2tunnel_auth::SessionConfig)> {
+    let Transport::Https(limits) = settings.transport else {
+        return Err(invalid("HTTPS framing limits absent"));
+    };
+    let path = settings.first;
+    let h2_op = limits.record_timeout.clamp(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_secs(60),
+    );
+    match &plan.data.endpoint {
+        Endpoint::CommonMaintainedClient {
+            outer:
+                OuterClient::Https {
+                    tls,
+                    server_name,
+                    authority,
+                    path: h2_path,
+                    member,
+                },
+            ..
+        } => {
+            check(deadline)?;
+            let socket = tls_client_socket(path.client)?;
+            setup::stage(shared, accepted.operation, SetupStage::SocketBind);
+            socket.bind(path.client)?;
+            setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
+            let stream = socket.connect(path.server).await?;
+            check(deadline)?;
+            let local_addr = stream.local_addr()?;
+            let peer_addr = stream.peer_addr()?;
+            if local_addr != path.client || peer_addr != path.server {
+                return Err(invalid("actual HTTPS client endpoints differ"));
+            }
+            stream.set_nodelay(true)?;
+            let h2_cfg = l2tunnel_https::Config::new(
+                authority,
+                h2_path,
+                base,
+                l2tunnel_https::Duplex::Full,
+                16_384,
+                h2_op,
+                std::time::Duration::from_secs(3600),
+            )?;
+            let lane_cfg = h2_cfg.session_config();
+            let verify_name = l2tunnel_https::ServerName::try_from(server_name.clone())
+                .map_err(|_| invalid("invalid HTTPS server_name"))?;
+            let sess =
+                l2tunnel_https::client_full(stream, tls, verify_name, member, h2_cfg, deadline)
+                    .await?;
+            let (h2_io, _) = sess.into_full_stream()?;
+            check(deadline)?;
+            let link =
+                retained_tls::Link::full_https(h2_io, local_addr, peer_addr, deadline, limits)?;
+            Ok((link, lane_cfg))
+        }
+        Endpoint::CommonMaintainedServer(server) => {
+            let OuterServer::Https {
+                tls,
+                authority,
+                path: h2_path,
+                members,
+            } = &server.outer
+            else {
+                return Err(invalid("HTTPS server credentials absent"));
+            };
+            let listener = TcpListener::bind(path.server).await?;
+            check(deadline)?;
+            shared.lock().snapshot.listening = Some(Listening {
+                operation: accepted.operation,
+                address: listener.local_addr()?,
+            });
+            shared.changed();
+            let h2_cfg = l2tunnel_https::Config::new(
+                authority,
+                h2_path,
+                base,
+                l2tunnel_https::Duplex::Full,
+                16_384,
+                h2_op,
+                std::time::Duration::from_secs(3600),
+            )?;
+            let lane_cfg = h2_cfg.session_config();
+            // Accept loop: unauthenticated active probers get decoy HTTP/1.1 or HTTP/2 responses
+            // while the server keeps listening for the real member within the setup deadline.
+            loop {
+                check(deadline)?;
+                let (stream, peer) = tokio::time::timeout_at(deadline, listener.accept())
+                    .await
+                    .map_err(|_| expired())??;
+                check(deadline)?;
+                let local_addr = stream.local_addr()?;
+                stream.set_nodelay(true)?;
+                if peer != path.client {
+                    // Serve decoy to foreign active probers without failing setup.
+                    let tls_clone = tls.clone();
+                    let members_clone = members.clone();
+                    let cfg_clone = h2_cfg.clone();
+                    let probe_deadline = Instant::now()
+                        + std::time::Duration::from_secs(4).min(remaining(deadline)?);
+                    tokio::spawn(async move {
+                        let _ = l2tunnel_https::server_full(
+                            stream,
+                            &tls_clone,
+                            &members_clone,
+                            cfg_clone,
+                            probe_deadline,
+                        )
+                        .await;
+                    });
+                    continue;
+                }
+                if local_addr != path.server {
+                    return Err(invalid("actual HTTPS server endpoints differ"));
+                }
+                match l2tunnel_https::server_full(stream, tls, members, h2_cfg.clone(), deadline)
+                    .await
+                {
+                    Ok(sess) => {
+                        let (h2_io, _) = sess.into_full_stream()?;
+                        check(deadline)?;
+                        let link = retained_tls::Link::full_https(
+                            h2_io, local_addr, peer, deadline, limits,
+                        )?;
+                        return Ok((link, lane_cfg));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        // Unauthenticated decoy probe from same IP — keep listening until deadline.
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        _ => Err(invalid("maintained HTTPS credentials absent")),
+    }
+}
+
 async fn quic_lanes(
     shared: &Arc<Shared>,
     plan: &Prepared,
@@ -494,12 +679,22 @@ async fn quic_lanes(
                         l2tunnel_quic::TransportTuning::high_throughput_common(),
                     )
                 })
+                .and_then(|cfg| cfg.with_disguise(plan.hardening.quic_disguise.clone()))
+                .and_then(|cfg| cfg.with_wire_defense(plan.hardening.quic_wire_defense.clone()))
+                .map(|cfg| cfg.with_prefer_low_sport(plan.hardening.quic_prefer_low_sport))
                 .map_err(io::Error::other)?;
-                endpoints.push((
+                let ep = if path.client.port() == 0 && plan.hardening.quic_prefer_low_sport {
+                    l2tunnel_quic::ClientEndpoint::bind_for_remote(
+                        path.server,
+                        plan.hardening.quic_prefer_low_sport,
+                        &config,
+                    )
+                    .map(|(ep, _)| ep)
+                } else {
                     l2tunnel_quic::ClientEndpoint::bind(path.client, &config)
-                        .map_err(io::Error::other)?,
-                    path,
-                ));
+                }
+                .map_err(io::Error::other)?;
+                endpoints.push((ep, path));
                 check(deadline)?;
             }
             for (endpoint, path) in endpoints {
@@ -533,6 +728,8 @@ async fn quic_lanes(
                             l2tunnel_quic::TransportTuning::high_throughput_common(),
                         )
                     })
+                    .and_then(|cfg| cfg.with_disguise(plan.hardening.quic_disguise.clone()))
+                    .and_then(|cfg| cfg.with_wire_defense(plan.hardening.quic_wire_defense.clone()))
                     .map_err(io::Error::other)?;
                 endpoints.push((
                     l2tunnel_quic::ServerEndpoint::bind(path.server, &config)

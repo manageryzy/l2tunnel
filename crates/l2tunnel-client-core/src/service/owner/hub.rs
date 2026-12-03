@@ -97,6 +97,17 @@ pub(super) async fn establish_client(
     check(deadline)?;
 
     let control = client.control();
+    let neg_capsule = control
+        .negotiated_profile()
+        .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
+    let carrier_warnings = crate::local::carrier_posture_warnings(
+        &hub_plan.config.carrier,
+        Some(hub_plan.config.remote.port()),
+        hub_plan.config.sni.is_some(),
+        neg_capsule,
+        Some(&hub_plan.config.quic_wire_defense),
+        hub_plan.config.quic_prefer_low_sport,
+    );
     let backend = Arc::new(HubClientBackend::new(
         control,
         hub_plan.config.carrier.clone(),
@@ -104,6 +115,7 @@ pub(super) async fn establish_client(
         hub_plan.config.remote,
         local_label,
         accepted.operation.value(),
+        carrier_warnings,
     ));
 
     let run_backend = Arc::clone(&backend);
@@ -313,6 +325,8 @@ pub(super) async fn establish_server(
 
     if let Some(addr) = server
         .quic_addr()
+        .or_else(|| server.https_addr())
+        .or_else(|| server.udp_obfs_addr())
         .or_else(|| server.udp_addr())
         .or_else(|| server.tcp_addr())
         .or_else(|| server.raw_addr())

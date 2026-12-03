@@ -123,6 +123,7 @@ pub struct Link {
     setup_deadline: Instant,
     limits: Limits,
     capsule: Option<RawCapsuleConfig>,
+    is_https: bool,
 }
 impl Link {
     /// Consume one already authenticated original TCP/TLS connection.
@@ -146,14 +147,93 @@ impl Link {
             setup_deadline,
             limits,
             capsule: None,
+            is_https: false,
         })
     }
-    /// Attach optional single-connection raw TCP capsule negotiation to a full-duplex link.
+    /// Consume one already authenticated generic full-duplex TLS stream (e.g. `FragmentingIo<TcpStream>`).
+    pub fn full_generic<S>(
+        connection: l2tunnel_auth::AuthenticatedIo<S>,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        tcp_notsent_lowat_bytes: Option<u32>,
+        setup_deadline: Instant,
+        limits: Limits,
+    ) -> io::Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        before(setup_deadline)?;
+        if connection.profile() != TlsIoProfile::TcpTls {
+            return Err(input(
+                "retained TLS requires the actual TCP authentication profile",
+            ));
+        }
+        let session = *connection.info();
+        let first = LaneInfo {
+            session,
+            local_addr,
+            peer_addr,
+            tcp_notsent_lowat_bytes,
+        };
+        let info = Info {
+            first,
+            second: None,
+            role: role(session),
+            duplex: Duplex::Full,
+        };
+        Ok(Self {
+            inner: crate::Link::full(connection),
+            info,
+            setup_deadline,
+            limits,
+            capsule: None,
+            is_https: false,
+        })
+    }
+    /// Consume one verified full-duplex HTTPS/HTTP2 stream (`l2tunnel_https::H2Stream`).
+    /// Raw TCP capsule takeover is strictly disabled on HTTPS/H2 links.
+    pub fn full_https(
+        stream: l2tunnel_https::H2Stream,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        setup_deadline: Instant,
+        limits: Limits,
+    ) -> io::Result<Self> {
+        before(setup_deadline)?;
+        let session = *stream.info();
+        let layer = session.config.layer;
+        let first = LaneInfo {
+            session,
+            local_addr,
+            peer_addr,
+            tcp_notsent_lowat_bytes: None,
+        };
+        let info = Info {
+            first,
+            second: None,
+            role: role(session),
+            duplex: Duplex::Full,
+        };
+        Ok(Self {
+            inner: crate::Link::full_stream(stream, layer),
+            info,
+            setup_deadline,
+            limits,
+            capsule: None,
+            is_https: true,
+        })
+    }
+    /// Attach optional single-connection raw TCP capsule negotiation to a full-duplex link
+    /// (always ignored on HTTPS/H2 links).
     pub fn with_raw_capsule(mut self, config: RawCapsuleConfig) -> Self {
-        if self.info.duplex == Duplex::Full {
+        if self.info.duplex == Duplex::Full && !self.is_https {
             self.capsule = Some(config);
         }
         self
+    }
+    /// Whether this retained link runs over verified HTTPS/HTTP2 rather than raw TLS/TCP.
+    pub const fn is_https(&self) -> bool {
+        self.is_https
     }
     /// Original authenticated public observations, not a construction capability.
     pub fn info(&self) -> Info {
@@ -163,12 +243,16 @@ impl Link {
     pub fn setup_deadline(&self) -> Instant {
         self.setup_deadline
     }
-    /// Commit framing limits and the actual observed TCP/TLS lane topology.
+    /// Commit framing limits and the actual observed TCP/TLS or HTTPS/H2 lane topology.
     pub fn policy_digest(&self, limits: Limits) -> io::Result<ConfigDigest> {
         if limits != self.limits {
             return Err(input("retained TLS limits differ from original owner"));
         }
-        policy_digest(self.info.duplex, limits)
+        if self.is_https {
+            policy_digest_https(self.info.duplex, limits)
+        } else {
+            policy_digest(self.info.duplex, limits)
+        }
     }
 }
 
@@ -223,6 +307,7 @@ async fn paired(
         setup_deadline,
         limits,
         capsule: None,
+        is_https: false,
     })
 }
 fn lane_info(connection: &AuthenticatedConnection, limits: Limits) -> io::Result<LaneInfo> {
@@ -287,6 +372,25 @@ pub fn tcp_notsent_lowat_bytes(max_record_bytes: usize) -> io::Result<u32> {
         .and_then(|bytes| bytes.checked_mul(2))
         .and_then(|bytes| u32::try_from(bytes).ok())
         .ok_or_else(exhausted)
+}
+
+/// Domain-separated canonical pre-authentication policy for retained HTTPS/HTTP2 streams.
+pub fn policy_digest_https(duplex: Duplex, limits: Limits) -> io::Result<ConfigDigest> {
+    limits.validate()?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(b"l2tunnel/retained-https-h2/common-framing/v1\0");
+    hash.update(&[1, if duplex == Duplex::Full { 1 } else { 2 }]);
+    hash.update(
+        &u64::try_from(limits.max_record_bytes)
+            .map_err(io::Error::other)?
+            .to_be_bytes(),
+    );
+    hash.update(&limits.record_timeout.as_secs().to_be_bytes());
+    hash.update(&limits.record_timeout.subsec_nanos().to_be_bytes());
+    hash.update(&[FRAMING_BYTES as u8, 1, 1]);
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(hash.finish().as_ref());
+    Ok(ConfigDigest(bytes))
 }
 
 /// Canonical pre-authentication policy for the retained TCP/TLS adapter.

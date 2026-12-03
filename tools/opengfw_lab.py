@@ -49,6 +49,17 @@ RAW_SERVER_PORT = 24441
 RAW_SOCKET_MARK = 0x12AA0001
 TCP_PROBE_PORT = 24555
 TCP_PROBE_BYTES = 65536
+DEFAULT_TEST_OBFS_KEY_HEX = (
+    "4b6f319d8e2c7a50f3c1e8b4902d6a17c5e3a9841b7f2d60e49c3a7185d0b2f6"
+)
+
+ACTIVE_PROBE_SCENARIOS: tuple[str, ...] = (
+    "https-decoy-common",
+    "https-decoy-hub",
+    "udp-obfs-active-probes",
+    "hub-replay-r2",
+    "quic-h3-prelude-active-probes",
+)
 
 ALL_ANALYZERS = (
     "fet",
@@ -74,6 +85,15 @@ class CarrierCase:
     raw_suite: str = "aead"
     runtime: str = "common"
     drop_s2c_udp_packets: tuple[int, ...] = ()
+    obfs_key_hex: str | None = None
+    quic_disguise: str = "legacy"
+    quic_wire_defense: str = "standard"
+    quic_prefer_low_sport: bool = False
+    tls_fragment_hello: bool = False
+    tcp_raw_capsule: str = "auto"
+    https_authority: str = "allowed.example"
+    https_path: str = "/api/v1/stream"
+    require_m1_timestamp: bool = False
 
 
 CARRIER_CASES: tuple[CarrierCase, ...] = (
@@ -214,6 +234,113 @@ CARRIER_CASES: tuple[CarrierCase, ...] = (
         sni="google.com",
         runtime="hub",
     ),
+    CarrierCase(
+        id="tcp-allowed",
+        carrier="tcp",
+        description="Maintained TCP/TLS 1.3 with allowed SNI allowed.example",
+        sni="allowed.example",
+    ),
+    CarrierCase(
+        id="tcp-no-capsule",
+        carrier="tcp",
+        description="Maintained TCP/TLS 1.3 (SNI allowed.example) with raw TCP capsule explicitly disabled",
+        sni="allowed.example",
+        tcp_raw_capsule="off",
+    ),
+    CarrierCase(
+        id="hub-tcp-allowed",
+        carrier="tcp",
+        description="Multi-client Hub v2 over TCP/TLS 1.3 (SNI allowed.example, tcp_raw_capsule=off)",
+        sni="allowed.example",
+        runtime="hub",
+        tcp_raw_capsule="off",
+    ),
+    CarrierCase(
+        id="udp-obfs",
+        carrier="udp-obfs",
+        description="Common full-packet ChaCha20-XOR obfuscated UDP (8 B salt + HKDF-SHA256)",
+        obfs_key_hex=DEFAULT_TEST_OBFS_KEY_HEX,
+    ),
+    CarrierCase(
+        id="hub-udp-obfs",
+        carrier="udp-obfs",
+        description="Multi-client Hub v2 over full-packet ChaCha20-XOR obfuscated UDP (zero L2H2 + M1 timestamp)",
+        runtime="hub",
+        obfs_key_hex=DEFAULT_TEST_OBFS_KEY_HEX,
+        require_m1_timestamp=True,
+    ),
+    CarrierCase(
+        id="quic-h3-prelude",
+        carrier="quic",
+        description="Common Quinn QUIC with RFC 9114 H3 masquerade, DummyPrelude, low sport (SNI allowed.example)",
+        sni="allowed.example",
+        quic_disguise="h3",
+        quic_wire_defense="prelude",
+        quic_prefer_low_sport=True,
+    ),
+    CarrierCase(
+        id="hub-quic-h3-prelude",
+        carrier="quic",
+        description="Multi-client Hub v2 Quinn QUIC with H3 masquerade, DummyPrelude, low sport (SNI allowed.example)",
+        sni="allowed.example",
+        runtime="hub",
+        quic_disguise="h3",
+        quic_wire_defense="prelude",
+        quic_prefer_low_sport=True,
+    ),
+    CarrierCase(
+        id="quic-prelude-blocked-sni",
+        carrier="quic",
+        description="Common Quinn QUIC with H3 masquerade + DummyPrelude over blocked SNI blocked.example",
+        sni="blocked.example",
+        quic_disguise="h3",
+        quic_wire_defense="prelude",
+    ),
+    CarrierCase(
+        id="quic-obfs",
+        carrier="quic",
+        description="Common Quinn QUIC with KeyedObfs ChaCha20 outer UDP XOR (SNI allowed.example)",
+        sni="allowed.example",
+        quic_wire_defense="obfs",
+        obfs_key_hex=DEFAULT_TEST_OBFS_KEY_HEX,
+    ),
+    CarrierCase(
+        id="hub-quic-obfs",
+        carrier="quic",
+        description="Multi-client Hub v2 Quinn QUIC with KeyedObfs outer UDP XOR (SNI allowed.example)",
+        sni="allowed.example",
+        runtime="hub",
+        quic_wire_defense="obfs",
+        obfs_key_hex=DEFAULT_TEST_OBFS_KEY_HEX,
+    ),
+    CarrierCase(
+        id="quic-obfs-blocked-sni",
+        carrier="quic",
+        description="Common Quinn QUIC with KeyedObfs outer UDP XOR over blocked SNI blocked.example",
+        sni="blocked.example",
+        quic_wire_defense="obfs",
+        obfs_key_hex=DEFAULT_TEST_OBFS_KEY_HEX,
+    ),
+    CarrierCase(
+        id="https",
+        carrier="https",
+        description="Common genuine TLS 1.3 + HTTP/2 (h2) carrier with Bearer pre-proof & decoy (SNI allowed.example)",
+        sni="allowed.example",
+    ),
+    CarrierCase(
+        id="hub-https",
+        carrier="https",
+        description="Multi-client Hub v2 genuine TLS 1.3 + HTTP/2 (h2) carrier with decoy (SNI allowed.example)",
+        sni="allowed.example",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="https-fragmented-blocked-sni",
+        carrier="https",
+        description="Common genuine HTTPS/H2 with TLS ClientHello SNI fragmentation over blocked.example",
+        sni="blocked.example",
+        tls_fragment_hello=True,
+    ),
 )
 
 CARRIER_BY_ID = {item.id: item for item in CARRIER_CASES}
@@ -334,7 +461,7 @@ RULESET_SPECS: tuple[RulesetSpec, ...] = (
     ),
     RulesetSpec(
         id="gfw-composite",
-        description="Composite GFW-style ruleset: block FET, Trojan, OpenVPN, WireGuard, and blocked.example SNI",
+        description="Composite ruleset: block FET, Trojan, OpenVPN, WireGuard, blocked.example and google.com SNI",
         rules=(
             {"name": "block-fet", "action": "block", "log": True, "expr": "fet != nil && fet.yes"},
             {"name": "block-trojan", "action": "block", "log": True, "expr": "trojan != nil && trojan.yes"},
@@ -349,13 +476,13 @@ RULESET_SPECS: tuple[RulesetSpec, ...] = (
                 "name": "block-tls-sni",
                 "action": "block",
                 "log": True,
-                "expr": 'tls != nil && tls?.req?.sni == "blocked.example"',
+                "expr": 'tls != nil && (tls?.req?.sni == "blocked.example" || tls?.req?.sni == "google.com")',
             },
             {
                 "name": "block-quic-sni",
                 "action": "block",
                 "log": True,
-                "expr": 'quic != nil && quic?.req?.sni == "blocked.example"',
+                "expr": 'quic != nil && (quic?.req?.sni == "blocked.example" || quic?.req?.sni == "google.com")',
             },
             {"name": "obs-tls", "log": True, "expr": "tls != nil"},
             {"name": "obs-quic", "log": True, "expr": "quic != nil"},
@@ -718,6 +845,11 @@ def plan_document(
                 "runtime": c.runtime,
                 "sni": c.sni,
                 "drop_s2c_udp_packets": list(c.drop_s2c_udp_packets),
+                "quic_disguise": c.quic_disguise,
+                "quic_wire_defense": c.quic_wire_defense,
+                "quic_prefer_low_sport": c.quic_prefer_low_sport,
+                "tls_fragment_hello": c.tls_fragment_hello,
+                "tcp_raw_capsule": c.tcp_raw_capsule,
                 "description": c.description,
             }
             for c in carriers
@@ -730,6 +862,7 @@ def plan_document(
             }
             for r in rulesets
         ],
+        "active_probe_scenarios": list(ACTIVE_PROBE_SCENARIOS),
         "total_cells": len(carriers) * len(rulesets),
         "output_dir": str(output_dir) if output_dir else None,
     }
@@ -835,9 +968,11 @@ CARRIER_OVERHEAD_BYTES = {
     "quic-like": 49,
     "media-like": 49,
     "tls-like": 49,
+    "udp-obfs": 57,
     "openvpn-like": 50,
     "raw-packet": 66,
     "tcp": 91,
+    "https": 91,
     "quic": 196,
 }
 
@@ -915,6 +1050,11 @@ def generate_carrier_bundle(
     if case.carrier == "raw-packet":
         return _generate_raw_packet_bundle(case, bundle_dir, ctl_bin=ctl_bin)
 
+    wizard_carrier = (
+        "quic-like"
+        if case.carrier == "udp-obfs"
+        else ("tcp" if case.carrier == "https" else case.carrier)
+    )
     argv = [
         str(ctl_bin),
         "wizard",
@@ -922,7 +1062,7 @@ def generate_carrier_bundle(
         "--name",
         case.id.replace("_", "-"),
         "--carrier",
-        case.carrier,
+        wizard_carrier,
         "--server",
         f"{SERVER_WAN_IP}:{SERVER_PORT}",
         "--server-bind",
@@ -933,14 +1073,31 @@ def generate_carrier_bundle(
         "--output",
         str(bundle_dir),
     ]
-    if case.carrier in ("tcp", "quic"):
-        argv.extend(["--client-bind", f"{CLIENT_WAN_IP}:{SERVER_PORT + 1}"])
+    if case.carrier in ("tcp", "https", "quic"):
+        client_port = (
+            SERVER_PORT - 1
+            if (case.carrier == "quic" and case.quic_prefer_low_sport)
+            else SERVER_PORT + 1
+        )
+        argv.extend(["--client-bind", f"{CLIENT_WAN_IP}:{client_port}"])
     if case.sni:
         argv.extend(["--look-like", case.sni])
     run_cmd(argv, timeout=30.0)
 
     for sub in ("server", "client"):
-        tune_common_plan_for_carrier(bundle_dir / sub / "common-plan.json", case.carrier, ctl_bin=ctl_bin)
+        if case.carrier == "udp-obfs":
+            tune_common_plan_for_carrier(
+                bundle_dir / sub / "common-plan.json",
+                "quic-like",
+                ctl_bin=ctl_bin,
+                path_mtu=1492,
+            )
+        else:
+            tune_common_plan_for_carrier(
+                bundle_dir / sub / "common-plan.json",
+                case.carrier,
+                ctl_bin=ctl_bin,
+            )
 
     server_profile = json.loads((bundle_dir / "server" / "profile.json").read_text())
     client_profile = json.loads((bundle_dir / "client" / "profile.json").read_text())
@@ -950,14 +1107,63 @@ def generate_carrier_bundle(
     srv_opts["--device"] = "tun0"
     cli_opts["--device"] = "tun0"
 
-    if case.carrier in ("quic-like", "media-like", "tls-like", "openvpn-like"):
+    if case.carrier == "udp-obfs":
+        obfs_key = case.obfs_key_hex or DEFAULT_TEST_OBFS_KEY_HEX
+        srv_opts["--carrier"] = "udp-obfs"
+        cli_opts["--carrier"] = "udp-obfs"
+        srv_opts["--obfs-key"] = obfs_key
+        cli_opts["--obfs-key"] = obfs_key
+
+    if case.carrier in ("quic-like", "media-like", "tls-like", "openvpn-like", "udp-obfs"):
         # Pin exact local client bind in isolated namespace for deterministic flow correlation.
         cli_opts["--udp-bind"] = f"{CLIENT_WAN_IP}:{SERVER_PORT}"
         srv_opts["--udp-peer"] = f"{CLIENT_WAN_IP}:{SERVER_PORT}"
 
+    if case.carrier == "https":
+        srv_opts["--carrier"] = "https"
+        cli_opts["--carrier"] = "https"
+        srv_opts["--https-authority"] = case.https_authority
+        cli_opts["--https-authority"] = case.https_authority
+        srv_opts["--https-path"] = case.https_path
+        cli_opts["--https-path"] = case.https_path
+        for opts in (srv_opts, cli_opts):
+            pol_raw = opts.get("--maintained-policy")
+            if pol_raw:
+                pol_path = Path(pol_raw)
+                if pol_path.is_file():
+                    pol_doc = json.loads(pol_path.read_text())
+                    if isinstance(pol_doc.get("transport"), dict):
+                        pol_doc["transport"]["kind"] = "https"
+                        pol_path.write_text(json.dumps(pol_doc, indent=2) + "\n")
+
+    if case.carrier == "tcp" and case.tcp_raw_capsule != "auto":
+        srv_opts["--tcp-raw-capsule"] = case.tcp_raw_capsule
+        cli_opts["--tcp-raw-capsule"] = case.tcp_raw_capsule
+
+    if case.carrier in ("tcp", "https") and case.tls_fragment_hello:
+        cli_opts["--tls-fragment-hello"] = "on"
+
+    if case.carrier == "quic":
+        if case.quic_disguise != "legacy":
+            srv_opts["--quic-disguise"] = case.quic_disguise
+            cli_opts["--quic-disguise"] = case.quic_disguise
+            srv_opts["--https-authority"] = case.https_authority
+            cli_opts["--https-authority"] = case.https_authority
+            srv_opts["--https-path"] = case.https_path
+            cli_opts["--https-path"] = case.https_path
+        if case.quic_wire_defense != "standard":
+            srv_opts["--quic-wire-defense"] = case.quic_wire_defense
+            cli_opts["--quic-wire-defense"] = case.quic_wire_defense
+            if case.quic_wire_defense == "obfs":
+                obfs_key = case.obfs_key_hex or DEFAULT_TEST_OBFS_KEY_HEX
+                srv_opts["--obfs-key"] = obfs_key
+                cli_opts["--obfs-key"] = obfs_key
+        if case.quic_prefer_low_sport:
+            cli_opts["--quic-prefer-low-sport"] = "on"
+
     if case.strip_sni:
         cli_opts.pop("--sni", None)
-    elif case.sni and case.carrier in ("tcp", "openvpn-like", "quic"):
+    elif case.sni and case.carrier in ("tcp", "https", "openvpn-like", "quic"):
         cli_opts["--sni"] = case.sni
 
     return {
@@ -965,7 +1171,7 @@ def generate_carrier_bundle(
         "server_argv": ["serve", *options_to_argv(srv_opts)],
         "client_argv": ["connect", *options_to_argv(cli_opts)],
         "needs_raw_rst_drop": False,
-        "expected_proto": "tcp" if case.carrier == "tcp" else "udp",
+        "expected_proto": "tcp" if case.carrier in ("tcp", "https") else "udp",
         "udp_fault_proxy": None,
     }
 
@@ -1001,8 +1207,12 @@ def _generate_hub_bundle(
             }
         else:
             init_argv.extend(["--udp-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    elif case.carrier == "udp-obfs":
+        init_argv.extend(["--udp-obfs-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
     elif case.carrier == "tcp":
         init_argv.extend(["--tcp-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    elif case.carrier == "https":
+        init_argv.extend(["--https-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
     elif case.carrier == "quic":
         init_argv.extend(["--quic-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
     elif case.carrier == "raw-packet":
@@ -1037,12 +1247,58 @@ def _generate_hub_bundle(
     peer_argv.append("--json")
     run_cmd(peer_argv, timeout=30.0)
 
-    if case.carrier == "raw-packet":
-        for cfg_name in ("hub-server.json", "client-client.json"):
-            cfg_path = bundle_dir / cfg_name
-            cfg_obj = json.loads(cfg_path.read_text())
-            cfg_obj["raw_mark"] = RAW_SOCKET_MARK
-            cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n")
+    srv_cfg_path = bundle_dir / "hub-server.json"
+    cli_cfg_path = bundle_dir / "client-client.json"
+    if srv_cfg_path.is_file():
+        srv_obj = json.loads(srv_cfg_path.read_text())
+        if case.carrier == "raw-packet":
+            srv_obj["raw_mark"] = RAW_SOCKET_MARK
+        if case.carrier == "udp-obfs" and case.obfs_key_hex:
+            srv_obj["udp_obfs_key_hex"] = case.obfs_key_hex
+        if case.carrier == "https":
+            srv_obj["https_authority"] = case.https_authority
+            srv_obj["https_path"] = case.https_path
+        if case.carrier == "quic":
+            srv_obj["quic_disguise"] = case.quic_disguise
+            srv_obj["quic_wire_defense"] = case.quic_wire_defense
+            if case.quic_disguise == "h3":
+                srv_obj["https_authority"] = case.https_authority
+                srv_obj["https_path"] = case.https_path
+            if case.quic_wire_defense == "obfs":
+                srv_obj["quic_obfs_key_hex"] = case.obfs_key_hex or DEFAULT_TEST_OBFS_KEY_HEX
+        if case.carrier == "tcp" and case.tcp_raw_capsule != "auto":
+            srv_obj["tcp_raw_capsule"] = case.tcp_raw_capsule
+        if case.require_m1_timestamp:
+            srv_obj["require_m1_timestamp"] = True
+        srv_cfg_path.write_text(json.dumps(srv_obj, indent=2) + "\n")
+
+    if cli_cfg_path.is_file():
+        cli_obj = json.loads(cli_cfg_path.read_text())
+        if case.carrier == "raw-packet":
+            cli_obj["raw_mark"] = RAW_SOCKET_MARK
+        if case.carrier == "udp-obfs" and case.obfs_key_hex:
+            cli_obj["obfs_key_hex"] = case.obfs_key_hex
+        if case.carrier == "https":
+            cli_obj["https_authority"] = case.https_authority
+            cli_obj["https_path"] = case.https_path
+            if case.tls_fragment_hello:
+                cli_obj["tls_fragment_hello"] = True
+        if case.carrier == "quic":
+            cli_obj["quic_disguise"] = case.quic_disguise
+            cli_obj["quic_wire_defense"] = case.quic_wire_defense
+            if case.quic_disguise == "h3":
+                cli_obj["https_authority"] = case.https_authority
+                cli_obj["https_path"] = case.https_path
+            if case.quic_wire_defense == "obfs":
+                cli_obj["obfs_key_hex"] = case.obfs_key_hex or DEFAULT_TEST_OBFS_KEY_HEX
+            if case.quic_prefer_low_sport:
+                cli_obj["quic_prefer_low_sport"] = True
+        if case.carrier == "tcp":
+            if case.tcp_raw_capsule != "auto":
+                cli_obj["tcp_raw_capsule"] = case.tcp_raw_capsule
+            if case.tls_fragment_hello:
+                cli_obj["tls_fragment_hello"] = True
+        cli_cfg_path.write_text(json.dumps(cli_obj, indent=2) + "\n")
 
     return {
         "runtime": "hub",
@@ -1050,7 +1306,7 @@ def _generate_hub_bundle(
         "server_argv": ["hub-serve", "--config", str(bundle_dir / "hub-server.json")],
         "client_argv": ["hub-connect", "--config", str(bundle_dir / "client-client.json")],
         "needs_raw_rst_drop": case.carrier == "raw-packet",
-        "expected_proto": "tcp" if case.carrier in ("tcp", "raw-packet") else "udp",
+        "expected_proto": "tcp" if case.carrier in ("tcp", "https", "raw-packet") else "udp",
         "udp_fault_proxy": udp_fault_proxy,
     }
 
@@ -1726,8 +1982,652 @@ def render_markdown_report(receipt: dict[str, Any]) -> str:
             f"| `{r['id']}` | {r['description']} | {n_pass}/{len(rcells)} | {n_blk} | {n_fail} |"
         )
 
+    if receipt.get("active_probes"):
+        lines.extend(
+            [
+                "",
+                "## 4. Active Probing & Replay Resistance",
+                "",
+                "| Probe Scenario | Verdict | Elapsed | Checks Summary |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for pr in receipt["active_probes"]:
+            badge = "**PASS**" if pr.get("passed") else "FAIL"
+            checks_txt = "; ".join(
+                f"{k}={'ok' if v.get('ok') else 'FAIL'}"
+                for k, v in (pr.get("checks") or {}).items()
+            )
+            if pr.get("error"):
+                checks_txt = f"{checks_txt} (err: {pr['error']})" if checks_txt else f"err: {pr['error']}"
+            lines.append(
+                f"| `{pr['id']}` | {badge} | {pr.get('elapsed_seconds', 0)}s | {checks_txt} |"
+            )
+
     lines.append("")
     return "\n".join(lines)
+
+
+def _https_active_probe_script() -> str:
+    return (
+        "import json, socket, ssl, struct, sys\n"
+        "host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]\n"
+        "sni = sys.argv[4] if len(sys.argv) > 4 else 'allowed.example'\n"
+        "leaks = (b'L2H2', b'L2CR', b'L2SC', b'l2tunnel')\n"
+        "def has_leak(buf: bytes) -> bool:\n"
+        "    return any(tok in buf for tok in leaks)\n"
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+        "ctx.check_hostname = False\n"
+        "ctx.verify_mode = ssl.CERT_NONE\n"
+        "if mode == 'h1_get':\n"
+        "    ctx.set_alpn_protocols(['http/1.1'])\n"
+        "    raw = socket.create_connection((host, port), timeout=5)\n"
+        "    tls = ctx.wrap_socket(raw, server_hostname=sni)\n"
+        "    tls.settimeout(5)\n"
+        "    alpn = tls.selected_alpn_protocol()\n"
+        "    tls.sendall(f'GET / HTTP/1.1\\r\\nHost: {sni}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n"
+        "    buf = bytearray()\n"
+        "    while len(buf) < 4096:\n"
+        "        try:\n"
+        "            chunk = tls.recv(4096)\n"
+        "        except (socket.timeout, ssl.SSLEOFError, OSError):\n"
+        "            break\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "        buf.extend(chunk)\n"
+        "    tls.close()\n"
+        "    data = bytes(buf)\n"
+        "    status_404 = data.startswith(b'HTTP/1.1 404') or data.startswith(b'HTTP/1.0 404')\n"
+        "    ok = (alpn == 'http/1.1') and status_404 and (not has_leak(data))\n"
+        "    print(json.dumps({'ok': ok, 'alpn': alpn, 'status_404': status_404, 'bytes': len(data), 'leak': has_leak(data)}))\n"
+        "    sys.exit(0 if ok else 1)\n"
+        "else:\n"
+        "    ctx.set_alpn_protocols(['h2'])\n"
+        "    raw = socket.create_connection((host, port), timeout=5)\n"
+        "    tls = ctx.wrap_socket(raw, server_hostname=sni)\n"
+        "    tls.settimeout(4)\n"
+        "    alpn = tls.selected_alpn_protocol()\n"
+        "    def hpack_lit(name: bytes, val: bytes) -> bytes:\n"
+        "        return b'\\x00' + bytes([len(name)]) + name + bytes([len(val)]) + val\n"
+        "    if mode == 'h2_get':\n"
+        "        hpack = bytes([0x82, 0x87, 0x84, 0x01, len(sni)]) + sni.encode()\n"
+        "    else:\n"
+        "        path = b'/api/v1/stream'\n"
+        "        hpack = (\n"
+        "            bytes([0x83, 0x87, 0x04, len(path)]) + path\n"
+        "            + bytes([0x01, len(sni)]) + sni.encode()\n"
+        "            + hpack_lit(b'authorization', b'Bearer ' + b'A' * 64)\n"
+        "        )\n"
+        "    preface = b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n'\n"
+        "    settings = b'\\x00\\x00\\x00\\x04\\x00\\x00\\x00\\x00\\x00'\n"
+        "    hdr_frame = struct.pack('!I', len(hpack))[1:] + bytes([0x01, 0x05]) + struct.pack('!I', 1) + hpack\n"
+        "    tls.sendall(preface + settings + hdr_frame)\n"
+        "    def recv_exact(n: int) -> bytes:\n"
+        "        out = bytearray()\n"
+        "        while len(out) < n:\n"
+        "            c = tls.recv(n - len(out))\n"
+        "            if not c:\n"
+        "                raise EOFError()\n"
+        "            out.extend(c)\n"
+        "        return bytes(out)\n"
+        "    got_headers = b''\n"
+        "    got_data = bytearray()\n"
+        "    try:\n"
+        "        while True:\n"
+        "            fh = recv_exact(9)\n"
+        "            flen = int.from_bytes(fh[:3], 'big')\n"
+        "            ftype, fflags = fh[3], fh[4]\n"
+        "            sid = struct.unpack('!I', fh[5:9])[0] & 0x7fffffff\n"
+        "            payload = recv_exact(flen) if flen else b''\n"
+        "            if ftype == 0x04 and (fflags & 0x01) == 0:\n"
+        "                tls.sendall(b'\\x00\\x00\\x00\\x04\\x01\\x00\\x00\\x00\\x00')\n"
+        "            elif ftype == 0x01 and sid == 1:\n"
+        "                got_headers = payload\n"
+        "                if fflags & 0x01:\n"
+        "                    break\n"
+        "            elif ftype == 0x00 and sid == 1:\n"
+        "                got_data.extend(payload)\n"
+        "                if fflags & 0x01:\n"
+        "                    break\n"
+        "            elif ftype == 0x03 and sid == 1:\n"
+        "                break\n"
+        "            elif ftype == 0x07 and got_headers:\n"
+        "                break\n"
+        "    except (EOFError, socket.timeout, ssl.SSLEOFError, OSError):\n"
+        "        pass\n"
+        "    tls.close()\n"
+        "    status_404 = (0x8d in got_headers) or (b'404' in got_headers)\n"
+        "    not_200 = (0x88 not in got_headers)\n"
+        "    leak = has_leak(got_headers) or has_leak(bytes(got_data))\n"
+        "    ok = (alpn == 'h2') and bool(got_headers) and status_404 and not_200 and (not leak)\n"
+        "    print(json.dumps({'ok': ok, 'alpn': alpn, 'status_404': status_404, 'headers_len': len(got_headers), 'body_len': len(got_data), 'leak': leak}))\n"
+        "    sys.exit(0 if ok else 1)\n"
+    )
+
+
+def _udp_active_probe_script() -> str:
+    return (
+        "import json, os, socket, sys\n"
+        "host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]\n"
+        "if mode == 'replay_hex':\n"
+        "    payloads = [('r2_replay_1', bytes.fromhex(sys.argv[4])), ('r2_replay_2', bytes.fromhex(sys.argv[4]))]\n"
+        "elif mode == 'quic_h3_probes':\n"
+        "    p1 = bytes([os.urandom(1)[0] & 0x3f]) + os.urandom(15)\n"
+        "    p2 = bytes([os.urandom(1)[0] | 0xc0]) + os.urandom(63)\n"
+        "    p3 = bytes([os.urandom(1)[0] & 0x3f]) + os.urandom(1199)\n"
+        "    p4 = b'L2H2' + b'\\x00' * 60\n"
+        "    payloads = [('prelude_16', p1), ('random_64', p2), ('non_quic_1200', p3), ('l2h2_probe', p4)]\n"
+        "else:\n"
+        "    quic_fake = b'\\xc0\\x00\\x00\\x00\\x01\\x08' + b'\\x11' * 8 + b'\\x08' + b'\\x22' * 8 + b'\\x00' * 1200\n"
+        "    payloads = [\n"
+        "        ('rand_16', os.urandom(16)),\n"
+        "        ('rand_64', os.urandom(64)),\n"
+        "        ('rand_256', os.urandom(256)),\n"
+        "        ('l2h2_probe', b'L2H2' + b'\\x00' * 96),\n"
+        "        ('fake_quic_init', quic_fake),\n"
+        "    ]\n"
+        "replies = {}\n"
+        "for label, data in payloads:\n"
+        "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "    s.settimeout(0.45)\n"
+        "    s.sendto(data, (host, port))\n"
+        "    try:\n"
+        "        resp, _ = s.recvfrom(65535)\n"
+        "        replies[label] = len(resp)\n"
+        "    except socket.timeout:\n"
+        "        replies[label] = 0\n"
+        "    finally:\n"
+        "        s.close()\n"
+        "ok = all(v == 0 for v in replies.values())\n"
+        "print(json.dumps({'ok': ok, 'replies': replies}))\n"
+        "sys.exit(0 if ok else 1)\n"
+    )
+
+
+def _udp_capture_proxy_script() -> str:
+    return (
+        "import selectors, socket, sys\n"
+        "l_host, l_port = sys.argv[1].rsplit(':', 1)\n"
+        "u_host, u_port = sys.argv[2].rsplit(':', 1)\n"
+        "cap_path = sys.argv[3]\n"
+        "front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "front.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "front.bind((l_host, int(l_port)))\n"
+        "front.setblocking(False)\n"
+        "back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "back.bind(('127.0.0.1', 0))\n"
+        "back.setblocking(False)\n"
+        "upstream = (u_host, int(u_port))\n"
+        "sel = selectors.DefaultSelector()\n"
+        "sel.register(front, selectors.EVENT_READ, 'front')\n"
+        "sel.register(back, selectors.EVENT_READ, 'back')\n"
+        "last_client = None\n"
+        "captured = False\n"
+        "print('READY', flush=True)\n"
+        "while True:\n"
+        "    for key, _ in sel.select(timeout=0.5):\n"
+        "        if key.data == 'front':\n"
+        "            data, addr = front.recvfrom(65535)\n"
+        "            if not captured:\n"
+        "                with open(cap_path, 'w') as fh:\n"
+        "                    fh.write(data.hex())\n"
+        "                captured = True\n"
+        "                print('CAPTURED', len(data), flush=True)\n"
+        "            last_client = addr\n"
+        "            back.sendto(data, upstream)\n"
+        "        else:\n"
+        "            data, _ = back.recvfrom(65535)\n"
+        "            if last_client is not None:\n"
+        "                front.sendto(data, last_client)\n"
+    )
+
+
+def _setup_probe_netns(lab_id: str, state_dir: Path) -> tuple[netns_lab.LabSpec, dict[str, str]]:
+    spec = netns_lab.LabSpec(lab_id, loss_percent=0)
+    netns_lab.apply(spec, state_dir)
+    ns = spec.namespaces
+    for side, tun_ip in (("a", f"{TUN_CLIENT_IP}/30"), ("b", f"{TUN_SERVER_IP}/30")):
+        ep = ns[f"endpoint_{side}"]
+        run_cmd(["ip", "-n", ep, "tuntap", "add", "dev", "tun0", "mode", "tun"])
+        run_cmd(["ip", "-n", ep, "link", "set", "tun0", "mtu", "1500", "up"])
+        run_cmd(["ip", "-n", ep, "address", "add", tun_ip, "dev", "tun0"])
+    return spec, ns
+
+
+def _run_probe_cmd(ns_name: str, argv: list[str], *, timeout: float = 15.0) -> dict[str, Any]:
+    res = subprocess.run(
+        ["ip", "netns", "exec", ns_name, *argv],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+    if lines:
+        try:
+            doc = json.loads(lines[-1])
+            if isinstance(doc, dict):
+                doc["returncode"] = res.returncode
+                return doc
+        except json.JSONDecodeError:
+            pass
+    return {
+        "ok": False,
+        "returncode": res.returncode,
+        "stdout": res.stdout.strip(),
+        "stderr": res.stderr.strip(),
+    }
+
+
+def run_active_probes(
+    *,
+    lab_prefix: str,
+    daemon_bin: Path,
+    ctl_bin: Path,
+    output_dir: Path,
+    state_dir: Path,
+) -> list[dict[str, Any]]:
+    """Run isolated-netns active probing & replay resistance checks (zero host changes)."""
+    if os.geteuid() != 0:
+        raise PermissionError("running isolated netns active probes requires root (use sudo)")
+    for label, path in (("l2tunneld binary", daemon_bin), ("l2tunnelctl binary", ctl_bin)):
+        if not path.is_file():
+            raise FileNotFoundError(f"missing {label}: {path}")
+
+    probes_dir = output_dir / "active-probes"
+    probes_dir.mkdir(parents=True, exist_ok=True)
+    https_script = probes_dir / "https_probe.py"
+    udp_script = probes_dir / "udp_probe.py"
+    cap_script = probes_dir / "udp_capture_proxy.py"
+    https_script.write_text(_https_active_probe_script())
+    udp_script.write_text(_udp_active_probe_script())
+    cap_script.write_text(_udp_capture_proxy_script())
+
+    results: list[dict[str, Any]] = []
+    probe_idx = 900
+
+    # 1 & 2) HTTPS decoy probes (Common https + Hub v2 https)
+    for scenario_id, case_id in (
+        ("https-decoy-common", "https"),
+        ("https-decoy-hub", "hub-https"),
+    ):
+        probe_idx += 1
+        lab_id = cell_lab_id(lab_prefix, probe_idx)
+        sdir = probes_dir / scenario_id
+        sdir.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+        checks: dict[str, Any] = {}
+        err = ""
+        procs: list[subprocess.Popen[Any]] = []
+        handles: list[Any] = []
+        created = False
+        spec: netns_lab.LabSpec | None = None
+        try:
+            bundle = generate_carrier_bundle(CARRIER_BY_ID[case_id], sdir / "bundle", ctl_bin=ctl_bin)
+            spec, ns = _setup_probe_netns(lab_id, state_dir)
+            created = True
+            srv_log = sdir / "server.log"
+            fh = srv_log.open("w")
+            handles.append(fh)
+            srv = subprocess.Popen(
+                ["ip", "netns", "exec", ns["endpoint_b"], str(daemon_bin), *bundle["server_argv"]],
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+            )
+            procs.append(srv)
+            if bundle["runtime"] == "hub":
+                if not wait_for_text(srv, srv_log, "hub_ready", timeout=5.0):
+                    raise RuntimeError(f"hub-serve failed:\n{srv_log.read_text(errors='replace')}")
+            else:
+                time.sleep(0.45)
+
+            for mode in ("h1_get", "h2_get", "h2_bad_post"):
+                checks[mode] = _run_probe_cmd(
+                    ns["endpoint_a"],
+                    [sys.executable, str(https_script), SERVER_WAN_IP, str(SERVER_PORT), mode, "allowed.example"],
+                )
+        except Exception as exc:
+            err = str(exc)
+        finally:
+            for p in reversed(procs):
+                stop_process(p)
+            for h in handles:
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            if created and spec is not None:
+                netns_lab.cleanup(spec, state_dir)
+        passed = (not err) and bool(checks) and all(bool(c.get("ok")) for c in checks.values())
+        results.append(
+            {
+                "id": scenario_id,
+                "lab_id": lab_id,
+                "passed": passed,
+                "checks": checks,
+                "error": err,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+            }
+        )
+        print(f"[probe] {scenario_id}: {'PASS' if passed else 'FAIL'} ({results[-1]['elapsed_seconds']}s)", flush=True)
+
+    # 3) UDP obfuscation random/protocol probes (Hub udp-obfs + Common udp-obfs)
+    probe_idx += 1
+    lab_id = cell_lab_id(lab_prefix, probe_idx)
+    sdir = probes_dir / "udp-obfs-active-probes"
+    sdir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    checks = {}
+    err = ""
+    procs = []
+    handles = []
+    created = False
+    spec = None
+    try:
+        spec, ns = _setup_probe_netns(lab_id, state_dir)
+        created = True
+        for tag, case_id in (("hub_udp_obfs", "hub-udp-obfs"), ("common_udp_obfs", "udp-obfs")):
+            bdir = sdir / tag
+            bundle = generate_carrier_bundle(CARRIER_BY_ID[case_id], bdir, ctl_bin=ctl_bin)
+            srv_log = sdir / f"{tag}-server.log"
+            fh = srv_log.open("w")
+            handles.append(fh)
+            srv = subprocess.Popen(
+                ["ip", "netns", "exec", ns["endpoint_b"], str(daemon_bin), *bundle["server_argv"]],
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+            )
+            procs.append(srv)
+            if bundle["runtime"] == "hub":
+                if not wait_for_text(srv, srv_log, "hub_ready", timeout=5.0):
+                    raise RuntimeError(f"hub-serve failed:\n{srv_log.read_text(errors='replace')}")
+            else:
+                time.sleep(0.4)
+            checks[tag] = _run_probe_cmd(
+                ns["endpoint_a"],
+                [sys.executable, str(udp_script), SERVER_WAN_IP, str(SERVER_PORT), "random_probes"],
+            )
+            stop_process(srv)
+            procs.pop()
+    except Exception as exc:
+        err = str(exc)
+    finally:
+        for p in reversed(procs):
+            stop_process(p)
+        for h in handles:
+            try:
+                h.close()
+            except Exception:
+                pass
+        if created and spec is not None:
+            netns_lab.cleanup(spec, state_dir)
+    passed = (not err) and bool(checks) and all(bool(c.get("ok")) for c in checks.values())
+    results.append(
+        {
+            "id": "udp-obfs-active-probes",
+            "lab_id": lab_id,
+            "passed": passed,
+            "checks": checks,
+            "error": err,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+    )
+    print(f"[probe] udp-obfs-active-probes: {'PASS' if passed else 'FAIL'} ({results[-1]['elapsed_seconds']}s)", flush=True)
+
+    # 4) Cross-port UDP replay resistance on Hub quic-like & Hub udp-obfs
+    probe_idx += 1
+    lab_id = cell_lab_id(lab_prefix, probe_idx)
+    sdir = probes_dir / "hub-replay-r2"
+    sdir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    checks = {}
+    err = ""
+    procs = []
+    handles = []
+    created = False
+    spec = None
+    try:
+        spec, ns = _setup_probe_netns(lab_id, state_dir)
+        created = True
+        for tag, case_id, bind_key in (
+            ("hub_quic_like_r2", "hub-quic-like", "udp_bind"),
+            ("hub_udp_obfs_r2", "hub-udp-obfs", "udp_obfs_bind"),
+        ):
+            bdir = sdir / tag
+            bundle = generate_carrier_bundle(CARRIER_BY_ID[case_id], bdir, ctl_bin=ctl_bin)
+            srv_cfg_path = Path(bundle["hub_server_config"])
+            srv_obj = json.loads(srv_cfg_path.read_text())
+            upstream = f"127.0.0.1:{SERVER_PORT + 20}"
+            srv_obj[bind_key] = upstream
+            srv_obj["require_m1_timestamp"] = True
+            srv_cfg_path.write_text(json.dumps(srv_obj, indent=2) + "\n")
+
+            cap_file = sdir / f"{tag}-m1.hex"
+            proxy_log = sdir / f"{tag}-proxy.log"
+            pfh = proxy_log.open("w")
+            handles.append(pfh)
+            proxy = subprocess.Popen(
+                [
+                    "ip",
+                    "netns",
+                    "exec",
+                    ns["endpoint_b"],
+                    sys.executable,
+                    str(cap_script),
+                    f"{SERVER_WAN_IP}:{SERVER_PORT}",
+                    upstream,
+                    str(cap_file),
+                ],
+                stdout=pfh,
+                stderr=subprocess.STDOUT,
+            )
+            procs.append(proxy)
+            if not wait_for_text(proxy, proxy_log, "READY", timeout=5.0):
+                raise RuntimeError(f"capture proxy failed:\n{proxy_log.read_text(errors='replace')}")
+
+            srv_log = sdir / f"{tag}-server.log"
+            sfh = srv_log.open("w")
+            handles.append(sfh)
+            srv = subprocess.Popen(
+                ["ip", "netns", "exec", ns["endpoint_b"], str(daemon_bin), *bundle["server_argv"]],
+                stdout=sfh,
+                stderr=subprocess.STDOUT,
+            )
+            procs.append(srv)
+            if not wait_for_text(srv, srv_log, "hub_ready", timeout=5.0):
+                raise RuntimeError(f"hub-serve failed:\n{srv_log.read_text(errors='replace')}")
+
+            cli_log = sdir / f"{tag}-client.log"
+            cfh = cli_log.open("w")
+            handles.append(cfh)
+            cli = subprocess.Popen(
+                ["ip", "netns", "exec", ns["endpoint_a"], str(daemon_bin), *bundle["client_argv"]],
+                stdout=cfh,
+                stderr=subprocess.STDOUT,
+            )
+            procs.append(cli)
+
+            deadline = time.monotonic() + 6.0
+            tun_up = False
+            while time.monotonic() < deadline:
+                if cap_file.is_file() and cap_file.read_text().strip():
+                    pres = subprocess.run(
+                        ["ip", "netns", "exec", ns["endpoint_a"], "ping", "-n", "-c", "1", "-W", "1", TUN_SERVER_IP],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                    )
+                    if pres.returncode == 0:
+                        tun_up = True
+                        break
+                time.sleep(0.15)
+            captured_hex = cap_file.read_text().strip() if cap_file.is_file() else ""
+            if not tun_up or not captured_hex:
+                checks[tag] = {"ok": False, "tun_up": tun_up, "captured_len": len(captured_hex) // 2}
+            else:
+                # Replay exact captured M1 directly to server from fresh foreign ports (R2).
+                rep = _run_probe_cmd(
+                    ns["endpoint_a"],
+                    [sys.executable, str(udp_script), SERVER_WAN_IP, str(SERVER_PORT), "replay_hex", captured_hex],
+                )
+                rep["captured_bytes"] = len(captured_hex) // 2
+                checks[tag] = rep
+
+            for p in (cli, srv, proxy):
+                stop_process(p)
+                if p in procs:
+                    procs.remove(p)
+    except Exception as exc:
+        err = str(exc)
+    finally:
+        for p in reversed(procs):
+            stop_process(p)
+        for h in handles:
+            try:
+                h.close()
+            except Exception:
+                pass
+        if created and spec is not None:
+            netns_lab.cleanup(spec, state_dir)
+    passed = (not err) and bool(checks) and all(bool(c.get("ok")) for c in checks.values())
+    results.append(
+        {
+            "id": "hub-replay-r2",
+            "lab_id": lab_id,
+            "passed": passed,
+            "checks": checks,
+            "error": err,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+    )
+    print(f"[probe] hub-replay-r2: {'PASS' if passed else 'FAIL'} ({results[-1]['elapsed_seconds']}s)", flush=True)
+
+    # 5) QUIC H3 + DummyPrelude active probe + low-sport check
+    probe_idx += 1
+    lab_id = cell_lab_id(lab_prefix, probe_idx)
+    sdir = probes_dir / "quic-h3-prelude-active-probes"
+    sdir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    checks = {}
+    err = ""
+    procs = []
+    handles = []
+    created = False
+    spec = None
+    try:
+        bundle = generate_carrier_bundle(CARRIER_BY_ID["hub-quic-h3-prelude"], sdir / "bundle", ctl_bin=ctl_bin)
+        spec, ns = _setup_probe_netns(lab_id, state_dir)
+        created = True
+        hub_ctrl_sock = sdir / "hub.sock"
+        srv_log = sdir / "server.log"
+        sfh = srv_log.open("w")
+        handles.append(sfh)
+        srv = subprocess.Popen(
+            [
+                "ip",
+                "netns",
+                "exec",
+                ns["endpoint_b"],
+                str(daemon_bin),
+                *bundle["server_argv"],
+                "--control-socket",
+                str(hub_ctrl_sock),
+            ],
+            stdout=sfh,
+            stderr=subprocess.STDOUT,
+        )
+        procs.append(srv)
+        if not wait_for_text(srv, srv_log, "hub_ready", timeout=5.0):
+            raise RuntimeError(f"hub-serve failed:\n{srv_log.read_text(errors='replace')}")
+
+        checks["udp_silent_probes"] = _run_probe_cmd(
+            ns["endpoint_a"],
+            [sys.executable, str(udp_script), SERVER_WAN_IP, str(SERVER_PORT), "quic_h3_probes"],
+        )
+
+        # Verify real client connects with sport <= dport and forwards traffic.
+        cli_log = sdir / "client.log"
+        cfh = cli_log.open("w")
+        handles.append(cfh)
+        cli = subprocess.Popen(
+            ["ip", "netns", "exec", ns["endpoint_a"], str(daemon_bin), *bundle["client_argv"]],
+            stdout=cfh,
+            stderr=subprocess.STDOUT,
+        )
+        procs.append(cli)
+        deadline = time.monotonic() + 8.0
+        ping_ok = False
+        while time.monotonic() < deadline:
+            pres = subprocess.run(
+                ["ip", "netns", "exec", ns["endpoint_a"], "ping", "-n", "-c", "1", "-W", "1", TUN_SERVER_IP],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if pres.returncode == 0:
+                ping_ok = True
+                break
+            time.sleep(0.15)
+        low_sport_ok = False
+        peer_port: int | None = None
+        if ping_ok and hub_ctrl_sock.exists():
+            st_res = subprocess.run(
+                [
+                    "ip",
+                    "netns",
+                    "exec",
+                    ns["endpoint_b"],
+                    str(ctl_bin),
+                    "hub",
+                    "status",
+                    "--control-socket",
+                    str(hub_ctrl_sock),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if st_res.returncode == 0 and st_res.stdout.strip():
+                st = json.loads(st_res.stdout)
+                for sess in st.get("active_sessions", []):
+                    ep = str(sess.get("remote_addr") or sess.get("endpoint") or sess.get("remote") or "")
+                    if ":" in ep:
+                        try:
+                            peer_port = int(ep.rsplit(":", 1)[1])
+                            low_sport_ok = peer_port <= SERVER_PORT
+                        except ValueError:
+                            pass
+        checks["real_client_low_sport"] = {
+            "ok": ping_ok and low_sport_ok,
+            "ping_ok": ping_ok,
+            "client_sport": peer_port,
+            "server_dport": SERVER_PORT,
+        }
+    except Exception as exc:
+        err = str(exc)
+    finally:
+        for p in reversed(procs):
+            stop_process(p)
+        for h in handles:
+            try:
+                h.close()
+            except Exception:
+                pass
+        if created and spec is not None:
+            netns_lab.cleanup(spec, state_dir)
+    passed = (not err) and bool(checks) and all(bool(c.get("ok")) for c in checks.values())
+    results.append(
+        {
+            "id": "quic-h3-prelude-active-probes",
+            "lab_id": lab_id,
+            "passed": passed,
+            "checks": checks,
+            "error": err,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+    )
+    print(f"[probe] quic-h3-prelude-active-probes: {'PASS' if passed else 'FAIL'} ({results[-1]['elapsed_seconds']}s)", flush=True)
+    return results
 
 
 def run_matrix(
@@ -1741,6 +2641,7 @@ def run_matrix(
     output_dir: Path,
     state_dir: Path,
     handshake_timeout: float,
+    include_active_probes: bool = False,
 ) -> dict[str, Any]:
     if os.geteuid() != 0:
         raise PermissionError("running the isolated netns OpenGFW matrix requires root (use sudo)")
@@ -1794,6 +2695,17 @@ def run_matrix(
                 flush=True,
             )
 
+    active_probe_results: list[dict[str, Any]] = []
+    if include_active_probes:
+        print("\n[active-probes] running isolated active probing & replay resistance suite...", flush=True)
+        active_probe_results = run_active_probes(
+            lab_prefix=lab_prefix,
+            daemon_bin=daemon_bin,
+            ctl_bin=ctl_bin,
+            output_dir=output_dir,
+            state_dir=state_dir,
+        )
+
     receipt = {
         "schema_version": 1,
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1816,6 +2728,11 @@ def run_matrix(
                 "runtime": c.runtime,
                 "sni": c.sni,
                 "drop_s2c_udp_packets": list(c.drop_s2c_udp_packets),
+                "quic_disguise": c.quic_disguise,
+                "quic_wire_defense": c.quic_wire_defense,
+                "quic_prefer_low_sport": c.quic_prefer_low_sport,
+                "tls_fragment_hello": c.tls_fragment_hello,
+                "tcp_raw_capsule": c.tcp_raw_capsule,
                 "description": c.description,
             }
             for c in carriers
@@ -1824,6 +2741,7 @@ def run_matrix(
             {"id": r.id, "description": r.description, "rules": list(r.rules)} for r in rulesets
         ],
         "cells": results,
+        "active_probes": active_probe_results,
     }
     (output_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     report_md = render_markdown_report(receipt)
@@ -1846,6 +2764,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-matrix",
         action="store_true",
         help="Execute the isolated Linux netns OpenGFW matrix (requires root).",
+    )
+    p.add_argument(
+        "--run-active-probes",
+        action="store_true",
+        help="Execute isolated Linux netns active probing & replay resistance checks (requires root).",
     )
     p.add_argument(
         "--carriers",
@@ -1933,8 +2856,24 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=out,
             state_dir=args.state_dir,
             handshake_timeout=args.handshake_timeout,
+            include_active_probes=args.run_active_probes,
         )
         return 0
+
+    if args.run_active_probes:
+        out = args.output_dir or (ROOT / "work" / time.strftime("opengfw-probes-%Y%m%d-%H%M%S"))
+        out.mkdir(parents=True, exist_ok=True)
+        probe_results = run_active_probes(
+            lab_prefix=args.lab_prefix,
+            daemon_bin=args.daemon_bin,
+            ctl_bin=args.ctl_bin,
+            output_dir=out,
+            state_dir=args.state_dir,
+        )
+        (out / "active-probes.json").write_text(json.dumps(probe_results, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(probe_results, indent=2))
+        return 0 if all(p.get("passed") for p in probe_results) else 1
 
     doc = plan_document(
         carriers=carriers,

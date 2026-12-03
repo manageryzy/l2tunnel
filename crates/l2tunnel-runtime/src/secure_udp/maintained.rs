@@ -13,12 +13,14 @@ pub enum Kind {
     TlsStream,
     /// Genuine Quinn DATAGRAMs over the original UDP connection(s).
     QuicDatagram,
+    /// Genuine TLS 1.3 + HTTP/2 (`h2`) POST streaming over TCP (zero raw TCP capsule).
+    HttpsH2,
 }
 impl Kind {
     /// Actual local handoff, not a physical transmission timestamp.
     pub const fn send_boundary(self) -> super::SendBoundary {
         match self {
-            Self::TlsStream => super::SendBoundary::TlsStreamFlushed,
+            Self::TlsStream | Self::HttpsH2 => super::SendBoundary::TlsStreamFlushed,
             Self::QuicDatagram => super::SendBoundary::QuicDatagramAccepted,
         }
     }
@@ -99,6 +101,7 @@ impl Request {
             match self.kind {
                 Kind::TlsStream => 1,
                 Kind::QuicDatagram => 2,
+                Kind::HttpsH2 => 3,
             },
             match self.duplex {
                 Duplex::Full => 1,
@@ -228,7 +231,7 @@ impl Authenticated {
                 }
             };
             match (requested.kind, lane.quic_queues) {
-                (Kind::TlsStream, None) => {}
+                (Kind::TlsStream | Kind::HttpsH2, None) => {}
                 (Kind::QuicDatagram, Some(queues))
                     if queues.maintained_send_queue_bytes > 0
                         && queues.maintained_send_queue_bytes <= queues.maintained_queue_bytes => {}

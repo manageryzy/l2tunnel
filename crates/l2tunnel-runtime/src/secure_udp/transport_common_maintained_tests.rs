@@ -227,7 +227,7 @@ fn tls_limits() -> retained_tls::Limits {
 }
 fn request(kind: maintained::Kind, duplex: core::Duplex) -> Result<maintained::Request> {
     Ok(match kind {
-        maintained::Kind::TlsStream => maintained::Request {
+        maintained::Kind::TlsStream | maintained::Kind::HttpsH2 => maintained::Request {
             kind,
             duplex,
             geometry: maintained::Geometry {
@@ -238,7 +238,11 @@ fn request(kind: maintained::Kind, duplex: core::Duplex) -> Result<maintained::R
                 bootstrap_overhead_bytes: 69,
                 framing_bytes: retained_tls::FRAMING_BYTES,
             },
-            policy: retained_tls::policy_digest(duplex, tls_limits())?,
+            policy: if kind == maintained::Kind::HttpsH2 {
+                retained_tls::policy_digest_https(duplex, tls_limits())?
+            } else {
+                retained_tls::policy_digest(duplex, tls_limits())?
+            },
         },
         maintained::Kind::QuicDatagram => maintained::Request {
             kind,
@@ -317,6 +321,69 @@ async fn real_carriers(
             Ok((
                 maintained_io::Carrier::tls(a, tls_limits(), request, base, maximum)?,
                 maintained_io::Carrier::tls(b, tls_limits(), request, base, maximum)?,
+            ))
+        }
+        maintained::Kind::HttpsH2 => {
+            let client_tls =
+                l2tunnel_https::ClientTls::from_der_roots(&chain)?.with_window_size(1024 * 1024)?;
+            let server_tls = l2tunnel_https::ServerTls::from_der(&chain, &private)?
+                .with_window_size(1024 * 1024)?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+            let (server, _) = listener.accept().await?;
+            let local_a = client.local_addr()?;
+            let peer_a = client.peer_addr()?;
+            let local_b = server.local_addr()?;
+            let peer_b = server.peer_addr()?;
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
+            let h2_cfg = l2tunnel_https::Config::new(
+                "maintained-common.test",
+                "/api/v1/stream",
+                base,
+                l2tunnel_https::Duplex::Full,
+                16_384,
+                Duration::from_secs(4),
+                Duration::from_secs(3600),
+            )?;
+            let verify_name =
+                l2tunnel_https::ServerName::try_from("maintained-common.test".to_owned())
+                    .map_err(|_| "invalid server name")?;
+            let lane_cfg = h2_cfg.session_config();
+            let (sess_a, sess_b) = tokio::try_join!(
+                l2tunnel_https::client_full(
+                    client,
+                    &client_tls,
+                    verify_name,
+                    member,
+                    h2_cfg.clone(),
+                    deadline
+                ),
+                l2tunnel_https::server_full(server, &server_tls, allowed, h2_cfg, deadline),
+            )?;
+            let (io_a, _info_a) = sess_a.into_full_stream()?;
+            let (io_b, _info_b) = sess_b.into_full_stream()?;
+            let link_a =
+                retained_tls::Link::full_https(io_a, local_a, peer_a, deadline, tls_limits())?;
+            let link_b =
+                retained_tls::Link::full_https(io_b, local_b, peer_b, deadline, tls_limits())?;
+            Ok((
+                maintained_io::Carrier::https(
+                    link_a,
+                    tls_limits(),
+                    request,
+                    base,
+                    lane_cfg,
+                    maximum,
+                )?,
+                maintained_io::Carrier::https(
+                    link_b,
+                    tls_limits(),
+                    request,
+                    base,
+                    lane_cfg,
+                    maximum,
+                )?,
             ))
         }
         maintained::Kind::QuicDatagram => {

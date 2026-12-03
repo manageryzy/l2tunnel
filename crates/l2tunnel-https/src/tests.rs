@@ -663,3 +663,250 @@ async fn shutdown_pending_retry_emits_end_stream_once() -> Result {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn sni_pin_fragmented_client_hello_h2_stream_and_decoy_upstream_work_end_to_end() -> Result {
+    use l2tunnel_auth::{ClientSni, ServerIdentity};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. Start a tiny loopback HTTP/1.1 decoy upstream server.
+    let decoy_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let decoy_addr = decoy_listener.local_addr()?;
+    let decoy_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = decoy_listener.accept().await else {
+                break;
+            };
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 26\r\nConnection: close\r\n\r\n<html>decoy-ok-page</html>";
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    // 2. Build server cert, leaf pin, named SNI + ClientHello fragmentation client, and decoy server.
+    let cert = rcgen::generate_simple_self_signed(vec!["lab.invalid".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut pin = [0u8; 32];
+    pin.copy_from_slice(digest(&SHA256, &der).as_ref());
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+
+    let server_tls = ServerTls::from_der(std::slice::from_ref(&der), &key_der)?
+        .with_decoy(DecoyPolicy::UpstreamHttp { target: decoy_addr })?
+        .with_window_size(1024 * 1024)?;
+    let client_tls = ClientTls::from_der_roots_with_policy(
+        std::slice::from_ref(&der),
+        ClientSni::named("front.example.com").map_err(io::Error::other)?,
+        Some(ServerIdentity(pin)),
+        true,
+    )?
+    .with_window_size(1024 * 1024)?;
+
+    // 3. Capturing wrapper confirms ClientHello SNI is split across multiple TLS 0x16 records.
+    struct WireTap {
+        inner: tokio::io::DuplexStream,
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl AsyncRead for WireTap {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for WireTap {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match Pin::new(&mut self.inner).poll_write(cx, data) {
+                Poll::Ready(Ok(n)) => {
+                    if let Ok(mut w) = self.written.lock() {
+                        w.push(data[..n].to_vec());
+                    }
+                    Poll::Ready(Ok(n))
+                }
+                other => other,
+            }
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let cfg = config(Duplex::Full)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let name = ServerName::try_from("lab.invalid")?.to_owned();
+    let (a, b) = duplex(65536);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let tap = WireTap {
+        inner: a,
+        written: Arc::clone(&writes),
+    };
+    let (c_sess, s_sess) = tokio::try_join!(
+        client_full(
+            tap,
+            &client_tls,
+            name.clone(),
+            &member,
+            cfg.clone(),
+            deadline
+        ),
+        server_full(b, &server_tls, &members, cfg.clone(), deadline),
+    )?;
+    // Verify fragmented ClientHello on wire: at least 3 initial 0x16 writes and zero single
+    // write containing the contiguous SNI hostname.
+    {
+        let chunks = writes.lock().map_err(|_| io::Error::other("lock"))?;
+        assert!(chunks.len() >= 3);
+        for chunk in chunks.iter().take(3) {
+            assert_eq!(chunk[0], 0x16);
+            assert!(
+                !chunk
+                    .windows(b"front.example.com".len())
+                    .any(|w| w == b"front.example.com"),
+                "fragmented ClientHello must split SNI across records"
+            );
+        }
+    }
+
+    // Verify H2Stream AsyncRead/AsyncWrite full-duplex transfer!
+    let (mut c_stream, _) = c_sess.into_full_stream()?;
+    let (mut s_stream, _) = s_sess.into_full_stream()?;
+    let (wr, rd) = tokio::join!(
+        async {
+            c_stream.write_all(b"hello-h2-stream").await?;
+            c_stream.flush().await?;
+            let mut back = [0u8; 15];
+            c_stream.read_exact(&mut back).await?;
+            Ok::<[u8; 15], io::Error>(back)
+        },
+        async {
+            let mut got = [0u8; 15];
+            s_stream.read_exact(&mut got).await?;
+            s_stream.write_all(b"reply-h2-stream").await?;
+            s_stream.flush().await?;
+            Ok::<[u8; 15], io::Error>(got)
+        }
+    );
+    assert_eq!(&rd?, b"hello-h2-stream");
+    assert_eq!(&wr?, b"reply-h2-stream");
+
+    // 4. Wrong leaf pin MUST fail closed.
+    let bad_pin_tls = ClientTls::from_der_roots_with_policy(
+        std::slice::from_ref(&der),
+        ClientSni::named("front.example.com").map_err(io::Error::other)?,
+        Some(ServerIdentity([0xFF; 32])),
+        true,
+    )?;
+    let (pa, pb) = duplex(65536);
+    let (pc, ps) = tokio::join!(
+        client_full(
+            pa,
+            &bad_pin_tls,
+            name.clone(),
+            &member,
+            cfg.clone(),
+            deadline
+        ),
+        server_full(pb, &server_tls, &members, cfg.clone(), deadline),
+    );
+    assert!(
+        pc.is_err() && ps.is_err(),
+        "wrong leaf pin must be rejected"
+    );
+
+    // 5. Unauthorized HTTP/2 GET / probe receives the real upstream decoy HTML page!
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let srv_addr = srv_listener.local_addr()?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(der.clone()))?;
+    let mut probe_h2_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth();
+    probe_h2_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let probe_h2_connector = tokio_rustls::TlsConnector::from(Arc::new(probe_h2_tls));
+
+    let (cli_tcp, srv_accept) = tokio::join!(TcpStream::connect(srv_addr), srv_listener.accept());
+    let (cli_tcp, (srv_tcp, _)) = (cli_tcp?, srv_accept?);
+    let probe_h2_fut = async {
+        let tls = probe_h2_connector.connect(name.clone(), cli_tcp).await?;
+        let (mut send_req, conn) = h2::client::handshake(tls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("https://lab.invalid/")
+            .body(())?;
+        let (resp_fut, _) = send_req.send_request(req, true)?;
+        let resp = resp_fut.await?;
+        let status = resp.status();
+        let mut body = resp.into_body();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.data().await {
+            bytes.extend_from_slice(&chunk?);
+        }
+        let _ = driver.await;
+        Ok::<(http::StatusCode, Vec<u8>), Box<dyn std::error::Error + Send + Sync>>((status, bytes))
+    };
+    let (srv_res, probe_res) = tokio::join!(
+        server_full(srv_tcp, &server_tls, &members, cfg.clone(), deadline),
+        probe_h2_fut,
+    );
+    assert!(srv_res.is_err());
+    let (h2_status, h2_body) = probe_res?;
+    assert_eq!(h2_status, http::StatusCode::OK);
+    assert_eq!(&h2_body, b"<html>decoy-ok-page</html>");
+
+    // 6. Unauthorized HTTP/1.1 GET / probe ALSO receives the real upstream decoy HTML page!
+    let mut probe_h1_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    probe_h1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let probe_h1_connector = tokio_rustls::TlsConnector::from(Arc::new(probe_h1_tls));
+
+    let (cli_tcp1, srv_accept1) = tokio::join!(TcpStream::connect(srv_addr), srv_listener.accept());
+    let (cli_tcp1, (srv_tcp1, _)) = (cli_tcp1?, srv_accept1?);
+    let probe_h1_fut = async {
+        let mut tls = probe_h1_connector.connect(name, cli_tcp1).await?;
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: lab.invalid\r\nConnection: close\r\n\r\n")
+            .await?;
+        tls.flush().await?;
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await?;
+        Ok::<Vec<u8>, io::Error>(resp)
+    };
+    let (srv_res1, probe_res1) = tokio::join!(
+        server_full(srv_tcp1, &server_tls, &members, cfg, deadline),
+        probe_h1_fut,
+    );
+    assert!(srv_res1.is_err());
+    let h1_bytes = probe_res1?;
+    let h1_resp = String::from_utf8_lossy(&h1_bytes);
+    assert!(h1_resp.starts_with("HTTP/1.1 200 OK"), "got: {h1_resp}");
+    assert!(
+        h1_resp.ends_with("<html>decoy-ok-page</html>"),
+        "got: {h1_resp}"
+    );
+
+    let _ = decoy_task.await;
+    Ok(())
+}

@@ -160,6 +160,7 @@ pub(crate) struct HubClientBackend {
     cover_switches: AtomicU64,
     device_read_packets: AtomicU64,
     device_written_packets: AtomicU64,
+    carrier_warnings: Vec<String>,
     test_state: Mutex<Option<TestState>>,
     test_abort: Mutex<Option<tokio::task::AbortHandle>>,
     next_test_id: AtomicU64,
@@ -173,6 +174,7 @@ impl HubClientBackend {
         remote: SocketAddr,
         local_label: String,
         generation: u64,
+        carrier_warnings: Vec<String>,
     ) -> Self {
         Self {
             control,
@@ -185,6 +187,7 @@ impl HubClientBackend {
             cover_switches: AtomicU64::new(0),
             device_read_packets: AtomicU64::new(0),
             device_written_packets: AtomicU64::new(0),
+            carrier_warnings,
             test_state: Mutex::new(None),
             test_abort: Mutex::new(None),
             next_test_id: AtomicU64::new(1),
@@ -240,6 +243,7 @@ impl HubClientBackend {
             rate_budget_bps: neg.map_or(0, |n| n.rate_budget_bps),
             active_peers: 0,
             configured_peers: 0,
+            carrier_warnings: self.carrier_warnings.clone(),
         }
     }
 
@@ -779,8 +783,14 @@ impl HubServerBackend {
         if let Some(a) = server.udp_addr() {
             parts.push(format!("udp:{a}"));
         }
+        if let Some(a) = server.udp_obfs_addr() {
+            parts.push(format!("udp-obfs:{a}"));
+        }
         if let Some(a) = server.tcp_addr() {
             parts.push(format!("tcp:{a}"));
+        }
+        if let Some(a) = server.https_addr() {
+            parts.push(format!("https:{a}"));
         }
         if let Some(a) = server.quic_addr() {
             parts.push(format!("quic:{a}"));
@@ -865,6 +875,7 @@ impl HubServerBackend {
             rate_budget_bps: 0,
             active_peers,
             configured_peers: self.configured_peers,
+            carrier_warnings: Vec::new(),
         }
     }
 

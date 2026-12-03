@@ -13,10 +13,14 @@ use crate::{ActiveCarrier, HubError};
 
 /// Wire magic for client capability offer carried encrypted in Noise M1.
 pub const HUB_CLIENT_OFFER_MAGIC: [u8; 4] = *b"L2HC";
-/// Wire version for [`HubClientOffer`].
+/// Wire version for [`HubClientOffer`] v1 (legacy 36-byte fixed layout).
 pub const HUB_CLIENT_OFFER_VERSION: u8 = 1;
-/// Exact encoded byte length of [`HubClientOffer`].
+/// Exact encoded byte length of [`HubClientOffer`] v1.
 pub const HUB_CLIENT_OFFER_BYTES: usize = 36;
+/// Wire version for [`HubClientOffer`] v2 (52-byte layout with authenticated UTC timestamp & salt).
+pub const HUB_CLIENT_OFFER_VERSION_V2: u8 = 2;
+/// Exact encoded byte length of [`HubClientOffer`] v2.
+pub const HUB_CLIENT_OFFER_V2_BYTES: usize = 52;
 
 /// Wire magic for server-authoritative negotiated profile appended in Noise M2.
 pub const HUB_NEGOTIATED_PROFILE_MAGIC: [u8; 4] = *b"L2HP";
@@ -62,6 +66,8 @@ pub mod capabilities {
     /// capsule (`CAP_NET_RAW` + `SO_ATTACH_FILTER`, inner Noise AEAD) with automatic kernel
     /// TCP/TLS fallback when either peer is unprivileged.
     pub const TCP_RAW_CAPSULE: u32 = 1 << 10;
+    /// Support authenticated UTC timestamp replay protection inside Noise M1 (`L2HC` v2).
+    pub const REPLAY_TIMESTAMP: u32 = 1 << 11;
 
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
@@ -74,7 +80,45 @@ pub mod capabilities {
         | ADAPTIVE_FEC
         | COALESCED_STREAM
         | COMPACT_SUITES
-        | TCP_RAW_CAPSULE;
+        | TCP_RAW_CAPSULE
+        | REPLAY_TIMESTAMP;
+}
+
+/// Policy controlling single-connection raw TCP capsule takeover on `--carrier tcp`.
+///
+/// Auto-upgrading a real kernel TCP/TLS 4-tuple to option-free raw TCP packets helps on
+/// lossy direct L3 paths, but can conflict with strict stateful NAT/CGNAT paths.
+/// Set `Off` in strict-TCP profiles to keep `--carrier tcp` on kernel TCP/TLS 1.3.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TcpRawCapsuleMode {
+    /// Negotiate raw TCP capsule automatically when both peers have `CAP_NET_RAW` on Linux/Android IPv4.
+    #[default]
+    Auto,
+    /// Require/enable raw TCP capsule when locally available (falls back only if peer declines).
+    On,
+    /// Disable raw TCP capsule; always remain on standard kernel TCP/TLS 1.3.
+    Off,
+}
+
+impl TcpRawCapsuleMode {
+    /// Canonical CLI/config string name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parse canonical CLI/config string name.
+    pub fn parse_str(s: &str) -> Result<Self, HubError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" | "1" | "enabled" => Ok(Self::On),
+            "off" | "false" | "0" | "disabled" => Ok(Self::Off),
+            _ => Err(HubError::InvalidConfig),
+        }
+    }
 }
 
 /// Selected per-peer Hub data-plane engine mode.
@@ -241,6 +285,10 @@ pub struct HubClientOffer {
     pub keepalive_secs: u16,
     /// Requested idle timeout in seconds (`0` = server default, default `90`).
     pub idle_timeout_secs: u16,
+    /// Optional client UTC Unix timestamp in seconds for M1 replay protection (`0` = v1 legacy).
+    pub timestamp_secs: u64,
+    /// Optional 64-bit random client handshake salt paired with `timestamp_secs` (`L2HC` v2).
+    pub handshake_salt: [u8; 8],
 }
 
 impl Default for HubClientOffer {
@@ -258,6 +306,8 @@ impl Default for HubClientOffer {
             rate_budget_bps: 0,
             keepalive_secs: 15,
             idle_timeout_secs: 90,
+            timestamp_secs: 0,
+            handshake_salt: [0; 8],
         }
     }
 }
@@ -285,10 +335,18 @@ impl HubClientOffer {
                 path_mtu: 1300,
                 ..Self::default()
             },
+            ActiveCarrier::HttpsH2 => Self {
+                capabilities: capabilities::ALL & !capabilities::TCP_RAW_CAPSULE,
+                preferred_mode: HubDataPlaneMode::Direct,
+                preferred_protection: HubProtectionSuite::OuterTransportOnly,
+                path_mtu: 1450,
+                ..Self::default()
+            },
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike
             | ActiveCarrier::OpenVpnLike
+            | ActiveCarrier::UdpObfs
             | ActiveCarrier::RawPacket => Self {
                 preferred_mode: HubDataPlaneMode::SwiftFec,
                 preferred_protection: HubProtectionSuite::ChaCha20Poly1305,
@@ -341,14 +399,51 @@ impl HubClientOffer {
         Ok(out)
     }
 
-    /// Decode an exact 36-byte [`HubClientOffer`].
+    /// Encode into an exact 52-byte big-endian `L2HC` v2 wire payload carrying `timestamp_secs`
+    /// and `handshake_salt` inside the encrypted Noise `M1` payload.
+    pub fn encode_v2(&self) -> Result<[u8; HUB_CLIENT_OFFER_V2_BYTES], HubError> {
+        if self.timestamp_secs == 0 {
+            return Err(HubError::InvalidConfig);
+        }
+        let v1 = self.encode()?;
+        let mut out = [0u8; HUB_CLIENT_OFFER_V2_BYTES];
+        out[..HUB_CLIENT_OFFER_BYTES].copy_from_slice(&v1);
+        out[4] = HUB_CLIENT_OFFER_VERSION_V2;
+        out[36..44].copy_from_slice(&self.timestamp_secs.to_be_bytes());
+        out[44..52].copy_from_slice(&self.handshake_salt);
+        Ok(out)
+    }
+
+    /// Encode as 52-byte `L2HC` v2 when `timestamp_secs != 0`, otherwise 36-byte `L2HC` v1.
+    pub fn encode_wire(&self) -> Result<Vec<u8>, HubError> {
+        if self.timestamp_secs != 0 {
+            Ok(self.encode_v2()?.to_vec())
+        } else {
+            Ok(self.encode()?.to_vec())
+        }
+    }
+
+    /// Decode either a 36-byte `L2HC` v1 or 52-byte `L2HC` v2 [`HubClientOffer`].
     pub fn decode(input: &[u8]) -> Result<Self, HubError> {
-        if input.len() != HUB_CLIENT_OFFER_BYTES
-            || input[0..4] != HUB_CLIENT_OFFER_MAGIC
-            || input[4] != HUB_CLIENT_OFFER_VERSION
-        {
+        if input.len() < HUB_CLIENT_OFFER_BYTES || input[0..4] != HUB_CLIENT_OFFER_MAGIC {
             return Err(HubError::MalformedMetadata);
         }
+        let (timestamp_secs, handshake_salt) = match (input[4], input.len()) {
+            (HUB_CLIENT_OFFER_VERSION, HUB_CLIENT_OFFER_BYTES) => (0u64, [0u8; 8]),
+            (HUB_CLIENT_OFFER_VERSION_V2, HUB_CLIENT_OFFER_V2_BYTES) => {
+                let ts = u64::from_be_bytes([
+                    input[36], input[37], input[38], input[39], input[40], input[41], input[42],
+                    input[43],
+                ]);
+                if ts == 0 {
+                    return Err(HubError::MalformedMetadata);
+                }
+                let mut salt = [0u8; 8];
+                salt.copy_from_slice(&input[44..52]);
+                (ts, salt)
+            }
+            _ => return Err(HubError::MalformedMetadata),
+        };
         let offer = Self {
             preferred_mode: HubDataPlaneMode::from_wire(input[5])?,
             preferred_protection: HubProtectionSuite::from_wire(input[6])?,
@@ -365,6 +460,8 @@ impl HubClientOffer {
                 input[28], input[29], input[30], input[31], input[32], input[33], input[34],
                 input[35],
             ]),
+            timestamp_secs,
+            handshake_salt,
         };
         offer.validate().map_err(|_| HubError::MalformedMetadata)?;
         Ok(offer)
@@ -394,6 +491,12 @@ pub struct HubServerTransportPolicy {
     pub default_keepalive_secs: u16,
     /// Default dead-peer idle timeout in seconds.
     pub default_idle_timeout_secs: u16,
+    /// Maximum accepted UTC clock skew in seconds for UDP `M1` `L2HC` v2 replay filtering (`0` = disabled, default `120`).
+    pub udp_replay_window_secs: u64,
+    /// Reject UDP `M1` handshakes lacking a valid `L2HC` v2 timestamp (default `false` for v0.3.0/v1 compatibility).
+    pub require_m1_timestamp: bool,
+    /// Controls single-connection raw TCP capsule takeover on `--carrier tcp` (default `Auto`).
+    pub tcp_raw_capsule: TcpRawCapsuleMode,
 }
 
 impl Default for HubServerTransportPolicy {
@@ -409,6 +512,9 @@ impl Default for HubServerTransportPolicy {
             default_rate_budget_bps: 0,
             default_keepalive_secs: 15,
             default_idle_timeout_secs: 90,
+            udp_replay_window_secs: 120,
+            require_m1_timestamp: false,
+            tcp_raw_capsule: TcpRawCapsuleMode::Auto,
         }
     }
 }
@@ -471,12 +577,18 @@ impl HubNegotiatedProfile {
             caps &= !(capabilities::SWIFT_ENGINE | capabilities::ADAPTIVE_FEC);
         }
         if !policy.allow_outer_aead_only
-            || !matches!(carrier, ActiveCarrier::TcpTls | ActiveCarrier::Quic)
+            || !matches!(
+                carrier,
+                ActiveCarrier::TcpTls | ActiveCarrier::Quic | ActiveCarrier::HttpsH2
+            )
         {
             caps &= !capabilities::OUTER_AEAD_ONLY;
         }
         if !policy.allow_lz4 {
             caps &= !capabilities::LZ4_COMPRESSION;
+        }
+        if policy.tcp_raw_capsule == TcpRawCapsuleMode::Off {
+            caps &= !capabilities::TCP_RAW_CAPSULE;
         }
 
         let use_quic_datagram =
@@ -516,10 +628,12 @@ impl HubNegotiatedProfile {
         let supports_swift_carrier = match carrier {
             ActiveCarrier::TcpTls => use_tcp_raw_capsule,
             ActiveCarrier::Quic => use_quic_datagram,
+            ActiveCarrier::HttpsH2 => false,
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike
             | ActiveCarrier::OpenVpnLike
+            | ActiveCarrier::UdpObfs
             | ActiveCarrier::RawPacket => true,
         };
 
@@ -557,7 +671,9 @@ impl HubNegotiatedProfile {
                     16
                 }
             }
+            ActiveCarrier::HttpsH2 => 24,
             ActiveCarrier::RawPacket => 80,
+            ActiveCarrier::UdpObfs => 104, // IP(20/40)+UDP(8)+ObfsSalt(8)+InnerCid(9)+AEAD(<=26)+headroom
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike

@@ -407,6 +407,14 @@ fn management_import_uri_click_handles_common_hub_and_malformed_uris() -> Result
         path_mtu: None,
         quic_datagram: None,
         quic_cc: None,
+        obfs_key: None,
+        https_authority: None,
+        https_path: None,
+        tls_fragment_hello: None,
+        quic_disguise: None,
+        quic_wire_defense: None,
+        quic_prefer_low_sport: None,
+        tcp_raw_capsule: None,
         secrets: local::share_uri::HubShareSecrets::default(),
     };
     let encoded_hub = hub

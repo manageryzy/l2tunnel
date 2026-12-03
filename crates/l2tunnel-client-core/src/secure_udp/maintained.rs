@@ -12,6 +12,8 @@ pub enum Transport {
     Tls(retained_tls::Limits),
     /// Genuine selected Quinn profiles in global First/Second lane order.
     Quic([Option<l2tunnel_quic::Profile>; 2]),
+    /// Genuine TLS 1.3 + HTTP/2 (`l2tunnel-https`) full-duplex stream (strictly zero raw TCP capsule).
+    Https(retained_tls::Limits),
 }
 /// Explicit original tuples, bounds and transport policy. No socket is opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,6 +86,25 @@ impl Settings {
                 (
                     runtime::Kind::TlsStream,
                     retained_tls::policy_digest(connection.duplex, limits)?,
+                )
+            }
+            Transport::Https(limits) => {
+                if connection.duplex != Duplex::Full || self.second.is_some() {
+                    return Err(invalid(
+                        "maintained HTTPS/H2 requires full-duplex single lane",
+                    ));
+                }
+                if limits.max_record_bytes != self.geometry.max_record_bytes
+                    || self.geometry.framing_bytes != retained_tls::FRAMING_BYTES
+                    || self.geometry.max_bootstrap_bytes > limits.max_record_bytes
+                {
+                    return Err(invalid(
+                        "maintained HTTPS framing differs from complete policy",
+                    ));
+                }
+                (
+                    runtime::Kind::HttpsH2,
+                    retained_tls::policy_digest_https(connection.duplex, limits)?,
                 )
             }
             Transport::Quic(profiles) => {
@@ -164,6 +185,19 @@ pub enum Client {
         /// Same authenticated member identity required by the inner Common profile.
         member: std::sync::Arc<l2tunnel_auth::MemberKey>,
     },
+    /// Genuine TLS 1.3 + HTTP/2 (`l2tunnel-https`) client credentials and target metadata.
+    Https {
+        /// Verified HTTPS/H2 client TLS config (CA roots, SNI, optional pin, optional ClientHello fragmentation).
+        tls: l2tunnel_https::ClientTls,
+        /// Own-server certificate verification identity.
+        server_name: String,
+        /// Canonical HTTP/2 `:authority`.
+        authority: String,
+        /// Canonical HTTP/2 `:path`.
+        path: String,
+        /// Same authenticated member identity required by the inner Common profile.
+        member: std::sync::Arc<l2tunnel_auth::MemberKey>,
+    },
 }
 /// Maintained server credentials; no TLS keys are serialized in observations.
 pub enum Server {
@@ -178,12 +212,23 @@ pub enum Server {
         /// Existing authenticated outer-member allowlist.
         members: l2tunnel_auth::MemberAllowlist,
     },
+    /// Genuine TLS 1.3 + HTTP/2 (`l2tunnel-https`) server credentials, decoy policy, and target metadata.
+    Https {
+        /// Verified HTTPS/H2 server TLS config + decoy responder.
+        tls: l2tunnel_https::ServerTls,
+        /// Canonical HTTP/2 `:authority`.
+        authority: String,
+        /// Canonical HTTP/2 `:path`.
+        path: String,
+        /// Existing authenticated outer-member allowlist.
+        members: l2tunnel_auth::MemberAllowlist,
+    },
 }
 impl Client {
     pub(crate) fn member(&self) -> l2tunnel_auth::MemberPublicKey {
         match self {
             Self::Tls(value) => value.member.public_key(),
-            Self::Quic { member, .. } => member.public_key(),
+            Self::Quic { member, .. } | Self::Https { member, .. } => member.public_key(),
         }
     }
 }
@@ -191,7 +236,7 @@ impl Server {
     pub(crate) fn members(&self) -> &l2tunnel_auth::MemberAllowlist {
         match self {
             Self::Tls(value) => &value.members,
-            Self::Quic { members, .. } => members,
+            Self::Quic { members, .. } | Self::Https { members, .. } => members,
         }
     }
 }

@@ -5,12 +5,19 @@
 
 pub mod common;
 mod config;
+pub mod h3_masquerade;
+pub mod obfs_socket;
 mod owned_endpoint;
 mod tunnel_bbr;
 pub use bytes::Bytes;
 pub use config::{
     ClientConfig, CongestionControl, DatagramFormat, EndpointLimits, Profile, ServerConfig,
     Traffic, TransportTuning, session_config,
+};
+pub use h3_masquerade::{H3_ALPN, H3_NO_ERROR, Http3MasqueradeConfig, QuicDisguise};
+pub use obfs_socket::{
+    DEFAULT_PRELUDE_MAX_BYTES, DEFAULT_PRELUDE_MIN_BYTES, QuicWireDefense,
+    bind_client_udp_for_remote,
 };
 
 use std::fmt;
@@ -108,7 +115,8 @@ pub struct ServerEndpoint {
 impl ClientEndpoint {
     /// Bind a UDP socket; wildcard/ephemeral local addresses are permitted.
     pub fn bind(local: SocketAddr, config: &ClientConfig) -> Result<Self, Error> {
-        let (mut endpoint, owner) = owned_endpoint::bind(local, None, config.limits)?;
+        let (mut endpoint, owner) =
+            owned_endpoint::bind(local, None, config.limits, config.wire_defense.clone())?;
         endpoint.set_default_client_config(config.inner.clone());
         Ok(Self {
             endpoint,
@@ -117,12 +125,28 @@ impl ClientEndpoint {
             owner,
         })
     }
+    /// Bind a client UDP socket for `remote`, optionally sampling `sport <= dport`.
+    /// Returns `(endpoint, sport_le_dport)`.
+    pub fn bind_for_remote(
+        remote: SocketAddr,
+        prefer_sport_le_dport: bool,
+        config: &ClientConfig,
+    ) -> Result<(Self, bool), Error> {
+        let (socket, sport_le_dport) = bind_client_udp_for_remote(remote, prefer_sport_le_dport)?;
+        let ep = Self::from_std_socket(socket, config)?;
+        Ok((ep, sport_le_dport))
+    }
     /// Adopt an already-bound UDP socket (e.g. after Android `VpnService.protect()`).
     pub fn from_std_socket(
         socket: std::net::UdpSocket,
         config: &ClientConfig,
     ) -> Result<Self, Error> {
-        let (mut endpoint, owner) = owned_endpoint::from_std_socket(socket, None, config.limits)?;
+        let (mut endpoint, owner) = owned_endpoint::from_std_socket(
+            socket,
+            None,
+            config.limits,
+            config.wire_defense.clone(),
+        )?;
         endpoint.set_default_client_config(config.inner.clone());
         Ok(Self {
             endpoint,
@@ -160,7 +184,7 @@ impl ClientEndpoint {
                 .await
                 .map_err(|_| Error::Transport)?;
             let mut guard = CloseGuard(Some(connection.clone()));
-            let observed_sni = check_alpn(&connection, profile)?;
+            let observed_sni = check_alpn(&connection, profile, &self.config.disguise)?;
             let identity = connection
                 .peer_identity()
                 .and_then(|x| {
@@ -171,10 +195,39 @@ impl ClientEndpoint {
             let leaf = identity
                 .first()
                 .ok_or(Error::Protocol("empty verified server chain"))?;
-            let binding = channel_binding(&connection, auth::ServerIdentity(hash(leaf.as_ref())))?;
+            let channel_transport = match &self.config.disguise {
+                QuicDisguise::Legacy => ChannelTransport::QuicTls,
+                QuicDisguise::Http3Masquerade(_) => ChannelTransport::QuicH3,
+            };
+            let binding = channel_binding(
+                &connection,
+                auth::ServerIdentity(hash(leaf.as_ref())),
+                channel_transport,
+            )?;
+            let h3_ctrl = match &self.config.disguise {
+                QuicDisguise::Legacy => None,
+                QuicDisguise::Http3Masquerade(_) => {
+                    Some(h3_masquerade::send_h3_settings(&connection).await?)
+                }
+            };
             let (send, recv) = connection.open_bi().await.map_err(|_| Error::Transport)?;
             let mut stream = Stream { send, recv };
-            stream.write_all(PRELUDE).await?;
+            match &self.config.disguise {
+                QuicDisguise::Legacy => {
+                    stream.write_all(PRELUDE).await?;
+                }
+                QuicDisguise::Http3Masquerade(h3) => {
+                    h3_masquerade::client_h3_admit(
+                        &mut stream,
+                        h3,
+                        member,
+                        &binding,
+                        cfg,
+                        cfg.digest,
+                    )
+                    .await?;
+                }
+            }
             let info = auth::client_authenticate_channel(
                 &mut stream,
                 member,
@@ -192,6 +245,7 @@ impl ClientEndpoint {
                 (info, observed_sni),
                 Direction::ClientToServer,
                 tokens,
+                h3_ctrl,
             )?;
             guard.0 = None;
             Ok(result)
@@ -221,15 +275,50 @@ impl IncomingConnection {
         timeout(self.config.limits.handshake_timeout, async {
             let connection = self.incoming.await.map_err(|_| Error::Transport)?;
             let mut guard = CloseGuard(Some(connection.clone()));
-            let observed_sni = check_alpn(&connection, profile)?;
-            let binding = channel_binding(&connection, self.config.identity)?;
-            let (send, recv) = connection.accept_bi().await.map_err(|_| Error::Transport)?;
-            let mut stream = Stream { send, recv };
-            let mut prelude = [0; 8];
-            stream.read_exact(&mut prelude).await?;
-            if &prelude != PRELUDE {
-                return Err(Error::Protocol("invalid control prelude"));
+            let observed_sni = check_alpn(&connection, profile, &self.config.disguise)?;
+            let channel_transport = match &self.config.disguise {
+                QuicDisguise::Legacy => ChannelTransport::QuicTls,
+                QuicDisguise::Http3Masquerade(_) => ChannelTransport::QuicH3,
+            };
+            let binding = channel_binding(&connection, self.config.identity, channel_transport)?;
+            let h3_ctrl = match &self.config.disguise {
+                QuicDisguise::Legacy => None,
+                QuicDisguise::Http3Masquerade(_) => {
+                    Some(h3_masquerade::send_h3_settings(&connection).await?)
+                }
+            };
+            let (mut send, mut recv) =
+                connection.accept_bi().await.map_err(|_| Error::Transport)?;
+            match &self.config.disguise {
+                QuicDisguise::Legacy => {
+                    let mut prelude = [0; 8];
+                    recv.read_exact(&mut prelude)
+                        .await
+                        .map_err(|_| Error::Transport)?;
+                    if &prelude != PRELUDE {
+                        return Err(Error::Protocol("invalid control prelude"));
+                    }
+                }
+                QuicDisguise::Http3Masquerade(h3) => {
+                    if let Err(err) = h3_masquerade::server_h3_admit(
+                        &mut send,
+                        &mut recv,
+                        &connection,
+                        h3,
+                        members,
+                        &binding,
+                        cfg,
+                        cfg.digest,
+                    )
+                    .await
+                    {
+                        // Decoy already closed cleanly with H3_NO_ERROR; disarm error-code 1 CloseGuard.
+                        guard.0 = None;
+                        return Err(err);
+                    }
+                }
             }
+            let mut stream = Stream { send, recv };
             let info = auth::server_authenticate_channel(
                 &mut stream,
                 members,
@@ -247,6 +336,7 @@ impl IncomingConnection {
                 (info, observed_sni),
                 Direction::ServerToClient,
                 tokens,
+                h3_ctrl,
             )?;
             guard.0 = None;
             Ok(result)
@@ -259,8 +349,12 @@ impl IncomingConnection {
 impl ServerEndpoint {
     /// Bind the UDP listener, without opening a TCP socket.
     pub fn bind(local: SocketAddr, config: &ServerConfig) -> Result<Self, Error> {
-        let (endpoint, owner) =
-            owned_endpoint::bind(local, Some(config.inner.clone()), config.limits)?;
+        let (endpoint, owner) = owned_endpoint::bind(
+            local,
+            Some(config.inner.clone()),
+            config.limits,
+            config.wire_defense.clone(),
+        )?;
         Ok(Self {
             endpoint,
             config: config.clone(),
@@ -273,8 +367,12 @@ impl ServerEndpoint {
         socket: std::net::UdpSocket,
         config: &ServerConfig,
     ) -> Result<Self, Error> {
-        let (endpoint, owner) =
-            owned_endpoint::from_std_socket(socket, Some(config.inner.clone()), config.limits)?;
+        let (endpoint, owner) = owned_endpoint::from_std_socket(
+            socket,
+            Some(config.inner.clone()),
+            config.limits,
+            config.wire_defense.clone(),
+        )?;
         Ok(Self {
             endpoint,
             config: config.clone(),
@@ -291,7 +389,15 @@ impl ServerEndpoint {
     pub async fn accept_incoming(&self) -> Result<IncomingConnection, Error> {
         loop {
             let incoming = self.endpoint.accept().await.ok_or(Error::Transport)?;
-            if !incoming.remote_address_validated() {
+            let need_retry = match &self.config.disguise {
+                QuicDisguise::Legacy => !incoming.remote_address_validated(),
+                QuicDisguise::Http3Masquerade(_) => {
+                    !incoming.remote_address_validated()
+                        && self.permits.available_permits()
+                            <= self.config.limits.max_connections / 2
+                }
+            };
+            if need_retry {
                 incoming.retry().map_err(|_| Error::Transport)?;
                 continue;
             }
@@ -336,12 +442,17 @@ fn validate_peer(peer: SocketAddr, local: SocketAddr) -> Result<(), Error> {
     }
     Ok(())
 }
-fn check_alpn(connection: &quinn::Connection, profile: Profile) -> Result<Option<String>, Error> {
+fn check_alpn(
+    connection: &quinn::Connection,
+    profile: Profile,
+    disguise: &QuicDisguise,
+) -> Result<Option<String>, Error> {
     let data = connection
         .handshake_data()
         .and_then(|x| x.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .ok_or(Error::Protocol("missing TLS handshake data"))?;
-    if data.protocol.as_deref() != Some(profile.application_id.as_slice()) {
+    let expected = disguise.alpn(&profile.application_id);
+    if data.protocol.as_deref() != Some(expected.as_slice()) {
         return Err(Error::Protocol("unexpected ALPN"));
     }
     Ok(data.server_name)
@@ -349,19 +460,14 @@ fn check_alpn(connection: &quinn::Connection, profile: Profile) -> Result<Option
 fn channel_binding(
     connection: &quinn::Connection,
     identity: auth::ServerIdentity,
+    transport: ChannelTransport,
 ) -> Result<auth::CallerVerifiedChannel, Error> {
     let mut exporter = Zeroizing::new([0; 32]);
     connection
-        .export_keying_material(
-            &mut exporter[..],
-            ChannelTransport::QuicTls.exporter_label(),
-            b"",
-        )
+        .export_keying_material(&mut exporter[..], transport.exporter_label(), b"")
         .map_err(|_| Error::Transport)?;
     Ok(auth::CallerVerifiedChannel::new_after_verification(
-        ChannelTransport::QuicTls,
-        identity,
-        *exporter,
+        transport, identity, *exporter,
     ))
 }
 fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -467,6 +573,7 @@ struct Session {
     _endpoint: quinn::Endpoint,
     _owner: owned_endpoint::Owner,
     _permit: OwnedSemaphorePermit,
+    _h3_control: std::sync::Mutex<Option<quinn::SendStream>>,
     open: AtomicBool,
     info: SessionInfo,
     profile: Profile,
@@ -519,6 +626,7 @@ impl AuthenticatedConnection {
         (self.control, self.sender, self.receiver)
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn finish_connection(
     connection: quinn::Connection,
     resources: (quinn::Endpoint, owned_endpoint::Owner, OwnedSemaphorePermit),
@@ -527,6 +635,7 @@ fn finish_connection(
     peer: (SessionInfo, Option<String>),
     send_direction: Direction,
     tokens: Tokens,
+    h3_control: Option<quinn::SendStream>,
 ) -> Result<AuthenticatedConnection, Error> {
     let (info, observed_sni) = peer;
     if connection
@@ -540,6 +649,7 @@ fn finish_connection(
         _endpoint: resources.0,
         _owner: resources.1,
         _permit: resources.2,
+        _h3_control: std::sync::Mutex::new(h3_control),
         open: AtomicBool::new(true),
         info,
         profile,

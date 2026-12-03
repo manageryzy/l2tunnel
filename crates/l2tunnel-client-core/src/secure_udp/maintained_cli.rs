@@ -42,6 +42,9 @@ enum Outer {
     Tls {
         record_timeout_micros: u64,
     },
+    Https {
+        record_timeout_micros: u64,
+    },
     Quic {
         application_id: [u8; 16],
         queued_datagrams: usize,
@@ -73,6 +76,12 @@ pub(crate) fn read(bytes: &[u8], connection: crate::ConnectionConfig) -> io::Res
         Outer::Tls {
             record_timeout_micros,
         } => Transport::Tls(retained_tls::Limits {
+            max_record_bytes: geometry.max_record_bytes,
+            record_timeout: Duration::from_micros(record_timeout_micros),
+        }),
+        Outer::Https {
+            record_timeout_micros,
+        } => Transport::Https(retained_tls::Limits {
             max_record_bytes: geometry.max_record_bytes,
             record_timeout: Duration::from_micros(record_timeout_micros),
         }),

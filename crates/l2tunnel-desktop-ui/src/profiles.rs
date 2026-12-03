@@ -613,7 +613,7 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 ui.end_row();
                 if !editor.serve {
                     for (opt, label, hint) in [
-                        ("--carrier", "Carrier override", "quic | quic-like | media-like | tls-like | openvpn-like | tcp | raw-packet"),
+                        ("--carrier", "Carrier override", "quic | https | udp-obfs | quic-like | media-like | tls-like | openvpn-like | tcp | raw-packet"),
                         ("--remote", "Remote override", "IP:PORT (optional)"),
                         ("--device", "Local device", "l2t0 / tap0 (optional)"),
                         ("--engine", "Data engine", "swift-fec | swift-arq | direct | legacy"),
@@ -622,7 +622,15 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                         ("--device-mtu", "Device MTU", "1500..9000"),
                         ("--path-mtu", "Path MTU", "1200..1500"),
                         ("--quic-cc", "QUIC congestion", "bbr | cubic"),
-                        ("--sni", "Cover SNI", "google.com (optional)"),
+                        ("--quic-disguise", "QUIC disguise", "legacy | h3"),
+                        ("--quic-wire-defense", "QUIC wire defense", "standard | prelude | obfs"),
+                        ("--quic-prefer-low-sport", "QUIC low sport", "true | false"),
+                        ("--sni", "Cover SNI", "allowed.example (optional)"),
+                        ("--tls-fragment-hello", "Fragment ClientHello", "true | false"),
+                        ("--tcp-raw-capsule", "TCP raw capsule", "auto | on | off"),
+                        ("--https-authority", "HTTPS :authority", "allowed.example (optional)"),
+                        ("--https-path", "HTTPS :path", "/api/v1/stream (optional)"),
+                        ("--obfs-key-hex", "Obfs key (64 hex)", "optional for udp-obfs / quic obfs"),
                     ] {
                         ui.label(label).on_hover_text(opt);
                         let val = editor.values.entry(opt.to_owned()).or_default();

@@ -406,6 +406,7 @@ impl Endpoint {
             next_outer,
             deadline: _,
             info,
+            ..
         } = parts;
         let original = (socket.local_addr()?, socket.peer_addr()?);
         let role = if info.role == security::Role::Initiator {

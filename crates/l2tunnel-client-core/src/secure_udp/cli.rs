@@ -51,6 +51,19 @@ pub(super) const OPTIONS: &[&str] = &[
     "--common-transaction-plan",
     "--proxy-close",
     "--maintained-policy",
+    "--obfs-key",
+    "--obfs-key-file",
+    "--udp-replay-window-secs",
+    "--tcp-raw-capsule",
+    "--tls-fragment-hello",
+    "--quic-disguise",
+    "--quic-wire-defense",
+    "--quic-prefer-low-sport",
+    "--https-authority",
+    "--https-path",
+    "--https-decoy-upstream",
+    "--https-decoy-status",
+    "--https-decoy-body",
 ];
 pub(super) const HELP: &str = "Common tunnel: --record-profile common --common-transaction-plan PATH selects the complete authenticated catalog and local API4. Select --carrier quic-like|media-like for one UDP socket, openvpn-like for the actual original UDP handshake, raw-packet for original raw TCP, or tcp|quic for retained TLS/QUIC. Carrier-specific plans, pinned own server trust, member credentials and Noise credentials remain explicit. Swift is a catalog algorithm and has no standalone connection mode. Appearance is limited to bootstrap; all data, recovery feedback and management use final compact Records. Omitting compact_wire selects full-tag ChaCha20-Poly1305; explicit aes-ccm-4 or chacha20-crc32c retain their documented data guarantees. inspect-common-transaction-plan validates the entire requested plan without starting a device. common-catalog and switch-common-configuration use API4 and exact complete configurations. Explicit fixed/measured proxy uses the shared proxy service and API1; unsupported carrier/duplex/channel combinations are refused before startup. Native and platform qualification remain separate from plan inspection.";
 
@@ -307,7 +320,7 @@ fn selection_for(
         && (records_plan || options.get("--record-profile").map(String::as_str) == Some("common"));
     let maintained_selected = matches!(
         options.get("--carrier").map(String::as_str),
-        Some("tcp" | "quic")
+        Some("tcp" | "quic" | "https")
     ) && (records_plan
         || options.get("--record-profile").map(String::as_str) == Some("common"));
     let carrier = if maintained_selected {
@@ -320,13 +333,10 @@ fn selection_for(
             &bounded_file(required(options, "--maintained-policy")?, 16 * 1024)?,
             config,
         )?;
-        let expected = if matches!(
-            settings.transport,
-            secure_udp::maintained::Transport::Tls(_)
-        ) {
-            "tcp"
-        } else {
-            "quic"
+        let expected = match settings.transport {
+            secure_udp::maintained::Transport::Tls(_) => "tcp",
+            secure_udp::maintained::Transport::Https(_) => "https",
+            secure_udp::maintained::Transport::Quic(_) => "quic",
         };
         if options.get("--carrier").map(String::as_str) != Some(expected) {
             return Err(input(
@@ -357,15 +367,17 @@ fn selection_for(
         ));
     }
     let appearance = match options.get("--carrier").map(String::as_str) {
-        Some("quic-like") => l2tunnel_cover::Appearance::QuicLike,
+        Some("quic-like" | "udp-obfs") => l2tunnel_cover::Appearance::QuicLike,
         Some("media-like") => l2tunnel_cover::Appearance::MediaLike,
         Some("tls-like") => l2tunnel_cover::Appearance::TlsLike,
-        Some("tcp" | "quic") if maintained_selected => match required(options, "--udp-cover")? {
-            "quic-like" => l2tunnel_cover::Appearance::QuicLike,
-            "media-like" => l2tunnel_cover::Appearance::MediaLike,
-            "tls-like" => l2tunnel_cover::Appearance::TlsLike,
-            _ => return Err(input("maintained Common requires explicit bootstrap cover")),
-        },
+        Some("tcp" | "quic" | "https") if maintained_selected => {
+            match required(options, "--udp-cover")? {
+                "quic-like" => l2tunnel_cover::Appearance::QuicLike,
+                "media-like" => l2tunnel_cover::Appearance::MediaLike,
+                "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+                _ => return Err(input("maintained Common requires explicit bootstrap cover")),
+            }
+        }
         Some("raw-packet") if carrier == Carrier::RawPacket => {
             match required(options, "--udp-cover")? {
                 "quic-like" => l2tunnel_cover::Appearance::QuicLike,
@@ -1101,6 +1113,33 @@ pub(super) fn prepare(
                                     member,
                                 })
                             }
+                            secure_udp::maintained::Transport::Https(_) => {
+                                let ca = bounded_file(required(options, "--ca")?, 65536)?;
+                                let fragment = parse_bool_option(options, "--tls-fragment-hello")?;
+                                let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
+                                    &[ca],
+                                    tls_frontend::policy(options)?,
+                                    tls_frontend::pin(options)?,
+                                    fragment,
+                                )
+                                .map_err(io::Error::other)?
+                                .with_window_size(4 * 1024 * 1024)?;
+                                let authority = options
+                                    .get("--https-authority")
+                                    .cloned()
+                                    .unwrap_or_else(|| "allowed.example".to_owned());
+                                let path = options
+                                    .get("--https-path")
+                                    .cloned()
+                                    .unwrap_or_else(|| "/api/v1/stream".to_owned());
+                                secure_udp::maintained::Client::Https {
+                                    tls,
+                                    server_name: name,
+                                    authority,
+                                    path,
+                                    member,
+                                }
+                            }
                             secure_udp::maintained::Transport::Quic(_) => {
                                 secure_udp::maintained::Client::Quic {
                                     roots: vec![bounded_file(required(options, "--ca")?, 65536)?],
@@ -1199,6 +1238,27 @@ pub(super) fn prepare(
                                     members,
                                 })
                             }
+                            secure_udp::maintained::Transport::Https(_) => {
+                                let decoy = parse_https_decoy_option(options)?;
+                                let tls = l2tunnel_https::ServerTls::from_der(&certs, &key)
+                                    .map_err(io::Error::other)?
+                                    .with_window_size(4 * 1024 * 1024)?
+                                    .with_decoy(decoy)?;
+                                let authority = options
+                                    .get("--https-authority")
+                                    .cloned()
+                                    .unwrap_or_else(|| "allowed.example".to_owned());
+                                let path = options
+                                    .get("--https-path")
+                                    .cloned()
+                                    .unwrap_or_else(|| "/api/v1/stream".to_owned());
+                                secure_udp::maintained::Server::Https {
+                                    tls,
+                                    authority,
+                                    path,
+                                    members,
+                                }
+                            }
                             secure_udp::maintained::Transport::Quic(_) => {
                                 secure_udp::maintained::Server::Quic {
                                     certs,
@@ -1279,7 +1339,142 @@ pub(super) fn prepare(
         }
         _ => return Err(input("unsupported secure UDP command")),
     };
-    Ok(plan)
+    let hardening = parse_carrier_hardening(options)?;
+    Ok(plan.with_carrier_hardening(hardening))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_bool_option(options: &BTreeMap<String, String>, key: &str) -> io::Result<bool> {
+    match options
+        .get(key)
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("0" | "false" | "no" | "off") => Ok(false),
+        Some("1" | "true" | "yes" | "on") => Ok(true),
+        Some(_) => Err(input(format!("invalid boolean value for {key}"))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_obfs_key_option(options: &BTreeMap<String, String>) -> io::Result<Option<[u8; 32]>> {
+    if let Some(hex) = options.get("--obfs-key") {
+        let key = crate::hub_config::decode_hex_32(hex, "--obfs-key")?;
+        return Ok(Some(key));
+    }
+    if let Some(path) = options.get("--obfs-key-file") {
+        let raw = bounded_file(path, 256)?;
+        if raw.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&raw);
+            return Ok(Some(key));
+        }
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| input("--obfs-key-file must be 32 raw bytes or 64 ASCII hex chars"))?;
+        let key = crate::hub_config::decode_hex_32(text, "--obfs-key-file")?;
+        return Ok(Some(key));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_https_decoy_option(
+    options: &BTreeMap<String, String>,
+) -> io::Result<l2tunnel_https::DecoyPolicy> {
+    if let Some(upstream) = options.get("--https-decoy-upstream") {
+        let target: SocketAddr = upstream
+            .parse()
+            .map_err(|_| input("invalid --https-decoy-upstream (expected IP:PORT)"))?;
+        return Ok(l2tunnel_https::DecoyPolicy::UpstreamHttp { target });
+    }
+    let status: u16 = match options.get("--https-decoy-status") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| input("invalid --https-decoy-status (expected 100..=599)"))?,
+        None => 404,
+    };
+    let body = options
+        .get("--https-decoy-body")
+        .map_or_else(|| b"not found\n".to_vec(), |s| s.as_bytes().to_vec());
+    Ok(l2tunnel_https::DecoyPolicy::Static {
+        status,
+        content_type: "text/plain; charset=utf-8".to_owned(),
+        body,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_carrier_hardening(
+    options: &BTreeMap<String, String>,
+) -> io::Result<crate::service::CarrierHardening> {
+    let mut hardening = crate::service::CarrierHardening::default();
+    let carrier_str = options.get("--carrier").map(String::as_str).unwrap_or("");
+    let obfs_key = parse_obfs_key_option(options)?;
+    if carrier_str == "udp-obfs" {
+        let raw_key = obfs_key.ok_or_else(|| {
+            input("--carrier udp-obfs requires --obfs-key HEX64 or --obfs-key-file PATH")
+        })?;
+        let obfs = l2tunnel_security::udp_obfs::UdpObfs::new(&raw_key)
+            .map_err(|_| input("udp-obfs key must not be all-zero"))?;
+        hardening.udp_obfs = Some(std::sync::Arc::new(obfs));
+    }
+    if let Some(raw_win) = options.get("--udp-replay-window-secs") {
+        let secs: u64 = raw_win
+            .parse()
+            .map_err(|_| input("invalid --udp-replay-window-secs"))?;
+        hardening.udp_replay_window_secs = Some(secs);
+    }
+    if let Some(raw_cap) = options.get("--tcp-raw-capsule") {
+        hardening.tcp_raw_capsule = match raw_cap.trim().to_ascii_lowercase().as_str() {
+            "auto" => l2tunnel_hub::TcpRawCapsuleMode::Auto,
+            "on" | "true" | "1" => l2tunnel_hub::TcpRawCapsuleMode::On,
+            "off" | "false" | "0" => l2tunnel_hub::TcpRawCapsuleMode::Off,
+            _ => return Err(input("invalid --tcp-raw-capsule (expected auto|on|off)")),
+        };
+    }
+    if let Some(raw_disguise) = options.get("--quic-disguise") {
+        hardening.quic_disguise = match raw_disguise.trim().to_ascii_lowercase().as_str() {
+            "legacy" => l2tunnel_quic::QuicDisguise::Legacy,
+            "h3" | "http3" => {
+                let auth = options
+                    .get("--https-authority")
+                    .map(String::as_str)
+                    .unwrap_or("allowed.example");
+                let p = options
+                    .get("--https-path")
+                    .map(String::as_str)
+                    .unwrap_or("/api/v1/stream");
+                let h3 = l2tunnel_quic::Http3MasqueradeConfig::new(auth, p)
+                    .map_err(|e| input(format!("invalid HTTP/3 masquerade target: {e}")))?;
+                l2tunnel_quic::QuicDisguise::Http3Masquerade(h3)
+            }
+            _ => return Err(input("invalid --quic-disguise (expected legacy|h3)")),
+        };
+    }
+    if let Some(raw_def) = options.get("--quic-wire-defense") {
+        hardening.quic_wire_defense = match raw_def.trim().to_ascii_lowercase().as_str() {
+            "standard" => l2tunnel_quic::QuicWireDefense::Standard,
+            "prelude" => l2tunnel_quic::QuicWireDefense::default_prelude(),
+            "obfs" => {
+                let raw_key = obfs_key.ok_or_else(|| {
+                    input("--quic-wire-defense obfs requires --obfs-key HEX64 or --obfs-key-file PATH")
+                })?;
+                if raw_key == [0u8; 32] {
+                    return Err(input("QUIC obfs key must not be all-zero"));
+                }
+                l2tunnel_quic::QuicWireDefense::KeyedObfs {
+                    key: zeroize::Zeroizing::new(raw_key),
+                }
+            }
+            _ => {
+                return Err(input(
+                    "invalid --quic-wire-defense (expected standard|prelude|obfs)",
+                ));
+            }
+        };
+    }
+    hardening.quic_prefer_low_sport = parse_bool_option(options, "--quic-prefer-low-sport")?;
+    Ok(hardening)
 }
 
 #[cfg(target_os = "linux")]

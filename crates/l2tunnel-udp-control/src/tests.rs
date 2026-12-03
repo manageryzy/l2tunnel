@@ -544,3 +544,143 @@ fn dynamic_nat_client_binds_cookie_to_observed_source_address() -> Result<(), Er
     assert_eq!(&out[..got], b"mobile-nat-ok");
     Ok(())
 }
+
+#[test]
+fn hello_v2_blocks_legacy_cross_ip_delayed_and_post_restart_replays() -> Result<(), Error> {
+    let mut cfg = config();
+    cfg.path.client = "0.0.0.0:0".parse().map_err(|_| Error::Configuration)?;
+    let policy = HelloReplayPolicy::default_hardened();
+    let now = Duration::from_millis(10);
+    let wall_t0: u64 = 1_750_000_000;
+
+    let nat_client: SocketAddr = "198.51.100.10:41234"
+        .parse()
+        .map_err(|_| Error::Configuration)?;
+    let prober_ip: SocketAddr = "203.0.113.99:55123"
+        .parse()
+        .map_err(|_| Error::Configuration)?;
+
+    let mut server = ServerGate::with_replay_policy(
+        cfg,
+        Secret::new([1; 32]),
+        Secret::new([2; 32]),
+        now,
+        policy,
+    )?;
+
+    // Legacy untimestamped Hello v1 is silently ignored when replay policy is active.
+    let mut legacy_client = ClientGate::new(cfg, Secret::new([1; 32]), [11; 16], now)?;
+    let legacy_hello = legacy_client.poll(now)?.ok_or(Error::Malformed)?;
+    assert!(matches!(
+        server.receive_with_wall_time(nat_client, &legacy_hello, [3; 16], now, Some(wall_t0))?,
+        GateEvent::Ignored
+    ));
+
+    // Zero timestamp rejected at construction; invalid policies rejected.
+    assert_eq!(
+        ClientGate::new_timestamped(cfg, Secret::new([1; 32]), [12; 16], now, 0).err(),
+        Some(Error::Configuration)
+    );
+    assert_eq!(
+        ServerGate::with_replay_policy(
+            cfg,
+            Secret::new([1; 32]),
+            Secret::new([2; 32]),
+            now,
+            HelloReplayPolicy {
+                max_skew_secs: 0,
+                seen_capacity: 16,
+            },
+        )
+        .err(),
+        Some(Error::Configuration)
+    );
+
+    // Valid HelloV2 succeeds.
+    let mut client =
+        ClientGate::new_timestamped(cfg, Secret::new([1; 32]), [12; 16], now, wall_t0)?;
+    let hello_v2 = client.poll(now)?.ok_or(Error::Malformed)?;
+    assert_eq!(hello_v2[2], 5);
+    let GateEvent::Retry(retry) =
+        server.receive_with_wall_time(nat_client, &hello_v2, [4; 16], now, Some(wall_t0))?
+    else {
+        panic!("expected Retry for fresh HelloV2");
+    };
+
+    // Immediate cross-IP active-probe replay (0.28 s) is silently dropped.
+    let t_280ms = now + Duration::from_millis(280);
+    assert!(matches!(
+        server.receive_with_wall_time(prober_ip, &hello_v2, [5; 16], t_280ms, Some(wall_t0))?,
+        GateEvent::Ignored
+    ));
+
+    // Legitimate same-endpoint retry (lost Retry) within handshake_timeout still works.
+    let t_retry = now + Duration::from_millis(400);
+    assert!(matches!(
+        server.receive_with_wall_time(nat_client, &hello_v2, [6; 16], t_retry, Some(wall_t0))?,
+        GateEvent::Retry(_)
+    ));
+
+    // Complete Echo handshake.
+    let client_ticket = client
+        .receive_retry(cfg.path.server, &retry, t_retry)?
+        .ok_or(Error::Malformed)?;
+    let echo = client.poll(t_retry)?.ok_or(Error::Malformed)?;
+    let GateEvent::Accepted(server_ticket) =
+        server.receive_with_wall_time(nat_client, &echo, [7; 16], t_retry, Some(wall_t0))?
+    else {
+        panic!("expected Accepted after HelloV2 Retry");
+    };
+    assert_eq!(client_ticket.session(), server_ticket.session());
+
+    // Once accepted, replaying HelloV2 even from the same IP is ignored.
+    let t_1s = now + Duration::from_secs(1);
+    assert!(matches!(
+        server.receive_with_wall_time(nat_client, &hello_v2, [8; 16], t_1s, Some(wall_t0 + 1))?,
+        GateEvent::Ignored
+    ));
+
+    // Delayed replay at 31 s (after handshake_timeout pruned `entries`, still inside ±120 s) is ignored.
+    let t_31s = now + Duration::from_secs(31);
+    assert!(matches!(
+        server.receive_with_wall_time(nat_client, &hello_v2, [9; 16], t_31s, Some(wall_t0 + 31))?,
+        GateEvent::Ignored
+    ));
+
+    // Delayed replay at 121 s and 570 h is ignored even after restart.
+    for delay_secs in [121u64, 570 * 3600] {
+        let mut restarted = ServerGate::with_replay_policy(
+            cfg,
+            Secret::new([1; 32]),
+            Secret::new([2; 32]),
+            Duration::ZERO,
+            policy,
+        )?;
+        assert!(matches!(
+            restarted.receive_with_wall_time(
+                prober_ip,
+                &hello_v2,
+                [10; 16],
+                Duration::ZERO,
+                Some(wall_t0 + delay_secs),
+            )?,
+            GateEvent::Ignored
+        ));
+    }
+
+    // Mutating the timestamp invalidates HMAC-SHA256 silently.
+    let mut forged = hello_v2;
+    forged[47] ^= 1;
+    assert!(matches!(
+        server.receive_with_wall_time(nat_client, &forged, [11; 16], t_31s, Some(wall_t0 + 31))?,
+        GateEvent::Ignored
+    ));
+
+    // Backward compatibility: legacy server (no replay_policy) still accepts HelloV2.
+    let mut legacy_server = ServerGate::new(cfg, Secret::new([1; 32]), Secret::new([2; 32]), now)?;
+    assert!(matches!(
+        legacy_server.receive(nat_client, &hello_v2, [12; 16], now)?,
+        GateEvent::Retry(_)
+    ));
+    Ok(())
+}

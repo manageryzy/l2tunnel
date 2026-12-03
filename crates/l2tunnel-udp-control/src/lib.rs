@@ -10,7 +10,7 @@ mod gate;
 #[cfg(test)]
 mod tests;
 pub use control::{ControlEngine, ControlStatistics, ReceiveOutcome};
-pub use gate::{ClientGate, GateEvent, GateStatistics, PathTicket, ServerGate};
+pub use gate::{ClientGate, GateEvent, GateStatistics, HelloReplayPolicy, PathTicket, ServerGate};
 
 /// Exact Hello, Retry and Echo byte count; each stateless response is 1:1 in bytes.
 pub const GATE_BYTES: usize = 144;

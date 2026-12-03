@@ -7,11 +7,12 @@
 pub mod transport_profile;
 
 pub use transport_profile::{
-    HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_MAGIC, HUB_CLIENT_OFFER_VERSION,
-    HUB_NEGOTIATED_PROFILE_BYTES, HUB_NEGOTIATED_PROFILE_MAGIC, HUB_NEGOTIATED_PROFILE_VERSION,
-    HubClientOffer, HubCompression, HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite,
-    HubServerTransportPolicy, MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_PATH_MTU,
-    MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU, capabilities,
+    HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_MAGIC, HUB_CLIENT_OFFER_V2_BYTES,
+    HUB_CLIENT_OFFER_VERSION, HUB_CLIENT_OFFER_VERSION_V2, HUB_NEGOTIATED_PROFILE_BYTES,
+    HUB_NEGOTIATED_PROFILE_MAGIC, HUB_NEGOTIATED_PROFILE_VERSION, HubClientOffer, HubCompression,
+    HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite, HubServerTransportPolicy,
+    MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS,
+    MIN_HUB_MTU, TcpRawCapsuleMode, capabilities,
 };
 
 use l2tunnel_identity::MemberPublicKey;
@@ -622,6 +623,10 @@ pub enum ActiveCarrier {
     Quic,
     /// Raw-packet TCP-to-raw connection.
     RawPacket,
+    /// Fully obfuscated UDP (`UdpObfs` ChaCha20 XOR with zero cleartext header bytes).
+    UdpObfs,
+    /// Genuine HTTPS / HTTP/2 (`l2tunnel-https` over TLS 1.3 + `h2`).
+    HttpsH2,
 }
 
 /// Active session entry inside [`SessionTable`].
@@ -1024,6 +1029,35 @@ mod tests {
             tcp_fallback.protection,
             HubProtectionSuite::OuterTransportOnly
         );
+
+        // UdpObfs negotiates SwiftFec + ChaCha20Poly1305 with extra 8-byte obfs overhead.
+        let obfs_offer = HubClientOffer::for_carrier(ActiveCarrier::UdpObfs);
+        let obfs_neg = HubNegotiatedProfile::negotiate(
+            Some(&obfs_offer),
+            &policy,
+            0,
+            ActiveCarrier::UdpObfs,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_eq!(obfs_neg.mode, HubDataPlaneMode::SwiftFec);
+        assert_eq!(obfs_neg.protection, HubProtectionSuite::ChaCha20Poly1305);
+        assert_eq!(obfs_neg.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        assert_eq!(obfs_neg.max_datagram_payload, 1350 - 104);
+
+        // HttpsH2 stays on Direct + OuterTransportOnly and never enables TCP_RAW_CAPSULE.
+        let https_offer = HubClientOffer::for_carrier(ActiveCarrier::HttpsH2);
+        let https_neg = HubNegotiatedProfile::negotiate(
+            Some(&https_offer),
+            &policy,
+            0,
+            ActiveCarrier::HttpsH2,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_eq!(https_neg.mode, HubDataPlaneMode::Direct);
+        assert_eq!(https_neg.protection, HubProtectionSuite::OuterTransportOnly);
+        assert_eq!(https_neg.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
         Ok(())
     }
 }

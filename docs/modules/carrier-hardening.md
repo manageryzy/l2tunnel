@@ -1,0 +1,111 @@
+# Transport Carrier Hardening (Pure-Rust)
+
+Status: Phases 1–6 implemented and Linux-lab verified across both 1-to-1 Common
+and Multi-Client Hub v2 using 100% pure Rust (`rustls 0.23.45`, `quinn 0.11.11`,
+`h2 0.4.19`, `ring 0.17.14`, `chacha20 0.10.2`) with zero `unsafe` and zero new
+external crates (`CH-01..CH-14` closed). External WAN ISP measurements and
+physical Windows/Android field qualification remain open (`CH-15`).
+
+## Design goals
+
+The transport-hardening controls strengthen protocol hygiene, replay resistance,
+and middlebox compatibility across UDP, TCP/TLS, QUIC, and HTTPS carriers:
+
+- **Uniform-entropy UDP framing:** Avoid static plaintext prefixes (`L2H2`),
+  constant handshake sizes, and unauthenticated response oracles on UDP listeners.
+- **QUIC wire flexibility & HTTP/3 compatibility:** Support optional non-QUIC
+  initial prelude datagrams, client `sport <= dport` source port selection,
+  full-packet keyed ChaCha20 XOR masking (`KeyedObfs`), and minimal RFC 9114
+  HTTP/3 (`h3` ALPN) framing with bounded HTTP responses for unauthenticated
+  clients.
+- **Replay resistance & bounded unauthenticated HTTP handling:** Reject
+  immediate, cross-IP/cross-port, and long-delayed UDP handshake replays with
+  zero response bytes; serve standard bounded HTTP/1.1, HTTP/2, or HTTP/3
+  responses (static or upstream HTTP reverse proxy) to unauthenticated requests
+  without emitting tunnel challenges.
+- **TLS `ClientHello` record splitting:** Optionally split the first outbound
+  TLS 1.3 `ClientHello` record across the SNI extension midpoint into valid
+  RFC 8446 §5.1 `0x16` handshake records while keeping TLS cryptographic
+  verification unchanged.
+
+## External ECH fronting note
+
+Until `rustls` ships server-side Encrypted Client Hello (ECH), operators who
+require ECH on TCP/TLS or HTTPS/H2 can terminate ECH on an external fronting
+reverse proxy (e.g., Caddy or Go `crypto/tls` with ECH enabled) forwarding
+HTTP/2 or TCP traffic to `l2tunneld` (`https_bind` / `tcp_bind`). Native pure-
+Rust server-side ECH will be adopted directly once `rustls` adds support.
+
+## Hardening controls implemented
+
+1. **UDP anti-replay & TCP raw-capsule opt-out (`CH-01..CH-03`):**
+   - Timestamped `HelloV2` (`frame[2] == 5`) with big-endian UTC `wall_time_secs`
+     and bounded `±120 s` default skew window + deduplication ring in
+     `l2tunnel-udp-control`, automatically enabled on dynamic-client Common
+     `ServerAdmission` and configurable via `--udp-replay-window-secs`.
+   - Hub v2 `HUB_CLIENT_OFFER_VERSION_V2` (52 B) carrying UTC timestamp +
+     8-byte handshake salt, bounded `SeenM1Cache`, and strict `remote_addr == src_addr`
+     enforcement on all 4 Hub UDP replay caches (blocking cross-IP/cross-port replays).
+   - Explicit `TcpRawCapsuleMode { Auto, On, Off }` (`--tcp-raw-capsule`) on
+     both Common and Hub v2 `tcp`, plus 25 B padded arming probes (30 B TLS
+     Application Data record, strictly `>= 22 B` TLS 1.3 minimum) while
+     retaining backward compatibility with legacy 4 B probes.
+2. **Full-packet obfuscated UDP carrier (`udp-obfs`, `CH-04..CH-05`):**
+   - Pure-Rust `UdpObfs` (`l2tunnel-security::udp_obfs`): per-datagram 8-byte
+     random salt -> HKDF-SHA256 key+nonce -> ChaCha20 XOR stream over the entire
+     UDP payload, rejecting all-zero PSKs.
+   - Wired on Hub v2 (`udp_obfs_bind`, `udp_obfs_key`, `HubClientCarrier::UdpObfs`,
+     zero cleartext `L2H2`, `0..=64 B` random handshake tail padding) and Common
+     (`--carrier udp-obfs --obfs-key|--obfs-key-file` via `UdpBacking`).
+3. **Genuine QUIC hardening (`CH-06..CH-08`):**
+   - Pure-Rust `DefenseUdpSocket` (`quinn::AsyncUdpSocket`) supporting
+     `QuicWireDefense::Standard`, `DummyPrelude` (clearing top 2 header bits
+     `0xC0` with `grease_quic_bit(false)` on `EndpointConfig` so server prelude
+     stripping has 0% false-positive drops on 1-RTT Short Headers), and
+     `KeyedObfs` (full-packet ChaCha20 XOR preserving `TunnelBbr`,
+     `TransportTuning`, raw `DATAGRAM`, and connection migration, with `-8 B`
+     MTU reserve).
+   - Client `sport <= dport` socket bind policy (`bind_client_udp_for_remote` /
+     `--quic-prefer-low-sport`).
+   - Minimal pure-Rust RFC 9114 HTTP/3 framing (`QuicDisguise::Http3Masquerade`,
+     `h3` ALPN, RFC 9114 `SETTINGS` with `H3_DATAGRAM = 1`, `ChannelTransport::QuicH3`
+     domain-separated Bearer pre-proof, genuine HTTP/3 `404` fallback + `H3_NO_ERROR`
+     close on unauthenticated requests, adaptive QUIC Retry under load, standard
+     stream limits).
+4. **Genuine HTTPS / HTTP/2 carrier & ClientHello record splitting (`CH-09..CH-10`):**
+   - `l2tunnel_auth::fragment::FragmentingIo<S>`: splits ONLY the first outbound
+     TLS `ClientHello` across the SNI hostname midpoint into 3 valid RFC 8446
+     `0x16` records, then zero-copy passthrough. Also coalesced `l2tunnel-auth`
+     `write_frame` into a single `write_all`.
+   - `l2tunnel-https` extended with `ClientTls::from_der_roots_with_policy`
+     (named SNI + SHA-256 leaf pin + optional `ClientHello` record splitting),
+     configurable `h2` windows (`65535..=16 MiB`), `DecoyPolicy::{Static, UpstreamHttp}`
+     with HTTP/1.1 & HTTP/2 fallback responses, and `H2Stream` (`AsyncRead + AsyncWrite`
+     with a dedicated Tokio `h2` connection driver task eliminating `tokio::io::split`
+     waker contention).
+   - Wired end-to-end as `--carrier https` in Common (`retained_tls::Link::full_https`,
+     `maintained::Kind::HttpsH2`, strictly zero raw TCP capsule) and Hub v2
+     (`https_bind`, `HubClientCarrier::HttpsH2`).
+5. **CLI, Local API v5, Share URIs, Desktop & Android sync (`CH-11..CH-12`):**
+   - All new options exposed cleanly across `l2tunneld`, `l2tunnelctl`,
+     `HubServerFileConfig`/`HubClientFileConfig` (all `#[serde(default)]` for
+     backward compatibility), `l2tunnel://v1/hub-connect` share URIs, Desktop UI,
+     Android native/Kotlin codecs, and `carrier_posture_warnings` in Local API v5.
+
+## Checklist
+
+- [x] [CH-01] Implement timestamped `HelloV2` anti-replay (`±120 s` default) and `SeenM1Cache` + strict `remote_addr == src_addr` replay cache binding across Common UDP and Hub v2 UDP. Evidence: [l2tunnel-udp-control gate](../../crates/l2tunnel-udp-control/src/gate.rs), [Hub replay tests](../../crates/l2tunnel-runtime/src/hub/tests.rs) (12/12 `l2tunnel-udp-control` tests and `hub_udp_blocks_cross_ip_replay_stale_m1_timestamp_and_honors_capsule_off` passing).
+- [x] [CH-02] Implement explicit `TcpRawCapsuleMode { Auto, On, Off }` opt-out and pad `retained_tls_capsule` arming probes to 25 B (`>= 22 B` TLS 1.3 minimum) with legacy 4 B backward compatibility. Evidence: [Hub transport profile](../../crates/l2tunnel-hub/src/transport_profile.rs), [retained TLS capsule](../../crates/l2tunnel-runtime/src/retained_tls_capsule.rs).
+- [x] [CH-03] Coalesce `l2tunnel-auth` `write_frame` writes and implement pure-Rust `FragmentingIo<S>` splitting the outbound TLS `ClientHello` across the SNI midpoint. Evidence: [fragmentation wrapper](../../crates/l2tunnel-auth/src/fragment.rs), [auth library](../../crates/l2tunnel-auth/src/lib.rs) (21/21 `l2tunnel-auth` tests passing).
+- [x] [CH-04] Implement pure-Rust `UdpObfs` (8-byte salt + HKDF-SHA256 + ChaCha20 XOR, rejecting zero PSK) in `l2tunnel-security`. Evidence: [udp_obfs module](../../crates/l2tunnel-security/src/udp_obfs.rs) (unit tests and strict Clippy passing).
+- [x] [CH-05] Wire `udp-obfs` end-to-end in Hub v2 (`obfs_carrier.rs`, zero cleartext `L2H2`, random handshake tail pad) and Common (`UdpBacking` in `establish.rs`/`member.rs`/`transport_carrier.rs`/`transport.rs`). Evidence: [Hub obfs carrier](../../crates/l2tunnel-runtime/src/hub/obfs_carrier.rs), [Hub obfs live test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_udp_obfs_masks_wire_drops_active_probes_and_forwards_packets` passing).
+- [x] [CH-06] Implement pure-Rust `DefenseUdpSocket` (`quinn::AsyncUdpSocket`) with `DummyPrelude` (`grease_quic_bit(false)`), `KeyedObfs` (ChaCha20 XOR, `-8 B` MTU reserve), and `bind_client_udp_for_remote` (`sport <= dport`). Evidence: [QUIC obfs socket](../../crates/l2tunnel-quic/src/obfs_socket.rs), [QUIC owned endpoint](../../crates/l2tunnel-quic/src/owned_endpoint.rs), [QUIC tests](../../crates/l2tunnel-quic/src/tests.rs) (29/29 `l2tunnel-quic` tests passing).
+- [x] [CH-07] Implement pure-Rust RFC 9114 HTTP/3 framing (`h3` ALPN, `SETTINGS` with `H3_DATAGRAM = 1`, `ChannelTransport::QuicH3` Bearer pre-proof, `404` fallback + `H3_NO_ERROR` close, adaptive QUIC Retry, standard stream limits). Evidence: [H3 masquerade](../../crates/l2tunnel-quic/src/h3_masquerade.rs), [QUIC H3 auth domain](../../crates/l2tunnel-auth/src/https_request.rs) (`quic_http3_masquerade_authenticates_members_and_serves_404_decoy_to_probes` passing).
+- [x] [CH-08] Preserve `TunnelBbr`, `TransportTuning`, raw `DATAGRAM`, and `allow_migration` across all QUIC wire-defense and HTTP/3 modes. Evidence: [QUIC config](../../crates/l2tunnel-quic/src/config.rs), [QUIC owned endpoint](../../crates/l2tunnel-quic/src/owned_endpoint.rs).
+- [x] [CH-09] Extend `l2tunnel-https` with named SNI + leaf pin + optional ClientHello record splitting, configurable `h2` flow-control windows, `DecoyPolicy::{Static, UpstreamHttp}` (HTTP/1.1 & HTTP/2), and dedicated-driver `H2Stream`. Evidence: [HTTPS carrier](../../crates/l2tunnel-https/src/lib.rs), [HTTPS setup](../../crates/l2tunnel-https/src/setup.rs) (17/17 `l2tunnel-https` tests passing).
+- [x] [CH-10] Wire `https` carrier end-to-end in Common (`retained_tls::Link::full_https`, `maintained::Kind::HttpsH2`, zero raw TCP capsule) and Hub v2 (`HubClientCarrier::HttpsH2`, `handle_https_client`). Evidence: [Hub HTTPS test](../../crates/l2tunnel-runtime/src/hub/tests.rs), [maintained HTTPS](../../crates/l2tunnel-runtime/src/retained_tls.rs) (35/35 runtime tests passing).
+- [x] [CH-11] Expose all hardened carriers (`udp-obfs`, `https`, hardened `quic`, `tcp` capsule-off & record splitting) and `carrier_posture_warnings` across CLI, Local API v5, Hub configs, Share URIs, Desktop UI, and Android codecs with passing workspace checks. Evidence: [Hub config](../../crates/l2tunnel-client-core/src/hub_config.rs), [Share URI](../../crates/l2tunnel-client-core/src/local/share_uri.rs), [Desktop UI](../../crates/l2tunnel-desktop-ui/src/profile_fields.rs), [Android codec](../../clients/android/app/src/main/java/dev/l2tunnel/android/ShareUri.kt) (`cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` 0 warnings; `l2tunnel-client-core` & `l2tunnel-desktop-ui` tests passing).
+- [x] [CH-12] Pass workspace formatting, strict Clippy `-D warnings`, `--offline --locked` Rust tests, warning-denied rustdoc, checklist validator, golden vectors, external CLI probe, and Python tools unittests. Evidence: [workspace check runner](../../tools/check.py), [checklist validator](../../tools/check_checklists.py): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline --locked`, `cargo test --workspace --all-features --offline --locked`, `common_cli_process_probe`, `python3 tools/check_checklists.py`, and `646/646` `tools/test_*.py` unittests passed (note: `tools/check_simulator.py --check-dependencies` requires `aioquic` in system Python; `simulator/` was untouched and `1771` non-`aioquic` simulator tests passed).
+- [x] [CH-13] Expand the isolated packet-inspection lab harness with `allowed.example` control, blocked-SNI controls, hardened carrier profiles (`udp-obfs`, `quic-h3-prelude`, `quic-obfs`, `https`, `https-fragmented-blocked-sni`, `tcp-no-capsule`), and `--run-active-probes`. Evidence: [lab harness](../../tools/opengfw_lab.py), [lab unit tests](../../tools/test_opengfw_lab.py) (13/13 unprivileged tests passing).
+- [x] [CH-14] Rebuild release `l2tunneld`/`l2tunnelctl` and capture isolated Linux packet-inspection + probe regression receipt and speed regression receipt with zero failed cells, zero probe leaks, and zero leaked namespaces. Evidence: release `l2tunneld` SHA-256 `398e3118e9499ee646bf847a61ae2937eecec7580f46c7f87b924ea56821eb78`; [288-cell matrix + 5-probe report](../../work/opengfw-carrier-hardening/RESULTS.md) (`288/288` cells executed, `0` failed, `36/36` `observe-all`, `5/5` probe scenarios `PASS`); [Common 13-cell speed receipt](../../work/bench-carrier-hardening/RESULTS.md) (`13/13` PASS, `440.37 Mbps` jumbo 9000/1400) and [Hub v2 16-cell speed receipt](../../work/bench-carrier-hardening/hub_speed.json) (`16/16` PASS, `1274.07 Mbps` TCP DL, `515.25 Mbps` 10%-loss UDP FEC); `ip netns list` confirmed zero leaked namespaces.
+- [ ] [CH-15] Conduct controlled external WAN ISP measurements and physical Windows/Android field qualification across hardened carriers (external field gate; remains open in local Linux lab).

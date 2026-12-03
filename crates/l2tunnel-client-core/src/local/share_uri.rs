@@ -158,7 +158,7 @@ impl ShareProfile {
         if let Some(carrier) = &self.carrier
             && !matches!(
                 carrier.as_str(),
-                "udp" | "openvpn-like" | "tcp" | "quic" | "raw-packet"
+                "udp" | "udp-obfs" | "openvpn-like" | "tcp" | "https" | "quic" | "raw-packet"
             )
         {
             return Err(err(format!("unsupported share URI carrier: {carrier}")));
@@ -876,6 +876,22 @@ pub struct HubShareProfile {
     pub quic_datagram: Option<bool>,
     /// Optional Hub v2 QUIC congestion controller (`bbr`/`cubic`).
     pub quic_cc: Option<String>,
+    /// Optional 32-byte obfuscation key (`udp-obfs` or `quic_wire_defense=obfs`).
+    pub obfs_key: Option<[u8; 32]>,
+    /// Optional canonical HTTPS `:authority` (`https` or `quic_disguise=h3`).
+    pub https_authority: Option<String>,
+    /// Optional canonical HTTPS `:path` (`https` or `quic_disguise=h3`).
+    pub https_path: Option<String>,
+    /// Optional TLS ClientHello SNI fragmentation toggle (`tcp` or `https`).
+    pub tls_fragment_hello: Option<bool>,
+    /// Optional QUIC ALPN disguise (`legacy` or `h3`).
+    pub quic_disguise: Option<String>,
+    /// Optional QUIC outer wire defense (`standard`, `prelude`, or `obfs`).
+    pub quic_wire_defense: Option<String>,
+    /// Optional QUIC `sport <= dport` bind preference.
+    pub quic_prefer_low_sport: Option<bool>,
+    /// Optional TCP raw-capsule mode (`auto`, `on`, `off`).
+    pub tcp_raw_capsule: Option<String>,
     /// Optional opt-in secret provisioning fields (absent in default public URIs).
     pub secrets: HubShareSecrets,
 }
@@ -927,12 +943,14 @@ impl HubShareProfile {
                 | "media-like"
                 | "tls-like"
                 | "openvpn-like"
+                | "udp-obfs"
                 | "tcp"
+                | "https"
                 | "quic"
                 | "raw-packet"
         ) {
             return Err(err(format!(
-                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|openvpn-like|tcp|quic|raw-packet)",
+                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)",
                 self.carrier
             )));
         }
@@ -1071,6 +1089,43 @@ impl HubShareProfile {
         {
             pairs.push(("quic_cc", percent_encode(cc)));
         }
+        if let Some(obfs) = &self.obfs_key {
+            pairs.push(("obfs_key", hex_encode(obfs)));
+        }
+        if let Some(auth) = &self.https_authority
+            && !auth.is_empty()
+        {
+            pairs.push(("https_authority", percent_encode(auth)));
+        }
+        if let Some(path) = &self.https_path
+            && !path.is_empty()
+        {
+            pairs.push(("https_path", percent_encode(path)));
+        }
+        if self.tls_fragment_hello == Some(true) {
+            pairs.push(("frag_hello", "1".to_owned()));
+        }
+        if let Some(d) = &self.quic_disguise
+            && !d.is_empty()
+            && d != "legacy"
+        {
+            pairs.push(("quic_disguise", percent_encode(d)));
+        }
+        if let Some(def) = &self.quic_wire_defense
+            && !def.is_empty()
+            && def != "standard"
+        {
+            pairs.push(("quic_defense", percent_encode(def)));
+        }
+        if self.quic_prefer_low_sport == Some(true) {
+            pairs.push(("quic_low_sport", "1".to_owned()));
+        }
+        if let Some(cap) = &self.tcp_raw_capsule
+            && !cap.is_empty()
+            && cap != "auto"
+        {
+            pairs.push(("tcp_capsule", percent_encode(cap)));
+        }
         if let Some(key) = &self.secrets.noise_private {
             pairs.push(("key", hex_encode(key)));
         }
@@ -1156,6 +1211,14 @@ impl HubShareProfile {
                     | "path_mtu"
                     | "quic_dg"
                     | "quic_cc"
+                    | "obfs_key"
+                    | "https_authority"
+                    | "https_path"
+                    | "frag_hello"
+                    | "quic_disguise"
+                    | "quic_defense"
+                    | "quic_low_sport"
+                    | "tcp_capsule"
                     | "key"
                     | "member"
                     | "psk"
@@ -1234,6 +1297,27 @@ impl HubShareProfile {
             Some(_) => return Err(err("invalid quic_dg (expected 0|1|true|false)")),
         };
         let quic_cc = map.get("quic_cc").cloned().filter(|s| !s.is_empty());
+        let obfs_key = map.get("obfs_key").map(|h| hex_decode_32(h)).transpose()?;
+        let https_authority = map
+            .get("https_authority")
+            .cloned()
+            .filter(|s| !s.is_empty());
+        let https_path = map.get("https_path").cloned().filter(|s| !s.is_empty());
+        let tls_fragment_hello = match map.get("frag_hello").map(String::as_str) {
+            None => None,
+            Some("1" | "true") => Some(true),
+            Some("0" | "false") => Some(false),
+            Some(_) => return Err(err("invalid frag_hello (expected 0|1|true|false)")),
+        };
+        let quic_disguise = map.get("quic_disguise").cloned().filter(|s| !s.is_empty());
+        let quic_wire_defense = map.get("quic_defense").cloned().filter(|s| !s.is_empty());
+        let quic_prefer_low_sport = match map.get("quic_low_sport").map(String::as_str) {
+            None => None,
+            Some("1" | "true") => Some(true),
+            Some("0" | "false") => Some(false),
+            Some(_) => return Err(err("invalid quic_low_sport (expected 0|1|true|false)")),
+        };
+        let tcp_raw_capsule = map.get("tcp_capsule").cloned().filter(|s| !s.is_empty());
         let secrets = HubShareSecrets {
             noise_private: map.get("key").map(|h| hex_decode_32(h)).transpose()?,
             member_pk8: map.get("member").map(|b| base64url_decode(b)).transpose()?,
@@ -1262,6 +1346,14 @@ impl HubShareProfile {
             path_mtu,
             quic_datagram,
             quic_cc,
+            obfs_key,
+            https_authority,
+            https_path,
+            tls_fragment_hello,
+            quic_disguise,
+            quic_wire_defense,
+            quic_prefer_low_sport,
+            tcp_raw_capsule,
             secrets,
         };
         parsed.validate()?;
@@ -1317,6 +1409,7 @@ impl HubShareProfile {
                 secrets.noise_psk = Some(hex_decode_32(psk_hex)?);
             }
         }
+        let obfs_key = cfg.obfs_key_hex.as_deref().map(hex_decode_32).transpose()?;
         let share = Self {
             name: name.map(str::to_owned),
             layer: cfg.layer.clone(),
@@ -1340,6 +1433,15 @@ impl HubShareProfile {
             path_mtu: (cfg.path_mtu != 1400).then_some(cfg.path_mtu),
             quic_datagram: (!cfg.quic_datagram).then_some(false),
             quic_cc: (cfg.quic_cc != "bbr").then(|| cfg.quic_cc.clone()),
+            obfs_key,
+            https_authority: cfg.https_authority.clone(),
+            https_path: cfg.https_path.clone(),
+            tls_fragment_hello: cfg.tls_fragment_hello.then_some(true),
+            quic_disguise: (cfg.quic_disguise != "legacy").then(|| cfg.quic_disguise.clone()),
+            quic_wire_defense: (cfg.quic_wire_defense != "standard")
+                .then(|| cfg.quic_wire_defense.clone()),
+            quic_prefer_low_sport: cfg.quic_prefer_low_sport.then_some(true),
+            tcp_raw_capsule: (cfg.tcp_raw_capsule != "auto").then(|| cfg.tcp_raw_capsule.clone()),
             secrets,
         };
         share.validate()?;
@@ -1372,9 +1474,13 @@ impl HubShareProfile {
                 self.remote
             ))
         })?;
-        if matches!(self.carrier.as_str(), "tcp" | "quic" | "raw-packet") && self.ca_der.is_none() {
+        if matches!(
+            self.carrier.as_str(),
+            "tcp" | "https" | "quic" | "raw-packet"
+        ) && self.ca_der.is_none()
+        {
             return Err(err(
-                "tcp/quic/raw-packet hub share URI is missing ca= (DER certificate)",
+                "tcp/https/quic/raw-packet hub share URI is missing ca= (DER certificate)",
             ));
         }
 
@@ -1425,8 +1531,11 @@ impl HubShareProfile {
         };
 
         let server_name = self.server_name.clone().or_else(|| {
-            matches!(self.carrier.as_str(), "tcp" | "quic" | "raw-packet")
-                .then(|| "hub.l2tunnel.internal".to_owned())
+            matches!(
+                self.carrier.as_str(),
+                "tcp" | "https" | "quic" | "raw-packet"
+            )
+            .then(|| "hub.l2tunnel.internal".to_owned())
         });
         let device = device_override
             .map(str::to_owned)
@@ -1472,6 +1581,23 @@ impl HubShareProfile {
             vni: None,
             socks_bind: None,
             auto_reconnect: false,
+            obfs_key_hex: self.obfs_key.map(|k| hex_encode(&k)),
+            https_authority: self.https_authority.clone(),
+            https_path: self.https_path.clone(),
+            tls_fragment_hello: self.tls_fragment_hello.unwrap_or(false),
+            quic_disguise: self
+                .quic_disguise
+                .clone()
+                .unwrap_or_else(|| "legacy".to_owned()),
+            quic_wire_defense: self
+                .quic_wire_defense
+                .clone()
+                .unwrap_or_else(|| "standard".to_owned()),
+            quic_prefer_low_sport: self.quic_prefer_low_sport.unwrap_or(false),
+            tcp_raw_capsule: self
+                .tcp_raw_capsule
+                .clone()
+                .unwrap_or_else(|| "auto".to_owned()),
         };
         client_cfg.validate().map_err(|e| err(e.to_string()))?;
 
@@ -2056,6 +2182,14 @@ mod tests {
             path_mtu: None,
             quic_datagram: None,
             quic_cc: None,
+            obfs_key: None,
+            https_authority: None,
+            https_path: None,
+            tls_fragment_hello: None,
+            quic_disguise: None,
+            quic_wire_defense: None,
+            quic_prefer_low_sport: None,
+            tcp_raw_capsule: None,
             secrets: HubShareSecrets::default(),
         };
         let tap_uri = tap_public.encode()?;
@@ -2095,6 +2229,14 @@ mod tests {
             path_mtu: None,
             quic_datagram: None,
             quic_cc: None,
+            obfs_key: None,
+            https_authority: None,
+            https_path: None,
+            tls_fragment_hello: None,
+            quic_disguise: None,
+            quic_wire_defense: None,
+            quic_prefer_low_sport: None,
+            tcp_raw_capsule: None,
             secrets: HubShareSecrets {
                 noise_private: Some([0x22; 32]),
                 member_pk8: Some(vec![0x33; 48]),
@@ -2143,6 +2285,8 @@ mod tests {
             tcp_bind: Some("127.0.0.1:8443".parse()?),
             quic_bind: None,
             raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
             vxlan_bind: None,
             domains: vec![HubDomainConfig {
                 domain_id: 10,

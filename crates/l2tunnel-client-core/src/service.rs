@@ -20,7 +20,7 @@ use tokio::{
 mod connection_reuse;
 pub mod device_mtu;
 mod prepared;
-pub use prepared::{Attachment, Client, Prepared, Server};
+pub use prepared::{Attachment, CarrierHardening, Client, Prepared, Server};
 mod carrier_local;
 mod common_local;
 mod common_reuse_local;

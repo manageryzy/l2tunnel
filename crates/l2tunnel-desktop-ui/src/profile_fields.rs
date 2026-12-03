@@ -56,12 +56,18 @@ impl Carriers {
         match self {
             Self::All => true,
             Self::UdpEndpoints => {
-                matches!(carrier, "" | "quic-like" | "media-like" | "openvpn-like")
+                matches!(
+                    carrier,
+                    "" | "quic-like" | "media-like" | "tls-like" | "udp-obfs" | "openvpn-like"
+                )
             }
-            Self::RemoteListen => matches!(carrier, "raw-packet" | "tcp" | "quic"),
-            Self::OuterTls => matches!(carrier, "openvpn-like" | "raw-packet" | "tcp" | "quic"),
+            Self::RemoteListen => matches!(carrier, "raw-packet" | "tcp" | "https" | "quic"),
+            Self::OuterTls => matches!(
+                carrier,
+                "openvpn-like" | "raw-packet" | "tcp" | "https" | "quic"
+            ),
             Self::RawPacket => carrier == "raw-packet",
-            Self::Maintained => matches!(carrier, "tcp" | "quic"),
+            Self::Maintained => matches!(carrier, "tcp" | "https" | "quic"),
         }
     }
 }
@@ -148,9 +154,12 @@ pub const FIELDS: &[Field] = &[
         Kind::Choice(&[
             "quic-like",
             "media-like",
+            "tls-like",
+            "udp-obfs",
             "openvpn-like",
             "raw-packet",
             "tcp",
+            "https",
             "quic",
         ]),
         "How the tunnel travels: quic-like and media-like are UDP that looks like QUIC or media.",

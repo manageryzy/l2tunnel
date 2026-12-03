@@ -35,7 +35,9 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
                 "--mode",
                 "--output",
                 "--udp-bind",
+                "--udp-obfs-bind",
                 "--tcp-bind",
+                "--https-bind",
                 "--quic-bind",
                 "--raw-bind",
                 "--vxlan-bind",
@@ -229,7 +231,9 @@ pub(super) fn parse(
                 .cloned()
                 .unwrap_or_else(|| "ik".to_owned());
             let udp_bind = parse_addr_opt(options, "--udp-bind")?;
+            let udp_obfs_bind = parse_addr_opt(options, "--udp-obfs-bind")?;
             let tcp_bind = parse_addr_opt(options, "--tcp-bind")?;
+            let https_bind = parse_addr_opt(options, "--https-bind")?;
             let quic_bind = parse_addr_opt(options, "--quic-bind")?;
             let raw_bind = parse_addr_opt(options, "--raw-bind")?;
             let vxlan_bind = parse_addr_opt(options, "--vxlan-bind")?;
@@ -274,6 +278,8 @@ pub(super) fn parse(
                 tcp_bind,
                 quic_bind,
                 raw_bind,
+                udp_obfs_bind,
+                https_bind,
                 vxlan_bind,
                 domains,
                 host_tuns,

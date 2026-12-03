@@ -100,9 +100,16 @@ impl Link {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let info = connection.info();
-        let layer = info.config.layer;
-        let (reader, writer) = tokio::io::split(connection);
+        let layer = connection.info().config.layer;
+        Self::full_stream(connection, layer)
+    }
+    /// Wrap any already-authenticated full-duplex `AsyncRead + AsyncWrite` stream
+    /// (e.g. `l2tunnel_https::H2Stream` or fragmented TLS stream).
+    pub fn full_stream<S>(stream: S, layer: PacketLayer) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: Box::pin(reader),
             writer: Box::pin(writer),

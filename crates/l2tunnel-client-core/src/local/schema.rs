@@ -189,6 +189,51 @@ pub struct HubStatusSnapshot {
     /// Configured authorized peers (server role).
     #[serde(default)]
     pub configured_peers: usize,
+    /// Advisory transport-hardening warnings (non-empty when weaker/legacy carrier settings are active).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carrier_warnings: Vec<String>,
+}
+
+/// Compute advisory transport-hardening warnings for a client or server carrier configuration.
+pub fn carrier_posture_warnings(
+    carrier: &str,
+    remote_port: Option<u16>,
+    sni_present: bool,
+    tcp_raw_capsule_active: bool,
+    quic_wire_defense: Option<&str>,
+    quic_prefer_low_sport: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if matches!(carrier, "openvpn-like" | "raw-packet") {
+        warnings.push(format!(
+            "carrier '{carrier}' uses deterministic framing without outer masking; prefer udp-obfs, quic (prelude/obfs), or https on restrictive paths"
+        ));
+    }
+    if carrier == "tcp" && tcp_raw_capsule_active {
+        warnings.push(
+            "TCP_RAW_CAPSULE active on tcp carrier; set tcp_raw_capsule=off or use carrier=https on strict TCP/NAT paths".to_owned(),
+        );
+    }
+    if matches!(carrier, "tcp" | "quic" | "https") && !sni_present {
+        warnings.push(format!(
+            "carrier '{carrier}' has no --sni hostname configured"
+        ));
+    }
+    if carrier == "tcp" && remote_port == Some(443) {
+        warnings.push(
+            "raw tcp carrier on port 443 without HTTP/2 framing; prefer carrier=https on port 443"
+                .to_owned(),
+        );
+    }
+    if carrier == "quic"
+        && matches!(quic_wire_defense, None | Some("") | Some("standard"))
+        && !quic_prefer_low_sport
+    {
+        warnings.push(
+            "standard QUIC without prelude/obfs or low-sport bind exposes unmasked QUIC Initial headers on restrictive paths".to_owned(),
+        );
+    }
+    warnings
 }
 fn deserialize_common<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

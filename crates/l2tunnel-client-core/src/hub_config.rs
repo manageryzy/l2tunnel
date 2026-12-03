@@ -9,7 +9,7 @@ use l2tunnel_handshake::{LocalSecret, PeerKey, Profile as NoiseProfile};
 use l2tunnel_hub::{
     ActiveCarrier, AssignedDebugInfo, HubClientOffer, HubCompression, HubDataPlaneMode, HubPeerId,
     HubProtectionSuite, HubServerTransportPolicy, IpPrefix, NoiseKey, PeerL2Policy, PeerL3Policy,
-    PeerQuotas, PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode,
+    PeerQuotas, PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode, TcpRawCapsuleMode,
 };
 use l2tunnel_identity::MemberPublicKey;
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
@@ -121,6 +121,34 @@ fn default_keepalive_secs() -> u16 {
 
 fn default_idle_timeout_secs() -> u16 {
     90
+}
+
+fn default_https_authority() -> String {
+    "allowed.example".to_owned()
+}
+
+fn default_https_path() -> String {
+    "/api/v1/stream".to_owned()
+}
+
+fn default_https_decoy_status() -> u16 {
+    404
+}
+
+fn default_quic_disguise() -> String {
+    "legacy".to_owned()
+}
+
+fn default_quic_wire_defense() -> String {
+    "standard".to_owned()
+}
+
+fn default_tcp_raw_capsule() -> String {
+    "auto".to_owned()
+}
+
+fn default_udp_replay_window_secs() -> u64 {
+    120
 }
 
 /// External remote VTEP entry attached to a server L2/VXLAN domain.
@@ -321,7 +349,49 @@ pub struct HubServerFileConfig {
     /// Wrap Fake TCP (`raw-packet`) packet-phase payloads in 5-byte `tls-like` Application Data headers.
     #[serde(default)]
     pub raw_tls_like_cover: bool,
-    /// Path to DER-encoded TLS leaf certificate (required when `tcp_bind`, `quic_bind`, or `raw_bind` is set).
+    /// Optional full-packet obfuscated UDP (`udp-obfs`) bind address.
+    #[serde(default)]
+    pub udp_obfs_bind: Option<SocketAddr>,
+    /// 32-byte pre-shared obfuscation key (64 hex chars; required when `udp_obfs_bind` is set).
+    #[serde(default)]
+    pub udp_obfs_key_hex: Option<String>,
+    /// Optional genuine HTTPS / HTTP/2 (`https`) bind address.
+    #[serde(default)]
+    pub https_bind: Option<SocketAddr>,
+    /// Canonical HTTPS `:authority` for `https_bind` (default `"allowed.example"`).
+    #[serde(default = "default_https_authority")]
+    pub https_authority: String,
+    /// Canonical HTTPS `:path` for `https_bind` (default `"/api/v1/stream"`).
+    #[serde(default = "default_https_path")]
+    pub https_path: String,
+    /// Optional local/upstream HTTP/1.1 decoy reverse-proxy target for unauthenticated HTTPS probers.
+    #[serde(default)]
+    pub https_decoy_upstream: Option<SocketAddr>,
+    /// Static decoy HTTP status when `https_decoy_upstream` is absent (default `404`).
+    #[serde(default = "default_https_decoy_status")]
+    pub https_decoy_status: u16,
+    /// Static decoy HTTP body when `https_decoy_upstream` is absent.
+    #[serde(default)]
+    pub https_decoy_body: Option<String>,
+    /// QUIC ALPN / framing disguise (`"legacy"` default or `"h3"`).
+    #[serde(default = "default_quic_disguise")]
+    pub quic_disguise: String,
+    /// QUIC outer UDP wire defense (`"standard"` default, `"prelude"`, or `"obfs"`).
+    #[serde(default = "default_quic_wire_defense")]
+    pub quic_wire_defense: String,
+    /// 32-byte QUIC outer obfuscation key (64 hex chars; required when `quic_wire_defense == "obfs"`).
+    #[serde(default)]
+    pub quic_obfs_key_hex: Option<String>,
+    /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
+    #[serde(default = "default_tcp_raw_capsule")]
+    pub tcp_raw_capsule: String,
+    /// Wall-clock skew window in seconds for timestamped M1 UDP anti-replay (default `120`; `0` disables).
+    #[serde(default = "default_udp_replay_window_secs")]
+    pub udp_replay_window_secs: u64,
+    /// Reject legacy untimestamped v1 UDP M1 offers (default `false` for backward compatibility).
+    #[serde(default)]
+    pub require_m1_timestamp: bool,
+    /// Path to DER-encoded TLS leaf certificate (required when `tcp_bind`, `quic_bind`, `https_bind`, or `raw_bind` is set).
     #[serde(default)]
     pub tls_cert_der: Option<PathBuf>,
     /// Path to DER-encoded TLS private key (required when `tcp_bind`, `quic_bind`, or `raw_bind` is set).
@@ -467,6 +537,30 @@ pub struct HubClientFileConfig {
     /// Enable bounded exponential auto-reconnect in standalone `hub-connect` (default `false`).
     #[serde(default)]
     pub auto_reconnect: bool,
+    /// 32-byte pre-shared obfuscation key (64 hex chars; required for `carrier == "udp-obfs"` or `quic_wire_defense == "obfs"`).
+    #[serde(default)]
+    pub obfs_key_hex: Option<String>,
+    /// Canonical HTTPS `:authority` for `carrier == "https"` or `quic_disguise == "h3"`.
+    #[serde(default)]
+    pub https_authority: Option<String>,
+    /// Canonical HTTPS `:path` for `carrier == "https"` or `quic_disguise == "h3"`.
+    #[serde(default)]
+    pub https_path: Option<String>,
+    /// Split the outbound TLS `ClientHello` record across the SNI hostname (`tcp` and `https`).
+    #[serde(default)]
+    pub tls_fragment_hello: bool,
+    /// QUIC ALPN / framing disguise (`"legacy"` default or `"h3"`).
+    #[serde(default = "default_quic_disguise")]
+    pub quic_disguise: String,
+    /// QUIC outer UDP wire defense (`"standard"` default, `"prelude"`, or `"obfs"`).
+    #[serde(default = "default_quic_wire_defense")]
+    pub quic_wire_defense: String,
+    /// Prefer client UDP `sport <= dport` on QUIC binds.
+    #[serde(default)]
+    pub quic_prefer_low_sport: bool,
+    /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
+    #[serde(default = "default_tcp_raw_capsule")]
+    pub tcp_raw_capsule: String,
 }
 
 /// Encode raw bytes as lowercase hexadecimal.
@@ -609,11 +703,78 @@ pub fn parse_hub_carrier(carrier: &str) -> io::Result<ActiveCarrier> {
         "media-like" => Ok(ActiveCarrier::MediaLike),
         "tls-like" => Ok(ActiveCarrier::TlsLike),
         "openvpn-like" => Ok(ActiveCarrier::OpenVpnLike),
+        "udp-obfs" => Ok(ActiveCarrier::UdpObfs),
         "tcp" => Ok(ActiveCarrier::TcpTls),
+        "https" => Ok(ActiveCarrier::HttpsH2),
         "quic" => Ok(ActiveCarrier::Quic),
         "raw-packet" => Ok(ActiveCarrier::RawPacket),
         other => Err(invalid(format!(
-            "invalid carrier '{other}' (expected quic-like|media-like|tls-like|openvpn-like|tcp|quic|raw-packet)"
+            "invalid carrier '{other}' (expected quic-like|media-like|tls-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)"
+        ))),
+    }
+}
+
+/// Parse a `tcp_raw_capsule` setting (`"auto"`, `"on"`, or `"off"`).
+pub fn parse_tcp_raw_capsule(text: &str) -> io::Result<TcpRawCapsuleMode> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(TcpRawCapsuleMode::Auto),
+        "on" | "true" | "1" => Ok(TcpRawCapsuleMode::On),
+        "off" | "false" | "0" => Ok(TcpRawCapsuleMode::Off),
+        other => Err(invalid(format!(
+            "invalid tcp_raw_capsule '{other}' (expected auto|on|off)"
+        ))),
+    }
+}
+
+/// Parse a `quic_disguise` setting (`"legacy"` or `"h3"`).
+pub fn parse_quic_disguise(
+    text: &str,
+    authority: Option<&str>,
+    path: Option<&str>,
+) -> io::Result<l2tunnel_quic::QuicDisguise> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "legacy" => Ok(l2tunnel_quic::QuicDisguise::Legacy),
+        "h3" | "http3" => {
+            let auth = authority
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("allowed.example");
+            let p = path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/api/v1/stream");
+            let h3 = l2tunnel_quic::Http3MasqueradeConfig::new(auth, p)
+                .map_err(|e| invalid(format!("invalid HTTP/3 masquerade target: {e}")))?;
+            Ok(l2tunnel_quic::QuicDisguise::Http3Masquerade(h3))
+        }
+        other => Err(invalid(format!(
+            "invalid quic_disguise '{other}' (expected legacy|h3)"
+        ))),
+    }
+}
+
+/// Parse a `quic_wire_defense` setting (`"standard"`, `"prelude"`, or `"obfs"`).
+pub fn parse_quic_wire_defense(
+    text: &str,
+    obfs_key_hex: Option<&str>,
+) -> io::Result<l2tunnel_quic::QuicWireDefense> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" => Ok(l2tunnel_quic::QuicWireDefense::Standard),
+        "prelude" => Ok(l2tunnel_quic::QuicWireDefense::default_prelude()),
+        "obfs" => {
+            let hex = obfs_key_hex.ok_or_else(|| {
+                invalid("quic_wire_defense='obfs' requires a 64-hex obfuscation key")
+            })?;
+            let key = decode_hex_32(hex, "quic_obfs_key_hex")?;
+            if key == [0u8; 32] {
+                return Err(invalid("QUIC obfuscation key must not be all-zero"));
+            }
+            Ok(l2tunnel_quic::QuicWireDefense::KeyedObfs {
+                key: Zeroizing::new(key),
+            })
+        }
+        other => Err(invalid(format!(
+            "invalid quic_wire_defense '{other}' (expected standard|prelude|obfs)"
         ))),
     }
 }
@@ -720,22 +881,57 @@ impl HubServerFileConfig {
             )));
         }
         if self.udp_bind.is_none()
+            && self.udp_obfs_bind.is_none()
             && self.tcp_bind.is_none()
+            && self.https_bind.is_none()
             && self.quic_bind.is_none()
             && self.raw_bind.is_none()
         {
             return Err(invalid(
-                "hub requires at least one of udp_bind, tcp_bind, quic_bind, or raw_bind",
+                "hub requires at least one of udp_bind, udp_obfs_bind, tcp_bind, https_bind, quic_bind, or raw_bind",
             ));
         }
-        if (self.tcp_bind.is_some() || self.quic_bind.is_some() || self.raw_bind.is_some())
+        if (self.tcp_bind.is_some()
+            || self.https_bind.is_some()
+            || self.quic_bind.is_some()
+            || self.raw_bind.is_some())
             && (self.tls_cert_der.is_none() || self.tls_key_der.is_none())
         {
             return Err(invalid(
-                "tcp_bind, quic_bind, and raw_bind require both tls_cert_der and tls_key_der",
+                "tcp_bind, https_bind, quic_bind, and raw_bind require both tls_cert_der and tls_key_der",
             ));
         }
+        if self.udp_obfs_bind.is_some() {
+            let key_hex = self
+                .udp_obfs_key_hex
+                .as_deref()
+                .ok_or_else(|| invalid("udp_obfs_bind requires udp_obfs_key_hex (64 hex chars)"))?;
+            let key = decode_hex_32(key_hex, "udp_obfs_key_hex")?;
+            if key == [0u8; 32] {
+                return Err(invalid("udp_obfs_key_hex must not be all-zero"));
+            }
+        }
         let _ = parse_quic_cc(&self.quic_cc)?;
+        let _ = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
+        let _ = parse_quic_disguise(
+            &self.quic_disguise,
+            Some(&self.https_authority),
+            Some(&self.https_path),
+        )?;
+        let _ = parse_quic_wire_defense(
+            &self.quic_wire_defense,
+            self.quic_obfs_key_hex
+                .as_deref()
+                .or(self.udp_obfs_key_hex.as_deref()),
+        )?;
+        if self.https_bind.is_some() {
+            l2tunnel_auth::https_request::Request::new(
+                &self.https_authority,
+                &self.https_path,
+                l2tunnel_core::ConfigDigest([0; 32]),
+            )
+            .map_err(|e| invalid(format!("invalid https_authority/https_path: {e:?}")))?;
+        }
         if !(1280..=9000).contains(&self.max_device_mtu) {
             return Err(invalid("max_device_mtu must be 1280..=9000"));
         }
@@ -953,54 +1149,105 @@ impl HubServerFileConfig {
                 );
             }
         }
-        let (server_tls, quic_server_config) =
-            if self.tcp_bind.is_some() || self.quic_bind.is_some() || self.raw_bind.is_some() {
-                let cert_path = resolve_path(
-                    base_dir,
-                    self.tls_cert_der
-                        .as_deref()
-                        .ok_or_else(|| invalid("missing tls_cert_der"))?,
-                );
-                let key_path = resolve_path(
-                    base_dir,
-                    self.tls_key_der
-                        .as_deref()
-                        .ok_or_else(|| invalid("missing tls_key_der"))?,
-                );
-                let cert_der = read_bounded(&cert_path, MAX_CERT_DER_BYTES)?;
-                let key_der = read_bounded(&key_path, MAX_CERT_DER_BYTES)?;
-                let tls = if self.tcp_bind.is_some() || self.raw_bind.is_some() {
-                    Some(
-                        ServerTls::from_der(std::slice::from_ref(&cert_der), &key_der)
-                            .map_err(|e| invalid(format!("server TLS credentials: {e:?}")))?,
-                    )
-                } else {
-                    None
-                };
-                let quic = if self.quic_bind.is_some() {
-                    let mut tuning = hub_quic_transport_tuning();
-                    tuning.congestion_control = parse_quic_cc(&self.quic_cc)?;
-                    Some(
-                        QuicServerConfig::from_der(
-                            std::slice::from_ref(&cert_der),
-                            &key_der,
-                            hub_quic_profile(),
-                            hub_quic_limits(
-                                self.max_sessions,
-                                Duration::from_secs(self.handshake_timeout_secs),
-                            ),
-                        )
-                        .map_err(|e| invalid(format!("server QUIC credentials: {e}")))?
-                        .with_transport_tuning(tuning)
-                        .map_err(|e| invalid(format!("server QUIC transport tuning: {e}")))?,
-                    )
-                } else {
-                    None
-                };
-                (tls, quic)
+        let (server_tls, quic_server_config, https_server_tls) = if self.tcp_bind.is_some()
+            || self.https_bind.is_some()
+            || self.quic_bind.is_some()
+            || self.raw_bind.is_some()
+        {
+            let cert_path = resolve_path(
+                base_dir,
+                self.tls_cert_der
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing tls_cert_der"))?,
+            );
+            let key_path = resolve_path(
+                base_dir,
+                self.tls_key_der
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing tls_key_der"))?,
+            );
+            let cert_der = read_bounded(&cert_path, MAX_CERT_DER_BYTES)?;
+            let key_der = read_bounded(&key_path, MAX_CERT_DER_BYTES)?;
+            let tls = if self.tcp_bind.is_some() || self.raw_bind.is_some() {
+                Some(
+                    ServerTls::from_der(std::slice::from_ref(&cert_der), &key_der)
+                        .map_err(|e| invalid(format!("server TLS credentials: {e:?}")))?,
+                )
             } else {
-                (None, None)
+                None
             };
+            let quic = if self.quic_bind.is_some() {
+                let mut tuning = hub_quic_transport_tuning();
+                tuning.congestion_control = parse_quic_cc(&self.quic_cc)?;
+                let disguise = parse_quic_disguise(
+                    &self.quic_disguise,
+                    Some(&self.https_authority),
+                    Some(&self.https_path),
+                )?;
+                let defense = parse_quic_wire_defense(
+                    &self.quic_wire_defense,
+                    self.quic_obfs_key_hex
+                        .as_deref()
+                        .or(self.udp_obfs_key_hex.as_deref()),
+                )?;
+                Some(
+                    QuicServerConfig::from_der(
+                        std::slice::from_ref(&cert_der),
+                        &key_der,
+                        hub_quic_profile(),
+                        hub_quic_limits(
+                            self.max_sessions,
+                            Duration::from_secs(self.handshake_timeout_secs),
+                        ),
+                    )
+                    .map_err(|e| invalid(format!("server QUIC credentials: {e}")))?
+                    .with_transport_tuning(tuning)
+                    .map_err(|e| invalid(format!("server QUIC transport tuning: {e}")))?
+                    .with_disguise(disguise)
+                    .map_err(|e| invalid(format!("server QUIC disguise: {e}")))?
+                    .with_wire_defense(defense)
+                    .map_err(|e| invalid(format!("server QUIC wire defense: {e}")))?,
+                )
+            } else {
+                None
+            };
+            let https_tls = if self.https_bind.is_some() {
+                let decoy = if let Some(target) = self.https_decoy_upstream {
+                    l2tunnel_https::DecoyPolicy::UpstreamHttp { target }
+                } else {
+                    l2tunnel_https::DecoyPolicy::Static {
+                        status: self.https_decoy_status,
+                        content_type: "text/plain; charset=utf-8".to_owned(),
+                        body: self
+                            .https_decoy_body
+                            .as_deref()
+                            .unwrap_or("not found\n")
+                            .as_bytes()
+                            .to_vec(),
+                    }
+                };
+                Some(
+                    l2tunnel_https::ServerTls::from_der(std::slice::from_ref(&cert_der), &key_der)
+                        .map_err(|e| invalid(format!("server HTTPS credentials: {e:?}")))?
+                        .with_window_size(4 * 1024 * 1024)?
+                        .with_decoy(decoy)?,
+                )
+            } else {
+                None
+            };
+            (tls, quic, https_tls)
+        } else {
+            (None, None, None)
+        };
+        let udp_obfs_key = if self.udp_obfs_bind.is_some() {
+            let hex = self
+                .udp_obfs_key_hex
+                .as_deref()
+                .ok_or_else(|| invalid("missing udp_obfs_key_hex"))?;
+            Some(Zeroizing::new(decode_hex_32(hex, "udp_obfs_key_hex")?))
+        } else {
+            None
+        };
 
         let mut fabric = HubFabric::new(mode)?;
         if let Some(vxlan_bind) = self.vxlan_bind {
@@ -1087,6 +1334,9 @@ impl HubServerFileConfig {
             max_device_mtu: self.max_device_mtu,
             max_path_mtu: self.max_path_mtu,
             default_rate_budget_bps: self.default_rate_budget_bps,
+            udp_replay_window_secs: self.udp_replay_window_secs,
+            require_m1_timestamp: self.require_m1_timestamp,
+            tcp_raw_capsule: parse_tcp_raw_capsule(&self.tcp_raw_capsule)?,
             ..HubServerTransportPolicy::default()
         };
         let server_cfg = HubServerConfig {
@@ -1103,6 +1353,12 @@ impl HubServerFileConfig {
             raw_bind: self.raw_bind,
             raw_mark: self.raw_mark,
             raw_tls_like_cover: self.raw_tls_like_cover,
+            udp_obfs_bind: self.udp_obfs_bind,
+            udp_obfs_key,
+            https_bind: self.https_bind,
+            https_server_tls,
+            https_authority: self.https_authority.clone(),
+            https_path: self.https_path.clone(),
             max_sessions: self.max_sessions,
             handshake_timeout: Duration::from_secs(self.handshake_timeout_secs),
             transport_policy,
@@ -1204,12 +1460,41 @@ impl HubClientFileConfig {
         let pkcs8 = decode_hex(&self.member_pkcs8_hex)?;
         let _ = MemberKey::from_pkcs8(&pkcs8)
             .map_err(|e| invalid(format!("invalid member_pkcs8_hex: {e:?}")))?;
-        if matches!(self.carrier.as_str(), "tcp" | "quic" | "raw-packet")
-            && self.tls_ca_der.is_none()
+        if matches!(
+            self.carrier.as_str(),
+            "tcp" | "https" | "quic" | "raw-packet"
+        ) && self.tls_ca_der.is_none()
         {
             return Err(invalid(
-                "tcp, quic, and raw-packet carriers require tls_ca_der",
+                "tcp, https, quic, and raw-packet carriers require tls_ca_der",
             ));
+        }
+        if self.carrier == "udp-obfs" {
+            let hex = self
+                .obfs_key_hex
+                .as_deref()
+                .ok_or_else(|| invalid("udp-obfs carrier requires obfs_key_hex (64 hex chars)"))?;
+            let key = decode_hex_32(hex, "obfs_key_hex")?;
+            if key == [0u8; 32] {
+                return Err(invalid("obfs_key_hex must not be all-zero"));
+            }
+        }
+        let _ = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
+        let _ = parse_quic_disguise(
+            &self.quic_disguise,
+            self.https_authority.as_deref(),
+            self.https_path.as_deref(),
+        )?;
+        let _ = parse_quic_wire_defense(&self.quic_wire_defense, self.obfs_key_hex.as_deref())?;
+        if self.carrier == "https" {
+            let auth = self.https_authority.as_deref().unwrap_or("allowed.example");
+            let path = self.https_path.as_deref().unwrap_or("/api/v1/stream");
+            l2tunnel_auth::https_request::Request::new(
+                auth,
+                path,
+                l2tunnel_core::ConfigDigest([0; 32]),
+            )
+            .map_err(|e| invalid(format!("invalid https_authority/https_path: {e:?}")))?;
         }
         if let Some(pin) = &self.server_pin_sha256 {
             let _ = decode_hex_32(pin, "server_pin_sha256")?;
@@ -1267,7 +1552,10 @@ impl HubClientFileConfig {
         let mut offer = HubClientOffer::for_carrier(active_carrier);
         match engine_lc.as_str() {
             "" | "swift-fec" => {
-                if !matches!(active_carrier, ActiveCarrier::TcpTls) {
+                if !matches!(
+                    active_carrier,
+                    ActiveCarrier::TcpTls | ActiveCarrier::HttpsH2
+                ) {
                     offer.preferred_mode = HubDataPlaneMode::SwiftFec;
                 }
             }
@@ -1306,6 +1594,11 @@ impl HubClientFileConfig {
         offer.idle_timeout_secs = self.idle_timeout_secs;
         if matches!(active_carrier, ActiveCarrier::Quic) && !self.quic_datagram {
             offer.capabilities &= !l2tunnel_hub::capabilities::QUIC_DATAGRAM;
+        }
+        if matches!(active_carrier, ActiveCarrier::HttpsH2)
+            || parse_tcp_raw_capsule(&self.tcp_raw_capsule)? == TcpRawCapsuleMode::Off
+        {
+            offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
         }
         Ok(Some(offer))
     }
@@ -1371,20 +1664,62 @@ impl HubClientFileConfig {
             "openvpn-like" => HubClientCarrier::OpenVpnLike {
                 remote: self.remote,
             },
+            "udp-obfs" => {
+                let hex = self
+                    .obfs_key_hex
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing obfs_key_hex for udp-obfs"))?;
+                let key = Zeroizing::new(decode_hex_32(hex, "obfs_key_hex")?);
+                HubClientCarrier::UdpObfs {
+                    remote: self.remote,
+                    key,
+                }
+            }
             "tcp" => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
-                    .map_err(|e| invalid(format!("client TLS config: {e:?}")))?;
+                    .map_err(|e| invalid(format!("client TLS config: {e:?}")))?
+                    .with_fragment_hello(self.tls_fragment_hello);
                 HubClientCarrier::TcpTls {
                     remote: self.remote,
                     tls,
                     server_name,
                 }
             }
+            "https" => {
+                let (ca_der, sni, pin, server_name) = load_tls_parts()?;
+                let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
+                    &[ca_der],
+                    sni,
+                    pin,
+                    self.tls_fragment_hello,
+                )
+                .map_err(|e| invalid(format!("client HTTPS config: {e:?}")))?
+                .with_window_size(4 * 1024 * 1024)?;
+                let authority = self
+                    .https_authority
+                    .clone()
+                    .unwrap_or_else(default_https_authority);
+                let path = self.https_path.clone().unwrap_or_else(default_https_path);
+                HubClientCarrier::HttpsH2 {
+                    remote: self.remote,
+                    tls,
+                    server_name,
+                    authority,
+                    path,
+                }
+            }
             "quic" => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let mut tuning = hub_quic_transport_tuning();
                 tuning.congestion_control = parse_quic_cc(&self.quic_cc)?;
+                let disguise = parse_quic_disguise(
+                    &self.quic_disguise,
+                    self.https_authority.as_deref(),
+                    self.https_path.as_deref(),
+                )?;
+                let defense =
+                    parse_quic_wire_defense(&self.quic_wire_defense, self.obfs_key_hex.as_deref())?;
                 let qcfg = QuicClientConfig::from_der_roots_with_policy(
                     &[ca_der],
                     sni,
@@ -1394,7 +1729,12 @@ impl HubClientFileConfig {
                 )
                 .map_err(|e| invalid(format!("client QUIC config: {e}")))?
                 .with_transport_tuning(tuning)
-                .map_err(|e| invalid(format!("client QUIC transport tuning: {e}")))?;
+                .map_err(|e| invalid(format!("client QUIC transport tuning: {e}")))?
+                .with_disguise(disguise)
+                .map_err(|e| invalid(format!("client QUIC disguise: {e}")))?
+                .with_wire_defense(defense)
+                .map_err(|e| invalid(format!("client QUIC wire defense: {e}")))?
+                .with_prefer_low_sport(self.quic_prefer_low_sport);
                 HubClientCarrier::Quic {
                     remote: self.remote,
                     config: qcfg,
@@ -1587,7 +1927,9 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
         "ok": true,
         "mode": format!("{:?}", snap.mode),
         "udp_addr": snap.udp_addr.map(|a| a.to_string()),
+        "udp_obfs_addr": snap.udp_obfs_addr.map(|a| a.to_string()),
         "tcp_addr": snap.tcp_addr.map(|a| a.to_string()),
+        "https_addr": snap.https_addr.map(|a| a.to_string()),
         "quic_addr": snap.quic_addr.map(|a| a.to_string()),
         "raw_addr": snap.raw_addr.map(|a| a.to_string()),
         "configured_peers": snap.configured_peers,
@@ -2147,6 +2489,10 @@ pub struct HubInitRequest {
     pub quic_bind: Option<SocketAddr>,
     /// Optional Fake TCP (`raw-packet`) IPv4 bind address (Linux/Android).
     pub raw_bind: Option<SocketAddr>,
+    /// Optional full-packet obfuscated UDP (`udp-obfs`) bind address.
+    pub udp_obfs_bind: Option<SocketAddr>,
+    /// Optional genuine HTTPS / HTTP/2 (`https`) bind address.
+    pub https_bind: Option<SocketAddr>,
     /// Optional shared VXLAN VTEP bind address.
     pub vxlan_bind: Option<SocketAddr>,
     /// Initial L2/VXLAN domains.
@@ -2176,21 +2522,30 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
     let secret = random_32()?;
     let pub_key = LocalSecret::new(secret.clone()).public_key();
 
-    let (tls_cert_der, tls_key_der, pin_hex) =
-        if req.tcp_bind.is_some() || req.quic_bind.is_some() || req.raw_bind.is_some() {
-            let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
-                .map_err(|e| io::Error::other(format!("TLS cert generation failed: {e}")))?;
-            let cert_der = cert.cert.der().to_vec();
-            let key_der = cert.signing_key.serialize_der();
-            let pin = encode_hex(digest(&SHA256, &cert_der).as_ref());
-            let cert_name = PathBuf::from("server.cert.der");
-            let key_name = PathBuf::from("server.key.der");
-            fs::write(req.output_dir.join(&cert_name), &cert_der)?;
-            write_secret_file(&req.output_dir.join(&key_name), &key_der)?;
-            (Some(cert_name), Some(key_name), Some(pin))
-        } else {
-            (None, None, None)
-        };
+    let (tls_cert_der, tls_key_der, pin_hex) = if req.tcp_bind.is_some()
+        || req.https_bind.is_some()
+        || req.quic_bind.is_some()
+        || req.raw_bind.is_some()
+    {
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
+            .map_err(|e| io::Error::other(format!("TLS cert generation failed: {e}")))?;
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+        let pin = encode_hex(digest(&SHA256, &cert_der).as_ref());
+        let cert_name = PathBuf::from("server.cert.der");
+        let key_name = PathBuf::from("server.key.der");
+        fs::write(req.output_dir.join(&cert_name), &cert_der)?;
+        write_secret_file(&req.output_dir.join(&key_name), &key_der)?;
+        (Some(cert_name), Some(key_name), Some(pin))
+    } else {
+        (None, None, None)
+    };
+
+    let udp_obfs_key_hex = if req.udp_obfs_bind.is_some() {
+        Some(encode_hex(&*random_32()?))
+    } else {
+        None
+    };
 
     let cfg = HubServerFileConfig {
         version: HUB_CONFIG_VERSION,
@@ -2204,6 +2559,20 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
         raw_bind: req.raw_bind,
         raw_mark: default_raw_mark(),
         raw_tls_like_cover: false,
+        udp_obfs_bind: req.udp_obfs_bind,
+        udp_obfs_key_hex,
+        https_bind: req.https_bind,
+        https_authority: default_https_authority(),
+        https_path: default_https_path(),
+        https_decoy_upstream: None,
+        https_decoy_status: default_https_decoy_status(),
+        https_decoy_body: None,
+        quic_disguise: default_quic_disguise(),
+        quic_wire_defense: default_quic_wire_defense(),
+        quic_obfs_key_hex: None,
+        tcp_raw_capsule: default_tcp_raw_capsule(),
+        udp_replay_window_secs: default_udp_replay_window_secs(),
+        require_m1_timestamp: false,
         tls_cert_der,
         tls_key_der,
         vxlan_bind: req.vxlan_bind,
@@ -2321,18 +2690,29 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
     });
     server_cfg.validate()?;
 
-    let (tls_ca_der, server_pin_sha256) =
-        if matches!(req.carrier.as_str(), "tcp" | "quic" | "raw-packet") {
-            let cert_rel = server_cfg.tls_cert_der.clone().ok_or_else(|| {
-                invalid("hub-server.json has no tls_cert_der for tcp/quic/raw-packet client")
-            })?;
-            let cert_bytes =
-                read_bounded(&resolve_path(&req.hub_dir, &cert_rel), MAX_CERT_DER_BYTES)?;
-            let pin = encode_hex(digest(&SHA256, &cert_bytes).as_ref());
-            (Some(cert_rel), Some(pin))
-        } else {
-            (None, None)
-        };
+    let (tls_ca_der, server_pin_sha256) = if matches!(
+        req.carrier.as_str(),
+        "tcp" | "https" | "quic" | "raw-packet"
+    ) {
+        let cert_rel = server_cfg.tls_cert_der.clone().ok_or_else(|| {
+            invalid("hub-server.json has no tls_cert_der for tcp/https/quic/raw-packet client")
+        })?;
+        let cert_bytes = read_bounded(&resolve_path(&req.hub_dir, &cert_rel), MAX_CERT_DER_BYTES)?;
+        let pin = encode_hex(digest(&SHA256, &cert_bytes).as_ref());
+        (Some(cert_rel), Some(pin))
+    } else {
+        (None, None)
+    };
+    let obfs_key_hex = if req.carrier == "udp-obfs" {
+        server_cfg.udp_obfs_key_hex.clone()
+    } else if req.carrier == "quic" && server_cfg.quic_wire_defense == "obfs" {
+        server_cfg
+            .quic_obfs_key_hex
+            .clone()
+            .or_else(|| server_cfg.udp_obfs_key_hex.clone())
+    } else {
+        None
+    };
 
     let layer = match mode.packet_layer() {
         PacketLayer::Ethernet => "tap",
@@ -2350,7 +2730,10 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
         psk_hex,
         member_pkcs8_hex: encode_hex(&member_pkcs8),
         tls_ca_der,
-        server_name: if matches!(req.carrier.as_str(), "tcp" | "quic" | "raw-packet") {
+        server_name: if matches!(
+            req.carrier.as_str(),
+            "tcp" | "https" | "quic" | "raw-packet"
+        ) {
             Some("hub.l2tunnel.internal".to_owned())
         } else {
             None
@@ -2376,6 +2759,22 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
         vni: None,
         socks_bind: None,
         auto_reconnect: false,
+        obfs_key_hex,
+        https_authority: if matches!(req.carrier.as_str(), "https" | "quic") {
+            Some(server_cfg.https_authority.clone())
+        } else {
+            None
+        },
+        https_path: if matches!(req.carrier.as_str(), "https" | "quic") {
+            Some(server_cfg.https_path.clone())
+        } else {
+            None
+        },
+        tls_fragment_hello: false,
+        quic_disguise: server_cfg.quic_disguise.clone(),
+        quic_wire_defense: server_cfg.quic_wire_defense.clone(),
+        quic_prefer_low_sport: false,
+        tcp_raw_capsule: server_cfg.tcp_raw_capsule.clone(),
     };
     client_cfg.validate()?;
 
@@ -2459,6 +2858,14 @@ const HUB_CONNECT_PROFILE_OPTIONS: &[&str] = &[
     "--vxlan-peer",
     "--vni",
     "--socks-bind",
+    "--obfs-key-hex",
+    "--https-authority",
+    "--https-path",
+    "--tls-fragment-hello",
+    "--quic-disguise",
+    "--quic-wire-defense",
+    "--quic-prefer-low-sport",
+    "--tcp-raw-capsule",
 ];
 
 const HUB_SERVE_PROFILE_OPTIONS: &[&str] = &["--config", "--mode", "--hub-control-socket"];
@@ -2570,6 +2977,30 @@ pub fn prepare_hub_profile_with_attachment(
                         .map_err(|_| invalid("invalid --socks-bind IP:PORT"))?,
                 );
             }
+            if let Some(key) = options.get("--obfs-key-hex") {
+                cfg.obfs_key_hex = Some(key.clone());
+            }
+            if let Some(auth) = options.get("--https-authority") {
+                cfg.https_authority = Some(auth.clone());
+            }
+            if let Some(p) = options.get("--https-path") {
+                cfg.https_path = Some(p.clone());
+            }
+            if let Some(frag) = options.get("--tls-fragment-hello") {
+                cfg.tls_fragment_hello = matches!(frag.as_str(), "1" | "true" | "yes" | "on");
+            }
+            if let Some(d) = options.get("--quic-disguise") {
+                cfg.quic_disguise = d.clone();
+            }
+            if let Some(def) = options.get("--quic-wire-defense") {
+                cfg.quic_wire_defense = def.clone();
+            }
+            if let Some(ls) = options.get("--quic-prefer-low-sport") {
+                cfg.quic_prefer_low_sport = matches!(ls.as_str(), "1" | "true" | "yes" | "on");
+            }
+            if let Some(cap) = options.get("--tcp-raw-capsule") {
+                cfg.tcp_raw_capsule = cap.clone();
+            }
             let (layer, _) = cfg.validate()?;
             let attachment = custom_attachment.unwrap_or_else(|| {
                 crate::service::Attachment::new(layer, move || {
@@ -2641,6 +3072,8 @@ mod tests {
             tcp_bind: Some("127.0.0.1:8443".parse().map_err(io::Error::other)?),
             quic_bind: Some("127.0.0.1:8444".parse().map_err(io::Error::other)?),
             raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
             vxlan_bind: Some("127.0.0.1:4789".parse().map_err(io::Error::other)?),
             domains: vec![
                 HubDomainConfig {
@@ -2824,6 +3257,8 @@ mod tests {
             tcp_bind: None,
             quic_bind: None,
             raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
             vxlan_bind: None,
             domains: Vec::new(),
             host_tuns: Vec::new(),
@@ -2857,6 +3292,8 @@ mod tests {
             tcp_bind: None,
             quic_bind: None,
             raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
             vxlan_bind: None,
             domains: Vec::new(),
             host_tuns: Vec::new(),

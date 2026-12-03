@@ -39,6 +39,8 @@ pub struct Parts {
     /// Observations produced by the actual member admission path.
     pub info: Info,
     origin: Instant,
+    #[allow(dead_code)]
+    pub(in crate::secure_udp) udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
 }
 impl Parts {
     /// Original Noise clock origin for installing and servicing selected Records.
@@ -54,8 +56,9 @@ impl MemberState {
                 "legacy member custody is not selected initial authority",
             ));
         };
+        let (socket, udp_obfs) = self.socket.into_udp_with_obfs()?;
         Ok(Authenticated(Parts {
-            socket: self.socket.into_udp()?,
+            socket,
             initial,
             cover: self.cover,
             bootstrap: self.bootstrap,
@@ -64,6 +67,7 @@ impl MemberState {
             deadline: self.deadline,
             info: self.info,
             origin: self.origin,
+            udp_obfs,
         }))
     }
 }

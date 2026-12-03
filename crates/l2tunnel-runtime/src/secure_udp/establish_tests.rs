@@ -92,7 +92,7 @@ fn packet_class(bytes: &[u8]) -> u8 {
     };
     match body.first() {
         Some(&GATE_TAG) => match body.get(3) {
-            Some(1) => 1,
+            Some(1 | 5) => 1,
             Some(2) => 2,
             Some(3) => 4,
             _ => 0,
@@ -1287,6 +1287,117 @@ async fn dynamic_nat_client_establishes_over_unconnected_responder_socket() {
             .expect("client connected peer"),
         server_addr
     );
+}
+
+#[tokio::test]
+async fn udp_obfs_establishes_common_noise_and_rejects_wrong_obfs_key() {
+    let obfs = Arc::new(security::udp_obfs::UdpObfs::new(&[0x5Cu8; 32]).expect("valid obfs key"));
+    let (client, server, path) = pair().await;
+    let client_cfg = config(
+        path,
+        cover::Appearance::QuicLike,
+        hs::Role::Initiator,
+        hs::Profile::Ik,
+    );
+    let server_cfg = config(
+        path,
+        cover::Appearance::QuicLike,
+        hs::Role::Responder,
+        hs::Profile::Ik,
+    );
+    let origin = Instant::now();
+    let end = origin + Duration::from_secs(3);
+    let mut admission = ServerAdmission::new(
+        server_cfg,
+        peers(),
+        gate::Secret::new([1; 32]),
+        gate::Secret::new([2; 32]),
+        origin,
+    )
+    .expect("admission");
+    admission.set_udp_obfs(Some(Arc::clone(&obfs)));
+    let mut client_entropy = Entropy::new(61);
+    let mut server_entropy = Entropy::new(71);
+    let mut obs1 = |_| {};
+    let (client_res, server_res) = tokio::join!(
+        connect_tuned_with_obfs(
+            client,
+            client_cfg,
+            identity(hs::Role::Initiator, hs::Profile::Ik),
+            gate::Secret::new([1; 32]),
+            end,
+            &mut client_entropy,
+            &mut obs1,
+            Tuning::Off,
+            Some(Arc::clone(&obfs)),
+        ),
+        accept(
+            server,
+            identity(hs::Role::Responder, hs::Profile::Ik),
+            &mut admission,
+            end,
+            &mut server_entropy,
+        )
+    );
+    let client_est = client_res.expect("obfs client Noise completion");
+    let server_est = server_res.expect("obfs server Noise completion");
+    assert_eq!(client_est.binding, server_est.binding);
+    assert!(client_est.udp_obfs.is_some());
+    assert!(server_est.udp_obfs.is_some());
+
+    // Wrong obfuscation key must never reach gate admission or complete Noise.
+    let (bad_client, bad_server, bad_path) = pair().await;
+    let bad_client_cfg = config(
+        bad_path,
+        cover::Appearance::QuicLike,
+        hs::Role::Initiator,
+        hs::Profile::Ik,
+    );
+    let bad_server_cfg = config(
+        bad_path,
+        cover::Appearance::QuicLike,
+        hs::Role::Responder,
+        hs::Profile::Ik,
+    );
+    let wrong_obfs =
+        Arc::new(security::udp_obfs::UdpObfs::new(&[0xC5u8; 32]).expect("valid wrong obfs key"));
+    let bad_origin = Instant::now();
+    let bad_end = bad_origin + Duration::from_millis(600);
+    let mut bad_admission = ServerAdmission::new(
+        bad_server_cfg,
+        peers(),
+        gate::Secret::new([1; 32]),
+        gate::Secret::new([2; 32]),
+        bad_origin,
+    )
+    .expect("bad admission");
+    bad_admission.set_udp_obfs(Some(obfs));
+    let mut ce2 = Entropy::new(81);
+    let mut se2 = Entropy::new(91);
+    let mut obs2 = |_| {};
+    let (c_err, s_err) = tokio::join!(
+        connect_tuned_with_obfs(
+            bad_client,
+            bad_client_cfg,
+            identity(hs::Role::Initiator, hs::Profile::Ik),
+            gate::Secret::new([1; 32]),
+            bad_end,
+            &mut ce2,
+            &mut obs2,
+            Tuning::Off,
+            Some(wrong_obfs),
+        ),
+        accept(
+            bad_server,
+            identity(hs::Role::Responder, hs::Profile::Ik),
+            &mut bad_admission,
+            bad_end,
+            &mut se2,
+        )
+    );
+    assert!(matches!(c_err, Err(Error::Deadline)));
+    assert!(matches!(s_err, Err(Error::Deadline)));
+    assert_eq!(bad_admission.statistics(), gate::GateStatistics::default());
 }
 
 #[path = "establish_tuning_tests.rs"]

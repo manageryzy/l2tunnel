@@ -940,7 +940,11 @@ impl super::Driver {
                         }
                     }
                     if swap_now {
-                        let new_udp = UdpIo::new(standby);
+                        let obfs = match socket {
+                            IoOwner::Udp(u) => u.obfs_clone(),
+                            _ => None,
+                        };
+                        let new_udp = UdpIo::new_with_obfs(standby, obfs);
                         self.credit_mark_buffers_dirty();
                         self.credit_observe_udp(&new_udp)?;
                         *socket = IoOwner::Udp(new_udp);
@@ -1082,7 +1086,11 @@ impl super::Driver {
                     let _ = standby.socket.try_send(&confirm);
                     let _ = standby.socket.try_send(&confirm);
                 }
-                let new_udp = UdpIo::new(standby.socket);
+                let obfs = match socket {
+                    IoOwner::Udp(u) => u.obfs_clone(),
+                    _ => None,
+                };
+                let new_udp = UdpIo::new_with_obfs(standby.socket, obfs);
                 self.credit_mark_buffers_dirty();
                 self.credit_observe_udp(&new_udp)?;
                 *socket = IoOwner::Udp(new_udp);

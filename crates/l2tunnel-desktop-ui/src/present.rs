@@ -179,6 +179,8 @@ pub fn carrier_words(outer: &str, cover: &str) -> String {
         "quic-like" => Some("looks like QUIC"),
         "media-like" => Some("looks like media streaming"),
         "openvpn-like" => Some("looks like OpenVPN"),
+        "udp-obfs" => Some("obfuscated UDP (full-packet ChaCha20 XOR)"),
+        "https" => Some("HTTPS / HTTP/2 over TLS 1.3"),
         "—" | "" => None,
         _ => None,
     };

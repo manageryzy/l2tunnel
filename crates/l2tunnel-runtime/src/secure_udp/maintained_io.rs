@@ -164,15 +164,57 @@ impl Carrier {
         base: SessionConfig,
         maximum_capacity_bytes: usize,
     ) -> io::Result<Self> {
-        if request.kind != Kind::TlsStream
-            || request.duplex != link.info().duplex
+        if request.kind != Kind::TlsStream || link.is_https() {
+            return Err(invalid(
+                "actual TLS policy differs from requested maintained carrier",
+            ));
+        }
+        Self::tls_or_https(link, limits, request, base, base, maximum_capacity_bytes)
+    }
+
+    /// Preflight new retained HTTPS/HTTP2 backing (`Kind::HttpsH2`, strictly zero raw TCP capsule).
+    ///
+    /// `expected_lane` is the derived `l2tunnel_https::Config::session_config()` that binds
+    /// `base` together with the HTTPS `:authority`, `:path`, and stream bounds.
+    pub fn https(
+        link: tls::Link,
+        limits: tls::Limits,
+        request: Request,
+        base: SessionConfig,
+        expected_lane: SessionConfig,
+        maximum_capacity_bytes: usize,
+    ) -> io::Result<Self> {
+        if request.kind != Kind::HttpsH2 || !link.is_https() {
+            return Err(invalid(
+                "actual HTTPS policy differs from requested maintained carrier",
+            ));
+        }
+        Self::tls_or_https(
+            link,
+            limits,
+            request,
+            base,
+            expected_lane,
+            maximum_capacity_bytes,
+        )
+    }
+
+    fn tls_or_https(
+        link: tls::Link,
+        limits: tls::Limits,
+        request: Request,
+        base: SessionConfig,
+        expected_first: SessionConfig,
+        maximum_capacity_bytes: usize,
+    ) -> io::Result<Self> {
+        if request.duplex != link.info().duplex
             || request.policy != link.policy_digest(limits)?
             || request.geometry.framing_bytes != tls::FRAMING_BYTES
             || request.geometry.max_record_bytes != limits.max_record_bytes
             || request.geometry.max_bootstrap_bytes > limits.max_record_bytes
         {
             return Err(invalid(
-                "actual TLS policy differs from requested maintained carrier",
+                "actual stream policy differs from requested maintained carrier",
             ));
         }
         let info = link.info();
@@ -187,7 +229,7 @@ impl Carrier {
             request,
             base,
             [Some(lane(info.first)), info.second.map(lane)],
-            [Some(base), info.second.map(|_| base)],
+            [Some(expected_first), info.second.map(|_| base)],
             link.setup_deadline(),
         )?;
         let plan = tls::Plan::new(&link, limits)?;

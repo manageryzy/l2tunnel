@@ -1194,6 +1194,53 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
         vni,
         socks_bind: None,
         auto_reconnect: true,
+        obfs_key_hex: val
+            .get("obfs_key_hex")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        https_authority: val
+            .get("https_authority")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        https_path: val
+            .get("https_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        tls_fragment_hello: val
+            .get("tls_fragment_hello")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        quic_disguise: val
+            .get("quic_disguise")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("legacy")
+            .to_owned(),
+        quic_wire_defense: val
+            .get("quic_wire_defense")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("standard")
+            .to_owned(),
+        quic_prefer_low_sport: val
+            .get("quic_prefer_low_sport")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        tcp_raw_capsule: val
+            .get("tcp_raw_capsule")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_owned(),
     };
     cfg.validate()?;
     Ok((cfg, tap_mac))

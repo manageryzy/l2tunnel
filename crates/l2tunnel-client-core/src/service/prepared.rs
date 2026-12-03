@@ -242,6 +242,37 @@ pub(super) struct Data {
     pub attachment: Attachment,
     pub transport: Transport,
 }
+/// Optional transport carrier-hardening knobs attached to a [`Prepared`] Common plan.
+/// Defaults preserve exact legacy wire compatibility.
+#[derive(Clone)]
+pub struct CarrierHardening {
+    /// Optional full-packet ChaCha20 XOR masking for `--carrier udp-obfs`.
+    pub udp_obfs: Option<Arc<l2tunnel_security::udp_obfs::UdpObfs>>,
+    /// Optional explicit wall-clock `HelloV2` replay window in seconds (`None` = runtime default).
+    pub udp_replay_window_secs: Option<u64>,
+    /// Whether `--carrier tcp` may arm single-connection `TCP_RAW_CAPSULE` (`Auto`, `On`, `Off`).
+    pub tcp_raw_capsule: l2tunnel_hub::TcpRawCapsuleMode,
+    /// QUIC ALPN / framing disguise (`Legacy` or `Http3Masquerade`).
+    pub quic_disguise: l2tunnel_quic::QuicDisguise,
+    /// QUIC outer UDP wire defense (`Standard`, `DummyPrelude`, or `KeyedObfs`).
+    pub quic_wire_defense: l2tunnel_quic::QuicWireDefense,
+    /// Prefer client UDP `sport <= dport` when binding ephemeral QUIC sockets.
+    pub quic_prefer_low_sport: bool,
+}
+
+impl Default for CarrierHardening {
+    fn default() -> Self {
+        Self {
+            udp_obfs: None,
+            udp_replay_window_secs: None,
+            tcp_raw_capsule: l2tunnel_hub::TcpRawCapsuleMode::Auto,
+            quic_disguise: l2tunnel_quic::QuicDisguise::Legacy,
+            quic_wire_defense: l2tunnel_quic::QuicWireDefense::Standard,
+            quic_prefer_low_sport: false,
+        }
+    }
+}
+
 /// Immutable validated plan for one explicit backend. Clone retains exact identity. A newly
 /// prepared plan is a different operation even with equivalent visible settings.
 #[derive(Clone)]
@@ -249,6 +280,7 @@ pub struct Prepared {
     pub(super) identity: Arc<()>,
     pub(super) data: Arc<Data>,
     pub(super) udp_socket_protector: Option<UdpSocketProtector>,
+    pub(super) hardening: CarrierHardening,
 }
 type UdpSocketProtector = l2tunnel_runtime::secure_udp::transport::UdpSocketProtector;
 impl Prepared {
@@ -312,6 +344,13 @@ impl Prepared {
             attachment,
             Transport::HubServer(Arc::new(plan)),
         )
+    }
+    /// Attach explicit transport carrier-hardening policy (UDP obfuscation, replay window,
+    /// TCP raw-capsule mode, QUIC disguise/wire-defense) to this prepared plan.
+    pub fn with_carrier_hardening(mut self, hardening: CarrierHardening) -> Self {
+        self.identity = Arc::new(());
+        self.hardening = hardening;
+        self
     }
     /// Require platform protection of each freshly bound client UDP socket before
     /// connecting it or starting authentication. A failed protection stops setup.
@@ -751,6 +790,33 @@ impl Prepared {
                             .map_err(io::Error::other)?;
                         }
                     }
+                    (
+                        OuterTransport::Https(_),
+                        OuterClient::Https {
+                            server_name,
+                            authority,
+                            path,
+                            ..
+                        },
+                    ) => {
+                        if server_name.is_empty()
+                            || server_name.len() > 253
+                            || server_name.as_bytes().contains(&0)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid HTTPS verification name",
+                            ));
+                        }
+                        l2tunnel_auth::https_request::Request::new(
+                            authority,
+                            path,
+                            l2tunnel_core::ConfigDigest([0; 32]),
+                        )
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPS target")
+                        })?;
+                    }
                     _ => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -784,6 +850,21 @@ impl Prepared {
                             )
                             .map_err(io::Error::other)?;
                         }
+                    }
+                    (
+                        OuterTransport::Https(_),
+                        OuterServer::Https {
+                            authority, path, ..
+                        },
+                    ) => {
+                        l2tunnel_auth::https_request::Request::new(
+                            authority,
+                            path,
+                            l2tunnel_core::ConfigDigest([0; 32]),
+                        )
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPS target")
+                        })?;
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -1006,6 +1087,7 @@ impl Prepared {
         Ok(Self {
             identity: Arc::new(()),
             udp_socket_protector: None,
+            hardening: CarrierHardening::default(),
             data: Arc::new(Data {
                 connection,
                 endpoint,

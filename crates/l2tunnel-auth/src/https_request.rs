@@ -5,7 +5,8 @@
 //! arbitrary I/O or replace the later fresh member challenge exchange.
 use super::*;
 
-const DOMAIN: &[u8] = b"l2tunnel/https-h2-request/v1\0";
+const DOMAIN_H2: &[u8] = b"l2tunnel/https-h2-request/v1\0";
+const DOMAIN_H3: &[u8] = b"l2tunnel/quic-h3-request/v1\0";
 /// Fixed public proof size: version, member, nonce and Ed25519 signature.
 pub const PROOF_BYTES: usize = 129;
 
@@ -71,14 +72,25 @@ impl Proof {
     }
 }
 
+fn domain_for(transport: ChannelTransport) -> Option<&'static [u8]> {
+    match transport {
+        ChannelTransport::HttpsH2 => Some(DOMAIN_H2),
+        ChannelTransport::QuicH3 => Some(DOMAIN_H3),
+        ChannelTransport::TcpTls | ChannelTransport::QuicTls | ChannelTransport::OpenVpnLikeTls => {
+            None
+        }
+    }
+}
+
 fn transcript(
     binding: &CallerVerifiedChannel,
     config: SessionConfig,
     request: &Request,
     prefix: &[u8],
 ) -> Zeroizing<Vec<u8>> {
+    let domain = domain_for(binding.transport).unwrap_or(DOMAIN_H2);
     let mut value = Zeroizing::new(Vec::with_capacity(1024));
-    value.extend_from_slice(DOMAIN);
+    value.extend_from_slice(domain);
     value.extend_from_slice(&binding.exporter[..]);
     value.extend_from_slice(&binding.server.0);
     value.push(layer_byte(config.layer));
@@ -104,8 +116,8 @@ pub fn sign(
     config: SessionConfig,
     request: &Request,
 ) -> Result<Proof, Error> {
-    if binding.transport != ChannelTransport::HttpsH2 {
-        return Err(Error::Configuration("HTTPS transport required"));
+    if domain_for(binding.transport).is_none() {
+        return Err(Error::Configuration("HTTPS/H3 transport required"));
     }
     let mut value = [0; PROOF_BYTES];
     value[0] = 1;
@@ -138,7 +150,7 @@ impl Attempt {
         request: &Request,
     ) -> Result<MemberPublicKey, Error> {
         if std::mem::replace(&mut self.used, true)
-            || binding.transport != ChannelTransport::HttpsH2
+            || domain_for(binding.transport).is_none()
             || proof.len() != PROOF_BYTES
             || proof[0] != 1
         {
@@ -197,6 +209,7 @@ mod tests {
             binding(ChannelTransport::TcpTls, 3, 4),
             binding(ChannelTransport::QuicTls, 3, 4),
             binding(ChannelTransport::OpenVpnLikeTls, 3, 4),
+            binding(ChannelTransport::QuicH3, 3, 4),
             binding(ChannelTransport::HttpsH2, 9, 4),
             binding(ChannelTransport::HttpsH2, 3, 9),
         ] {

@@ -243,7 +243,8 @@ impl LocalSnapshot {
         };
         let mut value = Self::observed(lanes, snapshot);
         let carrier = maintained.map_or(Carrier::CommonUdp, |request| match request.kind {
-            l2tunnel_runtime::secure_udp::maintained::Kind::TlsStream => Carrier::CommonTls,
+            l2tunnel_runtime::secure_udp::maintained::Kind::TlsStream
+            | l2tunnel_runtime::secure_udp::maintained::Kind::HttpsH2 => Carrier::CommonTls,
             l2tunnel_runtime::secure_udp::maintained::Kind::QuicDatagram => Carrier::CommonQuic,
         });
         value.capabilities.requested_carrier = carrier;

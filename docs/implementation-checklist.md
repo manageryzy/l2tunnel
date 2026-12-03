@@ -136,6 +136,7 @@ engine preparation, switching, and runtime integration across Common profiles.
 | Secure UDP diagnostics | SGD-01..SGD-14 | [Capture and setup evidence](modules/secure-udp-diagnostics.md) | implemented bounded IPv4/options/setup/quote/counter observations; all 16 fresh captures verified and checkpoint saved; finite native/kernel evidence retains eight failed 80 targets |
 | VXLAN | VX-01..VX-09 | [Overlay design](overlay-and-carriers.md) | `VX-01..08` closed on Linux; Windows/Android `VX-09` open |
 | Multi-client hub | Hub (L2/VXLAN/L3) | [Multi-client hub](modules/multi-client-hub.md) | `l2tunnel-hub`, `l2tunnel-switch`, `l2tunnel-router`, `l2tunnel-runtime::hub`, 4-scenario Linux netns verified |
+| Carrier hardening | CH-01..CH-15 | [Carrier hardening](modules/carrier-hardening.md) | Pure-Rust `udp-obfs`, `https` H2 + fallback handler, QUIC `DummyPrelude`/`KeyedObfs`/`h3`/`sport<=dport`, ClientHello record splitting, `HelloV2`/`M1` anti-replay, `tcp-raw-capsule=off` |
 | UDP covers | UDP-01..UDP-16 | [Carrier design](overlay-and-carriers.md) | selected authenticated bootstrap; UDP-only is its own gate |
 | CLI/GUI/native clients | CL-01..CL-39 | [Client plan](client-design.md) | shared client-core/local API v5; Linux GUI & Android emulator verified, formal Windows/physical Android hardware runs open |
 | Python parity | P-* below | [Parity matrix](mode-parity.md) | actual byte codecs/recovery and test traces (49 catalog entries) |

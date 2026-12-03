@@ -26,6 +26,7 @@ l2tunnel-tcp-proxy = { path = "../l2tunnel-tcp-proxy" }
 l2tunnel-qos = { path = "../l2tunnel-qos" }
 l2tunnel-aligned = { path = "../l2tunnel-aligned" }
 l2tunnel-quic = { path = "../l2tunnel-quic" }
+l2tunnel-https = { path = "../l2tunnel-https" }
 l2tunnel-active = { path = "../l2tunnel-active" }
 l2tunnel-flow-control = { path = "../l2tunnel-flow-control" }
 l2tunnel-pipeline = { path = "../l2tunnel-pipeline" }

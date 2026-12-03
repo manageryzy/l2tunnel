@@ -2652,11 +2652,16 @@ impl Driver {
         kind: performance::WireKind,
     ) -> io::Result<()> {
         let origin = self.origin;
-        self.handed_sampled(socket, bytes, kind, || clock(origin, Instant::now()))
+        self.handed_sampled_via(
+            |wire| try_send_udp(socket, wire),
+            bytes,
+            kind,
+            || clock(origin, Instant::now()),
+        )
     }
-    fn handed_sampled(
+    fn handed_sampled_via(
         &mut self,
-        socket: &tokio::net::UdpSocket,
+        mut send_wire: impl FnMut(&[u8]) -> io::Result<usize>,
         bytes: usize,
         kind: performance::WireKind,
         sample: impl FnOnce() -> io::Result<u64>,
@@ -2669,7 +2674,7 @@ impl Driver {
         self.outer = self.outer.checked_add(1).ok_or_else(exhausted)?;
         self.counters.wire_packets = self.counters.wire_packets.saturating_add(1);
         self.counters.wire_bytes = self.counters.wire_bytes.saturating_add(cost as u64);
-        match try_send_udp(socket, &self.buffers.wire[..bytes]) {
+        match send_wire(&self.buffers.wire[..bytes]) {
             Ok(sent) if sent == bytes => {
                 self.counters.socket_accepted_packets =
                     self.counters.socket_accepted_packets.saturating_add(1);
@@ -2759,6 +2764,7 @@ impl Driver {
             Err(error) => Err(error),
         }
     }
+    #[cfg(test)]
     fn send(
         &mut self,
         socket: &tokio::net::UdpSocket,
@@ -2767,9 +2773,67 @@ impl Driver {
     ) -> io::Result<()> {
         self.send_sampled(socket, now, instant, Instant::now)
     }
+    pub(super) fn send_udp_io_sampled(
+        &mut self,
+        socket: &mut carrier::UdpIo,
+        now: u64,
+        instant: Instant,
+        sample: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
+        let (raw, obfs, obfs_buf) = socket.split_send_parts();
+        self.send_udp_sampled_inner(
+            raw,
+            |bytes| {
+                if let Some(obfs) = obfs {
+                    let wire_len = security::udp_obfs::OBFS_SALT_BYTES
+                        .checked_add(bytes.len())
+                        .ok_or_else(exhausted)?;
+                    if obfs_buf.len() < wire_len {
+                        obfs_buf.resize(wire_len, 0);
+                    }
+                    let mut salt = [0u8; security::udp_obfs::OBFS_SALT_BYTES];
+                    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+                        .map_err(|_| io::Error::other("system randomness unavailable"))?;
+                    let sealed_len = obfs
+                        .seal(salt, bytes, &mut obfs_buf[..wire_len])
+                        .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
+                    let w = try_send_udp(raw, &obfs_buf[..sealed_len])?;
+                    if w != sealed_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "partial obfuscated UDP write",
+                        ));
+                    }
+                    Ok(bytes.len())
+                } else {
+                    try_send_udp(raw, bytes)
+                }
+            },
+            now,
+            instant,
+            sample,
+        )
+    }
+    #[cfg(test)]
     pub(super) fn send_sampled(
         &mut self,
         socket: &tokio::net::UdpSocket,
+        now: u64,
+        instant: Instant,
+        sample: impl FnMut() -> Instant,
+    ) -> io::Result<()> {
+        self.send_udp_sampled_inner(
+            socket,
+            |bytes| try_send_udp(socket, bytes),
+            now,
+            instant,
+            sample,
+        )
+    }
+    fn send_udp_sampled_inner(
+        &mut self,
+        socket: &tokio::net::UdpSocket,
+        mut send_wire: impl FnMut(&[u8]) -> io::Result<usize>,
         now: u64,
         instant: Instant,
         mut sample: impl FnMut() -> Instant,
@@ -2841,9 +2905,12 @@ impl Driver {
             }
             if let Some(bytes) = self.tail(instant)? {
                 let origin = self.origin;
-                self.handed_sampled(socket, bytes, performance::WireKind::Bootstrap, || {
-                    clock(origin, sample().max(instant))
-                })?;
+                self.handed_sampled_via(
+                    &mut send_wire,
+                    bytes,
+                    performance::WireKind::Bootstrap,
+                    || clock(origin, sample().max(instant)),
+                )?;
                 emitted += 1;
                 continue;
             }
@@ -2852,19 +2919,20 @@ impl Driver {
             }
             if let Some(bytes) = self.prepare_control(now)? {
                 let origin = self.origin;
-                self.handed_sampled(socket, bytes, performance::WireKind::Control, || {
-                    clock(origin, sample().max(instant))
-                })?;
+                self.handed_sampled_via(
+                    &mut send_wire,
+                    bytes,
+                    performance::WireKind::Control,
+                    || clock(origin, sample().max(instant)),
+                )?;
                 emitted += 1;
                 continue;
             }
             if self.common.is_some() {
                 let origin = self.origin;
-                if self.send_common_user_sampled(
-                    now,
-                    |bytes| try_send_udp(socket, bytes),
-                    || clock(origin, sample()).map(|at| at.max(now)),
-                )? {
+                if self.send_common_user_sampled(now, &mut send_wire, || {
+                    clock(origin, sample()).map(|at| at.max(now))
+                })? {
                     emitted += 1;
                     continue;
                 }

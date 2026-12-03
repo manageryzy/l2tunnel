@@ -772,6 +772,7 @@ where
     if origin >= setup_deadline {
         return Err(common_setup_expired());
     }
+    let udp_obfs = parts.udp_obfs.clone();
     let (socket, driver) = Driver::new_common(parts, contract, origin, |socket, driver| {
         Ok((socket, owner::StateCell::new(driver)?))
     })?;
@@ -780,7 +781,7 @@ where
     }
     Ok(PreparedRuntime {
         device,
-        socket: socket.into(),
+        socket: carrier::IoOwner::from_udp(socket, udp_obfs),
         driver,
         setup_deadline,
     })

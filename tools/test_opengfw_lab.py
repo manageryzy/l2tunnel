@@ -289,6 +289,173 @@ class OpenGfwLabTests(unittest.TestCase):
                     handshake_timeout=5.0,
                 )
 
+    def test_run_active_probes_requires_root(self) -> None:
+        with mock.patch("os.geteuid", return_value=1000):
+            with self.assertRaises(PermissionError):
+                opengfw_lab.run_active_probes(
+                    lab_prefix="ogfw",
+                    daemon_bin=Path("/nonexistent/l2tunneld"),
+                    ctl_bin=Path("/nonexistent/l2tunnelctl"),
+                    output_dir=Path("/tmp/unused"),
+                    state_dir=Path("/run/l2tunnel-labs"),
+                )
+
+    def test_hardened_carriers_and_composite_rules(self) -> None:
+        for expected in (
+            "tcp-allowed",
+            "tcp-no-capsule",
+            "hub-tcp-allowed",
+            "udp-obfs",
+            "hub-udp-obfs",
+            "quic-h3-prelude",
+            "hub-quic-h3-prelude",
+            "quic-prelude-blocked-sni",
+            "quic-obfs",
+            "hub-quic-obfs",
+            "quic-obfs-blocked-sni",
+            "https",
+            "hub-https",
+            "https-fragmented-blocked-sni",
+        ):
+            self.assertIn(expected, opengfw_lab.CARRIER_BY_ID)
+        composite = opengfw_lab.render_ruleset_yaml(opengfw_lab.RULESET_BY_ID["gfw-composite"])
+        self.assertIn("google.com", composite)
+        self.assertIn("blocked.example", composite)
+        self.assertIn("https-decoy-hub", opengfw_lab.ACTIVE_PROBE_SCENARIOS)
+        self.assertIn("hub-replay-r2", opengfw_lab.ACTIVE_PROBE_SCENARIOS)
+
+    def test_hardened_bundle_generation_wires_common_and_hub_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def fake_common(argv: list[str], *, timeout: float = 30.0) -> str:
+                if "wizard" in argv:
+                    out_dir = Path(argv[argv.index("--output") + 1])
+                    for role in ("server", "client"):
+                        (out_dir / role).mkdir(parents=True, exist_ok=True)
+                        (out_dir / role / "common-plan.json").write_text("{}")
+                        pol = out_dir / role / "maintained-policy.json"
+                        pol.write_text(json.dumps({"version": 1, "transport": {"kind": "tls", "record_timeout_micros": 1000000}}))
+                        (out_dir / role / "profile.json").write_text(
+                            json.dumps(
+                                {
+                                    "options": {
+                                        "--carrier": argv[argv.index("--carrier") + 1],
+                                        "--record-profile": "common",
+                                        "--maintained-policy": str(pol),
+                                    }
+                                }
+                            )
+                        )
+                return ""
+
+            tune_calls: list[tuple[str, int]] = []
+
+            def fake_tune(plan_path: Path, carrier: str, *, ctl_bin: Path, device_mtu: int = 1500, path_mtu: int = 1500) -> None:
+                tune_calls.append((carrier, path_mtu))
+
+            with (
+                mock.patch.object(opengfw_lab, "run_cmd", side_effect=fake_common),
+                mock.patch.object(opengfw_lab, "tune_common_plan_for_carrier", side_effect=fake_tune),
+            ):
+                b_obfs = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["udp-obfs"],
+                    root / "udp-obfs",
+                    ctl_bin=Path("/bin/true"),
+                )
+                b_https = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["https-fragmented-blocked-sni"],
+                    root / "https-frag",
+                    ctl_bin=Path("/bin/true"),
+                )
+                b_quic = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["quic-h3-prelude"],
+                    root / "quic-h3",
+                    ctl_bin=Path("/bin/true"),
+                )
+                b_tcp = opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["tcp-no-capsule"],
+                    root / "tcp-nocap",
+                    ctl_bin=Path("/bin/true"),
+                )
+
+            self.assertEqual(b_obfs["client_argv"][b_obfs["client_argv"].index("--carrier") + 1], "udp-obfs")
+            self.assertIn("--obfs-key", b_obfs["client_argv"])
+            self.assertIn(("quic-like", 1492), tune_calls)
+
+            self.assertEqual(b_https["client_argv"][b_https["client_argv"].index("--carrier") + 1], "https")
+            self.assertEqual(b_https["client_argv"][b_https["client_argv"].index("--tls-fragment-hello") + 1], "on")
+            self.assertEqual(b_https["expected_proto"], "tcp")
+            pol_doc = json.loads((root / "https-frag" / "client" / "maintained-policy.json").read_text())
+            self.assertEqual(pol_doc["transport"]["kind"], "https")
+
+            self.assertEqual(b_quic["client_argv"][b_quic["client_argv"].index("--quic-disguise") + 1], "h3")
+            self.assertEqual(b_quic["client_argv"][b_quic["client_argv"].index("--quic-wire-defense") + 1], "prelude")
+            self.assertEqual(b_quic["client_argv"][b_quic["client_argv"].index("--quic-prefer-low-sport") + 1], "on")
+
+            self.assertEqual(b_tcp["server_argv"][b_tcp["server_argv"].index("--tcp-raw-capsule") + 1], "off")
+
+            # Hub v2 hardened bundles patch hub-server.json and client-client.json cleanly.
+            hub_cmds: list[list[str]] = []
+
+            def fake_hub(argv: list[str], *, timeout: float = 30.0) -> str:
+                hub_cmds.append(argv)
+                if "init" in argv:
+                    out_dir = Path(argv[argv.index("--output") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "hub-server.json").write_text(json.dumps({"version": 1}))
+                elif "add-peer" in argv:
+                    out_dir = Path(argv[argv.index("--hub-dir") + 1])
+                    (out_dir / "client-client.json").write_text(json.dumps({"version": 1}))
+                return ""
+
+            with mock.patch.object(opengfw_lab, "run_cmd", side_effect=fake_hub):
+                opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["hub-udp-obfs"],
+                    root / "hub-obfs",
+                    ctl_bin=Path("/bin/true"),
+                )
+                opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["hub-https"],
+                    root / "hub-https",
+                    ctl_bin=Path("/bin/true"),
+                )
+                opengfw_lab.generate_carrier_bundle(
+                    opengfw_lab.CARRIER_BY_ID["hub-quic-obfs"],
+                    root / "hub-qobfs",
+                    ctl_bin=Path("/bin/true"),
+                )
+            self.assertIn("--udp-obfs-bind", hub_cmds[0])
+            self.assertIn("--https-bind", hub_cmds[2])
+            obfs_srv = json.loads((root / "hub-obfs" / "hub-server.json").read_text())
+            self.assertTrue(obfs_srv["require_m1_timestamp"])
+            self.assertEqual(obfs_srv["udp_obfs_key_hex"], opengfw_lab.DEFAULT_TEST_OBFS_KEY_HEX)
+            qobfs_cli = json.loads((root / "hub-qobfs" / "client-client.json").read_text())
+            self.assertEqual(qobfs_cli["quic_wire_defense"], "obfs")
+            self.assertEqual(qobfs_cli["obfs_key_hex"], opengfw_lab.DEFAULT_TEST_OBFS_KEY_HEX)
+
+    def test_markdown_report_renders_active_probes_section(self) -> None:
+        receipt = {
+            "opengfw": {"repo": opengfw_lab.OPENGFW_REPO, "commit": opengfw_lab.OPENGFW_COMMIT, "sha256": "abc"},
+            "binaries": {"l2tunneld_sha256": "def"},
+            "carriers": [],
+            "rulesets": [],
+            "cells": [],
+            "active_probes": [
+                {
+                    "id": "https-decoy-hub",
+                    "passed": True,
+                    "elapsed_seconds": 1.25,
+                    "checks": {"h1_get": {"ok": True}, "h2_get": {"ok": True}},
+                    "error": "",
+                }
+            ],
+        }
+        md = opengfw_lab.render_markdown_report(receipt)
+        self.assertIn("## 4. Active Probing & Replay Resistance", md)
+        self.assertIn("`https-decoy-hub`", md)
+        self.assertIn("h1_get=ok; h2_get=ok", md)
+
 
 if __name__ == "__main__":
     unittest.main()

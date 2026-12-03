@@ -2,18 +2,25 @@
 //! No native/runtime/CLI qualification, physical flush or clean-drain promise.
 mod body;
 mod setup;
+use bytes::{Buf, Bytes};
 use l2tunnel_auth::{SessionConfig, SessionInfo, https_request::Request};
 use l2tunnel_core::ConfigDigest;
 use ring::digest::{SHA256, digest};
-pub use setup::{ClientTls, ServerTls, client_full, client_half, server_full, server_half};
+pub use rustls::pki_types::ServerName;
+pub use setup::{
+    ClientTls, DecoyPolicy, ServerTls, client_full, client_half, probe_http2_get, server_full,
+    server_half,
+};
 use std::{
     io,
     pin::Pin,
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    task::JoinHandle,
     time::{Instant, Sleep},
 };
 use zeroize::Zeroizing;
@@ -96,9 +103,141 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 pub(crate) struct Lane<I> {
-    body: body::Body<body::FlushIo<tokio_rustls::TlsStream<I>>>,
+    body: body::Body<
+        body::FlushIo<tokio_rustls::TlsStream<l2tunnel_auth::fragment::FragmentingIo<I>>>,
+    >,
     info: SessionInfo,
     root: Zeroizing<[u8; 32]>,
+}
+
+/// Verified TLS 1.3 + HTTP/2 streaming `AsyncRead + AsyncWrite` tunnel adapter
+/// extracted from a full-duplex [`Session`].
+///
+/// Runs the underlying `h2` connection driver on a dedicated Tokio task so
+/// concurrent `tokio::io::split` readers and writers never steal socket wakers,
+/// while preserving TLS 1.3 AEAD, `h2` framing, and member-authenticated channel binding.
+pub struct H2Stream {
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    chunk: Bytes,
+    generation: Arc<body::Witness>,
+    staged: u64,
+    shutdown: bool,
+    info: SessionInfo,
+    driver_task: JoinHandle<()>,
+}
+
+impl H2Stream {
+    /// Authenticated session metadata from TLS + HTTP/2 + Ed25519 member exchange.
+    pub fn info(&self) -> &SessionInfo {
+        &self.info
+    }
+
+    fn flush_ready(&self) -> bool {
+        self.generation.data.load(Ordering::Acquire) >= self.staged
+            && (!self.shutdown || self.generation.end.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for H2Stream {
+    fn drop(&mut self) {
+        self.driver_task.abort();
+    }
+}
+
+impl AsyncRead for H2Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.chunk.is_empty() {
+            match self.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => self.chunk = chunk,
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+            }
+            if self.chunk.is_empty() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        let n = out.remaining().min(self.chunk.len());
+        out.put_slice(&self.chunk[..n]);
+        self.chunk.advance(n);
+        if let Err(e) = self.recv.flow_control().release_capacity(n) {
+            return Poll::Ready(Err(io::Error::other(e)));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H2Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown || self.generation.is_closed() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.send.reserve_capacity(data.len().min(16_384));
+        let capacity = match self.send.poll_capacity(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Some(Ok(n))) if n > 0 => n,
+            Poll::Ready(Some(Ok(_))) => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+            Poll::Ready(None) => {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+        };
+        let n = data.len().min(capacity).min(16_384);
+        self.staged = self
+            .staged
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("HTTPS DATA count exhausted"))?;
+        self.send
+            .send_data(Bytes::copy_from_slice(&data[..n]), false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.generation.is_closed() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        self.generation.register_flush_waker(cx);
+        if self.flush_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.generation.is_closed() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        Poll::Pending
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.shutdown {
+            self.send
+                .send_data(Bytes::new(), true)
+                .map_err(io::Error::other)?;
+            self.shutdown = true;
+        }
+        self.as_mut().poll_flush(cx)
+    }
 }
 /// Local ownership/staging observation; no peer delivery or native qualification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +290,56 @@ impl<I: AsyncRead + AsyncWrite + Unpin> Session<I> {
             ready: false,
         }
     }
+    /// Extract the underlying verified HTTP/2 full-duplex stream as an
+    /// `AsyncRead + AsyncWrite` [`H2Stream`] (only valid for freshly established
+    /// [`Duplex::Full`] sessions with no staged records).
+    ///
+    /// Spawns a dedicated Tokio task to drive the underlying `h2` connection so
+    /// concurrent `tokio::io::split` readers and writers never contend over the
+    /// underlying socket waker.
+    pub fn into_full_stream(mut self) -> io::Result<(H2Stream, SessionInfo)>
+    where
+        I: Send + 'static,
+    {
+        if self.config.duplex != Duplex::Full || self.out.is_some() || self.ready || self.head != 0
+        {
+            return Err(invalid("HTTPS full stream requires idle Full session"));
+        }
+        let mut lanes = self
+            .lanes
+            .take()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        if lanes.len() != 1 {
+            return Err(invalid("HTTPS full stream requires single lane"));
+        }
+        let lane = lanes.remove(0);
+        let info = lane.info;
+        let parts = lane.body.into_parts();
+        let mut driver = parts.driver;
+        let drv_witness = Arc::clone(&parts.generation);
+        let driver_task = tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| match driver.poll(cx) {
+                Ok(()) => Poll::Pending,
+                Err(e) => Poll::Ready(Err::<(), io::Error>(e)),
+            })
+            .await;
+            drv_witness.mark_closed();
+        });
+        Ok((
+            H2Stream {
+                send: parts.send,
+                recv: parts.recv,
+                chunk: parts.chunk,
+                generation: parts.generation,
+                staged: parts.staged,
+                shutdown: parts.shutdown,
+                info,
+                driver_task,
+            },
+            info,
+        ))
+    }
+
     /// Original authenticated session identities, in canonical lane order.
     pub fn info(&self) -> impl Iterator<Item = &SessionInfo> {
         self.lanes.iter().flatten().map(|l| &l.info)

@@ -120,7 +120,7 @@ pub async fn connect_observed(
 ) -> Result<Established, Error> {
     let mut report = Reporter::new(observe);
     let result = Box::pin(super::connect_inner(
-        SocketBacking::Udp(socket),
+        SocketBacking::Udp(super::UdpBacking::plain(socket)),
         config,
         identity,
         admission,
@@ -159,8 +159,9 @@ pub async fn accept_observed(
 ) -> Result<Established, Error> {
     let mut report = Reporter::new(observe);
     report.server(admission.statistics());
+    let obfs = admission.inner.udp_obfs().cloned();
     let result = Box::pin(super::accept_inner(
-        SocketBacking::Udp(socket),
+        SocketBacking::Udp(super::UdpBacking::with_obfs(socket, obfs)),
         identity,
         &mut admission.inner,
         deadline,

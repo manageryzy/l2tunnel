@@ -170,6 +170,7 @@ impl MaintainedPolicy {
             carrier: match request.kind {
                 l2tunnel_runtime::secure_udp::maintained::Kind::TlsStream => "tcp",
                 l2tunnel_runtime::secure_udp::maintained::Kind::QuicDatagram => "quic",
+                l2tunnel_runtime::secure_udp::maintained::Kind::HttpsH2 => "https",
             }
             .into(),
             duplex: match request.duplex {
@@ -304,6 +305,7 @@ impl MaintainedCarrier {
             independent_sni_supported: matches!(
                 request.kind,
                 l2tunnel_runtime::secure_udp::maintained::Kind::TlsStream
+                    | l2tunnel_runtime::secure_udp::maintained::Kind::HttpsH2
             ),
             local_tls_send_queue: TlsSendQueue::observe(request, actual)?,
         })

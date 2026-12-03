@@ -14,7 +14,7 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use std::{fmt, io, net::SocketAddr, time::Duration};
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep_until, timeout_at},
@@ -37,11 +37,47 @@ pub mod raw_carrier;
 #[path = "establish_maintained.rs"]
 pub mod maintained;
 
+/// Connected or dynamic UDP socket optionally wrapped with full-packet [`l2tunnel_security::udp_obfs::UdpObfs`] masking.
+pub(in crate::secure_udp) struct UdpBacking {
+    pub(in crate::secure_udp) socket: UdpSocket,
+    pub(in crate::secure_udp) obfs: Option<Arc<security::udp_obfs::UdpObfs>>,
+}
+impl UdpBacking {
+    pub(in crate::secure_udp) fn plain(socket: UdpSocket) -> Self {
+        Self { socket, obfs: None }
+    }
+    pub(in crate::secure_udp) fn with_obfs(
+        socket: UdpSocket,
+        obfs: Option<Arc<security::udp_obfs::UdpObfs>>,
+    ) -> Self {
+        Self { socket, obfs }
+    }
+    pub(in crate::secure_udp) fn seal_packet(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let Some(obfs) = &self.obfs else {
+            return Ok(bytes.to_vec());
+        };
+        let mut salt = [0u8; security::udp_obfs::OBFS_SALT_BYTES];
+        SystemRandom::new()
+            .fill(&mut salt)
+            .map_err(|_| io::Error::other("system randomness unavailable"))?;
+        obfs.seal_vec(salt, bytes)
+            .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))
+    }
+    pub(in crate::secure_udp) fn open_packet(&self, wire: &[u8], output: &mut [u8]) -> usize {
+        let Some(obfs) = &self.obfs else {
+            let n = wire.len().min(output.len());
+            output[..n].copy_from_slice(&wire[..n]);
+            return n;
+        };
+        obfs.open(wire, output).unwrap_or_default()
+    }
+}
+
 // Only the carrier branch needs retained send tickets. The UDP branch keeps its
 // original borrowed I/O and test hooks, without a per-packet allocation.
 #[allow(clippy::large_enum_variant)]
 pub(in crate::secure_udp) enum SocketBacking<R: RawBacking = NoRaw> {
-    Udp(UdpSocket),
+    Udp(UdpBacking),
     Carrier(super::original_datagram::OriginalDatagram),
     Raw(R),
     Maintained(super::maintained_io::Carrier),
@@ -49,7 +85,7 @@ pub(in crate::secure_udp) enum SocketBacking<R: RawBacking = NoRaw> {
 impl<R: RawBacking> SocketBacking<R> {
     pub(in crate::secure_udp) fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Udp(socket) => socket.local_addr(),
+            Self::Udp(udp) => udp.socket.local_addr(),
             Self::Carrier(socket) => Ok(socket.addresses().0),
             Self::Raw(socket) => Ok(socket.addresses().0),
             Self::Maintained(socket) => Ok(socket.addresses().0),
@@ -57,7 +93,7 @@ impl<R: RawBacking> SocketBacking<R> {
     }
     pub(in crate::secure_udp) fn peer_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Udp(socket) => socket.peer_addr(),
+            Self::Udp(udp) => udp.socket.peer_addr(),
             Self::Carrier(socket) => Ok(socket.addresses().1),
             Self::Raw(socket) => Ok(socket.addresses().1),
             Self::Maintained(socket) => Ok(socket.addresses().1),
@@ -65,7 +101,7 @@ impl<R: RawBacking> SocketBacking<R> {
     }
     fn physical_overhead(&self) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => Ok(if socket.local_addr()?.is_ipv4() {
+            Self::Udp(udp) => Ok(if udp.socket.local_addr()?.is_ipv4() {
                 28
             } else {
                 48
@@ -98,9 +134,11 @@ impl<R: RawBacking> SocketBacking<R> {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("receive bound overflow"))
     }
-    pub(in crate::secure_udp) fn into_udp(self) -> io::Result<UdpSocket> {
+    pub(in crate::secure_udp) fn into_udp_with_obfs(
+        self,
+    ) -> io::Result<(UdpSocket, Option<Arc<security::udp_obfs::UdpObfs>>)> {
         match self {
-            Self::Udp(socket) => Ok(socket),
+            Self::Udp(udp) => Ok((udp.socket, udp.obfs)),
             Self::Carrier(_) | Self::Raw(_) | Self::Maintained(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "carrier custody is not a UDP handoff",
@@ -143,7 +181,20 @@ impl<R: RawBacking> SocketBacking<R> {
         output: &mut [u8],
     ) -> io::Result<(usize, SocketAddr)> {
         match self {
-            Self::Udp(socket) => socket.recv_from(output).await,
+            Self::Udp(udp) => {
+                if udp.obfs.is_none() {
+                    udp.socket.recv_from(output).await
+                } else {
+                    let mut raw = vec![
+                        0u8;
+                        output
+                            .len()
+                            .saturating_add(security::udp_obfs::OBFS_SALT_BYTES)
+                    ];
+                    let (n, src) = udp.socket.recv_from(&mut raw).await?;
+                    Ok((udp.open_packet(&raw[..n], output), src))
+                }
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "dynamic client endpoints require raw UDP socket",
@@ -156,7 +207,22 @@ impl<R: RawBacking> SocketBacking<R> {
         target: SocketAddr,
     ) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => socket.send_to(data, target).await,
+            Self::Udp(udp) => {
+                if udp.obfs.is_none() {
+                    udp.socket.send_to(data, target).await
+                } else {
+                    let sealed = udp.seal_packet(data)?;
+                    let sent = udp.socket.send_to(&sealed, target).await?;
+                    if sent == sealed.len() {
+                        Ok(data.len())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "incomplete obfuscated UDP send_to",
+                        ))
+                    }
+                }
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "dynamic client endpoints require raw UDP socket",
@@ -168,7 +234,7 @@ impl<R: RawBacking> SocketBacking<R> {
         target: SocketAddr,
     ) -> io::Result<()> {
         match self {
-            Self::Udp(socket) => socket.connect(target).await,
+            Self::Udp(udp) => udp.socket.connect(target).await,
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "dynamic client endpoints require raw UDP socket",
@@ -177,7 +243,20 @@ impl<R: RawBacking> SocketBacking<R> {
     }
     pub(in crate::secure_udp) async fn recv(&mut self, output: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => socket.recv(output).await,
+            Self::Udp(udp) => {
+                if udp.obfs.is_none() {
+                    udp.socket.recv(output).await
+                } else {
+                    let mut raw = vec![
+                        0u8;
+                        output
+                            .len()
+                            .saturating_add(security::udp_obfs::OBFS_SALT_BYTES)
+                    ];
+                    let n = udp.socket.recv(&mut raw).await?;
+                    Ok(udp.open_packet(&raw[..n], output))
+                }
+            }
             Self::Carrier(socket) => {
                 std::future::poll_fn(|cx| socket.poll_receive(cx, output)).await
             }
@@ -509,6 +588,7 @@ pub struct ServerAdmission {
     peers: Peers,
     gate: gate::ServerGate,
     origin: Instant,
+    udp_obfs: Option<Arc<security::udp_obfs::UdpObfs>>,
 }
 impl ServerAdmission {
     /// Bind one fixed path/configuration and independent secret keys.
@@ -530,12 +610,16 @@ impl ServerAdmission {
         extra: usize,
     ) -> Result<Self, Error> {
         let setup = setup_with_extra(config, peers, extra)?;
-        let gate = gate::ServerGate::new(setup.gate, admission, cookie, Duration::ZERO)?;
+        let mut gate = gate::ServerGate::new(setup.gate, admission, cookie, Duration::ZERO)?;
+        if setup.gate.path.is_dynamic_client() {
+            gate.set_replay_policy(Some(gate::HelloReplayPolicy::default_hardened()))?;
+        }
         Ok(Self {
             setup,
             peers,
             gate,
             origin,
+            udp_obfs: None,
         })
     }
     fn with_physical_overhead(
@@ -547,13 +631,36 @@ impl ServerAdmission {
         physical: usize,
     ) -> Result<Self, Error> {
         let setup = setup_with_physical_overhead(config, peers, physical)?;
-        let gate = gate::ServerGate::new(setup.gate, admission, cookie, Duration::ZERO)?;
+        let mut gate = gate::ServerGate::new(setup.gate, admission, cookie, Duration::ZERO)?;
+        if setup.gate.path.is_dynamic_client() {
+            gate.set_replay_policy(Some(gate::HelloReplayPolicy::default_hardened()))?;
+        }
         Ok(Self {
             setup,
             peers,
             gate,
             origin,
+            udp_obfs: None,
         })
+    }
+    /// Attach or clear full-packet [`security::udp_obfs::UdpObfs`] masking for UDP admission and session handoff.
+    pub fn set_udp_obfs(&mut self, obfs: Option<Arc<security::udp_obfs::UdpObfs>>) {
+        self.udp_obfs = obfs;
+    }
+    /// Active full-packet UDP obfuscation key wrapper, if configured.
+    pub fn udp_obfs(&self) -> Option<&Arc<security::udp_obfs::UdpObfs>> {
+        self.udp_obfs.as_ref()
+    }
+    /// Configure or disable wall-clock `HelloV2` replay protection on this admission gate.
+    pub fn set_replay_policy(
+        &mut self,
+        policy: Option<gate::HelloReplayPolicy>,
+    ) -> Result<(), Error> {
+        self.gate.set_replay_policy(policy).map_err(Error::Gate)
+    }
+    /// Active wall-clock `HelloV2` replay policy, if configured.
+    pub fn replay_policy(&self) -> Option<gate::HelloReplayPolicy> {
+        self.gate.replay_policy()
     }
     /// Current bounded gate counters and pending/quarantine count.
     pub fn statistics(&self) -> gate::GateStatistics {
@@ -591,6 +698,7 @@ pub struct Established {
     pub deadline: Instant,
     /// Establishment observations at this handoff, not member/native readiness.
     pub statistics: Statistics,
+    pub(in crate::secure_udp) udp_obfs: Option<Arc<security::udp_obfs::UdpObfs>>,
 }
 
 // The material variants are created only by the corresponding actual Noise finish.
@@ -634,8 +742,9 @@ impl EstablishedState {
         let InitialMaterial::Legacy(root) = self.material else {
             return Err(Error::Protocol);
         };
+        let (socket, udp_obfs) = self.socket.into_udp_with_obfs()?;
         Ok(Established {
-            socket: self.socket.into_udp()?,
+            socket,
             root,
             binding: self.binding,
             authenticated: self.authenticated,
@@ -645,13 +754,14 @@ impl EstablishedState {
             next_outer: self.next_outer,
             deadline: self.deadline,
             statistics: self.statistics,
+            udp_obfs,
         })
     }
 }
 impl From<Established> for EstablishedState {
     fn from(value: Established) -> Self {
         Self {
-            socket: SocketBacking::Udp(value.socket),
+            socket: SocketBacking::Udp(UdpBacking::with_obfs(value.socket, value.udp_obfs)),
             material: InitialMaterial::Legacy(value.root),
             binding: value.binding,
             authenticated: value.authenticated,
@@ -1086,10 +1196,29 @@ pub async fn connect_tuned(
     observe: &mut diagnostics::Observer<'_>,
     tuning: Tuning<'_>,
 ) -> Result<Established, Error> {
+    connect_tuned_with_obfs(
+        socket, config, identity, admission, deadline, entropy, observe, tuning, None,
+    )
+    .await
+}
+
+/// [`connect_tuned`] with optional full-packet [`security::udp_obfs::UdpObfs`] wire masking.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_tuned_with_obfs(
+    socket: UdpSocket,
+    config: Config,
+    identity: Identity,
+    admission: gate::Secret,
+    deadline: Instant,
+    entropy: &mut (impl hs::Entropy + Send),
+    observe: &mut diagnostics::Observer<'_>,
+    tuning: Tuning<'_>,
+    obfs: Option<Arc<security::udp_obfs::UdpObfs>>,
+) -> Result<Established, Error> {
     let mut report = Reporter::new(observe);
     // One setup allocation keeps instrumentation from multiplying caller stack storage.
     let result = Box::pin(connect_inner(
-        SocketBacking::<NoRaw>::Udp(socket),
+        SocketBacking::<NoRaw>::Udp(UdpBacking::with_obfs(socket, obfs)),
         config,
         identity,
         admission,
@@ -1126,7 +1255,18 @@ async fn connect_inner<R: RawBacking>(
     socket_path(&socket, setup.gate.path, hs::Role::Initiator)?;
     let origin = Instant::now();
     before(origin, deadline)?;
-    let mut client = gate::ClientGate::new(setup.gate, admission, nonce(entropy)?, Duration::ZERO)?;
+    let wall_now = unix_now_secs();
+    let mut client = if wall_now > 0 {
+        gate::ClientGate::new_timestamped(
+            setup.gate,
+            admission,
+            nonce(entropy)?,
+            Duration::ZERO,
+            wall_now,
+        )?
+    } else {
+        gate::ClientGate::new(setup.gate, admission, nonce(entropy)?, Duration::ZERO)?
+    };
     let mut statistics = Statistics::default();
     report.stage(Stage::Admission);
     report.bootstrap(statistics, None);
@@ -1228,8 +1368,9 @@ pub async fn accept_tuned(
 ) -> Result<Established, Error> {
     let mut report = Reporter::new(observe);
     report.server(admission.statistics());
+    let obfs = admission.udp_obfs.clone();
     let result = Box::pin(accept_inner(
-        SocketBacking::<NoRaw>::Udp(socket),
+        SocketBacking::<NoRaw>::Udp(UdpBacking::with_obfs(socket, obfs)),
         identity,
         admission,
         deadline,
@@ -1328,11 +1469,12 @@ async fn accept_inner<R: RawBacking>(
             ignored(&mut statistics);
             continue;
         };
-        let event = admission.gate.receive(
+        let event = admission.gate.receive_with_wall_time(
             src_addr,
             frame,
             server_nonce,
             elapsed(origin, Instant::now())?,
+            Some(unix_now_secs()),
         )?;
         report.server(admission.statistics());
         match event {
@@ -2035,6 +2177,12 @@ fn gate_packet(
     body[1..].copy_from_slice(frame);
     Ok(setup.config.cover.encode(metadata(number), &body, output)?)
 }
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn gate_body(setup: Setup, packet: &[u8]) -> Option<&[u8]> {
     let decoded = setup.config.cover.decode(packet).ok()?;
     (decoded.phase == cover::Phase::Handshake
@@ -2048,7 +2196,14 @@ async fn send_backing<R: RawBacking>(
     deadline: Instant,
 ) -> Result<SendAcceptance, Error> {
     match socket {
-        SocketBacking::Udp(socket) => send(socket, bytes, deadline).await.map(Into::into),
+        SocketBacking::Udp(udp) => {
+            if udp.obfs.is_none() {
+                send(&udp.socket, bytes, deadline).await.map(Into::into)
+            } else {
+                let sealed = udp.seal_packet(bytes)?;
+                send(&udp.socket, &sealed, deadline).await.map(Into::into)
+            }
+        }
         SocketBacking::Carrier(_) | SocketBacking::Raw(_) => {
             socket.send_control(bytes, deadline).await?;
             Ok(SendAcceptance::Socket)

@@ -493,6 +493,7 @@ pub(super) fn framing_pair(capacity: usize) -> io::Result<(Adapter, DuplexStream
             duplex: Duplex::Full,
         },
         setup_deadline: Instant::now() + Duration::from_secs(10),
+        is_https: false,
         limits: limits(),
         capsule: None,
     };

@@ -268,7 +268,7 @@ async fn authenticate_selected_secure_udp(
     let session = match &plan.data.endpoint {
         Endpoint::SecureClient(credentials) => {
             if let Some(profile) = common {
-                crate::secure_udp::connect_common_observed(
+                crate::secure_udp::connect_common_observed_with_obfs(
                     socket,
                     profile,
                     credentials.noise().attempt(),
@@ -277,6 +277,7 @@ async fn authenticate_selected_secure_udp(
                     deadline,
                     &mut entropy,
                     &mut observe,
+                    plan.hardening.udp_obfs.clone(),
                 )
                 .await?
             } else {
@@ -300,7 +301,7 @@ async fn authenticate_selected_secure_udp(
             check(deadline)?;
             if admission.is_none() {
                 setup::stage(shared, accepted.operation, SetupStage::Configuration);
-                *admission = Some(if let Some(profile) = common {
+                let mut server_owner = if let Some(profile) = common {
                     crate::secure_udp::Server::new_common(
                         profile,
                         server.credentials.noise().peers(role),
@@ -316,7 +317,20 @@ async fn authenticate_selected_secure_udp(
                         server.credentials.cookie(),
                         Instant::now(),
                     )?
-                });
+                };
+                if let Some(obfs) = &plan.hardening.udp_obfs {
+                    server_owner.set_udp_obfs(Some(Arc::clone(obfs)));
+                }
+                if let Some(window_secs) = plan.hardening.udp_replay_window_secs {
+                    if window_secs == 0 {
+                        server_owner.set_replay_policy(None)?;
+                    } else {
+                        let mut rp = l2tunnel_udp_control::HelloReplayPolicy::default_hardened();
+                        rp.max_skew_secs = window_secs;
+                        server_owner.set_replay_policy(Some(rp))?;
+                    }
+                }
+                *admission = Some(server_owner);
             }
             admission
                 .as_mut()

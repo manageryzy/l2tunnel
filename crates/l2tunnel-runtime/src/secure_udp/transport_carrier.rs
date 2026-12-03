@@ -83,21 +83,49 @@ impl Plan {
     }
 }
 /// Bare UDP socket paired with its cached IP+UDP wire header overhead (`28` IPv4 / `48` IPv6)
-/// so the send hot path never invokes `getsockname()` per datagram.
+/// so the send hot path never invokes `getsockname()` per datagram, plus optional full-packet
+/// [`security::udp_obfs::UdpObfs`] masking.
 pub(super) struct UdpIo {
     socket: tokio::net::UdpSocket,
     ip_overhead: Option<usize>,
+    obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
+    obfs_buf: Vec<u8>,
 }
 impl UdpIo {
     pub(super) fn new(socket: tokio::net::UdpSocket) -> Self {
+        Self::new_with_obfs(socket, None)
+    }
+    pub(super) fn new_with_obfs(
+        socket: tokio::net::UdpSocket,
+        obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
+    ) -> Self {
         let ip_overhead = socket
             .local_addr()
             .ok()
             .map(|addr| if addr.is_ipv6() { 48 } else { 28 });
+        let obfs_buf = if obfs.is_some() {
+            vec![0u8; 4096]
+        } else {
+            Vec::new()
+        };
         Self {
             socket,
             ip_overhead,
+            obfs,
+            obfs_buf,
         }
+    }
+    pub(super) fn obfs_clone(&self) -> Option<std::sync::Arc<security::udp_obfs::UdpObfs>> {
+        self.obfs.clone()
+    }
+    pub(super) fn split_send_parts(
+        &mut self,
+    ) -> (
+        &tokio::net::UdpSocket,
+        Option<&security::udp_obfs::UdpObfs>,
+        &mut Vec<u8>,
+    ) {
+        (&self.socket, self.obfs.as_deref(), &mut self.obfs_buf)
     }
     pub(super) fn ip_overhead(&self) -> io::Result<usize> {
         if let Some(overhead) = self.ip_overhead {
@@ -130,6 +158,12 @@ impl From<tokio::net::UdpSocket> for IoOwner {
     }
 }
 impl IoOwner {
+    pub(super) fn from_udp(
+        socket: tokio::net::UdpSocket,
+        obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
+    ) -> Self {
+        Self::Udp(UdpIo::new_with_obfs(socket, obfs))
+    }
     pub(super) fn from_maintained(
         carrier: crate::secure_udp::maintained_io::Carrier,
     ) -> io::Result<Self> {
@@ -621,7 +655,10 @@ impl<R: RawBacking> IoOwner<R> {
         output: &mut [u8],
         observed_udp: &mut bool,
     ) -> io::Result<(usize, Option<Instant>, Option<InputFraming>)> {
-        if *observed_udp && let Self::Udp(socket) = self {
+        if *observed_udp
+            && let Self::Udp(socket) = self
+            && socket.obfs.is_none()
+        {
             let socket = socket2::SockRef::from(&**socket);
             match std::io::Read::read(&mut &*socket, output) {
                 Ok(length) => return Ok((length, None, None)),
@@ -657,7 +694,24 @@ impl<R: RawBacking> IoOwner<R> {
     }
     pub(super) fn try_receive(&mut self, output: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => socket.try_recv(output),
+            Self::Udp(socket) => {
+                let Some(obfs) = socket.obfs.as_ref() else {
+                    return socket.socket.try_recv(output);
+                };
+                let need = output
+                    .len()
+                    .saturating_add(security::udp_obfs::OBFS_SALT_BYTES);
+                if socket.obfs_buf.len() < need {
+                    socket.obfs_buf.resize(need, 0);
+                }
+                loop {
+                    let n = socket.socket.try_recv(&mut socket.obfs_buf[..need])?;
+                    if let Ok(plain_len) = obfs.open(&socket.obfs_buf[..n], output) {
+                        return Ok(plain_len);
+                    }
+                    // Silently discard truncated/invalid datagrams without replying.
+                }
+            }
             Self::Maintained(values) => values[0].receive(output).map(|(bytes, _, _)| bytes),
             Self::Raw(values) => values[0].try_receive(output).map(|(bytes, _)| bytes),
             Self::Carrier(values) => {
@@ -822,17 +876,42 @@ fn complete(result: Result<SendReceipt, SendFailure>) -> io::Result<SendProgress
         Err(SendFailure::Ticket) => Err(protocol("original carrier ticket refused")),
     }
 }
-fn udp_write(socket: &UdpIo, bytes: &[u8], deadline: Instant) -> io::Result<SendProgress> {
+fn udp_write(socket: &mut UdpIo, bytes: &[u8], deadline: Instant) -> io::Result<SendProgress> {
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let written = super::try_send_udp(socket, bytes)?;
-    if written != bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "partial original UDP write",
-        ));
-    }
+    let record_bytes = bytes.len();
+    let written = if let Some(obfs) = socket.obfs.as_ref() {
+        let wire_len = security::udp_obfs::OBFS_SALT_BYTES
+            .checked_add(bytes.len())
+            .ok_or_else(exhausted)?;
+        if socket.obfs_buf.len() < wire_len {
+            socket.obfs_buf.resize(wire_len, 0);
+        }
+        let mut salt = [0u8; security::udp_obfs::OBFS_SALT_BYTES];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+            .map_err(|_| io::Error::other("system randomness unavailable"))?;
+        let sealed_len = obfs
+            .seal(salt, bytes, &mut socket.obfs_buf[..wire_len])
+            .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
+        let w = super::try_send_udp(&socket.socket, &socket.obfs_buf[..sealed_len])?;
+        if w != sealed_len {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial obfuscated UDP write",
+            ));
+        }
+        record_bytes
+    } else {
+        let w = super::try_send_udp(&socket.socket, bytes)?;
+        if w != record_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial original UDP write",
+            ));
+        }
+        w
+    };
     let accepted_at = Instant::now();
     let overhead = socket.ip_overhead()?;
     Ok(SendProgress::Whole {
@@ -1052,9 +1131,9 @@ impl Driver {
     ) -> io::Result<()> {
         if let IoOwner::Udp(socket) = socket {
             return if self.common.is_some() {
-                self.send_sampled(socket, now, instant, sample)
+                self.send_udp_io_sampled(socket, now, instant, sample)
             } else {
-                self.send(socket, now, instant)
+                self.send_udp_io_sampled(socket, now, instant, Instant::now)
             };
         }
         if self.common.is_none() {

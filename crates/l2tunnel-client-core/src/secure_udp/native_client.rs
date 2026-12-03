@@ -1289,6 +1289,36 @@ where
                         member,
                     })
                 }
+                super::maintained::Transport::Https(_) => {
+                    let fragment_hello = opts
+                        .get("--tls-fragment-hello")
+                        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+                    let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
+                        &[ca],
+                        parse_sni()?,
+                        server_pin,
+                        fragment_hello,
+                    )
+                    .map_err(io::Error::other)?
+                    .with_window_size(4 * 1024 * 1024)?;
+                    let authority = opts
+                        .get("--https-authority")
+                        .map(String::as_str)
+                        .unwrap_or("allowed.example")
+                        .to_owned();
+                    let path = opts
+                        .get("--https-path")
+                        .map(String::as_str)
+                        .unwrap_or("/api/v1/stream")
+                        .to_owned();
+                    super::maintained::Client::Https {
+                        tls,
+                        server_name,
+                        authority,
+                        path,
+                        member,
+                    }
+                }
                 super::maintained::Transport::Quic(_) => super::maintained::Client::Quic {
                     roots: vec![ca],
                     sni: parse_sni()?,

@@ -38,7 +38,7 @@ async fn tuned_pair(client_tuning: Tuning<'_>, server_tuning: Tuning<'_>) -> (Ou
     let mut server_report = Reporter::new(&mut server_observe);
     tokio::join!(
         connect_inner(
-            SocketBacking::<NoRaw>::Udp(client),
+            SocketBacking::<NoRaw>::Udp(UdpBacking::plain(client)),
             client_cfg,
             identity(hs::Role::Initiator, hs::Profile::Ik),
             gate::Secret::new([1; 32]),
@@ -49,7 +49,7 @@ async fn tuned_pair(client_tuning: Tuning<'_>, server_tuning: Tuning<'_>) -> (Ou
             client_tuning,
         ),
         accept_inner(
-            SocketBacking::<NoRaw>::Udp(server),
+            SocketBacking::<NoRaw>::Udp(UdpBacking::plain(server)),
             identity(hs::Role::Responder, hs::Profile::Ik),
             &mut admission,
             end,

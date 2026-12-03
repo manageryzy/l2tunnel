@@ -3,10 +3,10 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Observation only of maintained h2's own outgoing frames on stream1. This
@@ -14,13 +14,33 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// A control-only or earlier flush cannot satisfy a later DATA staging target.
 #[derive(Default)]
 pub(crate) struct Witness {
-    data: AtomicU64,
-    end: AtomicBool,
+    pub(crate) data: AtomicU64,
+    pub(crate) end: AtomicBool,
     work: AtomicUsize,
+    closed: AtomicBool,
+    flush_waker: Mutex<Option<Waker>>,
 }
 impl Witness {
     pub(crate) fn reset(&self) {
         self.work.store(64, Ordering::Relaxed);
+    }
+    pub(crate) fn register_flush_waker(&self, cx: &Context<'_>) {
+        if let Ok(mut guard) = self.flush_waker.lock() {
+            *guard = Some(cx.waker().clone());
+        }
+    }
+    pub(crate) fn wake_flush(&self) {
+        let waker = self.flush_waker.lock().ok().and_then(|mut g| g.take());
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+    pub(crate) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.wake_flush();
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
     fn permit(&self, cx: &Context<'_>) -> bool {
         if self
@@ -159,8 +179,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for FlushIo<I> {
         }
         match Pin::new(&mut self.io).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.witness.data.store(self.wire.bytes, Ordering::Relaxed);
-                self.witness.end.store(self.wire.ended, Ordering::Relaxed);
+                self.witness.data.store(self.wire.bytes, Ordering::Release);
+                self.witness.end.store(self.wire.ended, Ordering::Release);
+                self.witness.wake_flush();
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -210,7 +231,28 @@ pub(crate) struct Body<I> {
     staged: u64,
     shutdown: bool,
 }
+pub(crate) struct BodyParts<I> {
+    pub(crate) driver: Driver<I>,
+    pub(crate) send: h2::SendStream<Bytes>,
+    pub(crate) recv: h2::RecvStream,
+    pub(crate) chunk: Bytes,
+    pub(crate) generation: Arc<Witness>,
+    pub(crate) staged: u64,
+    pub(crate) shutdown: bool,
+}
+
 impl<I: AsyncRead + AsyncWrite + Unpin> Body<I> {
+    pub(crate) fn into_parts(self) -> BodyParts<I> {
+        BodyParts {
+            driver: self.driver,
+            send: self.send,
+            recv: self.recv,
+            chunk: self.chunk,
+            generation: self.generation,
+            staged: self.staged,
+            shutdown: self.shutdown,
+        }
+    }
     pub(crate) fn new(
         driver: Driver<I>,
         send: h2::SendStream<Bytes>,

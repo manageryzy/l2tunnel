@@ -35,7 +35,7 @@ use crate::hub::raw_carrier::{
     unwrap_fake_tcp_payload,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::net::SocketAddrV4;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -49,7 +49,16 @@ pub(crate) const CAPSULE_READY_FRAMING_BYTE: u8 = 0x7e;
 pub(crate) const CAPSULE_DECLINE_FRAMING_BYTE: u8 = 0x7d;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+use ring::digest;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const CAPSULE_TAG_BYTES: usize = 4;
+/// Framing marker for padded arming probes (`capsule_tag[4] || 0xff || random_pad[20]`).
+/// Ensures every TLS 1.3 Application Data cover (`0x17 0x03 0x03`) carries >= 25 bytes
+/// (strictly above TLS 1.3's 17-byte minimum record payload).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ARMING_PROBE_FRAMING_BYTE: u8 = 0xff;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ARMING_PROBE_PAD_BYTES: usize = 20;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn derive_capsule_tag(primary_session_id: [u8; 16]) -> [u8; CAPSULE_TAG_BYTES] {
@@ -401,11 +410,18 @@ impl RawCapsuleController {
                 pkt_buf: Vec::with_capacity(2048),
             };
             if self.is_client {
-                // Send 3 tag-only arming probes (0-byte body, never delivered to CommonSession)
+                // Send 3 padded arming probes (never delivered to CommonSession)
                 // so the server immediately silences its kernel TcpStream and arms raw TX
-                // even under 10% loss and before any user traffic is sent.
+                // even under 10% loss and before any user traffic is sent. Each probe is
+                // padded with 20 OS-random bytes (`>= 25 B` payload, `>= 30 B` TLS record)
+                // to avoid emitting impossible sub-17-byte TLS 1.3 Application Data records.
+                let sys_rng = SystemRandom::new();
                 for _ in 0..3 {
                     let ack = active_tx.ack.load(Ordering::Relaxed);
+                    let mut probe = [0u8; CAPSULE_TAG_BYTES + 1 + ARMING_PROBE_PAD_BYTES];
+                    probe[..CAPSULE_TAG_BYTES].copy_from_slice(&active_tx.capsule_tag);
+                    probe[CAPSULE_TAG_BYTES] = ARMING_PROBE_FRAMING_BYTE;
+                    let _ = sys_rng.fill(&mut probe[CAPSULE_TAG_BYTES + 1..]);
                     if encode_fake_tcp_packet(
                         active_tx.local,
                         active_tx.peer,
@@ -413,7 +429,7 @@ impl RawCapsuleController {
                         active_tx.seq,
                         ack,
                         true,
-                        &active_tx.capsule_tag,
+                        &probe,
                         &mut active_tx.pkt_buf,
                     )
                     .is_ok()
@@ -423,7 +439,7 @@ impl RawCapsuleController {
                             .is_ok()
                     {
                         active_tx.ip_id = active_tx.ip_id.wrapping_add(1).max(1);
-                        active_tx.seq = active_tx.seq.wrapping_add((CAPSULE_TAG_BYTES + 5) as u32);
+                        active_tx.seq = active_tx.seq.wrapping_add((probe.len() + 5) as u32);
                     }
                 }
             }
@@ -605,7 +621,7 @@ fn spawn_raw_reader(
                                     wake_slot(&tx_waker);
                                 }
                                 let rest = &tagged[CAPSULE_TAG_BYTES..];
-                                if rest.len() <= 1 {
+                                if rest.len() <= 1 || rest[0] == ARMING_PROBE_FRAMING_BYTE {
                                     continue;
                                 }
                                 let framing = match rest[0] {
