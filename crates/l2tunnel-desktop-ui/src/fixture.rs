@@ -167,5 +167,6 @@ pub fn snapshot(
         compression: l2tunnel_client_core::local::Compression::Off,
         proxy: None,
         common: Some(common),
+        hub: None,
     })
 }

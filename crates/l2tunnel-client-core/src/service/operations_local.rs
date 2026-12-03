@@ -203,6 +203,8 @@ impl Handle {
             Observation::SecureUdpCommon(_) => {
                 Self::common_status_from(snapshot.clone(), true, "ok")
             }
+            Observation::HubClient(frame) => return Some(frame.to_local_snapshot()),
+            Observation::HubServer(frame) => return Some(frame.to_local_snapshot()),
         };
         self.common_reply_key(&mut response);
         response.state
@@ -458,6 +460,23 @@ impl Handle {
                 request_key,
                 setting,
             } => {
+                let hub_backend = {
+                    let state = self.0.lock();
+                    match &state.backend {
+                        Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
+                        _ => None,
+                    }
+                };
+                if let Some(hub) = hub_backend {
+                    return match hub.apply_tuning(&setting).await {
+                        Ok(_) => OperationReply {
+                            status: Some(self.service_status()),
+                            tuning: Some(Box::new(hub.tuning_view())),
+                            ..self.reply(true, "ok")
+                        },
+                        Err(code) => self.reply(false, code),
+                    };
+                }
                 let Some(key) = key(request_key) else {
                     return self.reply(false, "invalid_request_key");
                 };
@@ -474,35 +493,53 @@ impl Handle {
                 receive_rate,
             } => {
                 use l2tunnel_runtime::secure_udp::transport::RateBudgetError;
-                let switcher = {
+                enum RateBackend {
+                    Common(l2tunnel_runtime::secure_udp::transport::CommonControlHandle),
+                    Hub(Arc<hub_backend::HubClientBackend>),
+                }
+                let target = {
                     let state = self.0.lock();
                     match &state.backend {
                         Some(ObservedBackend::SecureUdpCommon(backend)) => {
-                            Ok(backend.switcher.clone())
+                            Ok(RateBackend::Common(backend.switcher.clone()))
                         }
-                        Some(ObservedBackend::Proxy(_)) => Err("unsupported"),
+                        Some(ObservedBackend::HubClient(hub)) => {
+                            Ok(RateBackend::Hub(Arc::clone(hub)))
+                        }
+                        Some(ObservedBackend::Proxy(_) | ObservedBackend::HubServer(_)) => {
+                            Err("unsupported")
+                        }
                         None => Err("not_running"),
                     }
                 };
-                match switcher {
+                match target {
                     Err(code) => self.reply(false, code),
-                    Ok(switcher) => match switcher.set_rate_budget(send_rate, receive_rate).await {
+                    Ok(RateBackend::Hub(hub)) => match hub.set_rate_budget(send_rate).await {
                         Ok(_) => OperationReply {
                             status: Some(self.service_status()),
                             ..self.reply(true, "ok")
                         },
-                        Err(error) => {
-                            let code = match error {
-                                RateBudgetError::InvalidRate => "invalid_rate",
-                                RateBudgetError::Busy => "busy",
-                                RateBudgetError::Timeout => "peer_timeout",
-                                RateBudgetError::PeerRefused => "peer_refused",
-                                RateBudgetError::Malformed => "peer_malformed",
-                                RateBudgetError::Closed => "not_running",
-                            };
-                            self.reply(false, code)
-                        }
+                        Err(code) => self.reply(false, code),
                     },
+                    Ok(RateBackend::Common(switcher)) => {
+                        match switcher.set_rate_budget(send_rate, receive_rate).await {
+                            Ok(_) => OperationReply {
+                                status: Some(self.service_status()),
+                                ..self.reply(true, "ok")
+                            },
+                            Err(error) => {
+                                let code = match error {
+                                    RateBudgetError::InvalidRate => "invalid_rate",
+                                    RateBudgetError::Busy => "busy",
+                                    RateBudgetError::Timeout => "peer_timeout",
+                                    RateBudgetError::PeerRefused => "peer_refused",
+                                    RateBudgetError::Malformed => "peer_malformed",
+                                    RateBudgetError::Closed => "not_running",
+                                };
+                                self.reply(false, code)
+                            }
+                        }
+                    }
                 }
             }
             OperationAction::ServiceInfo {} => OperationReply {
@@ -536,6 +573,23 @@ impl Handle {
             },
             OperationAction::CarrierSwitch { target } => {
                 use l2tunnel_runtime::secure_udp::transport::{CarrierSwitchError, CarrierTarget};
+                let hub_backend = {
+                    let state = self.0.lock();
+                    match &state.backend {
+                        Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
+                        _ => None,
+                    }
+                };
+                if let Some(hub) = hub_backend {
+                    return match hub.switch_carrier(&target).await {
+                        Ok(()) => OperationReply {
+                            status: Some(self.service_status()),
+                            carrier_switch: Some(Box::new(hub.carrier_switch_view())),
+                            ..self.reply(true, "ok")
+                        },
+                        Err(code) => self.reply(false, code),
+                    };
+                }
                 let Some(parsed) = CarrierTarget::parse(&target) else {
                     return self.reply(false, "invalid_target");
                 };
@@ -545,7 +599,10 @@ impl Handle {
                         Some(ObservedBackend::SecureUdpCommon(backend)) => {
                             Ok(backend.switcher.clone())
                         }
-                        Some(ObservedBackend::Proxy(_)) => Err("unsupported"),
+                        Some(ObservedBackend::Proxy(_) | ObservedBackend::HubServer(_)) => {
+                            Err("unsupported")
+                        }
+                        Some(ObservedBackend::HubClient(_)) => Err("unsupported"),
                         None => Err("not_running"),
                     }
                 };

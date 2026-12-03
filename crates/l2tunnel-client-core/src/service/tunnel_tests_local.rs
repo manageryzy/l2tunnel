@@ -14,6 +14,19 @@ use std::time::{Duration, Instant};
 
 /// Why tests cannot run, when they cannot.
 pub(super) fn unavailable(handle: &Handle) -> Option<String> {
+    {
+        let state = handle.0.lock();
+        if let Some(ObservedBackend::HubClient(hub)) = &state.backend {
+            return hub
+                .control()
+                .negotiated_profile()
+                .is_none()
+                .then(|| "tunnel tests require a Hub v2 negotiated session".into());
+        }
+        if matches!(state.backend, Some(ObservedBackend::HubServer(_))) {
+            return Some("run tunnel tests from a connected Hub client".into());
+        }
+    }
     match tests_handle(handle) {
         Ok(tests) => tests.tunnel_test_unavailable(),
         Err(reason) => Some(reason.into()),
@@ -30,6 +43,9 @@ fn tests_handle(handle: &Handle) -> Result<CommonControlHandle, &'static str> {
         }
         Some(ObservedBackend::Proxy(_)) => {
             Err("tunnel tests run on Common sessions; this session uses the TCP proxy backend")
+        }
+        Some(ObservedBackend::HubClient(_) | ObservedBackend::HubServer(_)) => {
+            Err("hub backend handles tunnel tests directly")
         }
         None => Err("connect first: tunnel tests run on a connected session"),
     }
@@ -131,9 +147,29 @@ impl Handle {
             ..OperationReply::code(ok, code, self.service_id())
         }
     }
+    fn hub_test_reply(&self, test: Option<TestState>, ok: bool, code: &str) -> OperationReply {
+        OperationReply {
+            test: Some(Box::new(TestReply { test })),
+            ..OperationReply::code(ok, code, self.service_id())
+        }
+    }
     pub(super) fn test_start(&self, test: &TestRequest) -> OperationReply {
         if test.validate().is_err() {
             return OperationReply::code(false, "invalid_test", self.service_id());
+        }
+        let hub = {
+            let state = self.0.lock();
+            match &state.backend {
+                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
+                _ => None,
+            }
+        };
+        if let Some(hub) = hub {
+            return match hub.test_start(test) {
+                Ok(st) => self.hub_test_reply(Some(st), true, "accepted"),
+                Err("busy") => self.hub_test_reply(hub.test_get(None), false, "busy"),
+                Err(code) => OperationReply::code(false, code, self.service_id()),
+            };
         }
         let tests = match tests_handle(self) {
             Ok(tests) => tests,
@@ -150,6 +186,28 @@ impl Handle {
         }
     }
     pub(super) async fn test_get(&self, id: Option<u64>, timeout_ms: u32) -> OperationReply {
+        let hub = {
+            let state = self.0.lock();
+            match &state.backend {
+                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
+                _ => None,
+            }
+        };
+        if let Some(hub) = hub {
+            let until = Instant::now() + Duration::from_millis(u64::from(timeout_ms.min(30_000)));
+            loop {
+                let st = hub.test_get(id);
+                if id.is_some() && st.is_none() {
+                    return self.hub_test_reply(None, false, "unknown_test");
+                }
+                if st.as_ref().is_none_or(|s| s.state != TestPhase::Running)
+                    || Instant::now() >= until
+                {
+                    return self.hub_test_reply(st, true, "ok");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         let Ok(tests) = tests_handle(self) else {
             return self.test_reply(None, false, "not_connected");
         };
@@ -168,6 +226,19 @@ impl Handle {
         }
     }
     pub(super) fn test_cancel(&self, id: u64) -> OperationReply {
+        let hub = {
+            let state = self.0.lock();
+            match &state.backend {
+                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
+                _ => None,
+            }
+        };
+        if let Some(hub) = hub {
+            return match hub.test_cancel(id) {
+                Some(st) => self.hub_test_reply(Some(st), true, "ok"),
+                None => self.hub_test_reply(hub.test_get(None), false, "unknown_test"),
+            };
+        }
         let Ok(tests) = tests_handle(self) else {
             return self.test_reply(None, false, "not_connected");
         };

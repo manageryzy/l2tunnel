@@ -49,6 +49,7 @@ impl Handle {
                 compression: local::Compression::Off,
                 proxy: None,
                 common: status,
+                hub: None,
             }),
         }
     }

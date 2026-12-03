@@ -30,7 +30,7 @@ fn execute() -> io::Result<()> {
         ),
         Command::Plan => writeln!(
             io::stdout().lock(),
-            "Windows multi-profile service daemon (cross-compiled; native Windows hardware qualification remains open) serves local API v1/v4/v5 on a protected named pipe and owns pinned Wintun L3 adapters, Windows IP Helper routes, live MTU tuning, DPAPI secret unsealing, Event Log + service.log diagnostics, sleep/network-change reconnect, and UDP/OpenVPN-like/TCP-TLS/QUIC Common carriers. Windows TAP/VXLAN L2 and native hardware receipts remain open.\n{}",
+            "Windows multi-profile service daemon (cross-compiled; native Windows hardware qualification remains open) serves local API v1/v4/v5 on a protected named pipe and owns pinned Wintun L3 adapters, TAP-Windows6 L2 adapters, driverless VXLAN L2, Windows IP Helper routes, live MTU tuning, DPAPI secret unsealing, Event Log + service.log diagnostics, sleep/network-change reconnect, and both 1-to-1 Common and Multi-Client Hub v2 (client & server) across UDP (`quic-like`/`media-like`/`tls-like`), OpenVPN-like, TCP/TLS, and QUIC (BBR + DATAGRAM + Swift FEC).\n{}",
             l2tunnel::IMPLEMENTATION_STATUS
         ),
         Command::Connect(plan) => {

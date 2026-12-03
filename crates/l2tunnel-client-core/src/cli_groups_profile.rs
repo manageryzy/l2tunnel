@@ -82,8 +82,6 @@ fn read_share_uri_document(
     } else {
         uri_arg.to_owned()
     };
-    let parsed = crate::local::share_uri::ShareProfile::decode(&raw)
-        .map_err(|e| usage(format!("invalid share URI: {e}")))?;
     let default_dir = key_dir.map(PathBuf::from).or_else(|| {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(PathBuf::from)?;
@@ -92,9 +90,21 @@ fn read_share_uri_document(
                 .join(profile_name),
         )
     });
-    parsed
-        .to_profile_document(default_dir.as_deref())
-        .map_err(|e| usage(format!("cannot materialize shared profile: {e}")))
+    match crate::local::share_uri::AnyShareUri::decode(&raw)
+        .map_err(|e| usage(format!("invalid share URI: {e}")))?
+    {
+        crate::local::share_uri::AnyShareUri::Common(parsed) => parsed
+            .to_profile_document(default_dir.as_deref())
+            .map_err(|e| usage(format!("cannot materialize shared profile: {e}"))),
+        crate::local::share_uri::AnyShareUri::Hub(parsed) => {
+            let out_dir = default_dir
+                .ok_or_else(|| usage("specify --key-dir DIR to store imported hub credentials"))?;
+            let (doc, _imported) = parsed
+                .to_profile_document(&out_dir, Some(profile_name), None)
+                .map_err(|e| usage(format!("cannot materialize shared hub profile: {e}")))?;
+            Ok(doc)
+        }
+    }
 }
 
 /// Read-only profile command.
@@ -212,6 +222,8 @@ pub(super) fn write_list(out: &mut dyn Write, profiles: &[ProfileSummary]) -> io
             match profile.role {
                 Some(crate::local::ProfileRole::Connect) => "client",
                 Some(crate::local::ProfileRole::Serve) => "server",
+                Some(crate::local::ProfileRole::HubConnect) => "hub-client",
+                Some(crate::local::ProfileRole::HubServe) => "hub-server",
                 None => "-",
             },
             if profile.default { "yes" } else { "" },

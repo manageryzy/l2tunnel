@@ -7,6 +7,12 @@ impl Handle {
     pub(super) fn carrier_switch_view(&self) -> Result<CarrierSwitchView, &'static str> {
         let (frame, role) = {
             let state = self.0.lock();
+            if let Some(ObservedBackend::HubClient(hub)) = &state.backend {
+                return Ok(hub.carrier_switch_view());
+            }
+            if matches!(state.backend, Some(ObservedBackend::HubServer(_))) {
+                return Err("unsupported");
+            }
             let role = state
                 .plan
                 .as_ref()
@@ -14,7 +20,11 @@ impl Handle {
             let snapshot = Self::snapshot_locked(&state);
             let frame = match snapshot.runtime {
                 Some(super::Observation::SecureUdpCommon(frame)) => *frame,
-                Some(super::Observation::Proxy(_)) => return Err("unsupported"),
+                Some(
+                    super::Observation::Proxy(_)
+                    | super::Observation::HubClient(_)
+                    | super::Observation::HubServer(_),
+                ) => return Err("unsupported"),
                 None => return Err("not_running"),
             };
             if !matches!(state.backend, Some(ObservedBackend::SecureUdpCommon(_))) {

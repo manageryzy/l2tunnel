@@ -91,8 +91,18 @@ data class AndroidVpnProfile(
     val hubSni: String? = null,
     /** Optional TLS certificate verification hostname (for `tcp`/`quic` hub carriers). */
     val hubServerName: String? = null,
-    /** Optional 64-hex SHA-256 leaf certificate pin (for `tcp`/`quic` hub carriers). */
+    /** Optional 64-hex SHA-256 leaf certificate pin (for `tcp`/`quic`/`raw-packet` hub carriers). */
     val hubServerPinSha256: String? = null,
+    /** Hub v2 data-plane engine (`swift-fec`, `swift-arq`, `direct`, `legacy`). */
+    val hubEngine: String = "swift-fec",
+    /** Optional Hub v2 FEC ratio (`off`, `1/8`, `1/4`, `1/3`). */
+    val hubFec: String? = null,
+    /** Optional Hub v2 payload compression (`none`, `lz4`). */
+    val hubCompression: String = "none",
+    /** Enable QUIC RFC 9221 DATAGRAM data plane on Hub `quic` carrier. */
+    val hubQuicDatagram: Boolean = true,
+    /** QUIC congestion controller on Hub `quic` carrier (`bbr` or `cubic`). */
+    val hubQuicCc: String = "bbr",
 ) {
     val isTapLayer: Boolean
         get() = layer.equals("tap", ignoreCase = true)
@@ -101,7 +111,11 @@ data class AndroidVpnProfile(
         get() = isTapLayer && vxlanVni != null
 
     val isRawPacketCarrier: Boolean
-        get() = !isHub && carrier.equals("raw-packet", ignoreCase = true)
+        get() = if (isHub) {
+            cover.equals("raw-packet", ignoreCase = true)
+        } else {
+            carrier.equals("raw-packet", ignoreCase = true)
+        }
 
     /** True when kernel TAP (`IFF_TAP`) or Fake TCP (`SOCK_RAW` + `iptables`) requires UID 0 root. */
     val requiresRoot: Boolean
@@ -132,10 +146,23 @@ data class AndroidVpnProfile(
             .put("remote", udpPeer)
             .put("noise_profile", noiseProfile)
             .put("handshake_timeout_secs", handshakeSeconds)
-        if (isTapLayer && !tapDevice.isNullOrBlank()) {
+            .put("engine", hubEngine)
+            .put("compression", hubCompression)
+            .put("device_mtu", tunMtu)
+            .put("path_mtu", pathMtu)
+            .put("quic_datagram", hubQuicDatagram)
+            .put("quic_cc", hubQuicCc)
+        if (!hubFec.isNullOrBlank()) {
+            obj.put("fec", hubFec.trim())
+        }
+        if (isVxlanL2) {
+            obj.put("vxlan_bind", vxlanBind!!.trim())
+            obj.put("vxlan_peer", vxlanPeer!!.trim())
+            obj.put("vni", vxlanVni!!)
+        } else if (isTapLayer && !tapDevice.isNullOrBlank()) {
             obj.put("device", tapDevice.trim())
         }
-        if (isTapLayer && !tapMac.isNullOrBlank()) {
+        if (isTapLayer && !isVxlanL2 && !tapMac.isNullOrBlank()) {
             obj.put("tap_mac", tapMac.trim().lowercase())
         }
         if (!hubServerPubHex.isNullOrBlank()) {
@@ -264,7 +291,10 @@ data class AndroidVpnProfile(
         val SUPPORTED_CARRIERS: List<String> = listOf("udp", "raw-packet")
         val SUPPORTED_RAW_SUITES: List<String> = listOf("aead", "integrity")
         val SUPPORTED_COVERS: List<String> = listOf("quic-like", "media-like", "tls-like")
-        val SUPPORTED_HUB_CARRIERS: List<String> = listOf("quic-like", "media-like", "tls-like", "tcp", "quic")
+        val SUPPORTED_HUB_CARRIERS: List<String> = listOf(
+            "quic-like", "media-like", "tls-like", "openvpn-like", "tcp", "quic", "raw-packet",
+        )
+        val SUPPORTED_HUB_ENGINES: List<String> = listOf("swift-fec", "swift-arq", "direct", "legacy")
         val SUPPORTED_NOISE: List<String> = listOf("ik", "ikpsk2")
         val REQUIRED_NON_SECRET_FILES: List<String> = listOf("client.json", "common.json", "noise-peer.pub")
         val REQUIRED_SECRET_FILES: List<String> = listOf("noise-private.key", "member.pk8", "admission.key")
@@ -405,7 +435,23 @@ data class AndroidVpnProfile(
             if (serverPin != null) {
                 require(serverPin.length == 64) { "server_pin_sha256 must be 64 hex chars" }
             }
-            val tapDevice = if (layer == "tap") {
+            val deviceMtu = hub.optInt("device_mtu", hub.optInt("tun_mtu", 1500)).coerceIn(1280, 9000)
+            val pathMtu = hub.optInt("path_mtu", 1400).coerceIn(1200, 1500)
+            val hubEngine = hub.optString("engine", "swift-fec").trim().ifEmpty { "swift-fec" }
+            val hubFec = hub.optString("fec", "").trim().ifEmpty { null }
+            val hubCompression = hub.optString("compression", "none").trim().ifEmpty { "none" }
+            val hubQuicDatagram = hub.optBoolean("quic_datagram", true)
+            val hubQuicCc = hub.optString("quic_cc", "bbr").trim().ifEmpty { "bbr" }
+            val vxlanBind = hub.optString("vxlan_bind", "").trim().ifEmpty { null }
+            val vxlanPeer = hub.optString("vxlan_peer", "").trim().ifEmpty { null }
+            val vxlanVni = if (hub.has("vni") && !hub.isNull("vni")) {
+                hub.getInt("vni")
+            } else if (hub.has("vxlan_vni") && !hub.isNull("vxlan_vni")) {
+                hub.getInt("vxlan_vni")
+            } else {
+                null
+            }
+            val tapDevice = if (layer == "tap" && vxlanVni == null) {
                 val dev = hub.optString("device", "").trim().ifEmpty { DEFAULT_TAP_DEVICE }
                 validateTapDeviceName(dev)
                 dev
@@ -414,7 +460,7 @@ data class AndroidVpnProfile(
             }
             val tapMac = hub.optString("tap_mac", "").trim().ifEmpty { null }
             if (tapMac != null) {
-                require(layer == "tap") { "tap_mac requires layer=\"tap\"" }
+                require(layer == "tap" && vxlanVni == null) { "tap_mac requires kernel TAP layer=\"tap\"" }
                 validateUnicastMac(tapMac)
             }
 
@@ -425,8 +471,8 @@ data class AndroidVpnProfile(
                 cover = carrier,
                 udpBind = "0.0.0.0:0",
                 udpPeer = remote,
-                pathMtu = 1500,
-                tunMtu = 1500,
+                pathMtu = pathMtu,
+                tunMtu = deviceMtu,
                 noiseProfile = noiseProfile,
                 handshakeSeconds = hs,
                 tuneRepair = null,
@@ -441,12 +487,20 @@ data class AndroidVpnProfile(
                 carrier = carrier,
                 tapDevice = tapDevice,
                 tapMac = tapMac?.lowercase(),
+                vxlanBind = vxlanBind,
+                vxlanPeer = vxlanPeer,
+                vxlanVni = vxlanVni,
                 privilegeBackend = vpn.privilegeBackend,
                 isHub = true,
                 hubServerPubHex = serverPubHex.lowercase(),
                 hubSni = sni,
                 hubServerName = serverName,
                 hubServerPinSha256 = serverPin?.lowercase(),
+                hubEngine = hubEngine,
+                hubFec = hubFec,
+                hubCompression = hubCompression,
+                hubQuicDatagram = hubQuicDatagram,
+                hubQuicCc = hubQuicCc,
             )
         }
 

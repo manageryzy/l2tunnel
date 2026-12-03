@@ -6,8 +6,11 @@
 pub mod common;
 mod config;
 mod owned_endpoint;
+mod tunnel_bbr;
+pub use bytes::Bytes;
 pub use config::{
-    ClientConfig, DatagramFormat, EndpointLimits, Profile, ServerConfig, Traffic, session_config,
+    ClientConfig, CongestionControl, DatagramFormat, EndpointLimits, Profile, ServerConfig,
+    Traffic, TransportTuning, session_config,
 };
 
 use std::fmt;
@@ -18,7 +21,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
 use l2tunnel_auth::{
     self as auth, ChannelTransport, Direction, MemberAllowlist, MemberKey, SessionConfig,
     SessionInfo,
@@ -198,6 +200,62 @@ impl ClientEndpoint {
         .map_err(|_| Error::TimedOut)?
     }
 }
+/// Accepted incoming QUIC handshake awaiting TLS/member authentication on its own task.
+pub struct IncomingConnection {
+    incoming: quinn::Incoming,
+    endpoint: quinn::Endpoint,
+    owner: owned_endpoint::Owner,
+    permit: OwnedSemaphorePermit,
+    config: ServerConfig,
+}
+
+impl IncomingConnection {
+    /// Complete TLS 1.3 and member authentication within `handshake_timeout`.
+    pub async fn authenticate(
+        self,
+        members: &MemberAllowlist,
+        base: SessionConfig,
+    ) -> Result<AuthenticatedConnection, Error> {
+        let profile = self.config.profile;
+        let cfg = session_config(base, profile)?;
+        timeout(self.config.limits.handshake_timeout, async {
+            let connection = self.incoming.await.map_err(|_| Error::Transport)?;
+            let mut guard = CloseGuard(Some(connection.clone()));
+            let observed_sni = check_alpn(&connection, profile)?;
+            let binding = channel_binding(&connection, self.config.identity)?;
+            let (send, recv) = connection.accept_bi().await.map_err(|_| Error::Transport)?;
+            let mut stream = Stream { send, recv };
+            let mut prelude = [0; 8];
+            stream.read_exact(&mut prelude).await?;
+            if &prelude != PRELUDE {
+                return Err(Error::Protocol("invalid control prelude"));
+            }
+            let info = auth::server_authenticate_channel(
+                &mut stream,
+                members,
+                cfg,
+                &binding,
+                self.config.limits.handshake_timeout,
+            )
+            .await?;
+            let tokens = server_gate(&mut stream, info.session_id).await?;
+            let result = finish_connection(
+                connection,
+                (self.endpoint, self.owner, self.permit),
+                stream,
+                profile,
+                (info, observed_sni),
+                Direction::ServerToClient,
+                tokens,
+            )?;
+            guard.0 = None;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| Error::TimedOut)?
+    }
+}
+
 impl ServerEndpoint {
     /// Bind the UDP listener, without opening a TCP socket.
     pub fn bind(local: SocketAddr, config: &ServerConfig) -> Result<Self, Error> {
@@ -210,19 +268,27 @@ impl ServerEndpoint {
             owner,
         })
     }
+    /// Adopt an already-bound UDP socket (e.g. with tuned `SO_RCVBUF`/`SO_SNDBUF`).
+    pub fn from_std_socket(
+        socket: std::net::UdpSocket,
+        config: &ServerConfig,
+    ) -> Result<Self, Error> {
+        let (endpoint, owner) =
+            owned_endpoint::from_std_socket(socket, Some(config.inner.clone()), config.limits)?;
+        Ok(Self {
+            endpoint,
+            config: config.clone(),
+            permits: Arc::new(Semaphore::new(config.limits.max_connections)),
+            owner,
+        })
+    }
     /// Actual local UDP listener address.
     pub fn local_addr(&self) -> Result<SocketAddr, Error> {
         Ok(self.endpoint.local_addr()?)
     }
-    /// Wait for an incoming connection, then bound TLS/member authentication time.
-    /// Listener waiting has no deadline; cancel this future to stop waiting.
-    pub async fn accept(
-        &self,
-        members: &MemberAllowlist,
-        base: SessionConfig,
-    ) -> Result<AuthenticatedConnection, Error> {
-        let profile = self.config.profile;
-        let cfg = session_config(base, profile)?;
+    /// Accept the next validated incoming QUIC handshake so the caller can authenticate it
+    /// concurrently on a dedicated task without blocking other clients.
+    pub async fn accept_incoming(&self) -> Result<IncomingConnection, Error> {
         loop {
             let incoming = self.endpoint.accept().await.ok_or(Error::Transport)?;
             if !incoming.remote_address_validated() {
@@ -236,42 +302,24 @@ impl ServerEndpoint {
                     return Err(Error::Capacity);
                 }
             };
-            return timeout(self.config.limits.handshake_timeout, async {
-                let connection = incoming.await.map_err(|_| Error::Transport)?;
-                let mut guard = CloseGuard(Some(connection.clone()));
-                let observed_sni = check_alpn(&connection, profile)?;
-                let binding = channel_binding(&connection, self.config.identity)?;
-                let (send, recv) = connection.accept_bi().await.map_err(|_| Error::Transport)?;
-                let mut stream = Stream { send, recv };
-                let mut prelude = [0; 8];
-                stream.read_exact(&mut prelude).await?;
-                if &prelude != PRELUDE {
-                    return Err(Error::Protocol("invalid control prelude"));
-                }
-                let info = auth::server_authenticate_channel(
-                    &mut stream,
-                    members,
-                    cfg,
-                    &binding,
-                    self.config.limits.handshake_timeout,
-                )
-                .await?;
-                let tokens = server_gate(&mut stream, info.session_id).await?;
-                let result = finish_connection(
-                    connection,
-                    (self.endpoint.clone(), self.owner.clone(), permit),
-                    stream,
-                    profile,
-                    (info, observed_sni),
-                    Direction::ServerToClient,
-                    tokens,
-                )?;
-                guard.0 = None;
-                Ok(result)
-            })
-            .await
-            .map_err(|_| Error::TimedOut)?;
+            return Ok(IncomingConnection {
+                incoming,
+                endpoint: self.endpoint.clone(),
+                owner: self.owner.clone(),
+                permit,
+                config: self.config.clone(),
+            });
         }
+    }
+    /// Wait for an incoming connection, then bound TLS/member authentication time.
+    /// Listener waiting has no deadline; cancel this future to stop waiting.
+    pub async fn accept(
+        &self,
+        members: &MemberAllowlist,
+        base: SessionConfig,
+    ) -> Result<AuthenticatedConnection, Error> {
+        let incoming = self.accept_incoming().await?;
+        incoming.authenticate(members, base).await
     }
 }
 
@@ -502,6 +550,9 @@ fn finish_connection(
         control: Control {
             stream,
             session: session.clone(),
+            _guard: Arc::new(ControlDropGuard {
+                session: session.clone(),
+            }),
         },
         sender: DatagramSender {
             session: session.clone(),
@@ -520,12 +571,100 @@ fn finish_connection(
 pub struct Control {
     stream: Stream,
     session: Arc<Session>,
+    _guard: Arc<ControlDropGuard>,
 }
-impl Drop for Control {
+impl Control {
+    /// Split the reliable QUIC control stream into independent lock-free read and write halves.
+    /// Dropping both halves closes the underlying QUIC session (or immediately on stream error/shutdown).
+    pub fn into_split(self) -> (ControlReader, ControlWriter) {
+        (
+            ControlReader {
+                recv: self.stream.recv,
+                session: Arc::clone(&self.session),
+                _guard: Arc::clone(&self._guard),
+            },
+            ControlWriter {
+                send: self.stream.send,
+                session: self.session,
+                _guard: self._guard,
+            },
+        )
+    }
+}
+
+struct ControlDropGuard {
+    session: Arc<Session>,
+}
+impl Drop for ControlDropGuard {
     fn drop(&mut self) {
         self.session.close();
     }
 }
+
+/// Lock-free read half of a QUIC [`Control`] stream.
+pub struct ControlReader {
+    recv: quinn::RecvStream,
+    session: Arc<Session>,
+    _guard: Arc<ControlDropGuard>,
+}
+impl AsyncRead for ControlReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.session.check().is_err() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        let before = buf.filled().len();
+        let had_space = buf.remaining() > 0;
+        let result = AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf);
+        if matches!(&result, Poll::Ready(Err(_)))
+            || (matches!(&result, Poll::Ready(Ok(()))) && had_space && before == buf.filled().len())
+        {
+            self.session.close();
+        }
+        result
+    }
+}
+
+/// Lock-free write half of a QUIC [`Control`] stream.
+pub struct ControlWriter {
+    send: quinn::SendStream,
+    session: Arc<Session>,
+    _guard: Arc<ControlDropGuard>,
+}
+impl AsyncWrite for ControlWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.session.check().is_err() {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        let result = AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf);
+        if matches!(&result, Poll::Ready(Err(_))) {
+            self.session.close();
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = AsyncWrite::poll_flush(Pin::new(&mut self.send), cx);
+        if matches!(&result, Poll::Ready(Err(_))) {
+            self.session.close();
+        }
+        result
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx);
+        if result.is_ready() {
+            self.session.close();
+        }
+        result
+    }
+}
+
 impl AsyncRead for Control {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -617,6 +756,73 @@ impl DatagramSender {
         .map_err(|_| Error::Transport)?;
         Ok(sequence)
     }
+
+    /// Current negotiated QUIC RFC 9221 maximum DATAGRAM payload size in bytes.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.session.connection.max_datagram_size()
+    }
+
+    /// Current smoothed QUIC round-trip time estimate.
+    pub fn rtt(&self) -> std::time::Duration {
+        self.session.connection.rtt()
+    }
+
+    /// Current authenticated remote address (reflects QUIC connection migration).
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.session.connection.remote_address()
+    }
+
+    /// Queue one raw QUIC DATAGRAM protected directly by QUIC TLS 1.3 AEAD
+    /// without the legacy 48-byte `L2QD` header, waiting for send-buffer space.
+    pub async fn send_raw_wait(&self, payload: Bytes) -> Result<(), Error> {
+        self.session.check()?;
+        if !self
+            .session
+            .profile
+            .traffic
+            .allows(self.session.send_direction)
+        {
+            return Err(Error::Direction);
+        }
+        let max = self
+            .session
+            .connection
+            .max_datagram_size()
+            .ok_or(Error::Transport)?;
+        if payload.is_empty() || payload.len() > max {
+            return Err(Error::Size);
+        }
+        self.session
+            .connection
+            .send_datagram_wait(payload)
+            .await
+            .map_err(|_| Error::Transport)
+    }
+
+    /// Nonblocking send of one raw QUIC DATAGRAM protected directly by QUIC TLS 1.3 AEAD.
+    pub fn try_send_raw(&self, payload: Bytes) -> Result<(), Error> {
+        self.session.check()?;
+        if !self
+            .session
+            .profile
+            .traffic
+            .allows(self.session.send_direction)
+        {
+            return Err(Error::Direction);
+        }
+        let max = self
+            .session
+            .connection
+            .max_datagram_size()
+            .ok_or(Error::Transport)?;
+        if payload.is_empty() || payload.len() > max {
+            return Err(Error::Size);
+        }
+        self.session
+            .connection
+            .send_datagram(payload)
+            .map_err(|_| Error::Transport)
+    }
 }
 fn direction_byte(direction: Direction) -> u8 {
     match direction {
@@ -696,6 +902,25 @@ impl DatagramReceiver {
         .map_err(|_| Error::TimedOut)?
         .map_err(|_| Error::Transport)?;
         Ok(self.admit(&packet, output))
+    }
+
+    /// Receive the next raw QUIC DATAGRAM protected directly by QUIC TLS 1.3 AEAD
+    /// without the legacy 48-byte `L2QD` header or extra buffer copy.
+    pub async fn receive_raw(&self) -> Result<Bytes, Error> {
+        self.session.check()?;
+        if !self
+            .session
+            .profile
+            .traffic
+            .allows(reverse(self.session.send_direction))
+        {
+            return Err(Error::Direction);
+        }
+        self.session
+            .connection
+            .read_datagram()
+            .await
+            .map_err(|_| Error::Transport)
     }
     fn admit(&mut self, packet: &[u8], output: &mut [u8]) -> Received {
         if packet.len() < HEADER

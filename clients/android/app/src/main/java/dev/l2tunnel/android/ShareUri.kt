@@ -549,11 +549,14 @@ data class HubShareUri(
     companion object {
         const val PREFIX = "l2tunnel://v1/hub-connect"
         private val SUPPORTED_LAYERS = setOf("tap", "tun")
-        private val SUPPORTED_CARRIERS = setOf("quic-like", "media-like", "tls-like", "tcp", "quic")
+        private val SUPPORTED_CARRIERS = setOf(
+            "quic-like", "media-like", "tls-like", "openvpn-like", "tcp", "quic", "raw-packet",
+        )
         private val SUPPORTED_NOISE = setOf("ik", "ikpsk2")
         private val KNOWN_KEYS = setOf(
             "name", "layer", "carrier", "remote", "noise", "server_pub", "device",
             "sni", "server_name", "pin", "ca", "hs", "tun", "routes", "dns",
+            "engine", "fec", "comp", "mtu", "path_mtu", "quic_dg", "quic_cc",
             "key", "member", "psk",
         )
 

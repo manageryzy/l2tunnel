@@ -331,6 +331,7 @@ async fn tls_lanes(
     };
     let paths = [Some(settings.first), settings.second];
     let mut lanes = Vec::with_capacity(if settings.second.is_some() { 2 } else { 1 });
+    let mut capsule_config: Option<retained_tls::RawCapsuleConfig> = None;
     match &plan.data.endpoint {
         Endpoint::CommonMaintainedClient {
             outer: OuterClient::Tls(credentials),
@@ -352,6 +353,14 @@ async fn tls_lanes(
                     return Err(invalid("actual TLS client endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
+                if settings.second.is_none() && capsule_config.is_none() {
+                    capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
+                        true,
+                        path.client,
+                        path.server,
+                        &stream,
+                    ));
+                }
                 let connection = l2tunnel_auth::client_connect(
                     stream,
                     &credentials.tls,
@@ -396,6 +405,14 @@ async fn tls_lanes(
                     return Err(invalid("actual TLS server endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
+                if settings.second.is_none() && capsule_config.is_none() {
+                    capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
+                        false,
+                        path.server,
+                        path.client,
+                        &stream,
+                    ));
+                }
                 let connection = l2tunnel_auth::server_accept(
                     stream,
                     &credentials.tls,
@@ -416,7 +433,13 @@ async fn tls_lanes(
         .next()
         .ok_or_else(|| invalid("missing first TLS lane"))?;
     match lanes.next() {
-        None => retained_tls::Link::full(first, deadline, limits),
+        None => {
+            let mut link = retained_tls::Link::full(first, deadline, limits)?;
+            if let Some(cfg) = capsule_config {
+                link = link.with_raw_capsule(cfg);
+            }
+            Ok(link)
+        }
         Some(second) => {
             if matches!(&plan.data.endpoint, Endpoint::CommonMaintainedClient { .. }) {
                 retained_tls::client_pair(first, second, deadline, limits).await
@@ -466,6 +489,11 @@ async fn quic_lanes(
                     profile,
                     limits,
                 )
+                .and_then(|cfg| {
+                    cfg.with_transport_tuning(
+                        l2tunnel_quic::TransportTuning::high_throughput_common(),
+                    )
+                })
                 .map_err(io::Error::other)?;
                 endpoints.push((
                     l2tunnel_quic::ClientEndpoint::bind(path.client, &config)
@@ -500,6 +528,11 @@ async fn quic_lanes(
             let mut endpoints = Vec::with_capacity(count);
             for (path, profile) in paths.into_iter().flatten().zip(expected) {
                 let config = l2tunnel_quic::ServerConfig::from_der(certs, key, profile, limits)
+                    .and_then(|cfg| {
+                        cfg.with_transport_tuning(
+                            l2tunnel_quic::TransportTuning::high_throughput_common(),
+                        )
+                    })
                     .map_err(io::Error::other)?;
                 endpoints.push((
                     l2tunnel_quic::ServerEndpoint::bind(path.server, &config)

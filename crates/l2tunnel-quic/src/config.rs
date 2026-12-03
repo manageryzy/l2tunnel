@@ -235,6 +235,89 @@ pub fn session_config(base: SessionConfig, profile: Profile) -> Result<SessionCo
         digest: ConfigDigest(hash(&bytes)),
     })
 }
+/// Local QUIC congestion controller selection (does not alter wire session digest).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CongestionControl {
+    /// Quinn's default loss-based CUBIC controller.
+    #[default]
+    Cubic,
+    /// Model-based BBR controller (tolerates non-congestion random UDP loss and high BDP).
+    Bbr,
+}
+
+/// Local QUIC transport tuning parameters applied to Quinn without altering
+/// the authenticated [`Profile`] session digest, preserving wire compatibility
+/// with older peers while enabling high-BDP windows, BBR, and larger DATAGRAM queues.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransportTuning {
+    /// Selected local congestion controller.
+    pub congestion_control: CongestionControl,
+    /// Optional stream/connection flow-control window override (`1024..=16_777_216`).
+    pub stream_window_bytes: Option<u32>,
+    /// Optional QUIC DATAGRAM receive buffer override (`1024..=16_777_216`).
+    pub datagram_receive_buffer_bytes: Option<usize>,
+    /// Optional QUIC DATAGRAM send buffer override (`1024..=16_777_216`).
+    pub datagram_send_buffer_bytes: Option<usize>,
+    /// Allow QUIC connection migration on server endpoints (default `false`).
+    pub allow_migration: bool,
+    /// Enable QUIC PLPMTUD discovery (default `false`).
+    pub enable_plpmtud: bool,
+}
+
+impl TransportTuning {
+    /// High-throughput hub transport tuning: loss-tolerant `TunnelBbr`, 4 MiB flow-control
+    /// windows, 4 MiB RX / 256 KiB TX DATAGRAM buffers (preventing send-side bufferbloat),
+    /// and QUIC connection migration enabled.
+    pub const fn high_throughput_hub() -> Self {
+        Self {
+            congestion_control: CongestionControl::Bbr,
+            stream_window_bytes: Some(4 * 1024 * 1024),
+            datagram_receive_buffer_bytes: Some(4 * 1024 * 1024),
+            datagram_send_buffer_bytes: Some(256 * 1024),
+            allow_migration: true,
+            enable_plpmtud: false,
+        }
+    }
+
+    /// High-throughput P2P Common transport tuning: loss-tolerant `TunnelBbr` and
+    /// 4 MiB stream windows while preserving the profile's exact DATAGRAM queue geometry.
+    pub const fn high_throughput_common() -> Self {
+        Self {
+            congestion_control: CongestionControl::Bbr,
+            stream_window_bytes: Some(4 * 1024 * 1024),
+            datagram_receive_buffer_bytes: None,
+            datagram_send_buffer_bytes: None,
+            allow_migration: false,
+            enable_plpmtud: false,
+        }
+    }
+
+    fn validate(self) -> Result<(), Error> {
+        if let Some(w) = self.stream_window_bytes
+            && !(1024..=16 * 1024 * 1024).contains(&w)
+        {
+            return Err(Error::Configuration(
+                "QUIC stream window override out of bounds",
+            ));
+        }
+        if let Some(b) = self.datagram_receive_buffer_bytes
+            && !(1024..=16 * 1024 * 1024).contains(&b)
+        {
+            return Err(Error::Configuration(
+                "QUIC datagram receive buffer override out of bounds",
+            ));
+        }
+        if let Some(b) = self.datagram_send_buffer_bytes
+            && !(1024..=16 * 1024 * 1024).contains(&b)
+        {
+            return Err(Error::Configuration(
+                "QUIC datagram send buffer override out of bounds",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Verified QUIC client TLS settings; no early data or resumption, optional explicit SNI.
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -250,6 +333,7 @@ pub struct ClientConfig {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub(super) inner: quinn::ServerConfig,
+    crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
     pub(super) identity: ServerIdentity,
     pub(super) profile: Profile,
     pub(super) limits: EndpointLimits,
@@ -330,6 +414,23 @@ impl ClientConfig {
     /// Return the effective [`ClientSni`] policy configured on this QUIC client.
     pub fn sni(&self) -> &ClientSni {
         &self.sni
+    }
+
+    /// Apply local QUIC transport tuning (e.g. BBR congestion control, larger
+    /// flow-control/DATAGRAM buffers) without changing the authenticated profile digest.
+    pub fn with_transport_tuning(mut self, tuning: TransportTuning) -> Result<Self, Error> {
+        let transport_cfg = Arc::new(transport_tuned(self.profile, false, tuning)?);
+        let inner = build_quinn_client_config(
+            Arc::clone(&self.roots),
+            false,
+            None,
+            self.server_pin,
+            self.profile,
+            Arc::clone(&transport_cfg),
+        )?;
+        self.transport = transport_cfg;
+        self.inner = inner;
+        Ok(self)
     }
 
     pub(super) fn connect_config(
@@ -512,28 +613,54 @@ impl ServerConfig {
         tls.send_tls13_tickets = 0;
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         tls.alpn_protocols = vec![profile.application_id.to_vec()];
-        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-            .map_err(|_| Error::Configuration("QUIC TLS provider"))?;
-        let mut inner = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        inner.transport_config(Arc::new(transport(profile, true)?));
-        inner.migration(false);
-        inner.max_incoming(limits.pending_connections);
-        inner.incoming_buffer_size(65536);
-        inner.incoming_buffer_size_total(
-            u64::try_from(limits.pending_connections)
-                .map_err(|_| Error::Configuration("pending capacity overflow"))?
-                * 65536,
+        let crypto = Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+                .map_err(|_| Error::Configuration("QUIC TLS provider"))?,
         );
-        // Quinn Retry timestamps have whole-second precision. Keep subsecond
-        // authentication deadlines independent from token rounding.
-        inner.retry_token_lifetime(limits.handshake_timeout.max(Duration::from_secs(2)));
+        let inner = build_quinn_server_config(
+            Arc::clone(&crypto),
+            profile,
+            limits,
+            TransportTuning::default(),
+        )?;
         Ok(Self {
             inner,
+            crypto,
             identity: ServerIdentity(hash(&certificates[0])),
             profile,
             limits,
         })
     }
+
+    /// Apply local QUIC transport tuning (e.g. BBR congestion control, larger
+    /// flow-control/DATAGRAM buffers, migration) without changing the authenticated profile digest.
+    pub fn with_transport_tuning(mut self, tuning: TransportTuning) -> Result<Self, Error> {
+        self.inner =
+            build_quinn_server_config(Arc::clone(&self.crypto), self.profile, self.limits, tuning)?;
+        Ok(self)
+    }
+}
+
+fn build_quinn_server_config(
+    crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
+    profile: Profile,
+    limits: EndpointLimits,
+    tuning: TransportTuning,
+) -> Result<quinn::ServerConfig, Error> {
+    let mut inner = quinn::ServerConfig::with_crypto(crypto);
+    inner.transport_config(Arc::new(transport_tuned(profile, true, tuning)?));
+    inner.migration(tuning.allow_migration);
+    inner.max_incoming(limits.pending_connections);
+    inner.incoming_buffer_size(65536);
+    inner.incoming_buffer_size_total(
+        u64::try_from(limits.pending_connections)
+            .map_err(|_| Error::Configuration("pending capacity overflow"))?
+            * 65536,
+    );
+    // Quinn Retry timestamps have whole-second precision. Keep subsecond
+    // authentication deadlines independent from token rounding.
+    inner.retry_token_lifetime(limits.handshake_timeout.max(Duration::from_secs(2)));
+    Ok(inner)
 }
 fn validate_certs(certs: &[Vec<u8>], max: usize) -> Result<(), Error> {
     if certs.is_empty()
@@ -545,11 +672,21 @@ fn validate_certs(certs: &[Vec<u8>], max: usize) -> Result<(), Error> {
     Ok(())
 }
 fn transport(profile: Profile, server: bool) -> Result<quinn::TransportConfig, Error> {
+    transport_tuned(profile, server, TransportTuning::default())
+}
+fn transport_tuned(
+    profile: Profile,
+    server: bool,
+    tuning: TransportTuning,
+) -> Result<quinn::TransportConfig, Error> {
+    tuning.validate()?;
     let mut config = quinn::TransportConfig::default();
     config.max_concurrent_bidi_streams(u32::from(server).into());
     config.max_concurrent_uni_streams(0u32.into());
-    let window = u32::try_from(profile.control_window_bytes)
-        .map_err(|_| Error::Configuration("control window overflow"))?;
+    let window = tuning.stream_window_bytes.unwrap_or(
+        u32::try_from(profile.control_window_bytes)
+            .map_err(|_| Error::Configuration("control window overflow"))?,
+    );
     config.stream_receive_window(window.into());
     config.receive_window(window.into());
     config.send_window(u64::from(window));
@@ -561,11 +698,30 @@ fn transport(profile: Profile, server: bool) -> Result<quinn::TransportConfig, E
     ));
     config.initial_mtu(profile.udp_payload_ceiling);
     config.min_mtu(profile.udp_payload_ceiling);
-    config.mtu_discovery_config(None);
+    if tuning.enable_plpmtud {
+        config.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    } else {
+        config.mtu_discovery_config(None);
+    }
     config.crypto_buffer_size(65536);
     config.allow_spin(false);
-    let bytes = profile.datagram_queue_bytes()?;
-    config.datagram_receive_buffer_size(Some(bytes));
-    config.datagram_send_buffer_size(profile.datagram_send_queue_bytes()?);
+    // Disable UDP GSO so each QUIC DATAGRAM travels as an independent UDP packet rather
+    // than coalescing 4-10 Swift symbols into one super-SKB that suffers correlated burst drops.
+    config.enable_segmentation_offload(false);
+    match tuning.congestion_control {
+        CongestionControl::Cubic => {}
+        CongestionControl::Bbr => {
+            config
+                .congestion_controller_factory(Arc::new(crate::tunnel_bbr::TunnelBbrConfig::new()));
+        }
+    }
+    let rx_bytes = tuning
+        .datagram_receive_buffer_bytes
+        .unwrap_or(profile.datagram_queue_bytes()?);
+    let tx_bytes = tuning
+        .datagram_send_buffer_bytes
+        .unwrap_or(profile.datagram_send_queue_bytes()?);
+    config.datagram_receive_buffer_size(Some(rx_bytes));
+    config.datagram_send_buffer_size(tx_bytes);
     Ok(config)
 }

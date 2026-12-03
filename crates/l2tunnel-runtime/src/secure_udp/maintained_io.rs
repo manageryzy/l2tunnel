@@ -610,11 +610,16 @@ impl Carrier {
         if Instant::now() >= original_deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if let Backend::Quic(values) = &mut self.backend {
-            for value in values {
-                value
-                    .select_final_records(original_deadline)
-                    .map_err(quic_error)?;
+        match &mut self.backend {
+            Backend::Tls(values) => {
+                values[0].select_final_records();
+            }
+            Backend::Quic(values) => {
+                for value in values {
+                    value
+                        .select_final_records(original_deadline)
+                        .map_err(quic_error)?;
+                }
             }
         }
         self.final_records = true;

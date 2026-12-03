@@ -5,7 +5,7 @@ use crate::local::{Capability, Feature, OPERATIONS_VERSION, Role, ServiceInfo};
 impl Handle {
     /// Current identity and per-feature capabilities. Reading never waits.
     pub fn service_info(&self) -> ServiceInfo {
-        let (role, common) = {
+        let (role, common, hub) = {
             let state = self.0.lock();
             let snapshot = Self::snapshot_locked(&state);
             (
@@ -14,6 +14,10 @@ impl Handle {
                     .as_ref()
                     .map_or(Role::Unconfigured, Prepared::role),
                 matches!(snapshot.runtime, Some(Observation::SecureUdpCommon(_))),
+                matches!(
+                    snapshot.runtime,
+                    Some(Observation::HubClient(_) | Observation::HubServer(_))
+                ),
             )
         };
         let lifecycle = if role == Role::Unconfigured && self.profiles().is_none() {
@@ -26,15 +30,15 @@ impl Handle {
         } else {
             Capability::unavailable(Feature::Catalog, "needs a running Common profile")
         };
-        let metrics = if common {
+        let metrics = if common || hub {
             Capability::available(Feature::Metrics)
         } else {
-            Capability::unavailable(Feature::Metrics, "needs a running Common profile")
+            Capability::unavailable(Feature::Metrics, "needs a running Common or Hub profile")
         };
-        let meters = if common {
+        let meters = if common || hub {
             Capability::available(Feature::Meters)
         } else {
-            Capability::unavailable(Feature::Meters, "needs a running Common profile")
+            Capability::unavailable(Feature::Meters, "needs a running Common or Hub profile")
         };
         let host = self.host().is_some();
         let mut capabilities = vec![lifecycle, catalog, metrics, meters];

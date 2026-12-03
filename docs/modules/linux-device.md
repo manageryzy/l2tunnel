@@ -31,6 +31,18 @@ when an owner UID is given, `TUNSETOWNER`. Both pass a plain integer, no
 pointer, on the descriptor returned by `TUNSETIFF`; the descriptor is closed
 afterwards and the device remains until it is deleted.
 
+`silence_tcp_socket(fd: BorrowedFd<'_>) -> io::Result<()>` adds one narrow,
+audited `setsockopt` helper to the same OS adapter boundary for the
+single-connection `--carrier tcp` raw TCP capsule data path. It attaches a
+static 1-instruction classic BPF drop filter (`SO_ATTACH_FILTER`: `BPF_RET |
+BPF_K, 0`, unprivileged) to the caller's live `ESTABLISHED` `TcpStream` so
+inbound segments are dropped before kernel TCP dupACK generation while keeping
+the 4-tuple owned (preventing kernel `RST`s without `iptables`), and makes a
+best-effort `TCP_REPAIR = 1` call (`IPPROTO_TCP`, option 19) so teardown emits
+no spurious `FIN`/`RST` when `CAP_NET_ADMIN` is available. The descriptor and
+stack-allocated `sock_fprog` remain valid for the synchronous syscall and no
+pointer is retained.
+
 `netconf` manages links, addresses and main-table routes over rtnetlink
 (`rtnetlink =0.24.0`, no unsafe). Lists are bounded by `LIST_LIMIT`; routes
 are added and deleted as protocol `static` in table 254 only.

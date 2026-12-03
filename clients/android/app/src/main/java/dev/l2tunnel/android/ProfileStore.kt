@@ -130,24 +130,29 @@ class ProfileStore(
         id: String,
         nativeBinary: File? = null,
         defaultCommonPlanBytes: ByteArray? = null,
+        isHub: Boolean = false,
     ): StoredProfileSummary {
         val safeId = sanitizeProfileId(id)
         val dir = profileDir(safeId)
         require(!dir.exists()) { "Profile '$safeId' already exists" }
         val template = AndroidVpnProfile(
             profileDir = dir,
-            cover = "quic-like",
+            cover = if (isHub) "quic" else "quic-like",
             udpBind = "0.0.0.0:0",
-            udpPeer = "192.168.1.1:24461",
-            pathMtu = 1500,
+            udpPeer = if (isHub) "192.168.1.1:1194" else "192.168.1.1:24461",
+            pathMtu = if (isHub) 1400 else 1500,
             tunMtu = 1500,
             noiseProfile = "ik",
-            handshakeSeconds = 30,
-            tuneRepair = "off,1/8,1/4",
+            handshakeSeconds = if (isHub) 15 else 30,
+            tuneRepair = if (isHub) null else "off,1/8,1/4",
             tunAddress = AndroidVpnProfile.DEFAULT_TUN_ADDRESS,
             tunPrefixLength = AndroidVpnProfile.DEFAULT_TUN_PREFIX,
             routes = listOf("0.0.0.0" to 0),
             dnsServers = emptyList(),
+            isHub = isHub,
+            hubEngine = "swift-fec",
+            hubQuicDatagram = true,
+            hubQuicCc = "bbr",
         )
         saveEditedProfile(safeId, template)
         if (defaultCommonPlanBytes != null && defaultCommonPlanBytes.isNotEmpty()) {

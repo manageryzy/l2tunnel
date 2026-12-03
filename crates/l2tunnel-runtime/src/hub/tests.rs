@@ -224,6 +224,10 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
             quic_server_config: Some(server_quic),
             max_sessions: 16,
             handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
         },
         fabric,
     )
@@ -240,10 +244,10 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         .ok_or_else(|| io::Error::other("no quic"))?;
 
     // Connect 4 mixed-carrier clients simultaneously:
-    // Alice = UDP quic-like (forced VNI 10010)
-    // Bob   = TCP/TLS 1.3 + SNI google.com (forced VNI 10010)
-    // Carol = UDP tls-like (forced VNI 20020)
-    // Dave  = Genuine Quinn QUIC TLS 1.3 (forced VNI 10010)
+    // Alice = UDP quic-like (forced VNI 10010, upgraded SwiftFec)
+    // Bob   = TCP/TLS 1.3 + SNI google.com (forced VNI 10010, upgraded OuterTransportOnly)
+    // Carol = UDP tls-like (forced VNI 20020, legacy v0.3.0 client offer = None!)
+    // Dave  = Genuine Quinn QUIC TLS 1.3 (forced VNI 10010, upgraded QUIC DATAGRAM + SwiftFec!)
     let mut alice = HubClient::connect(HubClientConfig {
         layer: PacketLayer::Ethernet,
         carrier: HubClientCarrier::Udp {
@@ -256,6 +260,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         psk: None,
         member_pkcs8: alice_member.clone(),
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
     let mut bob = HubClient::connect(HubClientConfig {
@@ -271,6 +276,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         psk: None,
         member_pkcs8: bob_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
     })
     .await?;
     let mut carol = HubClient::connect(HubClientConfig {
@@ -285,6 +291,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         psk: None,
         member_pkcs8: carol_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: None, // Exercise exact legacy v0.3.0 wire compatibility!
     })
     .await?;
     let mut dave = HubClient::connect(HubClientConfig {
@@ -300,8 +307,19 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         psk: None,
         member_pkcs8: dave_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
     })
     .await?;
+
+    // Verify upgraded vs legacy negotiation results.
+    assert!(alice.assigned_debug_info().negotiated.is_some());
+    assert!(bob.assigned_debug_info().negotiated.is_some());
+    assert!(carol.assigned_debug_info().negotiated.is_none());
+    assert!(
+        dave.assigned_debug_info()
+            .negotiated
+            .is_some_and(|n| n.use_quic_datagram)
+    );
 
     // Verify read-only server-assigned debug info echoed in Noise M2.
     assert_eq!(alice.assigned_debug_info().forced_vni, Some(vni10));
@@ -428,6 +446,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
         psk: None,
         member_pkcs8: alice_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
     let snap2 = server.snapshot().await?;
@@ -515,6 +534,10 @@ async fn l3_shared_tun_default_disabled_c2c_and_anti_spoofing() -> io::Result<()
             quic_server_config: None,
             max_sessions: 8,
             handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
         },
         fabric,
     )
@@ -535,6 +558,7 @@ async fn l3_shared_tun_default_disabled_c2c_and_anti_spoofing() -> io::Result<()
         psk: None,
         member_pkcs8: alice_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
     let mut bob = HubClient::connect(HubClientConfig {
@@ -549,6 +573,7 @@ async fn l3_shared_tun_default_disabled_c2c_and_anti_spoofing() -> io::Result<()
         psk: None,
         member_pkcs8: bob_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
 
@@ -652,6 +677,10 @@ async fn l3_per_peer_tun_preserves_ospf_ttl1_and_bgp_for_frr_bird() -> io::Resul
             quic_server_config: None,
             max_sessions: 8,
             handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
         },
         fabric,
     )
@@ -672,6 +701,7 @@ async fn l3_per_peer_tun_preserves_ospf_ttl1_and_bgp_for_frr_bird() -> io::Resul
         psk: None,
         member_pkcs8: router_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
 
@@ -800,6 +830,10 @@ async fn l3_shared_tun_userspace_hairpin_forwards_client_to_client_with_rpf() ->
             quic_server_config: None,
             max_sessions: 8,
             handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
         },
         fabric,
     )
@@ -820,6 +854,7 @@ async fn l3_shared_tun_userspace_hairpin_forwards_client_to_client_with_rpf() ->
         psk: None,
         member_pkcs8: alice_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
     let mut bob = HubClient::connect(HubClientConfig {
@@ -834,6 +869,7 @@ async fn l3_shared_tun_userspace_hairpin_forwards_client_to_client_with_rpf() ->
         psk: None,
         member_pkcs8: bob_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
 
@@ -975,6 +1011,10 @@ async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_sess
             quic_server_config: None,
             max_sessions: 8,
             handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
         },
         fabric,
     )
@@ -998,6 +1038,7 @@ async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_sess
         psk: None,
         member_pkcs8: alice_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
 
@@ -1015,6 +1056,7 @@ async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_sess
         psk: None,
         member_pkcs8: bob_member,
         handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
     })
     .await?;
 
@@ -1078,5 +1120,531 @@ async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_sess
     let _ = task_a.await;
     let _ = task_b.await;
     server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_live_revoke()
+-> io::Result<()> {
+    let server_noise_secret = Zeroizing::new([0x91u8; 32]);
+    let server_noise_pub = LocalSecret::new(server_noise_secret.clone()).public_key();
+    let alice_noise = Zeroizing::new([0x92u8; 32]);
+    let bob_noise = Zeroizing::new([0x93u8; 32]);
+    let charlie_noise = Zeroizing::new([0x94u8; 32]);
+    let alice_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+    let bob_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+    let charlie_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+
+    let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".into()])
+        .map_err(|e| io::Error::other(format!("rcgen: {e}")))?;
+    let cert_der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let tuning = hub_quic_transport_tuning();
+    let server_quic = QuicServerConfig::from_der(
+        std::slice::from_ref(&cert_der),
+        &key_der,
+        hub_quic_profile(),
+        hub_quic_limits(16, Duration::from_secs(5)),
+    )
+    .map_err(|e| io::Error::other(format!("{e}")))?
+    .with_transport_tuning(tuning)
+    .map_err(|e| io::Error::other(format!("{e}")))?;
+    let client_quic = QuicClientConfig::from_der_roots(
+        &[cert_der],
+        hub_quic_profile(),
+        hub_quic_limits(4, Duration::from_secs(5)),
+    )
+    .map_err(|e| io::Error::other(format!("{e}")))?
+    .with_transport_tuning(tuning)
+    .map_err(|e| io::Error::other(format!("{e}")))?;
+
+    let ip_a = Ipv4Addr::new(10, 239, 0, 10);
+    let ip_b = Ipv4Addr::new(10, 239, 0, 11);
+    let ip_c = Ipv4Addr::new(10, 239, 0, 12);
+    let mut registry = PeerRegistry::new(8).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    for (id, name, noise, mem, ip) in [
+        (1, "alice-udp", &alice_noise, &alice_member, ip_a),
+        (2, "bob-quic", &bob_noise, &bob_member, ip_b),
+    ] {
+        let npub = LocalSecret::new(noise.clone()).public_key();
+        let mpub = MemberKey::from_pkcs8(mem)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?
+            .public_key();
+        let prefix = IpPrefix::v4(ip, 32).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        registry
+            .insert(PeerRecord {
+                id: HubPeerId(id),
+                name: name.to_owned(),
+                noise_key: NoiseKey(npub.0),
+                member_key: mpub,
+                l2: None,
+                l3: Some(PeerL3Policy {
+                    allowed_ips: vec![prefix],
+                    assigned_ipv4: Some(ip),
+                    assigned_ipv6: None,
+                    vrf_id: 0,
+                    routing_link_local_allow: false,
+                }),
+                quotas: PeerQuotas::default(),
+            })
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    }
+
+    let fabric = HubFabric::new(HubFabricMode::L3SharedTun(
+        ClientToClientMode::UserspaceHairpin,
+    ))?;
+    let server = HubServer::start(
+        HubServerConfig {
+            mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
+            server_noise_secret,
+            noise_profile: NoiseProfile::Ik,
+            registry,
+            peer_psks: BTreeMap::new(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            server_tls: None,
+            quic_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            quic_server_config: Some(server_quic),
+            max_sessions: 8,
+            handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            transport_policy: HubServerTransportPolicy::default(),
+        },
+        fabric,
+    )
+    .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("no udp"))?;
+    let quic_addr = server
+        .quic_addr()
+        .ok_or_else(|| io::Error::other("no quic"))?;
+
+    let mut alice = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Udp {
+            remote: udp_addr,
+            appearance: Appearance::QuicLike,
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: alice_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: alice_member,
+        handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    })
+    .await?;
+    let mut bob = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Quic {
+            remote: quic_addr,
+            config: client_quic.clone(),
+            server_name: "hub.l2tunnel.internal".to_owned(),
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: bob_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: bob_member,
+        handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+    })
+    .await?;
+
+    let bob_neg = bob
+        .negotiated_profile()
+        .ok_or_else(|| io::Error::other("missing bob negotiated profile"))?;
+    assert!(bob_neg.use_quic_datagram);
+    assert_eq!(bob_neg.protection, HubProtectionSuite::OuterTransportOnly);
+
+    // 1. Live UDP cover switch (quic-like -> media-like -> tls-like) without dropping session!
+    alice
+        .switch_udp_cover(Appearance::MediaLike, Duration::from_secs(2))
+        .await?;
+    let p1 = ipv4_pkt(ip_a, ip_b, 17, 64, 5555);
+    assert!(alice.send_packet(p1.clone()));
+    let got1 = tokio::time::timeout(Duration::from_secs(2), bob.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bob missed media-like pkt"))?
+        .ok_or_else(|| io::Error::other("bob closed"))?;
+    assert_eq!(got1, p1);
+
+    alice
+        .switch_udp_cover(Appearance::TlsLike, Duration::from_secs(2))
+        .await?;
+    let p2 = ipv4_pkt(ip_b, ip_a, 17, 64, 5556);
+    assert!(bob.send_packet(p2.clone()));
+    let got2 = tokio::time::timeout(Duration::from_secs(2), alice.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alice missed tls-like pkt"))?
+        .ok_or_else(|| io::Error::other("alice closed"))?;
+    assert_eq!(got2, p2);
+
+    // 2. Live tuning (FEC 1/3 + LZ4 + jumbo 9000 MTU + 200 Mbps rate budget) on QUIC DATAGRAM!
+    let tuned = bob
+        .live_tune(
+            1,
+            3,
+            HubCompression::Lz4,
+            9000,
+            1350,
+            200_000_000,
+            Duration::from_secs(2),
+        )
+        .await?;
+    assert_eq!(tuned.fec_numerator, 1);
+    assert_eq!(tuned.fec_denominator, 3);
+    assert_eq!(tuned.device_mtu, 9000);
+    assert_eq!(tuned.rate_budget_bps, 200_000_000);
+
+    // 3. Remote CSR meters & in-band tunnel ping + upload speed test on QUIC DATAGRAM!
+    let remote_m = bob.request_remote_meters(Duration::from_secs(2)).await?;
+    assert!(remote_m.wire_rx_packets >= 1);
+    let ping = bob.tunnel_ping(4, Duration::from_secs(2)).await?;
+    assert_eq!(ping.sent, 4);
+    assert_eq!(ping.received, 4);
+    assert!(ping.avg_rtt_micros > 0);
+    let ul = bob
+        .tunnel_speed_test(true, Duration::from_millis(150), Duration::from_secs(3))
+        .await?;
+    assert!(ul.upload);
+    assert!(ul.bytes > 0);
+    assert!(ul.bps > 0);
+
+    // 4. Live add_peer_live + revoke_peer_live without restarting HubServer!
+    let c_npub = LocalSecret::new(charlie_noise.clone()).public_key();
+    let c_mpub = MemberKey::from_pkcs8(&charlie_member)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?
+        .public_key();
+    let c_prefix = IpPrefix::v4(ip_c, 32).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    server
+        .add_peer_live(
+            PeerRecord {
+                id: HubPeerId(3),
+                name: "charlie-live".to_owned(),
+                noise_key: NoiseKey(c_npub.0),
+                member_key: c_mpub,
+                l2: None,
+                l3: Some(PeerL3Policy {
+                    allowed_ips: vec![c_prefix],
+                    assigned_ipv4: Some(ip_c),
+                    assigned_ipv6: None,
+                    vrf_id: 0,
+                    routing_link_local_allow: false,
+                }),
+                quotas: PeerQuotas::default(),
+            },
+            None,
+        )
+        .await?;
+    let charlie = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Quic {
+            remote: quic_addr,
+            config: client_quic.clone(),
+            server_name: "hub.l2tunnel.internal".to_owned(),
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: charlie_noise.clone(),
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: charlie_member.clone(),
+        handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+    })
+    .await?;
+    assert_eq!(charlie.assigned_debug_info().peer_name, "charlie-live");
+
+    // Revoke Charlie live -> kicked AND subsequent reconnect must be rejected!
+    assert!(server.revoke_peer_live(HubPeerId(3)).await?);
+    charlie.close().await;
+    let reconnect = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Quic {
+            remote: quic_addr,
+            config: client_quic,
+            server_name: "hub.l2tunnel.internal".to_owned(),
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: charlie_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: charlie_member,
+        handshake_timeout: Duration::from_secs(2),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+    })
+    .await;
+    assert!(reconnect.is_err(), "revoked peer must be denied reconnect");
+
+    let snap = server.snapshot().await?;
+    assert!(snap.peer_metrics.contains_key(&HubPeerId(1)));
+    assert!(snap.peer_metrics.contains_key(&HubPeerId(2)));
+
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_openvpn_like_mixed_udp_and_fake_tcp_packet_phase() -> io::Result<()> {
+    let server_noise_secret = Zeroizing::new(random_bytes::<32>()?);
+    let server_noise_pub = LocalSecret::new(server_noise_secret.clone()).public_key();
+    let alice_noise = Zeroizing::new(random_bytes::<32>()?);
+    let bob_noise = Zeroizing::new(random_bytes::<32>()?);
+    let alice_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+    let bob_member = Zeroizing::new(
+        MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+    );
+
+    let ip_a = Ipv4Addr::new(10, 77, 0, 2);
+    let ip_b = Ipv4Addr::new(10, 77, 0, 3);
+    let mut registry = PeerRegistry::new(8).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    for (id, name, nsec, mpkcs, ip) in [
+        (1u32, "ovpn-alice", &alice_noise, &alice_member, ip_a),
+        (2u32, "udp-bob", &bob_noise, &bob_member, ip_b),
+    ] {
+        let npub = LocalSecret::new(nsec.clone()).public_key();
+        let mpub = MemberKey::from_pkcs8(mpkcs)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?
+            .public_key();
+        let prefix = IpPrefix::v4(ip, 32).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        registry
+            .insert(PeerRecord {
+                id: HubPeerId(id),
+                name: name.to_owned(),
+                noise_key: NoiseKey(npub.0),
+                member_key: mpub,
+                l2: None,
+                l3: Some(PeerL3Policy {
+                    allowed_ips: vec![prefix],
+                    assigned_ipv4: Some(ip),
+                    assigned_ipv6: None,
+                    vrf_id: 0,
+                    routing_link_local_allow: false,
+                }),
+                quotas: PeerQuotas::default(),
+            })
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    }
+
+    let fabric = HubFabric::new(HubFabricMode::L3SharedTun(
+        ClientToClientMode::UserspaceHairpin,
+    ))?;
+    let server = HubServer::start(
+        HubServerConfig {
+            mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
+            server_noise_secret,
+            noise_profile: NoiseProfile::Ik,
+            registry,
+            peer_psks: BTreeMap::new(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            server_tls: None,
+            quic_bind: None,
+            quic_server_config: None,
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            max_sessions: 8,
+            handshake_timeout: Duration::from_secs(5),
+            transport_policy: HubServerTransportPolicy::default(),
+        },
+        fabric,
+    )
+    .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("no udp"))?;
+
+    // Alice connects via OpenVPN-like UDP; Bob connects via quic-like UDP on the EXACT SAME port!
+    let mut alice = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::OpenVpnLike { remote: udp_addr },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: alice_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: alice_member,
+        handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::OpenVpnLike)),
+    })
+    .await?;
+    let mut bob = HubClient::connect(HubClientConfig {
+        layer: PacketLayer::Ip,
+        carrier: HubClientCarrier::Udp {
+            remote: udp_addr,
+            appearance: Appearance::QuicLike,
+        },
+        noise_profile: NoiseProfile::Ik,
+        client_noise_secret: bob_noise,
+        server_noise_public: server_noise_pub,
+        psk: None,
+        member_pkcs8: bob_member,
+        handshake_timeout: Duration::from_secs(5),
+        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    })
+    .await?;
+
+    let p1 = ipv4_pkt(ip_a, ip_b, 17, 64, 7777);
+    assert!(alice.send_packet(p1.clone()));
+    let got1 = tokio::time::timeout(Duration::from_secs(2), bob.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bob missed ovpn pkt"))?
+        .ok_or_else(|| io::Error::other("bob closed"))?;
+    assert_eq!(got1, p1);
+
+    // Roam OpenVPN-like client to a new local UDP port (NAT rebind) and verify instant continuity!
+    alice
+        .roam_udp_socket("127.0.0.1:0".parse().map_err(io::Error::other)?)
+        .await?;
+    let p2 = ipv4_pkt(ip_a, ip_b, 17, 64, 7778);
+    assert!(alice.send_packet(p2.clone()));
+    let got2 = tokio::time::timeout(Duration::from_secs(2), bob.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bob missed roamed ovpn pkt"))?
+        .ok_or_else(|| io::Error::other("bob closed"))?;
+    assert_eq!(got2, p2);
+
+    let p3 = ipv4_pkt(ip_b, ip_a, 17, 64, 7779);
+    assert!(bob.send_packet(p3.clone()));
+    let got3 = tokio::time::timeout(Duration::from_secs(2), alice.recv_packet())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "alice missed return pkt after roam",
+            )
+        })?
+        .ok_or_else(|| io::Error::other("alice closed"))?;
+    assert_eq!(got3, p3);
+
+    // In-band tunnel ping over OpenVPN-like P_DATA_V2!
+    let ping = alice.tunnel_ping(3, Duration::from_secs(2)).await?;
+    assert_eq!(ping.sent, 3);
+    assert_eq!(ping.received, 3);
+
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+
+    // 2. Fake TCP (`raw-packet`) packet-phase loopback with `tls-like` cover + Swift FEC!
+    let binding = l2tunnel_security::SessionBinding {
+        session: l2tunnel_security::SessionId([0x44; 16]),
+        transcript: [0x33; 32],
+    };
+    let mut root_a = l2tunnel_security::SessionRoot::from_split_keys(
+        Zeroizing::new([0x5a; 32]),
+        Zeroizing::new([0xa5; 32]),
+        binding,
+        l2tunnel_security::Role::Initiator,
+    )
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut root_b = l2tunnel_security::SessionRoot::from_split_keys(
+        Zeroizing::new([0x5a; 32]),
+        Zeroizing::new([0xa5; 32]),
+        binding,
+        l2tunnel_security::Role::Responder,
+    )
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let neg = HubNegotiatedProfile::negotiate(
+        Some(&HubClientOffer::for_carrier(ActiveCarrier::RawPacket)),
+        &HubServerTransportPolicy::default(),
+        0,
+        ActiveCarrier::RawPacket,
+        None,
+    );
+    let crypto_a = HubDataCrypto::from_root(&mut root_a, HubProtectionSuite::ChaCha20Poly1305)?;
+    let crypto_b = HubDataCrypto::from_root(&mut root_b, HubProtectionSuite::ChaCha20Poly1305)?;
+    let pipe_a = HubSessionPipeline::new(PacketLayer::Ip, neg, 0)?;
+    let pipe_b = HubSessionPipeline::new(PacketLayer::Ip, neg, 0)?;
+
+    let (vport_a, mut handle_a) = virtual_port_pair(PacketLayer::Ip, 64)?;
+    let (vport_b, mut handle_b) = virtual_port_pair(PacketLayer::Ip, 64)?;
+    let (wire_ab_tx, wire_ab_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (wire_ba_tx, wire_ba_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let addr_a: std::net::SocketAddrV4 = "10.0.0.1:41234".parse().map_err(io::Error::other)?;
+    let addr_b: std::net::SocketAddrV4 = "10.0.0.2:443".parse().map_err(io::Error::other)?;
+    let to_a = vport_a.to_fabric_sender();
+    let to_b = vport_b.to_fabric_sender();
+
+    let ta = tokio::spawn(session_runner::run_fake_tcp_packet_session(
+        addr_a,
+        addr_b,
+        1000,
+        2000,
+        true,
+        pipe_a,
+        crypto_a,
+        vport_a,
+        wire_ba_rx,
+        move |pkt| {
+            let _ = wire_ab_tx.try_send(pkt.to_vec());
+            Ok(())
+        },
+        move |pkt| {
+            let _ = to_a.try_send(pkt);
+        },
+        SharedPeerTelemetry::new(neg),
+        None,
+        sd_rx.clone(),
+        None,
+        None,
+    ));
+    let tb = tokio::spawn(session_runner::run_fake_tcp_packet_session(
+        addr_b,
+        addr_a,
+        2000,
+        1000,
+        true,
+        pipe_b,
+        crypto_b,
+        vport_b,
+        wire_ab_rx,
+        move |pkt| {
+            let _ = wire_ba_tx.try_send(pkt.to_vec());
+            Ok(())
+        },
+        move |pkt| {
+            let _ = to_b.try_send(pkt);
+        },
+        SharedPeerTelemetry::new(neg),
+        None,
+        sd_rx,
+        None,
+        None,
+    ));
+
+    let fake_pkt = ipv4_pkt(ip_a, ip_b, 6, 64, 8080);
+    assert!(handle_a.try_send_to_client(fake_pkt.clone()));
+    let got_fake = tokio::time::timeout(Duration::from_secs(2), handle_b.recv_from_client())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fake tcp peer b missed pkt"))?
+        .ok_or_else(|| io::Error::other("fake tcp peer b closed"))?;
+    assert_eq!(got_fake, fake_pkt);
+
+    let fake_reply = ipv4_pkt(ip_b, ip_a, 6, 64, 8081);
+    assert!(handle_b.try_send_to_client(fake_reply.clone()));
+    let got_reply = tokio::time::timeout(Duration::from_secs(2), handle_a.recv_from_client())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fake tcp peer a missed reply"))?
+        .ok_or_else(|| io::Error::other("fake tcp peer a closed"))?;
+    assert_eq!(got_reply, fake_reply);
+
+    let _ = sd_tx.send(true);
+    let _ = ta.await;
+    let _ = tb.await;
     Ok(())
 }

@@ -306,16 +306,19 @@ pub fn carrier_text(model: &Model) -> Option<String> {
     })
 }
 
-/// Concise active protocol summary for the top bar (e.g. `swift · ARQ`).
+/// Concise active protocol summary for the top bar (e.g. `swift · ARQ` or `hub · swift-fec`).
 pub fn active_protocol_short(model: &Model) -> Option<String> {
-    let current = model
-        .status()?
-        .observation
-        .as_ref()?
-        .common
-        .as_ref()?
-        .current
-        .as_ref()?;
+    let obs = model.status()?.observation.as_ref()?;
+    if let Some(hub) = obs.hub.as_ref() {
+        let eng = hub.engine.as_deref().unwrap_or("hub-v2");
+        let fec = hub.fec.as_deref().unwrap_or("auto");
+        return Some(if hub.quic_datagram {
+            format!("hub · {eng} · DATAGRAM · FEC {fec}")
+        } else {
+            format!("hub · {eng} · FEC {fec}")
+        });
+    }
+    let current = obs.common.as_ref()?.current.as_ref()?;
     let full = local::configuration_summary(current);
     let mut parts = full.split(" · ");
     match (parts.next(), parts.next()) {
@@ -502,6 +505,11 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
         .as_ref()
         .and_then(|observation| observation.common.as_ref())
         .cloned();
+    let hub = status
+        .observation
+        .as_ref()
+        .and_then(|observation| observation.hub.as_ref())
+        .cloned();
     let view = model.view();
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -523,6 +531,39 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
                 });
             }
         });
+        if connected && let Some(hub) = &hub {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("Multi-Client Hub ({})", hub.role));
+                ui.weak(format!("· {} · {}", hub.carrier, hub.layer.to_uppercase()));
+                if let Some(name) = &hub.peer_name {
+                    ui.label(format!("· peer {name}"));
+                }
+                if let Some(ip) = &hub.assigned_ipv4 {
+                    ui.label(format!("· IP {ip}"));
+                }
+                if let Some(vni) = hub.forced_vni {
+                    ui.label(format!("· VNI {vni}"));
+                }
+                if hub.role == "hub-server" {
+                    ui.label(format!(
+                        "· {}/{} peers active",
+                        hub.active_peers, hub.configured_peers
+                    ));
+                }
+                if hub.quic_datagram {
+                    ui.colored_label(egui::Color32::from_rgb(60, 180, 90), "· QUIC DATAGRAM");
+                }
+            });
+            ui.weak(format!(
+                "Local: {} · Remote/Mode: {} · MTU {}/{} · FEC {}",
+                hub.local,
+                hub.peer,
+                hub.device_mtu,
+                hub.path_mtu,
+                hub.fec.as_deref().unwrap_or("auto"),
+            ));
+        }
         if connected && let Some(common) = &common {
             ui.add_space(4.0);
             let carrier_label = {
@@ -1034,6 +1075,11 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
         .and_then(|status| status.observation.as_ref())
         .and_then(|observation| observation.common.as_ref())
         .cloned();
+    let hub_active = model
+        .status()
+        .and_then(|status| status.observation.as_ref())
+        .and_then(|observation| observation.hub.as_ref())
+        .is_some();
     let connected = model
         .status()
         .is_some_and(|status| status.phase == "connected");
@@ -1056,7 +1102,7 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
         });
 
         // Quick live tuning (FEC, repair rate, MTU) synchronized with the protocol list below.
-        if model.capability(Feature::Catalog).is_ok() {
+        if model.capability(Feature::Catalog).is_ok() || hub_active {
             commands.extend(crate::tuning_panel::show(
                 ui,
                 model,

@@ -121,6 +121,16 @@ impl VirtualPort {
         self.from_fabric.recv().await
     }
 
+    /// Nonblocking drain of an already-queued packet from the hub fabric (for batching).
+    pub fn try_recv_from_fabric(&mut self) -> Option<Vec<u8>> {
+        self.from_fabric.try_recv().ok()
+    }
+
+    /// Async batch receive of up to `limit` packets dispatched from the hub fabric.
+    pub async fn recv_many_from_fabric(&mut self, buf: &mut Vec<Vec<u8>>, limit: usize) -> usize {
+        self.from_fabric.recv_many(buf, limit).await
+    }
+
     /// Nonblocking enqueue of a packet received from the client into the hub fabric.
     pub fn try_send_to_fabric(&self, packet: Vec<u8>) -> bool {
         let len = packet.len() as u64;
@@ -222,6 +232,11 @@ impl FabricPortHandle {
     /// Async receive of the next packet sent by the client session.
     pub async fn recv_from_client(&mut self) -> Option<Vec<u8>> {
         self.from_client.recv().await
+    }
+
+    /// Async batch receive of up to `limit` packets sent by the client session.
+    pub async fn recv_many_from_client(&mut self, buf: &mut Vec<Vec<u8>>, limit: usize) -> usize {
+        self.from_client.recv_many(buf, limit).await
     }
 
     /// Clone a lightweight drop-tail sender for multi-consumer fabric dispatch.

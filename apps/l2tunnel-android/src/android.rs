@@ -1,7 +1,10 @@
-use l2tunnel_client_core::hub_config::{HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex};
+use l2tunnel_client_core::hub_config::{
+    HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex, parse_fec_ratio,
+};
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
 use l2tunnel_client_core::{local, native::Native, service};
+use l2tunnel_cover::Appearance;
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
 use l2tunnel_platform_linux::netconf::{Netconf, Prefix, Route};
@@ -10,7 +13,9 @@ use l2tunnel_raw_io::{
     ANDROID_RAW_MARK_VALUE, AndroidSocketProtector, PacketIo, RawSocket, android_iptables_binary,
     android_rst_rule_args, open_android_packet_marked,
 };
-use l2tunnel_runtime::hub::{HubClient, HubSocketProtector};
+use l2tunnel_runtime::hub::{
+    DEFAULT_HUB_RAW_MARK, HubClient, HubClientControl, HubSocketProtector,
+};
 use rustix::net::{
     self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage,
 };
@@ -915,7 +920,7 @@ struct HubTelemetry {
     started_at: Instant,
     connected: AtomicBool,
     peer: String,
-    carrier: String,
+    carrier: Mutex<String>,
     layer: String,
     privileged: bool,
     tx_bytes: AtomicU64,
@@ -923,6 +928,46 @@ struct HubTelemetry {
     rx_packets: AtomicU64,
     tun_read: AtomicU64,
     tun_written: AtomicU64,
+    cover_switches: AtomicU64,
+    control: Mutex<Option<HubClientControl>>,
+    events: Mutex<Vec<serde_json::Value>>,
+    next_event_seq: AtomicU64,
+    test_state: Mutex<Option<serde_json::Value>>,
+    next_test_id: AtomicU64,
+}
+
+impl HubTelemetry {
+    fn record_event(&self, kind: &str, detail: &str) {
+        let seq = self.next_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(0);
+        let mut g = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() >= 128 {
+            g.remove(0);
+        }
+        g.push(serde_json::json!({
+            "seq": seq,
+            "at_ms": ms,
+            "kind": kind,
+            "detail": detail,
+        }));
+    }
+
+    fn current_carrier(&self) -> String {
+        self.carrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn control(&self) -> Option<HubClientControl> {
+        self.control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig, Option<[u8; 6]>)> {
@@ -1017,6 +1062,103 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
         .get("handshake_timeout_secs")
         .and_then(|v| v.as_u64())
         .unwrap_or(15);
+    let engine = val
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("swift-fec")
+        .to_owned();
+    let fec = val
+        .get("fec")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let compression = val
+        .get("compression")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("none")
+        .to_owned();
+    let protection = val
+        .get("protection")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let device_mtu = val
+        .get("device_mtu")
+        .or_else(|| val.get("tun_mtu"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(1500);
+    let path_mtu = val
+        .get("path_mtu")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(1400);
+    let rate_budget_bps = val
+        .get("rate_budget_bps")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let keepalive_secs = val
+        .get("keepalive_secs")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(15);
+    let idle_timeout_secs = val
+        .get("idle_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(90);
+    let quic_datagram = val
+        .get("quic_datagram")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let quic_cc = val
+        .get("quic_cc")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("bbr")
+        .to_owned();
+    let raw_tls_like_cover = val
+        .get("raw_tls_like_cover")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_mark = val
+        .get("raw_mark")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(DEFAULT_HUB_RAW_MARK);
+    let vxlan_bind = val
+        .get("vxlan_bind")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.parse::<SocketAddr>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid vxlan_bind '{s}'"),
+                )
+            })
+        })
+        .transpose()?;
+    let vxlan_peer = val
+        .get("vxlan_peer")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.parse::<SocketAddr>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid vxlan_peer '{s}'"),
+                )
+            })
+        })
+        .transpose()?;
+    let vni = val
+        .get("vni")
+        .or_else(|| val.get("vxlan_vni"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
 
     let cfg = HubClientFileConfig {
         version: HUB_CONFIG_VERSION,
@@ -1034,6 +1176,24 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
         sni,
         server_pin_sha256,
         handshake_timeout_secs,
+        engine,
+        fec,
+        compression,
+        protection,
+        device_mtu,
+        path_mtu,
+        rate_budget_bps,
+        keepalive_secs,
+        idle_timeout_secs,
+        quic_datagram,
+        quic_cc,
+        raw_tls_like_cover,
+        raw_mark,
+        vxlan_bind,
+        vxlan_peer,
+        vni,
+        socks_bind: None,
+        auto_reconnect: true,
     };
     cfg.validate()?;
     Ok((cfg, tap_mac))
@@ -1066,6 +1226,7 @@ async fn serve_hub_local_api(
     path: PathBuf,
     app_uid: u32,
     telemetry: Arc<HubTelemetry>,
+    reconnect_tx: tokio::sync::mpsc::Sender<()>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) -> io::Result<()> {
     let _ = std::fs::remove_file(&path);
@@ -1091,6 +1252,7 @@ async fn serve_hub_local_api(
                     continue;
                 }
                 let t = Arc::clone(&telemetry);
+                let reconn_tx = reconnect_tx.clone();
                 let stop_tx = shutdown_tx.clone();
                 tokio::spawn(async move {
                     let mut len_buf = [0u8; 4];
@@ -1098,7 +1260,7 @@ async fn serve_hub_local_api(
                         return;
                     }
                     let len = u32::from_be_bytes(len_buf) as usize;
-                    if len == 0 || len > 4096 {
+                    if len == 0 || len > 8192 {
                         return;
                     }
                     let mut req_buf = vec![0u8; len];
@@ -1109,60 +1271,401 @@ async fn serve_hub_local_api(
                         Ok(v) => v,
                         Err(_) => return,
                     };
-                    let action_type = req
-                        .get("action")
-                        .and_then(|a| a.get("command").or_else(|| a.get("type")))
+                    let action = req.get("action").cloned().unwrap_or(serde_json::Value::Null);
+                    let action_type = action
+                        .get("command")
+                        .or_else(|| action.get("type"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let connected = t.connected.load(Ordering::Relaxed);
                     let elapsed_ms = u64::try_from(t.started_at.elapsed().as_millis()).unwrap_or(0);
+                    let cur_carrier = t.current_carrier();
+                    let ctrl = t.control();
+
                     let reply = match action_type {
-                        "status" => serde_json::json!({
-                            "version": 5,
-                            "ok": true,
-                            "code": "ok",
-                            "status": {
-                                "phase": if connected { "connected" } else { "authenticating" },
-                                "next_request_key": 1,
-                                "event_cursor": 0,
-                                "connected_ms": if connected { Some(elapsed_ms) } else { None },
-                                "observation": {
+                        "status" => {
+                            let (assigned_obs, neg_obs) = if let Some(ref c) = ctrl {
+                                let info = c.assigned_debug_info();
+                                let neg = c.negotiated_profile();
+                                (
+                                    serde_json::json!({
+                                        "peer_id": info.peer_id.0,
+                                        "peer_name": info.peer_name,
+                                        "assigned_ipv4": info.assigned_ipv4.map(|ip| ip.to_string()),
+                                        "assigned_ipv6": info.assigned_ipv6.map(|ip| ip.to_string()),
+                                        "forced_vni": info.forced_vni.map(l2tunnel_vxlan::Vni::get),
+                                        "domain_id": info.domain_id.map(|d| d.0),
+                                        "vrf_id": info.vrf_id,
+                                        "isolated": info.isolated,
+                                    }),
+                                    neg.map(|n| serde_json::json!({
+                                        "mode": format!("{:?}", n.mode),
+                                        "protection": format!("{:?}", n.protection),
+                                        "compression": format!("{:?}", n.compression),
+                                        "fec_numerator": n.fec_numerator,
+                                        "fec_denominator": n.fec_denominator,
+                                        "device_mtu": n.device_mtu,
+                                        "path_mtu": n.path_mtu,
+                                        "rate_budget_bps": n.rate_budget_bps,
+                                        "use_quic_datagram": n.use_quic_datagram,
+                                    })),
+                                )
+                            } else {
+                                (serde_json::Value::Null, None)
+                            };
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "status": {
+                                    "phase": if connected { "connected" } else { "authenticating" },
+                                    "next_request_key": 1,
+                                    "event_cursor": t.next_event_seq.load(Ordering::Relaxed),
+                                    "connected_ms": if connected { Some(elapsed_ms) } else { None },
+                                    "observation": {
+                                        "peer": t.peer,
+                                        "carrier": cur_carrier,
+                                        "udp_cover": cur_carrier,
+                                        "layer": t.layer,
+                                        "privileged": t.privileged,
+                                        "assigned": assigned_obs,
+                                        "negotiated": neg_obs,
+                                    }
+                                }
+                            })
+                        }
+                        "metrics" => {
+                            let pm = ctrl.as_ref().map(HubClientControl::metrics).unwrap_or_default();
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "metrics": {
+                                    "generation": 1,
+                                    "sampled_ms": elapsed_ms,
+                                    "carrier": cur_carrier,
+                                    "rtt_micros": (pm.rtt_micros > 0).then_some(pm.rtt_micros),
+                                    "selected_send_rate": (pm.rate_budget_bps > 0).then_some(pm.rate_budget_bps / 8),
+                                    "wire": {
+                                        "sent_bytes": pm.wire_tx_bytes.max(t.tx_bytes.load(Ordering::Relaxed)),
+                                        "sent_packets": pm.wire_tx_packets.max(t.tx_packets.load(Ordering::Relaxed)),
+                                        "accepted_bytes": pm.wire_rx_bytes,
+                                        "accepted_packets": pm.wire_rx_packets.max(t.rx_packets.load(Ordering::Relaxed)),
+                                        "received_packets": pm.wire_rx_packets.max(t.rx_packets.load(Ordering::Relaxed)),
+                                        "send_drops": pm.tx_drops,
+                                        "receive_errors": pm.rx_drops,
+                                        "rejected_packets": pm.rx_drops,
+                                        "replay_rejections": pm.swift_duplicates,
+                                    },
+                                    "device": {
+                                        "read_packets": t.tun_read.load(Ordering::Relaxed),
+                                        "written_packets": t.tun_written.load(Ordering::Relaxed),
+                                        "oversize": 0,
+                                        "backpressure_drops": pm.tx_drops,
+                                        "pending_packets": 0,
+                                        "pending_bytes": 0,
+                                    },
+                                    "swift": {
+                                        "sources": pm.swift_sources,
+                                        "repairs": pm.swift_repairs,
+                                        "retransmits": pm.swift_retransmits,
+                                        "recovered": pm.swift_recovered,
+                                        "duplicates": pm.swift_duplicates,
+                                    }
+                                }
+                            })
+                        }
+                        "meters_read" => {
+                            let side = action.get("side").and_then(|v| v.as_str()).unwrap_or("local");
+                            let prefix = action.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                            let m_res = if side == "remote" {
+                                match ctrl.as_ref() {
+                                    Some(c) => c.request_remote_meters(Duration::from_secs(5)).await.ok(),
+                                    None => None,
+                                }
+                            } else {
+                                ctrl.as_ref().map(HubClientControl::metrics)
+                            };
+                            match m_res {
+                                Some(pm) => {
+                                    let table = l2tunnel_client_core::service::hub_backend::build_hub_meter_table(
+                                        &pm,
+                                        t.tun_read.load(Ordering::Relaxed),
+                                        t.tun_written.load(Ordering::Relaxed),
+                                        elapsed_ms.saturating_mul(1000),
+                                    );
+                                    let entries: Vec<serde_json::Value> = table
+                                        .matching(prefix, None)
+                                        .take(64)
+                                        .map(|(p, v)| serde_json::json!({ "path": p, "value": v }))
+                                        .collect();
+                                    serde_json::json!({
+                                        "version": 5,
+                                        "ok": true,
+                                        "code": "ok",
+                                        "meters": {
+                                            "side": side,
+                                            "generation": 1,
+                                            "sampled_ms": elapsed_ms,
+                                            "age_ms": 0,
+                                            "entries": entries,
+                                            "next": null,
+                                        }
+                                    })
+                                }
+                                None => serde_json::json!({
+                                    "version": 5,
+                                    "ok": false,
+                                    "code": "remote_unavailable",
+                                }),
+                            }
+                        }
+                        "events" => {
+                            let after = action.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let events: Vec<serde_json::Value> = t
+                                .events
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .iter()
+                                .filter(|e| e.get("seq").and_then(|v| v.as_u64()).unwrap_or(0) > after)
+                                .cloned()
+                                .collect();
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "events": {
+                                    "next": t.next_event_seq.load(Ordering::Relaxed),
+                                    "gap": false,
+                                    "events": events,
+                                }
+                            })
+                        }
+                        "reconnect" => {
+                            t.record_event("reconnect", "reconnect requested via Local API v5");
+                            if let Some(ref c) = ctrl {
+                                c.request_shutdown();
+                            }
+                            let _ = reconn_tx.try_send(());
+                            serde_json::json!({ "version": 5, "ok": true, "code": "accepted" })
+                        }
+                        "carrier_switch_get" => {
+                            let is_udp = matches!(cur_carrier.as_str(), "quic-like" | "media-like" | "tls-like");
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "carrier_switch": {
+                                    "current_carrier": if is_udp { "udp" } else { &cur_carrier },
+                                    "current_cover": if is_udp { Some(&cur_carrier) } else { None },
+                                    "local": t.layer,
                                     "peer": t.peer,
-                                    "carrier": t.carrier,
-                                    "udp_cover": t.carrier,
-                                    "layer": t.layer,
-                                    "privileged": t.privileged,
+                                    "switches": t.cover_switches.load(Ordering::Relaxed),
+                                    "choices": [
+                                        { "id": "quic-like", "label": "UDP · QUIC-like", "available": is_udp },
+                                        { "id": "media-like", "label": "UDP · Media-like (RTP)", "available": is_udp },
+                                        { "id": "tls-like", "label": "UDP · TLS-like", "available": is_udp },
+                                    ]
                                 }
-                            }
-                        }),
-                        "metrics" => serde_json::json!({
-                            "version": 5,
-                            "ok": true,
-                            "code": "ok",
-                            "metrics": {
-                                "sampled_ms": elapsed_ms,
-                                "wire": {
-                                    "sent_bytes": t.tx_bytes.load(Ordering::Relaxed),
-                                    "sent_packets": t.tx_packets.load(Ordering::Relaxed),
-                                    "received_packets": t.rx_packets.load(Ordering::Relaxed),
-                                    "send_drops": 0,
-                                    "receive_errors": 0,
-                                    "rejected_packets": 0,
-                                    "replay_rejections": 0
-                                },
-                                "device": {
-                                    "read_packets": t.tun_read.load(Ordering::Relaxed),
-                                    "written_packets": t.tun_written.load(Ordering::Relaxed),
-                                    "backpressure_drops": 0
+                            })
+                        }
+                        "carrier_switch" => {
+                            let target = action.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                            let app = match target {
+                                "quic-like" => Some(Appearance::QuicLike),
+                                "media-like" => Some(Appearance::MediaLike),
+                                "tls-like" => Some(Appearance::TlsLike),
+                                _ => None,
+                            };
+                            match (ctrl.as_ref(), app) {
+                                (Some(c), Some(appearance)) => {
+                                    match c.switch_udp_cover(appearance, Duration::from_secs(5)).await {
+                                        Ok(()) => {
+                                            *t.carrier.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target.to_owned();
+                                            t.cover_switches.fetch_add(1, Ordering::Relaxed);
+                                            t.record_event("carrier_switch", &format!("switched UDP cover to {target}"));
+                                            serde_json::json!({ "version": 5, "ok": true, "code": "ok" })
+                                        }
+                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
+                                    }
                                 }
+                                (None, _) => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
+                                (_, None) => serde_json::json!({ "version": 5, "ok": false, "code": "invalid_target" }),
                             }
-                        }),
-                        "events" => serde_json::json!({
-                            "version": 5,
-                            "ok": true,
-                            "code": "ok",
-                            "events": { "next": 0, "gap": false, "events": [] }
-                        }),
+                        }
+                        "tuning_get" => {
+                            let neg = ctrl.as_ref().and_then(HubClientControl::negotiated_profile);
+                            let current = neg.map(|n| {
+                                let repair = if n.fec_numerator == 0 || n.fec_denominator == 0 {
+                                    "off".to_owned()
+                                } else {
+                                    format!("{}/{}", n.fec_numerator, n.fec_denominator)
+                                };
+                                serde_json::json!({
+                                    "repair": repair,
+                                    "device_mtu": n.device_mtu,
+                                    "path_mtu": n.path_mtu,
+                                })
+                            });
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "tuning": {
+                                    "live": neg.is_some(),
+                                    "current": current,
+                                    "repair_choices": ["off", "1/8", "1/4", "1/3"],
+                                    "device_mtu_choices": [1500, 4096, 9000],
+                                    "path_mtu_choices": [1280, 1400, 1500],
+                                }
+                            })
+                        }
+                        "tuning_switch" => {
+                            let setting = action.get("setting").cloned().unwrap_or(serde_json::Value::Null);
+                            let repair_str = setting.get("repair").and_then(|v| v.as_str()).unwrap_or("1/8");
+                            let dev_mtu = setting.get("device_mtu").and_then(|v| v.as_u64()).unwrap_or(1500) as u16;
+                            let path_mtu = setting.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(1400) as u16;
+                            match (ctrl.as_ref(), parse_fec_ratio(repair_str)) {
+                                (Some(c), Ok((num, den))) => {
+                                    let cur = c.negotiated_profile();
+                                    let comp = cur.map_or(l2tunnel_hub::HubCompression::None, |n| n.compression);
+                                    let rate = cur.map_or(0, |n| n.rate_budget_bps);
+                                    match c.live_tune(num, den, comp, dev_mtu, path_mtu, rate, Duration::from_secs(5)).await {
+                                        Ok(_) => {
+                                            t.record_event("tuning", &format!("tuned fec={repair_str} mtu={dev_mtu}/{path_mtu}"));
+                                            serde_json::json!({ "version": 5, "ok": true, "code": "ok" })
+                                        }
+                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
+                                    }
+                                }
+                                (None, _) => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
+                                (_, Err(_)) => serde_json::json!({ "version": 5, "ok": false, "code": "invalid_setting" }),
+                            }
+                        }
+                        "rate_budget_set" => {
+                            let send_rate = action.get("send_rate").and_then(|v| v.as_u64()).unwrap_or(0);
+                            match ctrl.as_ref().and_then(|c| c.negotiated_profile().map(|n| (c, n))) {
+                                Some((c, n)) => {
+                                    let bps = send_rate.saturating_mul(8);
+                                    match c.live_tune(n.fec_numerator, n.fec_denominator, n.compression, n.device_mtu, n.path_mtu, bps, Duration::from_secs(5)).await {
+                                        Ok(_) => serde_json::json!({ "version": 5, "ok": true, "code": "ok" }),
+                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
+                                    }
+                                }
+                                None => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
+                            }
+                        }
+                        "test_start" => {
+                            let test = action.get("test").cloned().unwrap_or(serde_json::Value::Null);
+                            let kind = test.get("kind").and_then(|v| v.as_str()).unwrap_or("ping");
+                            match ctrl.clone() {
+                                Some(c) => {
+                                    let id = t.next_test_id.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let initial = serde_json::json!({
+                                        "id": id,
+                                        "kind": kind,
+                                        "state": "running",
+                                        "elapsed_ms": 0,
+                                        "bytes": 0,
+                                        "bits_per_second": 0,
+                                        "samples": [],
+                                    });
+                                    *t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(initial.clone());
+                                    let t_bg = Arc::clone(&t);
+                                    let kind_owned = kind.to_owned();
+                                    tokio::spawn(async move {
+                                        if kind_owned == "ping" {
+                                            let count = test.get("count").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 30) as u32;
+                                            match c.tunnel_ping(count, Duration::from_secs(15)).await {
+                                                Ok(r) => {
+                                                    let done = serde_json::json!({
+                                                        "id": id,
+                                                        "kind": "ping",
+                                                        "state": "completed",
+                                                        "elapsed_ms": 0,
+                                                        "bytes": 0,
+                                                        "bits_per_second": 0,
+                                                        "samples": [],
+                                                        "ping": {
+                                                            "sent": r.sent,
+                                                            "received": r.received,
+                                                            "min_us": r.min_rtt_micros,
+                                                            "avg_us": r.avg_rtt_micros,
+                                                            "max_us": r.max_rtt_micros,
+                                                        }
+                                                    });
+                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+                                                }
+                                                Err(e) => {
+                                                    let fail = serde_json::json!({
+                                                        "id": id,
+                                                        "kind": "ping",
+                                                        "state": "failed",
+                                                        "error": e.to_string(),
+                                                    });
+                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fail);
+                                                }
+                                            }
+                                        } else {
+                                            let dir = test.get("direction").and_then(|v| v.as_str()).unwrap_or("upload");
+                                            let dur_ms = test.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(3000).clamp(500, 15_000);
+                                            match c.tunnel_speed_test(dir == "upload", Duration::from_millis(dur_ms), Duration::from_millis(dur_ms + 5000)).await {
+                                                Ok(r) => {
+                                                    let done = serde_json::json!({
+                                                        "id": id,
+                                                        "kind": "speed",
+                                                        "state": "completed",
+                                                        "direction": dir,
+                                                        "elapsed_ms": r.elapsed_micros / 1000,
+                                                        "bytes": r.bytes,
+                                                        "bits_per_second": r.bps,
+                                                        "samples": [r.bps],
+                                                    });
+                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+                                                }
+                                                Err(e) => {
+                                                    let fail = serde_json::json!({
+                                                        "id": id,
+                                                        "kind": "speed",
+                                                        "state": "failed",
+                                                        "error": e.to_string(),
+                                                    });
+                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fail);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    serde_json::json!({
+                                        "version": 5,
+                                        "ok": true,
+                                        "code": "accepted",
+                                        "test": { "test": initial }
+                                    })
+                                }
+                                None => serde_json::json!({ "version": 5, "ok": false, "code": "not_connected" }),
+                            }
+                        }
+                        "test_get" => {
+                            let st = t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "test": { "test": st }
+                            })
+                        }
+                        "test_cancel" => {
+                            let mut g = t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Some(obj) = g.as_mut().and_then(|v| v.as_object_mut()) {
+                                obj.insert("state".into(), serde_json::json!("cancelled"));
+                            }
+                            serde_json::json!({
+                                "version": 5,
+                                "ok": true,
+                                "code": "ok",
+                                "test": { "test": g.clone() }
+                            })
+                        }
                         "disconnect" => {
                             let _ = stop_tx.send(true);
                             serde_json::json!({ "version": 5, "ok": true, "code": "ok" })
@@ -1171,7 +1674,7 @@ async fn serve_hub_local_api(
                             "version": 5,
                             "ok": false,
                             "code": "unsupported",
-                            "detail": "Not supported in Hub v2 client mode"
+                            "detail": format!("action '{action_type}' not supported in Hub v2 mode")
                         }),
                     };
                     if let Ok(bytes) = serde_json::to_vec(&reply)
@@ -1202,15 +1705,21 @@ async fn run_hub(
     let mut parent = tokio::net::UnixStream::from_std(parent)?;
 
     let (file_cfg, tap_mac) = load_android_hub_config(&directory)?;
-    let is_tap = file_cfg.layer == "tap";
+    let is_vxlan =
+        file_cfg.vxlan_bind.is_some() && file_cfg.vxlan_peer.is_some() && file_cfg.vni.is_some();
+    let is_tap = file_cfg.layer == "tap" && !is_vxlan;
+    let is_raw = file_cfg.carrier == "raw-packet";
     if is_tap {
         ensure_root("Hub v2 L2 TAP device attachment")?;
+    }
+    if is_raw {
+        ensure_root("Hub v2 Fake TCP (raw-packet) carrier")?;
     }
     let telemetry = Arc::new(HubTelemetry {
         started_at: Instant::now(),
         connected: AtomicBool::new(false),
         peer: file_cfg.remote.to_string(),
-        carrier: file_cfg.carrier.clone(),
+        carrier: Mutex::new(file_cfg.carrier.clone()),
         layer: file_cfg.layer.clone(),
         privileged: is_effective_root(),
         tx_bytes: AtomicU64::new(0),
@@ -1218,18 +1727,25 @@ async fn run_hub(
         rx_packets: AtomicU64::new(0),
         tun_read: AtomicU64::new(0),
         tun_written: AtomicU64::new(0),
+        cover_switches: AtomicU64::new(0),
+        control: Mutex::new(None),
+        events: Mutex::new(Vec::new()),
+        next_event_seq: AtomicU64::new(0),
+        test_state: Mutex::new(None),
+        next_test_id: AtomicU64::new(0),
     });
-    let client_cfg = file_cfg.build_client_config(&directory)?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::channel::<()>(4);
 
     let api_task = tokio::spawn(serve_hub_local_api(
         path,
         broker_uid,
         Arc::clone(&telemetry),
+        reconnect_tx,
         shutdown_tx.clone(),
     ));
 
-    let protector: Option<HubSocketProtector> = if !is_tap && !no_vpn_broker {
+    let protector: Option<HubSocketProtector> = if !is_tap && !is_vxlan && !no_vpn_broker {
         let protect_name = name.clone();
         Some(Arc::new(move |fd: BorrowedFd<'_>| {
             protect_with_uid(&protect_name, broker_uid, fd)
@@ -1238,9 +1754,29 @@ async fn run_hub(
         None
     };
 
-    let mut client = HubClient::connect_with_socket_protector(client_cfg, protector).await?;
     let tap_route_guard = TapRouteGuard::new();
-    let device = if is_tap {
+    enum AndroidHubAttach {
+        AsyncDev(tokio::io::unix::AsyncFd<HubDevice>),
+        Vxlan(VxlanDevice),
+    }
+
+    let mut attached = if let (Some(bind), Some(peer), Some(raw_vni)) =
+        (file_cfg.vxlan_bind, file_cfg.vxlan_peer, file_cfg.vni)
+    {
+        let vni = l2tunnel_vxlan::Vni::new(raw_vni)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vni: {e:?}")))?;
+        let max_frame = usize::from(file_cfg.device_mtu.saturating_add(18)).clamp(1518, 9216);
+        let vxlan = VxlanDevice::bind(
+            bind,
+            VxlanConfig {
+                peer,
+                vni,
+                max_frame_bytes: max_frame,
+                receive_budget: 256,
+            },
+        )?;
+        AndroidHubAttach::Vxlan(vxlan)
+    } else if is_tap {
         let tap_name = file_cfg
             .device
             .as_deref()
@@ -1248,90 +1784,235 @@ async fn run_hub(
             .to_owned();
         let tap = TunTap::attach(&tap_name, PacketLayer::Ethernet)?;
         let net_cfg = load_android_tap_net_config(&directory);
+        let tap_kernel_mtu = android_tap_kernel_mtu(u32::from(file_cfg.device_mtu));
         configure_android_tap(
             tap.name(),
-            1500,
+            tap_kernel_mtu,
             tap_mac,
             file_cfg.remote.ip(),
             &net_cfg,
             &tap_route_guard,
         )
         .await?;
-        HubDevice::Tap(tap)
+        AndroidHubAttach::AsyncDev(tokio::io::unix::AsyncFd::with_interest(
+            HubDevice::Tap(tap),
+            tokio::io::Interest::READABLE,
+        )?)
     } else {
         let tun_name = name.clone();
         let tun =
             tokio::task::spawn_blocking(move || open_tun_device_with_uid(&tun_name, broker_uid))
                 .await
                 .map_err(io::Error::other)??;
-        HubDevice::Tun(tun)
+        AndroidHubAttach::AsyncDev(tokio::io::unix::AsyncFd::with_interest(
+            HubDevice::Tun(tun),
+            tokio::io::Interest::READABLE,
+        )?)
     };
-    let mut dev_async =
-        tokio::io::unix::AsyncFd::with_interest(device, tokio::io::Interest::READABLE)?;
 
-    telemetry.connected.store(true, Ordering::Relaxed);
-    let ready_name = name.clone();
-    let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let mut observed = open_with_uid(&ready_name, broker_uid)?;
-        observed.write_all(b"R")
-    })
-    .await;
-
+    let mut signaled_ready = false;
+    let mut backoff = Duration::from_secs(1);
     let mut parent_byte = [0u8; 1];
     let mut rx_buf = vec![0u8; l2tunnel_device::READ_BUFFER_BYTES];
-    loop {
-        tokio::select! {
-            _ = parent.read(&mut parent_byte) => break,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+    let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+
+    'reconnect: loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let client_cfg = file_cfg.build_client_config(&directory)?;
+        let mut client = match HubClient::connect_with_socket_protector(
+            client_cfg,
+            protector.clone(),
+        )
+        .await
+        {
+            Ok(c) => {
+                backoff = Duration::from_secs(1);
+                c
+            }
+            Err(e) => {
+                telemetry.connected.store(false, Ordering::Relaxed);
+                *telemetry
+                    .control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                telemetry.record_event("connect_error", &e.to_string());
+                if !signaled_ready {
+                    let _ = shutdown_tx.send(true);
+                    tap_route_guard.cleanup().await;
+                    api_task.abort();
+                    return Err(e);
+                }
+                tokio::select! {
+                    _ = parent.read(&mut parent_byte) => break 'reconnect,
+                    _ = shutdown_rx.changed() => break 'reconnect,
+                    _ = reconnect_rx.recv() => { backoff = Duration::from_secs(1); continue 'reconnect; }
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+                        continue 'reconnect;
+                    }
                 }
             }
-            maybe_pkt = client.recv_packet() => {
-                let Some(pkt) = maybe_pkt else {
-                    break;
-                };
-                telemetry.rx_packets.fetch_add(1, Ordering::Relaxed);
-                if dev_async.get_mut().transmit(&pkt).is_ok() {
-                    telemetry.tun_written.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            ready = dev_async.readable_mut() => {
-                let Ok(mut guard) = ready else {
-                    break;
-                };
-                let mut eof = false;
-                for _ in 0..128 {
-                    match guard.get_inner_mut().receive(&mut rx_buf) {
-                        Ok(Some(n)) => {
-                            telemetry.tun_read.fetch_add(1, Ordering::Relaxed);
-                            if client.send_packet(rx_buf[..n].to_vec()) {
-                                telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                telemetry.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        };
+
+        *telemetry
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.control());
+        telemetry.connected.store(true, Ordering::Relaxed);
+        telemetry.record_event("connected", &format!("connected to {}", file_cfg.remote));
+
+        if !signaled_ready {
+            signaled_ready = true;
+            let ready_name = name.clone();
+            let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let mut observed = open_with_uid(&ready_name, broker_uid)?;
+                observed.write_all(b"R")
+            })
+            .await;
+        }
+
+        let mut stop_all = false;
+        let mut want_reconnect = false;
+        match &mut attached {
+            AndroidHubAttach::AsyncDev(dev_async) => loop {
+                tokio::select! {
+                    _ = parent.read(&mut parent_byte) => { stop_all = true; break; }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            stop_all = true;
+                            break;
+                        }
+                    }
+                    Some(()) = reconnect_rx.recv() => { want_reconnect = true; break; }
+                    n = client.recv_many_packets(&mut pkt_batch, 64) => {
+                        if n == 0 {
+                            want_reconnect = true;
+                            break;
+                        }
+                        let dev_mut = dev_async.get_mut();
+                        let mut rx_cnt = 0u64;
+                        let mut written = 0u64;
+                        for pkt in pkt_batch.drain(..) {
+                            rx_cnt += 1;
+                            if dev_mut.transmit(&pkt).is_ok() {
+                                written += 1;
                             }
                         }
-                        Ok(None) => {
-                            guard.clear_ready();
+                        telemetry.rx_packets.fetch_add(rx_cnt, Ordering::Relaxed);
+                        telemetry.tun_written.fetch_add(written, Ordering::Relaxed);
+                    }
+                    ready = dev_async.readable_mut() => {
+                        let Ok(mut guard) = ready else {
+                            stop_all = true;
                             break;
+                        };
+                        let mut eof = false;
+                        let mut read_cnt = 0u64;
+                        let mut tx_cnt = 0u64;
+                        let mut tx_b = 0u64;
+                        for _ in 0..256 {
+                            match guard.get_inner_mut().receive(&mut rx_buf) {
+                                Ok(Some(n)) => {
+                                    read_cnt += 1;
+                                    if client.send_packet(rx_buf[..n].to_vec()) {
+                                        tx_cnt += 1;
+                                        tx_b += n as u64;
+                                    }
+                                }
+                                Ok(None) => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                    eof = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                            }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                            eof = true;
-                            break;
-                        }
-                        Err(_) => {
-                            guard.clear_ready();
+                        telemetry.tun_read.fetch_add(read_cnt, Ordering::Relaxed);
+                        telemetry.tx_packets.fetch_add(tx_cnt, Ordering::Relaxed);
+                        telemetry.tx_bytes.fetch_add(tx_b, Ordering::Relaxed);
+                        if eof {
+                            stop_all = true;
                             break;
                         }
                     }
                 }
-                if eof {
-                    break;
+            },
+            AndroidHubAttach::Vxlan(vxlan) => {
+                let mut poll = tokio::time::interval(Duration::from_micros(250));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = parent.read(&mut parent_byte) => { stop_all = true; break; }
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                stop_all = true;
+                                break;
+                            }
+                        }
+                        Some(()) = reconnect_rx.recv() => { want_reconnect = true; break; }
+                        n = client.recv_many_packets(&mut pkt_batch, 64) => {
+                            if n == 0 {
+                                want_reconnect = true;
+                                break;
+                            }
+                            let mut rx_cnt = 0u64;
+                            let mut written = 0u64;
+                            for pkt in pkt_batch.drain(..) {
+                                rx_cnt += 1;
+                                if vxlan.transmit(&pkt).is_ok() {
+                                    written += 1;
+                                }
+                            }
+                            telemetry.rx_packets.fetch_add(rx_cnt, Ordering::Relaxed);
+                            telemetry.tun_written.fetch_add(written, Ordering::Relaxed);
+                        }
+                        _ = poll.tick() => {
+                            let mut read_cnt = 0u64;
+                            let mut tx_cnt = 0u64;
+                            let mut tx_b = 0u64;
+                            for _ in 0..256 {
+                                match vxlan.receive(&mut rx_buf) {
+                                    Ok(Some(n)) => {
+                                        read_cnt += 1;
+                                        if client.send_packet(rx_buf[..n].to_vec()) {
+                                            tx_cnt += 1;
+                                            tx_b += n as u64;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => break,
+                                }
+                            }
+                            telemetry.tun_read.fetch_add(read_cnt, Ordering::Relaxed);
+                            telemetry.tx_packets.fetch_add(tx_cnt, Ordering::Relaxed);
+                            telemetry.tx_bytes.fetch_add(tx_b, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
+
+        telemetry.connected.store(false, Ordering::Relaxed);
+        *telemetry
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        client.close().await;
+        if stop_all || !want_reconnect {
+            break 'reconnect;
+        }
+        telemetry.record_event("reconnecting", "re-establishing Hub v2 session");
     }
+
     let _ = shutdown_tx.send(true);
-    client.close().await;
     tap_route_guard.cleanup().await;
     api_task.abort();
     Ok(())
@@ -1737,7 +2418,7 @@ mod tests {
         let sock_path = dir.join("service.sock");
         let telemetry = Arc::new(HubTelemetry {
             peer: "198.51.100.10:4433".into(),
-            carrier: "quic-like".into(),
+            carrier: Mutex::new("quic-like".into()),
             layer: "tap".into(),
             privileged: true,
             started_at: std::time::Instant::now(),
@@ -1747,12 +2428,20 @@ mod tests {
             rx_packets: AtomicU64::new(9),
             tun_read: AtomicU64::new(12),
             tun_written: AtomicU64::new(9),
+            cover_switches: AtomicU64::new(0),
+            control: Mutex::new(None),
+            events: Mutex::new(Vec::new()),
+            next_event_seq: AtomicU64::new(0),
+            test_state: Mutex::new(None),
+            next_test_id: AtomicU64::new(0),
         });
         let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        let (reconn_tx, _reconn_rx) = tokio::sync::mpsc::channel(4);
         let server = tokio::spawn(serve_hub_local_api(
             sock_path.clone(),
             rustix::process::geteuid().as_raw(),
             Arc::clone(&telemetry),
+            reconn_tx,
             stop_tx,
         ));
         for _ in 0..50 {

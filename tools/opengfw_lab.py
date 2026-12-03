@@ -151,35 +151,67 @@ CARRIER_CASES: tuple[CarrierCase, ...] = (
     CarrierCase(
         id="hub-quic-like",
         carrier="quic-like",
-        description="Multi-client Hub runtime (l3-shared-tun) over UDP quic-like cover",
+        description="Multi-client Hub v2 (l3-shared-tun, Swift FEC) over UDP quic-like cover",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-media-like",
+        carrier="media-like",
+        description="Multi-client Hub v2 (l3-shared-tun, Swift FEC) over UDP media-like cover",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-tls-like",
+        carrier="tls-like",
+        description="Multi-client Hub v2 (l3-shared-tun, Swift FEC) over UDP tls-like cover",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-openvpn-like",
+        carrier="openvpn-like",
+        description="Multi-client Hub v2 (l3-shared-tun, Swift FEC) over UDP OpenVPN-like P_DATA_V2",
         runtime="hub",
     ),
     CarrierCase(
         id="hub-quic-like-drop-sconf",
         carrier="quic-like",
-        description="Multi-client Hub runtime over UDP quic-like with first S_CONF dropped (confirmation replay recovery)",
+        description="Multi-client Hub v2 over UDP quic-like with first S_CONF dropped (confirmation replay recovery)",
         runtime="hub",
         drop_s2c_udp_packets=(2,),
     ),
     CarrierCase(
         id="hub-tcp-google",
         carrier="tcp",
-        description="Multi-client Hub runtime (l3-shared-tun) over TCP/TLS 1.3 (SNI google.com)",
+        description="Multi-client Hub v2 (l3-shared-tun, single-AEAD) over TCP/TLS 1.3 (SNI google.com)",
         sni="google.com",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-tcp-blocked",
+        carrier="tcp",
+        description="Multi-client Hub v2 (l3-shared-tun) over TCP/TLS 1.3 with blocked SNI (positive control)",
+        sni="blocked.example",
         runtime="hub",
     ),
     CarrierCase(
         id="hub-quic-google",
         carrier="quic",
-        description="Multi-client Hub runtime (l3-shared-tun) over genuine Quinn QUIC (SNI google.com)",
+        description="Multi-client Hub v2 (l3-shared-tun, BBR + DATAGRAM + Swift FEC) over Quinn QUIC (SNI google.com)",
         sni="google.com",
         runtime="hub",
     ),
     CarrierCase(
         id="hub-quic-blocked",
         carrier="quic",
-        description="Multi-client Hub runtime (l3-shared-tun) over genuine Quinn QUIC with blocked SNI (positive control)",
+        description="Multi-client Hub v2 (l3-shared-tun) over Quinn QUIC with blocked SNI (positive control)",
         sni="blocked.example",
+        runtime="hub",
+    ),
+    CarrierCase(
+        id="hub-raw-packet-google",
+        carrier="raw-packet",
+        description="Multi-client Hub v2 (l3-shared-tun, Fake TCP + Swift FEC) over raw-packet (SNI google.com)",
+        sni="google.com",
         runtime="hub",
     ),
 )
@@ -957,7 +989,8 @@ def _generate_hub_bundle(
         "0:tun0",
     ]
     udp_fault_proxy: dict[str, Any] | None = None
-    if case.carrier in ("quic-like", "media-like", "tls-like"):
+    target_port = SERVER_PORT
+    if case.carrier in ("quic-like", "media-like", "tls-like", "openvpn-like"):
         if case.drop_s2c_udp_packets:
             upstream = f"127.0.0.1:{SERVER_PORT + 10}"
             init_argv.extend(["--udp-bind", upstream])
@@ -972,6 +1005,9 @@ def _generate_hub_bundle(
         init_argv.extend(["--tcp-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
     elif case.carrier == "quic":
         init_argv.extend(["--quic-bind", f"{SERVER_WAN_IP}:{SERVER_PORT}"])
+    elif case.carrier == "raw-packet":
+        target_port = RAW_SERVER_PORT
+        init_argv.extend(["--raw-bind", f"{SERVER_WAN_IP}:{RAW_SERVER_PORT}"])
     else:
         raise ValueError(f"unsupported hub carrier: {case.carrier}")
     init_argv.append("--json")
@@ -988,7 +1024,7 @@ def _generate_hub_bundle(
         "--carrier",
         case.carrier,
         "--remote",
-        f"{SERVER_WAN_IP}:{SERVER_PORT}",
+        f"{SERVER_WAN_IP}:{target_port}",
         "--device",
         "tun0",
         "--allowed-ips",
@@ -1001,13 +1037,20 @@ def _generate_hub_bundle(
     peer_argv.append("--json")
     run_cmd(peer_argv, timeout=30.0)
 
+    if case.carrier == "raw-packet":
+        for cfg_name in ("hub-server.json", "client-client.json"):
+            cfg_path = bundle_dir / cfg_name
+            cfg_obj = json.loads(cfg_path.read_text())
+            cfg_obj["raw_mark"] = RAW_SOCKET_MARK
+            cfg_path.write_text(json.dumps(cfg_obj, indent=2) + "\n")
+
     return {
         "runtime": "hub",
         "hub_server_config": str(bundle_dir / "hub-server.json"),
         "server_argv": ["hub-serve", "--config", str(bundle_dir / "hub-server.json")],
         "client_argv": ["hub-connect", "--config", str(bundle_dir / "client-client.json")],
-        "needs_raw_rst_drop": False,
-        "expected_proto": "tcp" if case.carrier == "tcp" else "udp",
+        "needs_raw_rst_drop": case.carrier == "raw-packet",
+        "expected_proto": "tcp" if case.carrier in ("tcp", "raw-packet") else "udp",
         "udp_fault_proxy": udp_fault_proxy,
     }
 
@@ -1171,12 +1214,21 @@ def _tcp_probe_script() -> str:
     )
 
 
-def install_raw_endpoint_rst_drop(ns: dict[str, str]) -> None:
+def install_raw_endpoint_rst_drop(ns: dict[str, str], *, is_hub: bool = False) -> None:
     """Install exact isolated endpoint OUTPUT RST-drop rules for raw-packet carrier only."""
-    for side, local_ip, peer_ip, sport, dport in (
-        ("a", CLIENT_WAN_IP, SERVER_WAN_IP, RAW_CLIENT_PORT, RAW_SERVER_PORT),
-        ("b", SERVER_WAN_IP, CLIENT_WAN_IP, RAW_SERVER_PORT, RAW_CLIENT_PORT),
-    ):
+    if is_hub:
+        # Hub clients bind ephemeral source ports; suppress kernel RSTs by server raw port.
+        tuples = (
+            ("a", CLIENT_WAN_IP, SERVER_WAN_IP, ["--dport", str(RAW_SERVER_PORT)]),
+            ("b", SERVER_WAN_IP, CLIENT_WAN_IP, ["--sport", str(RAW_SERVER_PORT)]),
+        )
+    else:
+        # Common raw-packet enforces an exact 4-tuple iptables -C OUTPUT rule.
+        tuples = (
+            ("a", CLIENT_WAN_IP, SERVER_WAN_IP, ["--sport", str(RAW_CLIENT_PORT), "--dport", str(RAW_SERVER_PORT)]),
+            ("b", SERVER_WAN_IP, CLIENT_WAN_IP, ["--sport", str(RAW_SERVER_PORT), "--dport", str(RAW_CLIENT_PORT)]),
+        )
+    for side, local_ip, peer_ip, port_args in tuples:
         run_cmd(
             [
                 "ip",
@@ -1191,12 +1243,9 @@ def install_raw_endpoint_rst_drop(ns: dict[str, str]) -> None:
                 "tcp",
                 "-s",
                 local_ip,
-                "--sport",
-                str(sport),
                 "-d",
                 peer_ip,
-                "--dport",
-                str(dport),
+                *port_args,
                 "--tcp-flags",
                 "RST",
                 "RST",
@@ -1294,7 +1343,7 @@ def run_single_cell(
             run_cmd(["ip", "-n", ep, "address", "add", tun_ip, "dev", "tun0"])
 
         if bundle["needs_raw_rst_drop"]:
-            install_raw_endpoint_rst_drop(ns)
+            install_raw_endpoint_rst_drop(ns, is_hub=(bundle["runtime"] == "hub"))
 
         # Start OpenGFW inside isolated router namespace.
         ogfw_fh = ogfw_log.open("w")

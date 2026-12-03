@@ -601,6 +601,11 @@ impl ShareProfile {
                     .transpose()?;
                 (bind.to_owned(), srv_pub)
             }
+            ProfileRole::HubConnect | ProfileRole::HubServe => {
+                return Err(err(
+                    "multi-client Hub profiles use l2tunnel://v1/hub-connect (HubShareProfile)",
+                ));
+            }
         };
 
         let mut secrets = ShareSecrets::default();
@@ -857,6 +862,20 @@ pub struct HubShareProfile {
     pub routes: Vec<String>,
     /// Optional DNS servers hint.
     pub dns: Vec<String>,
+    /// Optional Hub v2 engine (`swift-fec`, `swift-arq`, `direct`, `legacy`).
+    pub engine: Option<String>,
+    /// Optional Hub v2 FEC ratio (`off`, `1/8`, `1/4`, `1/3`, ...).
+    pub fec: Option<String>,
+    /// Optional Hub v2 payload compression (`none`, `lz4`).
+    pub compression: Option<String>,
+    /// Optional Hub v2 inner device MTU (`1280..=9000`).
+    pub device_mtu: Option<u16>,
+    /// Optional Hub v2 outer path MTU (`1200..=1500`).
+    pub path_mtu: Option<u16>,
+    /// Optional Hub v2 QUIC datagram flag (`true`/`false`).
+    pub quic_datagram: Option<bool>,
+    /// Optional Hub v2 QUIC congestion controller (`bbr`/`cubic`).
+    pub quic_cc: Option<String>,
     /// Optional opt-in secret provisioning fields (absent in default public URIs).
     pub secrets: HubShareSecrets,
 }
@@ -904,10 +923,16 @@ impl HubShareProfile {
         }
         if !matches!(
             self.carrier.as_str(),
-            "quic-like" | "media-like" | "tls-like" | "tcp" | "quic"
+            "quic-like"
+                | "media-like"
+                | "tls-like"
+                | "openvpn-like"
+                | "tcp"
+                | "quic"
+                | "raw-packet"
         ) {
             return Err(err(format!(
-                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|tcp|quic)",
+                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|openvpn-like|tcp|quic|raw-packet)",
                 self.carrier
             )));
         }
@@ -1008,6 +1033,44 @@ impl HubShareProfile {
         if !self.dns.is_empty() {
             pairs.push(("dns", percent_encode(&self.dns.join(","))));
         }
+        if let Some(engine) = &self.engine
+            && !engine.is_empty()
+            && engine != "swift-fec"
+        {
+            pairs.push(("engine", percent_encode(engine)));
+        }
+        if let Some(fec) = &self.fec
+            && !fec.is_empty()
+        {
+            pairs.push(("fec", percent_encode(fec)));
+        }
+        if let Some(comp) = &self.compression
+            && !comp.is_empty()
+            && comp != "none"
+        {
+            pairs.push(("comp", percent_encode(comp)));
+        }
+        if let Some(mtu) = self.device_mtu
+            && mtu != 1500
+        {
+            pairs.push(("mtu", mtu.to_string()));
+        }
+        if let Some(pmtu) = self.path_mtu
+            && pmtu != 1400
+        {
+            pairs.push(("path_mtu", pmtu.to_string()));
+        }
+        if let Some(dg) = self.quic_datagram
+            && !dg
+        {
+            pairs.push(("quic_dg", "0".to_owned()));
+        }
+        if let Some(cc) = &self.quic_cc
+            && !cc.is_empty()
+            && cc != "bbr"
+        {
+            pairs.push(("quic_cc", percent_encode(cc)));
+        }
         if let Some(key) = &self.secrets.noise_private {
             pairs.push(("key", hex_encode(key)));
         }
@@ -1086,6 +1149,13 @@ impl HubShareProfile {
                     | "tun"
                     | "routes"
                     | "dns"
+                    | "engine"
+                    | "fec"
+                    | "comp"
+                    | "mtu"
+                    | "path_mtu"
+                    | "quic_dg"
+                    | "quic_cc"
                     | "key"
                     | "member"
                     | "psk"
@@ -1146,6 +1216,24 @@ impl HubShareProfile {
                     .collect()
             })
             .unwrap_or_default();
+        let engine = map.get("engine").cloned().filter(|s| !s.is_empty());
+        let fec = map.get("fec").cloned().filter(|s| !s.is_empty());
+        let compression = map.get("comp").cloned().filter(|s| !s.is_empty());
+        let device_mtu = map
+            .get("mtu")
+            .map(|s| s.parse::<u16>().map_err(|_| err("invalid mtu")))
+            .transpose()?;
+        let path_mtu = map
+            .get("path_mtu")
+            .map(|s| s.parse::<u16>().map_err(|_| err("invalid path_mtu")))
+            .transpose()?;
+        let quic_datagram = match map.get("quic_dg").map(String::as_str) {
+            None => None,
+            Some("1" | "true") => Some(true),
+            Some("0" | "false") => Some(false),
+            Some(_) => return Err(err("invalid quic_dg (expected 0|1|true|false)")),
+        };
+        let quic_cc = map.get("quic_cc").cloned().filter(|s| !s.is_empty());
         let secrets = HubShareSecrets {
             noise_private: map.get("key").map(|h| hex_decode_32(h)).transpose()?,
             member_pk8: map.get("member").map(|b| base64url_decode(b)).transpose()?,
@@ -1167,6 +1255,13 @@ impl HubShareProfile {
             tun,
             routes,
             dns,
+            engine,
+            fec,
+            compression,
+            device_mtu,
+            path_mtu,
+            quic_datagram,
+            quic_cc,
             secrets,
         };
         parsed.validate()?;
@@ -1238,6 +1333,13 @@ impl HubShareProfile {
             tun: None,
             routes: Vec::new(),
             dns: Vec::new(),
+            engine: (cfg.engine != "swift-fec").then(|| cfg.engine.clone()),
+            fec: cfg.fec.clone(),
+            compression: (cfg.compression != "none").then(|| cfg.compression.clone()),
+            device_mtu: (cfg.device_mtu != 1500).then_some(cfg.device_mtu),
+            path_mtu: (cfg.path_mtu != 1400).then_some(cfg.path_mtu),
+            quic_datagram: (!cfg.quic_datagram).then_some(false),
+            quic_cc: (cfg.quic_cc != "bbr").then(|| cfg.quic_cc.clone()),
             secrets,
         };
         share.validate()?;
@@ -1270,9 +1372,9 @@ impl HubShareProfile {
                 self.remote
             ))
         })?;
-        if matches!(self.carrier.as_str(), "tcp" | "quic") && self.ca_der.is_none() {
+        if matches!(self.carrier.as_str(), "tcp" | "quic" | "raw-packet") && self.ca_der.is_none() {
             return Err(err(
-                "tcp/quic hub share URI is missing ca= (DER certificate)",
+                "tcp/quic/raw-packet hub share URI is missing ca= (DER certificate)",
             ));
         }
 
@@ -1323,7 +1425,7 @@ impl HubShareProfile {
         };
 
         let server_name = self.server_name.clone().or_else(|| {
-            matches!(self.carrier.as_str(), "tcp" | "quic")
+            matches!(self.carrier.as_str(), "tcp" | "quic" | "raw-packet")
                 .then(|| "hub.l2tunnel.internal".to_owned())
         });
         let device = device_override
@@ -1346,6 +1448,30 @@ impl HubShareProfile {
             sni: self.sni.clone(),
             server_pin_sha256: self.server_pin.map(|p| hex_encode(&p)),
             handshake_timeout_secs: u64::from(self.handshake_seconds),
+            engine: self
+                .engine
+                .clone()
+                .unwrap_or_else(|| "swift-fec".to_owned()),
+            fec: self.fec.clone(),
+            compression: self
+                .compression
+                .clone()
+                .unwrap_or_else(|| "none".to_owned()),
+            protection: None,
+            device_mtu: self.device_mtu.unwrap_or(1500),
+            path_mtu: self.path_mtu.unwrap_or(1400),
+            rate_budget_bps: 0,
+            keepalive_secs: 15,
+            idle_timeout_secs: 90,
+            quic_datagram: self.quic_datagram.unwrap_or(true),
+            quic_cc: self.quic_cc.clone().unwrap_or_else(|| "bbr".to_owned()),
+            raw_tls_like_cover: false,
+            raw_mark: l2tunnel_runtime::hub::DEFAULT_HUB_RAW_MARK,
+            vxlan_bind: None,
+            vxlan_peer: None,
+            vni: None,
+            socks_bind: None,
+            auto_reconnect: false,
         };
         client_cfg.validate().map_err(|e| err(e.to_string()))?;
 
@@ -1367,6 +1493,54 @@ impl HubShareProfile {
             routes: self.routes.clone(),
             dns: self.dns.clone(),
         })
+    }
+
+    /// Materialize this [`HubShareProfile`] into `output_dir` and return a daemon
+    /// [`ProfileDocument`] (`role: ProfileRole::HubConnect`) referencing the written
+    /// `client-<name>.json` file (keeping private keys on disk at mode `0600`).
+    pub fn to_profile_document(
+        &self,
+        output_dir: &Path,
+        name_override: Option<&str>,
+        device_override: Option<&str>,
+    ) -> Result<(ProfileDocument, HubImportResult), ShareUriError> {
+        let imported =
+            self.materialize_client_config(output_dir, name_override, device_override)?;
+        let mut options = BTreeMap::new();
+        options.insert(
+            "--config".to_owned(),
+            imported.client_config.to_string_lossy().into_owned(),
+        );
+        options.insert("--carrier".to_owned(), imported.carrier.clone());
+        options.insert("--remote".to_owned(), imported.remote.clone());
+        if let Some(dev) = device_override
+            .map(str::to_owned)
+            .or_else(|| self.device.clone())
+        {
+            options.insert("--device".to_owned(), dev);
+        }
+        if let Some(engine) = &self.engine {
+            options.insert("--engine".to_owned(), engine.clone());
+        }
+        if let Some(fec) = &self.fec {
+            options.insert("--fec".to_owned(), fec.clone());
+        }
+        if let Some(comp) = &self.compression {
+            options.insert("--compression".to_owned(), comp.clone());
+        }
+        if let Some(mtu) = self.device_mtu {
+            options.insert("--device-mtu".to_owned(), mtu.to_string());
+        }
+        if let Some(pmtu) = self.path_mtu {
+            options.insert("--path-mtu".to_owned(), pmtu.to_string());
+        }
+        let doc = ProfileDocument {
+            version: PROFILE_VERSION,
+            role: ProfileRole::HubConnect,
+            options,
+        };
+        doc.validate().map_err(err)?;
+        Ok((doc, imported))
     }
 }
 
@@ -1875,6 +2049,13 @@ mod tests {
             tun: None,
             routes: Vec::new(),
             dns: Vec::new(),
+            engine: None,
+            fec: None,
+            compression: None,
+            device_mtu: None,
+            path_mtu: None,
+            quic_datagram: None,
+            quic_cc: None,
             secrets: HubShareSecrets::default(),
         };
         let tap_uri = tap_public.encode()?;
@@ -1907,6 +2088,13 @@ mod tests {
             tun: Some("10.231.0.10/24".into()),
             routes: vec!["10.231.0.0/24".into(), "10.232.0.0/16".into()],
             dns: vec!["1.1.1.1".into()],
+            engine: None,
+            fec: None,
+            compression: None,
+            device_mtu: None,
+            path_mtu: None,
+            quic_datagram: None,
+            quic_cc: None,
             secrets: HubShareSecrets {
                 noise_private: Some([0x22; 32]),
                 member_pk8: Some(vec![0x33; 48]),
@@ -1954,6 +2142,7 @@ mod tests {
             udp_bind: Some("127.0.0.1:4433".parse()?),
             tcp_bind: Some("127.0.0.1:8443".parse()?),
             quic_bind: None,
+            raw_bind: None,
             vxlan_bind: None,
             domains: vec![HubDomainConfig {
                 domain_id: 10,
@@ -2054,10 +2243,23 @@ mod tests {
             ))
             .is_err()
         );
-        // Unsupported carrier
+        // Supported Hub v2 carriers: openvpn-like & raw-packet decode cleanly!
         assert!(
             HubShareProfile::decode(&format!(
                 "l2tunnel://v1/hub-connect?layer=tun&carrier=openvpn-like&remote=1.2.3.4%3A4433&server_pub={valid_pub}"
+            ))
+            .is_ok()
+        );
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&carrier=raw-packet&remote=1.2.3.4%3A443&server_pub={valid_pub}"
+            ))
+            .is_ok()
+        );
+        // Unsupported carrier
+        assert!(
+            HubShareProfile::decode(&format!(
+                "l2tunnel://v1/hub-connect?layer=tun&carrier=bogus-carrier&remote=1.2.3.4%3A4433&server_pub={valid_pub}"
             ))
             .is_err()
         );

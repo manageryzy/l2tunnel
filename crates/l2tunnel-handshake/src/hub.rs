@@ -31,8 +31,9 @@ type Transport = TransportState<ChaChaPoly, Sha256>;
 /// Versioned multi-client hub prologue domain, distinct from point-to-point v1.
 pub const HUB_PROLOGUE_DOMAIN_V2: &[u8] = b"l2tunnel/noise-hub/v2\0";
 
-/// Maximum server-assigned read-only debug metadata bytes carried encrypted inside Message 2.
-pub const MAX_HUB_RESPONSE_METADATA: usize = 192;
+/// Maximum server-assigned read-only debug + negotiated transport metadata bytes
+/// carried encrypted inside Message 2.
+pub const MAX_HUB_RESPONSE_METADATA: usize = 320;
 
 const HUB_MAX_RESPONSE_BYTES: usize = RESPONSE_BYTES + MAX_HUB_RESPONSE_METADATA;
 const HUB_CONFIRM_BODY: usize = 8 + 1 + 16 + 32 + 32;

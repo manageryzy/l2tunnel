@@ -16,14 +16,22 @@ impl Handle {
         if !self.serves() {
             return Err(SubmitError::Unsupported);
         }
-        let (snapshot, connected_at, profile) = {
+        let (snapshot, connected_at, profile, hub_server) = {
             let state = self.0.lock();
+            let hub_server = match &state.backend {
+                Some(ObservedBackend::HubServer(hub)) => Some(Arc::clone(hub)),
+                _ => None,
+            };
             (
                 Self::snapshot_locked(&state),
                 state.connected_at,
                 state.profile.clone(),
+                hub_server,
             )
         };
+        if let Some(hub) = hub_server {
+            return Ok(hub.sessions_view(profile));
+        }
         let Some(generation) = snapshot
             .generation
             .filter(|_| snapshot.phase == Phase::Connected)

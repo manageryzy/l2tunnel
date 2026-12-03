@@ -214,6 +214,21 @@ impl Sender {
     pub fn stats(&self) -> SenderStats {
         self.stats
     }
+    /// Update the live proportional FEC repair ratio (`numerator / denominator`)
+    /// without discarding in-flight sources or resetting sequence numbers.
+    pub fn set_repair_ratio(
+        &mut self,
+        repair_numerator: u32,
+        repair_denominator: u32,
+    ) -> Result<(), Error> {
+        let mut next = self.config;
+        next.repair_numerator = repair_numerator;
+        next.repair_denominator = repair_denominator;
+        next.validate()?;
+        self.config = next;
+        self.credit %= repair_denominator;
+        Ok(())
+    }
     /// Observe current occupancy without polling, allocating or advancing time.
     pub fn observation(&self) -> Observation {
         Observation {

@@ -530,6 +530,11 @@ impl AuthenticatedIo<TcpStream> {
         self.stream.get_ref().0.local_addr()
     }
 
+    /// Borrow the underlying retained `TcpStream` (for socket metadata or Linux socket silencing).
+    pub fn tcp_ref(&self) -> &TcpStream {
+        self.stream.get_ref().0
+    }
+
     /// Retained socket's remote address.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.stream.get_ref().0.peer_addr()

@@ -4,6 +4,16 @@
 //! No sockets, Tokio, OS handles, or real clocks live here. All tables enforce
 //! explicit finite bounds and return typed errors instead of panicking.
 
+pub mod transport_profile;
+
+pub use transport_profile::{
+    HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_MAGIC, HUB_CLIENT_OFFER_VERSION,
+    HUB_NEGOTIATED_PROFILE_BYTES, HUB_NEGOTIATED_PROFILE_MAGIC, HUB_NEGOTIATED_PROFILE_VERSION,
+    HubClientOffer, HubCompression, HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite,
+    HubServerTransportPolicy, MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_PATH_MTU,
+    MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU, capabilities,
+};
+
 use l2tunnel_identity::MemberPublicKey;
 use l2tunnel_vxlan::Vni;
 use l2tunnel_vxlan::vtep::{DomainId, Mac};
@@ -223,9 +233,9 @@ pub struct PeerQuotas {
 impl Default for PeerQuotas {
     fn default() -> Self {
         Self {
-            max_bps: 100_000_000,
-            max_port_queue_bytes: 2 * 1024 * 1024,
-            max_port_queue_packets: 1024,
+            max_bps: MAX_HUB_RATE_BUDGET_BPS,
+            max_port_queue_bytes: 4 * 1024 * 1024,
+            max_port_queue_packets: 2048,
         }
     }
 }
@@ -276,10 +286,16 @@ pub struct AssignedDebugInfo {
     pub isolated: bool,
     /// Peer display name (truncated/validated to `<= 64` bytes).
     pub peer_name: String,
+    /// Optional server-authoritative negotiated transport profile (`None` for legacy v0.3.0 clients).
+    pub negotiated: Option<HubNegotiatedProfile>,
 }
 
 impl AssignedDebugInfo {
-    /// Encode into a compact deterministic binary payload (`<= 192` bytes for Noise M2).
+    /// Encode into a compact deterministic binary payload (`<= 320` bytes for Noise M2).
+    ///
+    /// When `negotiated` is `None`, the emitted bytes are byte-for-byte identical
+    /// to `v0.3.0` (flag bits `0..=4` only). When `negotiated` is `Some`, flag bit
+    /// `0x20` is set and the 40-byte `L2HP` block is appended after `peer_name`.
     pub fn encode(&self) -> Result<Vec<u8>, HubError> {
         let name_bytes = self.peer_name.as_bytes();
         if name_bytes.len() > MAX_PEER_NAME_BYTES {
@@ -301,7 +317,15 @@ impl AssignedDebugInfo {
         if self.isolated {
             flags |= 0x10;
         }
-        let mut out = Vec::with_capacity(48 + name_bytes.len());
+        if self.negotiated.is_some() {
+            flags |= 0x20;
+        }
+        let extra = if self.negotiated.is_some() {
+            HUB_NEGOTIATED_PROFILE_BYTES
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(48 + name_bytes.len() + extra);
         out.extend_from_slice(&ASSIGNED_DEBUG_MAGIC);
         out.push(ASSIGNED_DEBUG_VERSION);
         out.push(flags);
@@ -323,6 +347,10 @@ impl AssignedDebugInfo {
         }
         out.push(name_bytes.len() as u8);
         out.extend_from_slice(name_bytes);
+        if let Some(neg) = &self.negotiated {
+            let encoded = neg.encode()?;
+            out.extend_from_slice(&encoded);
+        }
         Ok(out)
     }
 
@@ -335,7 +363,7 @@ impl AssignedDebugInfo {
             return Err(HubError::MalformedMetadata);
         }
         let flags = input[5];
-        if flags & !0x1f != 0 {
+        if flags & !0x3f != 0 {
             return Err(HubError::MalformedMetadata);
         }
         let mut cur = 6usize;
@@ -406,6 +434,12 @@ impl AssignedDebugInfo {
             return Err(HubError::MalformedMetadata);
         }
         let name_slice = take(input, &mut cur, name_len)?;
+        let negotiated = if (flags & 0x20) != 0 {
+            let neg_slice = take(input, &mut cur, HUB_NEGOTIATED_PROFILE_BYTES)?;
+            Some(HubNegotiatedProfile::decode(neg_slice)?)
+        } else {
+            None
+        };
         if cur != input.len() {
             return Err(HubError::MalformedMetadata);
         }
@@ -423,6 +457,7 @@ impl AssignedDebugInfo {
             assigned_ipv6,
             isolated: (flags & 0x10) != 0,
             peer_name,
+            negotiated,
         })
     }
 }
@@ -897,6 +932,7 @@ mod tests {
             assigned_ipv6: Some(Ipv6Addr::new(0xfd42, 1, 0, 0, 0, 0, 0, 0x10)),
             isolated: true,
             peer_name: "alice-branch".to_owned(),
+            negotiated: None,
         };
         let encoded = info.encode()?;
         assert!(encoded.len() <= 192);
@@ -905,6 +941,88 @@ mod tests {
         assert_eq!(
             AssignedDebugInfo::decode(&encoded[..encoded.len() - 1]),
             Err(HubError::MalformedMetadata)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn client_offer_and_negotiated_profile_round_trip_and_respect_policy() -> Result<(), HubError> {
+        let offer = HubClientOffer::for_carrier(ActiveCarrier::Quic);
+        let raw_offer = offer.encode()?;
+        assert_eq!(HubClientOffer::decode(&raw_offer)?, offer);
+
+        let policy = HubServerTransportPolicy::default();
+        let negotiated = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &policy,
+            500_000_000,
+            ActiveCarrier::Quic,
+            Some(1310),
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert!(negotiated.use_quic_datagram);
+        assert_eq!(negotiated.mode, HubDataPlaneMode::SwiftFec);
+        assert_eq!(
+            negotiated.protection,
+            HubProtectionSuite::OuterTransportOnly
+        );
+        assert_eq!(negotiated.rate_budget_bps, 500_000_000);
+        assert!(negotiated.max_datagram_payload <= 1306);
+
+        // Legacy client (None offer) yields None negotiated profile.
+        assert!(
+            HubNegotiatedProfile::negotiate(None, &policy, 0, ActiveCarrier::Quic, Some(1310))
+                .is_none()
+        );
+
+        let info = AssignedDebugInfo {
+            peer_id: HubPeerId(42),
+            assigned_cid: SessionCid(0x1122_3344_5566_7788),
+            assigned_ssrc: SessionSsrc(0xfeed_face),
+            forced_vni: None,
+            domain_id: Some(DomainId(1)),
+            vrf_id: 0,
+            assigned_ipv4: Some(Ipv4Addr::new(192, 168, 211, 90)),
+            assigned_ipv6: None,
+            isolated: false,
+            peer_name: "quic-swift-peer".to_owned(),
+            negotiated: Some(negotiated),
+        };
+        let encoded = info.encode()?;
+        assert!(encoded.len() <= 320);
+        let decoded = AssignedDebugInfo::decode(&encoded)?;
+        assert_eq!(decoded, info);
+
+        // TCP raw capsule requires inner Noise AEAD (never OuterTransportOnly) and falls back
+        // cleanly to Direct + OuterTransportOnly when either peer lacks TCP_RAW_CAPSULE.
+        let tcp_offer = HubClientOffer::for_carrier(ActiveCarrier::TcpTls);
+        let tcp_capsule = HubNegotiatedProfile::negotiate(
+            Some(&tcp_offer),
+            &policy,
+            0,
+            ActiveCarrier::TcpTls,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_ne!(tcp_capsule.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        assert_eq!(tcp_capsule.mode, HubDataPlaneMode::SwiftFec);
+        assert_eq!(tcp_capsule.protection, HubProtectionSuite::ChaCha20Poly1305);
+
+        let mut unpriv_policy = policy;
+        unpriv_policy.allowed_capabilities &= !capabilities::TCP_RAW_CAPSULE;
+        let tcp_fallback = HubNegotiatedProfile::negotiate(
+            Some(&tcp_offer),
+            &unpriv_policy,
+            0,
+            ActiveCarrier::TcpTls,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_eq!(tcp_fallback.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        assert_eq!(tcp_fallback.mode, HubDataPlaneMode::Direct);
+        assert_eq!(
+            tcp_fallback.protection,
+            HubProtectionSuite::OuterTransportOnly
         );
         Ok(())
     }

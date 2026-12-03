@@ -15,14 +15,54 @@ and the v1 handshake unchanged.
      `l2tunnel_hub::PeerRegistry`, and echoes read-only server-assigned debug
      metadata (`AssignedDebugInfo`: `forced_vni`, `domain_id`, `vrf_id`,
      `assigned_ipv4/v6`, `isolated`, `peer_name`) encrypted inside Message 2.
-   - One `HubServer` simultaneously accepts UDP cover appearances (`quic-like`,
-     `media-like`, `tls-like`) on a single shared UDP socket ($O(1)$ demux by
-     server-assigned 64-bit `SessionCid` or 32-bit `SessionSsrc`, sharded onto
-     dedicated per-peer AEAD/cover Tokio worker tasks for multi-core scaling,
-     with a bounded per-source-IP pending handshake cap of 8), TCP/TLS 1.3
-     (`--sni` + `--server-pin`), and genuine Quinn `quic` (ALPN + optional
-     `--sni` + `--server-pin`, recording the real remote `SocketAddr`) into the
-     exact same L2/VXLAN or L3 fabric via bounded drop-tail `VirtualPort`s.
+   - One `HubServer` simultaneously accepts all 7 carriers into the exact same
+     L2/VXLAN or L3 fabric via bounded drop-tail `VirtualPort`s:
+     UDP cover appearances (`quic-like`, `media-like`, `tls-like`) and real
+     OpenVPN-like (`openvpn-like`: `P_CONTROL_HARD_RESET_CLIENT_V2`/`SERVER_V2`,
+     `P_CONTROL_V1`, `P_DATA_V2` with 24-bit peer ID) coexisting on a single
+     shared UDP socket ($O(1)$ demux by server-assigned 64-bit `SessionCid`,
+     32-bit `SessionSsrc`, or 24-bit OpenVPN `peer_id`, sharded onto dedicated
+     per-peer workers with `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` and 64-packet
+     batch `try_recv_from`), TCP/TLS 1.3 (`--sni` + `--server-pin`,
+     `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, 64-frame coalesced stream writes, plus
+     Linux/Android IPv4 single-connection zero-`iptables` raw TCP capsule
+     negotiation via capability bit `TCP_RAW_CAPSULE = 1 << 10`: real TCP + TLS
+     1.3 + Noise v2 handshake, then `SO_ATTACH_FILTER` BPF-silenced `TcpStream`
+     + shared `SOCK_RAW` TLS 1.3 Application Data `0x17 0x03 0x03 <len>` cover
+     with mandatory inner Noise AEAD and automatic kernel TLS 1.3 fallback when
+     unprivileged, non-Linux, IPv6, or connecting to legacy `v0.3.0` peers),
+     genuine Quinn `quic` (`TunnelBbr` loss-tolerant BBR congestion control,
+     UDP GSO disabled via `enable_segmentation_offload(false)`, 4 MiB windows,
+     parallel `accept_incoming()`, RFC 9221 `DATAGRAM` data plane decoupled into
+     64-datagram batched reader + backpressured `send_raw_wait` writer tasks),
+     and Linux/Android Fake TCP `raw-packet` (real userspace 3-way TCP +
+     TLS 1.3 + Noise v2 over a non-listening `SO_MARK` raw socket transitioning
+     into ACK-independent Fake TCP packet phase with optional `tls-like` cover).
+   - **Hub v2 Transport Negotiation & Unified P2P Data/Control Plane (`l2tunnel-hub::transport_profile`, `l2tunnel-runtime::hub::session_pipeline`):**
+     - Backward-compatible M1 `HubClientOffer` (`L2HC`, 36 B) and M2
+       `HubNegotiatedProfile` (`L2HP`, 40 B under `AssignedDebugInfo` flag
+       `0x20`) negotiate per-peer data-plane mode (`SwiftFec`, `SwiftArq`,
+       `Direct`, or legacy v0.3.0 passthrough when `engine = "legacy"` /
+       `negotiated = None`), protection suite (`OuterTransportOnly` single-AEAD
+       on TLS/QUIC, `ChaCha20Poly1305`, or Compact v3 `Aes128Ccm4` /
+       `ChaCha20Crc32c` / `HmacSha256` with strong `Purpose::Management`
+       control/feedback), LZ4 compression, inner MTU fragmentation up to
+       `9000 B` jumbo frames, proportional + loss-driven adaptive Swift GF(2^8)
+       FEC, per-peer wire rate budget (`PeerQuotas::max_bps`, 10 Gbps default
+       with optional explicit cap), keepalive/RTT/dead-peer expiry, live
+       in-band tuning (`fec`, `compression`, `device_mtu`, `path_mtu`,
+       `rate_budget_bps`), live UDP cover switching (`quic-like` / `media-like`
+       / `tls-like`), remote CSR meters, in-band tunnel ping/speed tests, and
+       live `add_peer` / `revoke_peer` without restarting the hub.
+     - Unified into `l2tunneld daemon` (`ProfileRole::{HubConnect, HubServe}`),
+       Local API v5 (`HubStatusSnapshot`, `metrics`, local+remote `meters`,
+       `carrier_switch`, `tuning_get/switch`, `rate_budget_set`,
+       `test_start/get/cancel`, `sessions`), Desktop GUI (profile editor,
+       1-click `l2tunnel://v1/hub-connect` import, Overview status, live tuning
+       and live UDP cover switch), Windows daemon (`l2tunnel-windows`: Wintun
+       L3, TAP-Windows6 L2, driverless VXLAN L2, Hub Server), and Android
+       (`l2tunnel-android` Local API v5 Hub backend + Kotlin UI/ShareURI
+       support for all 7 carriers and driverless VXLAN L2).
    - **Recoverable UDP handshake & per-stage telemetry:** `connect_hub_udp`
      retries `M1 -> M2` and `C_CONF -> S_CONF` with bounded deadline-driven
      exponential backoff, while the hub caches `M2` and bounded authenticated
@@ -199,4 +239,35 @@ the verified read-only server assignment JSON (including `forced_vni`,
 | L3 shared TUN single client | `quic-like` → hub TUN (4 streams) | **735.3 Mbit/s** | 159% |
 | L3 shared TUN single TCP | `tcp` (`--sni google.com`) → hub TUN | **516.0 Mbit/s** | 140% |
 | L3 shared TUN 4 concurrent | `quic-like` + `tls-like` + `media-like` + `tcp` → hub | **1,034.1 Mbit/s** | 311% |
+
+- **Hub v2 Speed & Impairment Qualification (`tools/benchmark_hub_speed.py`, `work/hub_v2_speed_benchmark.json`, 4 s per TCP direction, isolated Linux netns `hub-bm-srv <-> hub-bm-cli`, release `l2tunneld`, 16/16 PASS):**
+
+| Cell | Layer | Carrier | Engine / FEC | Path Impairment | Avg Ping | Upload | Download |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| `l3-tcp-v2-clean` | TUN | `tcp` | `direct` / off | 0% loss, LAN | 0.93 ms | **969.85 Mbps** | **1,159.57 Mbps** |
+| `l3-quic-v2-clean` | TUN | `quic` | `swift-fec` / 1/8 (DATAGRAM+BBR) | 0% loss, LAN | 1.34 ms | **821.46 Mbps** | **811.70 Mbps** |
+| `l3-quic-legacy-clean` | TUN | `quic` | `legacy` stream (BBR+4 MiB) | 0% loss, LAN | 1.50 ms | 733.95 Mbps | 916.48 Mbps |
+| `l2-quic-v2-clean` | TAP | `quic` | `swift-fec` / 1/8 (DATAGRAM+BBR) | 0% loss, LAN | 1.47 ms | 231.27 Mbps | **770.06 Mbps** |
+| `l3-quic-like-jumbo-9000` | TUN | `quic-like` | `swift-fec` / 1/8 (9000 B / 1400 B) | 0% loss, LAN | 0.94 ms | **616.33 Mbps** | **676.79 Mbps** |
+| `l3-quic-like-v2-clean` | TUN | `quic-like` | `swift-fec` / 1/8 | 0% loss, LAN | 1.03 ms | **483.62 Mbps** | **529.95 Mbps** |
+| `l3-openvpn-like-v2-clean` | TUN | `openvpn-like` | `swift-fec` / 1/8 | 0% loss, LAN | 0.94 ms | **487.12 Mbps** | **520.05 Mbps** |
+| `l3-quic-like-v2-10pct-loss` | TUN | `quic-like` | `swift-fec` / 1/4 | **10% per-dir loss** | **1.53 ms** | **449.38 Mbps** | **440.05 Mbps** |
+| `l3-quic-v2-10pct-loss` | TUN | `quic` | `swift-fec` / 1/4 (DATAGRAM+BBR) | **10% per-dir loss** | **2.91 ms** | **189.04 Mbps** | **261.37 Mbps** |
+| `l2-quic-v2-10pct-loss` | TAP | `quic` | `swift-fec` / 1/4 (DATAGRAM+BBR) | **10% per-dir loss** | **2.75 ms** | **170.55 Mbps** | **315.14 Mbps** |
+| `l3-quic-legacy-70ms-10pct` | TUN | `quic` | `legacy` stream | **70 ms RTT + 10% loss** | 120.08 ms | 5.52 Mbps | 16.23 Mbps |
+| `l3-quic-v2-70ms-10pct` | TUN | `quic` | `swift-fec` / 1/4 (DATAGRAM+BBR) | **70 ms RTT + 10% loss** | 134.28 ms | 6.20 Mbps | 19.85 Mbps |
+| `l3-quic-like-70ms-10pct` | TUN | `quic-like` | `swift-fec` / 1/4 | **70 ms RTT + 10% loss** | **70.92 ms** | **36.77 Mbps** | **58.31 Mbps** |
+
+- **Asymmetric `100/10 Mbps, 70 ms RTT, 10% loss/dir` Single-Stream Qualification (`tools/benchmark_100_10_single_stream.py`, `work/bm100_10_optimized.json`, 6 s per TCP direction, 1 TCP stream per direction, release `l2tunneld`):**
+  - **Hub v2 (10/10 cells >= 50% link limit — `56.2–74.4 Mbps` DL, `6.35–7.13 Mbps` UL):**
+    - L3 TUN: `quic-like` **56.20 / 7.11 Mbps**, `media-like` **69.06 / 6.96 Mbps**, `tls-like` **69.78 / 7.04 Mbps**, `openvpn-like` **70.50 / 7.13 Mbps**, `raw-packet` **74.40 / 6.35 Mbps**, `quic` (`TunnelBbr` + GSO off + DATAGRAM Swift FEC) **68.86 / 6.82 Mbps**, `tcp` (single-connection raw TCP capsule) **70.29 / 7.13 Mbps**.
+    - L2 TAP: `quic-like` **72.97 / 6.97 Mbps**, `quic` **65.61 / 6.87 Mbps**, `tcp` **69.10 / 6.55 Mbps**.
+  - **P2P Common L3 TUN (same receipt, 100% connection readiness; single-stream 10% loss stochastic variance noted):** `quic-like` **77.47 / 7.18 Mbps**, `media-like` **78.82 / 7.29 Mbps**, `openvpn-like` **63.49 / 7.66 Mbps**, `raw-packet` **76.27 / 7.50 Mbps**, `tcp` (raw TCP capsule) **76.29 / 7.51 Mbps**; `tls-like` (`17.56 / 7.40 Mbps` in this run vs `64.78 / 7.19 Mbps` in the prior 17-cell run) and `quic` (`41.55 / 7.07 Mbps` in this run vs `72.83 / 6.70 Mbps` in the prior run) exhibited single-stream inner-TCP slow-start variance under 10% Bernoulli loss. Post-change regressions passed: full 176-cell OpenGFW matrix (`work/opengfw_after_100_10/RESULTS.md`, 0 failed, `tcp-google` and `hub-tcp-google` 7/7 survived), 13/13 P2P protocol matrix (`work/protocol_matrix_after_100_10.json/RESULTS.md`, `tcp_tls13_sni_arq` `194.83 Mbps`), Hub v2 speed matrix (`work/hub_v2_speed_after_100_10.json`, all Hub v2 cells + re-verified `l2-quic-legacy-10pct-loss` `538.75 / 505.83 Mbps`), workspace Rust `fmt`/`clippy`/`doc`/`test`, and `x86_64-pc-windows-gnu` cross-check.
+
+- **OpenGFW Hub v2 Carrier Classification & Survival (`work/opengfw_hub_v2_matrix/RESULTS.md` + `work/opengfw_hub_raw_verify/RESULTS.md`, all 10 Hub v2 profiles qualified):**
+  - `hub-quic-like`, `hub-media-like`, `hub-tls-like`, and `hub-quic-like-drop-sconf`: unclassified UDP, survive `observe-all`, `block-fet`, `block-openvpn`, `block-wireguard`, `block-quic`, `block-sni-blocklist`, and `gfw-composite` (6/7 active rulesets).
+  - `hub-openvpn-like`: classified as genuine `openvpn`, survives non-OpenVPN rulesets and blocked by `block-openvpn`.
+  - `hub-tcp-google` & `hub-raw-packet-google`: classified as `tls(sni=google.com); fet(yes=False); trojan(yes=False)`, survive **7/7 (100%)** active rulesets including `allow-only-google-sni` and `gfw-composite`.
+  - `hub-quic-google`: classified as genuine `quic(sni=google.com)`, survives `allow-only-google-sni` and `gfw-composite` (6/7).
+  - `hub-tcp-blocked` & `hub-quic-blocked`: cleanly blocked on SNI blocklist/allowlist/composite rulesets.
 

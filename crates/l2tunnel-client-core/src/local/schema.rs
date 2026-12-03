@@ -119,6 +119,76 @@ pub struct Snapshot {
         deserialize_with = "deserialize_common"
     )]
     pub common: Option<crate::secure_udp::common_status::Status>,
+    /// Present only for multi-client Hub v2 sessions (`hub-connect` / `hub-serve`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<Box<HubStatusSnapshot>>,
+}
+
+/// Multi-client Hub v2 live status projection shared by CLI, Desktop GUI, and Android.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubStatusSnapshot {
+    /// `"hub-client"` or `"hub-server"`.
+    pub role: String,
+    /// Effective outer carrier (`quic`, `quic-like`, `media-like`, `tls-like`, `openvpn-like`, `tcp`, `raw-packet`, or server listeners).
+    pub carrier: String,
+    /// Inner packet layer (`"tap"` or `"tun"`).
+    pub layer: String,
+    /// Local device/bind description.
+    pub local: String,
+    /// Remote Hub endpoint or server mode summary.
+    pub peer: String,
+    /// Authenticated peer name (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_name: Option<String>,
+    /// Numeric peer ID (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<u32>,
+    /// Read-only server-assigned IPv4 address (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_ipv4: Option<String>,
+    /// Read-only server-assigned IPv6 address (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_ipv6: Option<String>,
+    /// Server-enforced 24-bit VNI (client role, L2 VXLAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_vni: Option<u32>,
+    /// Server-enforced L2 domain ID (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<u32>,
+    /// Server-enforced L3 VRF ID (client role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf_id: Option<u32>,
+    /// Whether PVLAN client isolation is active (client role).
+    #[serde(default)]
+    pub isolated: bool,
+    /// Negotiated Hub v2 data-plane engine (`swift-fec`, `swift-arq`, `direct`, `legacy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Negotiated protection suite (`outer-only`, `chacha20-poly1305`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<String>,
+    /// Negotiated FEC repair ratio (`off`, `1/8`, `1/4`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fec: Option<String>,
+    /// Whether QUIC RFC 9221 DATAGRAM data plane is active.
+    #[serde(default)]
+    pub quic_datagram: bool,
+    /// Effective inner device MTU.
+    #[serde(default)]
+    pub device_mtu: u16,
+    /// Effective outer path MTU.
+    #[serde(default)]
+    pub path_mtu: u16,
+    /// Effective wire rate budget in bits/sec (`0` = uncapped).
+    #[serde(default)]
+    pub rate_budget_bps: u64,
+    /// Active authenticated client sessions (server role).
+    #[serde(default)]
+    pub active_peers: usize,
+    /// Configured authorized peers (server role).
+    #[serde(default)]
+    pub configured_peers: usize,
 }
 fn deserialize_common<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

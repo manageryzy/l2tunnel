@@ -551,6 +551,7 @@ impl Handle {
                     .map_or_else(|| "Starting".into(), |status| format!("{:?}", status.phase)),
                 compression: local::Compression::Off,
                 common: None,
+                hub: None,
                 proxy: proxy.map(ProxyFrame::status),
             }),
         }

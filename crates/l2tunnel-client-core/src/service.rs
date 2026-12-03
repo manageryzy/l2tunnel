@@ -29,6 +29,7 @@ pub mod host;
 pub mod host_linux;
 #[cfg(windows)]
 pub mod host_windows;
+pub mod hub_backend;
 mod info_local;
 mod meters_local;
 mod metrics_local;
@@ -221,12 +222,18 @@ pub enum Observation {
     Proxy(Box<ProxyFrame>),
     /// Explicit mixed-profile Common owner; no Swift status projection.
     SecureUdpCommon(Box<SecureUdpCommonFrame>),
+    /// Multi-client Hub v2 client session.
+    HubClient(Box<hub_backend::HubClientFrame>),
+    /// Multi-client Hub v2 server session.
+    HubServer(Box<hub_backend::HubServerFrame>),
 }
 impl Observation {
     fn record_service_terminal(&mut self, terminal: Terminal) {
         match self {
             Self::Proxy(frame) => frame.service_terminal = Some(terminal),
             Self::SecureUdpCommon(frame) => frame.service_terminal = Some(terminal),
+            Self::HubClient(frame) => frame.service_terminal = Some(terminal),
+            Self::HubServer(frame) => frame.service_terminal = Some(terminal),
         }
     }
     /// Actual fixed/measured proxy observation, absent for other selections.
@@ -251,6 +258,8 @@ enum ObservedBackend {
     #[cfg_attr(not(unix), allow(dead_code))]
     Proxy(Arc<proxy_backend::Backend>),
     SecureUdpCommon(Arc<SecureUdpCommonBackend>),
+    HubClient(Arc<hub_backend::HubClientBackend>),
+    HubServer(Arc<hub_backend::HubServerBackend>),
 }
 struct SecureUdpCommonBackend {
     requested: Arc<crate::secure_udp::common_transaction_profile::Profile>,
@@ -324,6 +333,8 @@ impl ObservedBackend {
                     service_terminal: None,
                 },
             ))),
+            Self::HubClient(hub) => Some(Observation::HubClient(Box::new(hub.observe()))),
+            Self::HubServer(hub) => Some(Observation::HubServer(Box::new(hub.observe()))),
         }
     }
 }
@@ -1160,6 +1171,18 @@ impl Handle {
             Some(ObservedBackend::SecureUdpCommon(_)) => {
                 Self::common_status_from(view.snapshot, true, "ok")
             }
+            Some(ObservedBackend::HubClient(hub)) => local::Response {
+                version: view.version,
+                ok: true,
+                code: "ok".into(),
+                state: Some(hub.observe().to_local_snapshot()),
+            },
+            Some(ObservedBackend::HubServer(hub)) => local::Response {
+                version: view.version,
+                ok: true,
+                code: "ok".into(),
+                state: Some(hub.observe().to_local_snapshot()),
+            },
             None if view
                 .snapshot
                 .runtime

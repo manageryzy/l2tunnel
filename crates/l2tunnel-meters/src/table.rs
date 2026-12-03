@@ -98,6 +98,19 @@ impl Table {
         })
     }
 
+    /// Return a zero-capacity sealed empty table without allocating.
+    pub const fn empty() -> Self {
+        Self {
+            arena: String::new(),
+            entries: Vec::new(),
+            limits: Limits {
+                entries: 0,
+                path_bytes: 0,
+            },
+            sealed: true,
+        }
+    }
+
     /// Fallible copy with the same limits.
     pub fn try_clone(&self) -> Result<Self, TryReserveError> {
         let mut copy = Self::new(self.limits)?;

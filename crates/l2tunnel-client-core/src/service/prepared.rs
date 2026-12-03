@@ -167,6 +167,10 @@ pub(super) enum Endpoint {
     },
     #[cfg(any(unix, windows))]
     CommonMaintainedServer(Box<CommonMaintainedServer>),
+    /// Multi-client Hub v2 client endpoint.
+    HubClient,
+    /// Multi-client Hub v2 server endpoint.
+    HubServer,
 }
 pub(super) struct SecureServer {
     pub credentials: crate::secure_udp::credentials::Server,
@@ -227,6 +231,10 @@ pub(super) enum Transport {
         raw: Arc<crate::raw_packet::common::Settings>,
         opener: crate::raw_packet::common::PacketOpener,
     },
+    /// Multi-client Hub v2 client session.
+    HubClient(Arc<super::hub_backend::HubClientPlan>),
+    /// Multi-client Hub v2 server session.
+    HubServer(Arc<super::hub_backend::HubServerPlan>),
 }
 pub(super) struct Data {
     pub connection: ConnectionConfig,
@@ -254,8 +262,56 @@ impl Prepared {
             }
             #[cfg(unix)]
             Endpoint::CommonRawServer(_) => local::Role::Server,
+            Endpoint::HubServer => local::Role::Server,
             _ => local::Role::Client,
         }
+    }
+
+    /// Build a validated multi-client Hub v2 client plan for `l2tunneld daemon`.
+    pub fn hub_client(
+        plan: super::hub_backend::HubClientPlan,
+        attachment: Attachment,
+    ) -> io::Result<Self> {
+        let (layer, _) = plan.config.validate()?;
+        let _ = plan.config.build_client_config(&plan.base_dir)?;
+        let connection = ConnectionConfig {
+            layer,
+            duplex: crate::Duplex::Full,
+            max_packet: usize::from(plan.config.device_mtu).max(1500),
+            compression: crate::Compression::None,
+            handshake_timeout: Duration::from_secs(plan.config.handshake_timeout_secs),
+        };
+        Self::new(
+            connection,
+            Endpoint::HubClient,
+            attachment,
+            Transport::HubClient(Arc::new(plan)),
+        )
+    }
+
+    /// Build a validated multi-client Hub v2 server plan for `l2tunneld daemon`.
+    pub fn hub_server(plan: super::hub_backend::HubServerPlan) -> io::Result<Self> {
+        let (mode, _, _) = plan.config.validate()?;
+        let layer = mode.packet_layer();
+        let connection = ConnectionConfig {
+            layer,
+            duplex: crate::Duplex::Full,
+            max_packet: usize::from(plan.config.max_device_mtu).max(1500),
+            compression: crate::Compression::None,
+            handshake_timeout: Duration::from_secs(plan.config.handshake_timeout_secs),
+        };
+        let attachment = Attachment::new(layer, move || {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hub-serve owns its own fabric devices",
+            ))
+        });
+        Self::new(
+            connection,
+            Endpoint::HubServer,
+            attachment,
+            Transport::HubServer(Arc::new(plan)),
+        )
     }
     /// Require platform protection of each freshly bound client UDP socket before
     /// connecting it or starting authentication. A failed protection stops setup.
@@ -931,6 +987,12 @@ impl Prepared {
                     ));
                 }
                 profile.runtime_contract(role)?;
+            }
+            Transport::HubClient(hub) => {
+                hub.config.validate()?;
+            }
+            Transport::HubServer(hub) => {
+                hub.config.validate()?;
             }
         };
         // Common profiles validate their complete runtime bounds above. The

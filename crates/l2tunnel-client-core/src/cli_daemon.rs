@@ -4,14 +4,20 @@
 //! that runs whichever stored profile is connected. It starts idle unless a
 //! default profile is set; nothing is connected or opened before that.
 use super::*;
-use crate::local::{ProfileDocument, SERVICE_OPTIONS};
+use crate::local::{ProfileDocument, ProfileRole, SERVICE_OPTIONS};
 use crate::service;
 
 /// Build a stored profile's plan with the same option checks and preparation
-/// as `connect`/`serve`. Reads credentials and the transaction plan; opens no
-/// socket or device.
+/// as `connect`/`serve`/`hub-connect`/`hub-serve`. Reads credentials and the
+/// transaction plan; opens no socket or device.
 pub(super) fn prepare_profile(document: &ProfileDocument) -> io::Result<service::Prepared> {
     document.validate().map_err(input)?;
+    if matches!(
+        document.role,
+        ProfileRole::HubConnect | ProfileRole::HubServe
+    ) {
+        return crate::hub_config::prepare_hub_profile(document);
+    }
     let command = document.role.command();
     let allowed = run_options(command);
     if let Some(key) = document

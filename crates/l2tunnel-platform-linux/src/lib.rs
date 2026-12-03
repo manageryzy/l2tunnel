@@ -85,6 +85,60 @@ fn attach_ioctl(fd: RawFd, name: &str, layer: PacketLayer) -> io::Result<String>
     })
 }
 
+/// Silence a live Linux/Android TCP socket's kernel receive and ACK path so a userspace
+/// raw-TCP capsule can reuse the established 4-tuple without kernel dupACKs, kernel RSTs,
+/// or external `iptables` rules.
+///
+/// Attaches a 1-instruction classic BPF drop filter (`BPF_RET | BPF_K, 0`) via
+/// `SO_ATTACH_FILTER` (unprivileged) so incoming packets are dropped before kernel TCP ACK
+/// generation while the socket stays `ESTABLISHED` in the kernel hash table (preventing
+/// kernel `RST`s). Also sets `TCP_REPAIR = 1` on a best-effort basis so teardown does not
+/// emit spurious `FIN`/`RST` frames when `CAP_NET_ADMIN` is present.
+#[allow(unsafe_code)]
+pub fn silence_tcp_socket(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // Classic BPF: `ret #0` (`BPF_RET = 0x06`, `BPF_K = 0x00`).
+    let mut filter = [libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }];
+    let prog = libc::sock_fprog {
+        len: 1,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: `fd` is a valid live borrowed descriptor, `prog` points to the stack-local
+    // 1-element `filter` array for the duration of this synchronous `setsockopt` call, and
+    // the kernel copies the filter program before `setsockopt` returns.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            std::ptr::from_ref(&prog).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Best-effort `TCP_REPAIR = 1` (Linux IPPROTO_TCP option 19) so closing the silenced
+    // socket on session teardown does not emit a kernel FIN/RST. Ignored if unprivileged.
+    const TCP_REPAIR: libc::c_int = 19;
+    let repair_on: libc::c_int = 1;
+    // SAFETY: `repair_on` is a valid initialized `c_int` for the duration of `setsockopt`.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_REPAIR,
+            std::ptr::from_ref(&repair_on).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    Ok(())
+}
+
 fn open_tun_device_node() -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true)
@@ -230,5 +284,14 @@ mod tests {
         assert!(validate_packet(PacketLayer::Ip, &[0x60; 40]).is_ok());
         assert!(validate_packet(PacketLayer::Ip, &[0; 40]).is_err());
         assert!(validate_packet(PacketLayer::Ethernet, &vec![0; MAX_PACKET_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn silence_tcp_socket_attaches_drop_filter_on_loopback_socket() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (_server, _) = listener.accept()?;
+        silence_tcp_socket(std::os::fd::AsFd::as_fd(&client))?;
+        Ok(())
     }
 }

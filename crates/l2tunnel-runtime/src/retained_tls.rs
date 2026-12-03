@@ -30,8 +30,13 @@ use tokio::{
 #[path = "retained_failure.rs"]
 pub(crate) mod failure;
 use failure::Failure;
+#[path = "retained_tls_capsule.rs"]
+mod capsule;
 #[path = "retained_tls_observations.rs"]
 mod observations;
+
+pub use capsule::RawCapsuleConfig;
+use capsule::{CAPSULE_DECLINE_FRAMING_BYTE, CAPSULE_READY_FRAMING_BYTE, RawCapsuleController};
 
 /// Four-byte checked length and one explicit bootstrap/final discriminator.
 pub const FRAMING_BYTES: usize = 5;
@@ -48,6 +53,10 @@ pub enum Framing {
     Final,
 }
 impl Framing {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn as_u8(self) -> u8 {
+        self.byte()
+    }
     fn byte(self) -> u8 {
         match self {
             Self::Bootstrap => 0,
@@ -113,6 +122,7 @@ pub struct Link {
     info: Info,
     setup_deadline: Instant,
     limits: Limits,
+    capsule: Option<RawCapsuleConfig>,
 }
 impl Link {
     /// Consume one already authenticated original TCP/TLS connection.
@@ -135,7 +145,15 @@ impl Link {
             info,
             setup_deadline,
             limits,
+            capsule: None,
         })
+    }
+    /// Attach optional single-connection raw TCP capsule negotiation to a full-duplex link.
+    pub fn with_raw_capsule(mut self, config: RawCapsuleConfig) -> Self {
+        if self.info.duplex == Duplex::Full {
+            self.capsule = Some(config);
+        }
+        self
     }
     /// Original authenticated public observations, not a construction capability.
     pub fn info(&self) -> Info {
@@ -204,6 +222,7 @@ async fn paired(
         },
         setup_deadline,
         limits,
+        capsule: None,
     })
 }
 fn lane_info(connection: &AuthenticatedConnection, limits: Limits) -> io::Result<LaneInfo> {
@@ -471,6 +490,7 @@ pub struct Adapter {
     receive_lane: usize,
     failed: Option<Failure>,
     metrics: Option<Observer>,
+    capsule: Option<Box<RawCapsuleController>>,
 }
 impl Adapter {
     /// Allocate the preflighted new storage after the enclosing retained-budget check.
@@ -525,6 +545,13 @@ impl Adapter {
             .max_record_bytes
             .checked_add(FRAMING_BYTES)
             .ok_or_else(exhausted)?;
+        let capsule = link.capsule.map(|cfg| {
+            Box::new(RawCapsuleController::new(
+                cfg,
+                link.info.first.session.session_id,
+                plan.limits.max_record_bytes,
+            ))
+        });
         let mut adapter = Self {
             owner,
             next: Some(0),
@@ -546,6 +573,7 @@ impl Adapter {
             receive_lane: 0,
             failed: None,
             metrics: Observer::from_environment("retained_tls")?,
+            capsule,
         };
         for class in [Class::User, Class::Control] {
             metric_output(&mut adapter.metrics, class, &adapter.output[class.index()]);
@@ -588,6 +616,10 @@ impl Adapter {
     /// Whether a complete bounded input already awaits the sole receiver.
     pub fn receive_ready(&self) -> bool {
         self.lanes.iter().any(|lane| lane.input.ready.is_some())
+            || self
+                .capsule
+                .as_ref()
+                .is_some_and(|capsule| capsule.has_rx_ready())
     }
     /// Earliest completed retained input observation, solely for causal ordering.
     /// This does not authenticate the inner record or advance any receive state.
@@ -595,6 +627,11 @@ impl Adapter {
         self.lanes
             .iter()
             .filter_map(|lane| lane.input.ready.map(|received| received.received_at))
+            .chain(
+                self.capsule
+                    .as_ref()
+                    .and_then(|capsule| capsule.earliest_rx_at()),
+            )
             .min()
     }
     /// Observe the first terminal failure without altering its cause or receipts.
@@ -614,6 +651,23 @@ impl Adapter {
     pub(crate) fn retained_output_empty(&self) -> bool {
         self.output.iter().all(|output| output.pending.is_none())
     }
+    /// True when no TLS stream record is actively writing or queued to write.
+    fn all_tls_outputs_flushed(&self) -> bool {
+        self.lanes.first().is_none_or(|lane| lane.active.is_none())
+            && self
+                .output
+                .iter()
+                .all(|output| output.pending.as_ref().is_none_or(|p| p.receipt.is_some()))
+    }
+    /// Notify the optional raw TCP capsule controller that `Framing::Bootstrap` is
+    /// complete and `Framing::Final` records may now be negotiated once pending TLS
+    /// bootstrap writes finish flushing.
+    pub fn select_final_records(&mut self) {
+        let can_activate = self.all_tls_outputs_flushed();
+        if let Some(capsule) = self.capsule.as_mut() {
+            capsule.begin_final_negotiation(can_activate);
+        }
+    }
     /// Reserve exactly one class slot and copy one complete immutable framed record.
     /// Busy admits nothing and never advances the local submission serial.
     pub fn try_send(
@@ -632,13 +686,15 @@ impl Adapter {
             Framing::Final => original_deadline,
         };
         before(deadline)?;
+        let can_activate = self.all_tls_outputs_flushed();
         let output = &mut self.output[class.index()];
         if output.pending.is_some() {
             metric_blocked(&mut self.metrics, submission_key(class), Reason::QueueFull);
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let serial = self.next.ok_or_else(exhausted)?;
-        let operation_deadline = Instant::now()
+        let now = Instant::now();
+        let operation_deadline = now
             .checked_add(self.plan.limits.record_timeout)
             .ok_or_else(exhausted)?
             .min(deadline);
@@ -652,6 +708,60 @@ impl Adapter {
             .len()
             .checked_add(FRAMING_BYTES)
             .ok_or_else(exhausted)?;
+        if let Some(capsule) = self.capsule.as_mut()
+            && !capsule.is_fallback()
+        {
+            if framing == Framing::Final {
+                capsule.begin_final_negotiation(can_activate);
+            }
+            if capsule.is_negotiating() {
+                metric_blocked(&mut self.metrics, submission_key(class), Reason::QueueFull);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if capsule.is_active() {
+                match capsule.try_send_record(framing, bytes) {
+                    Ok(()) => {
+                        let receipt = Receipt {
+                            record_bytes: bytes.len(),
+                            framed_bytes: length,
+                            deadline,
+                            operation_deadline,
+                            flushed_at: now,
+                            late: now >= operation_deadline,
+                            boundary: SendBoundary::TlsStreamFlushed,
+                            lane,
+                        };
+                        output.pending = Some(Pending {
+                            serial,
+                            lane,
+                            length,
+                            offset: length,
+                            deadline,
+                            operation_deadline,
+                            receipt: Some(receipt),
+                        });
+                        metric_output(&mut self.metrics, class, output);
+                        self.next = serial.checked_add(1);
+                        if class == Class::Control {
+                            self.control_lane = (lane + 1) % self.plan.lanes;
+                        }
+                        return Ok(Token {
+                            owner: self.owner,
+                            serial,
+                            class,
+                            deadline,
+                            operation_deadline,
+                            consumed: false,
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        metric_blocked(&mut self.metrics, submission_key(class), Reason::QueueFull);
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let encoded_length = u32::try_from(bytes.len() + 1).map_err(io::Error::other)?;
         output.bytes[..4].copy_from_slice(&encoded_length.to_be_bytes());
         output.bytes[4] = framing.byte();
@@ -726,7 +836,19 @@ impl Adapter {
             return Poll::Ready(Err(self.fail(expired(), "pending-deadline")));
         }
         let mut progressed = false;
+        if let Some(capsule) = self.capsule.as_mut() {
+            capsule.register_wakers(cx);
+            progressed |= capsule.drain_inbound();
+        }
         for index in 0..self.lanes.len() {
+            if index == 0
+                && self
+                    .capsule
+                    .as_ref()
+                    .is_some_and(|capsule| capsule.is_active())
+            {
+                continue;
+            }
             match poll_write(
                 &mut self.lanes[index],
                 index,
@@ -746,11 +868,36 @@ impl Adapter {
             }) {
                 return Poll::Ready(Err(self.fail(expired(), "late-flush")));
             }
+            let can_activate = index == 0
+                && self.lanes[0].active.is_none()
+                && self
+                    .output
+                    .iter()
+                    .all(|output| output.pending.as_ref().is_none_or(|p| p.receipt.is_some()));
+            if can_activate && let Some(capsule) = self.capsule.as_mut() {
+                if capsule.has_pending_signal() {
+                    match capsule.poll_write_signal(self.lanes[0].writer.as_mut(), true, cx) {
+                        Ok(progress) => progressed |= progress,
+                        Err(error) => return Poll::Ready(Err(self.fail(error, "write-or-flush"))),
+                    }
+                }
+                capsule.maybe_complete_transition(true);
+            }
+            if index == 0
+                && self
+                    .capsule
+                    .as_ref()
+                    .is_some_and(|capsule| capsule.is_active())
+            {
+                continue;
+            }
             match poll_read(
                 &mut self.lanes[index],
                 index,
                 self.plan.limits,
                 &mut self.metrics,
+                &mut self.capsule,
+                can_activate,
                 cx,
             ) {
                 Ok(progress) => progressed |= progress,
@@ -810,6 +957,23 @@ impl Adapter {
                 return Poll::Ready(Ok(received));
             }
         }
+        if let Some(capsule) = self.capsule.as_mut()
+            && let Some(item) = capsule.pop_inbound()
+        {
+            if output.len() < item.bytes.len() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "retained TLS receive output too small",
+                )));
+            }
+            output[..item.bytes.len()].copy_from_slice(&item.bytes);
+            return Poll::Ready(Ok(Received {
+                bytes: item.bytes.len(),
+                framing: item.framing,
+                received_at: item.received_at,
+                lane: 0,
+            }));
+        }
         Poll::Pending
     }
     fn fail(&mut self, error: io::Error, site: &'static str) -> io::Error {
@@ -831,6 +995,7 @@ impl Adapter {
             // Both original Half connections fail together. Completed output facts
             // remain available through their original tokens after the I/O drops.
             self.lanes.clear();
+            self.capsule = None;
         }
         match &self.failed {
             Some(error) => error.error(),
@@ -935,6 +1100,8 @@ fn poll_read(
     index: usize,
     limits: Limits,
     metrics: &mut Option<Observer>,
+    capsule: &mut Option<Box<RawCapsuleController>>,
+    can_activate: bool,
     cx: &mut Context<'_>,
 ) -> io::Result<bool> {
     let input = &mut lane.input;
@@ -1001,12 +1168,38 @@ fn poll_read(
                         if length < 2 || length - 1 > limits.max_record_bytes {
                             return Err(invalid("retained TLS framed length exceeds bound"));
                         }
-                        Framing::parse(input.prefix[4])?;
+                        let is_capsule_signal = capsule.is_some()
+                            && length == 2
+                            && matches!(
+                                input.prefix[4],
+                                CAPSULE_READY_FRAMING_BYTE | CAPSULE_DECLINE_FRAMING_BYTE
+                            );
+                        if !is_capsule_signal {
+                            Framing::parse(input.prefix[4])?;
+                        }
                         input.length = Some(length - 1);
                     }
                 } else {
                     input.body_used += bytes;
                     if Some(input.body_used) == input.length {
+                        if input.body_used == 1
+                            && matches!(
+                                input.prefix[4],
+                                CAPSULE_READY_FRAMING_BYTE | CAPSULE_DECLINE_FRAMING_BYTE
+                            )
+                            && let Some(ctrl) = capsule.as_mut()
+                        {
+                            ctrl.on_peer_signal(
+                                input.prefix[4] == CAPSULE_READY_FRAMING_BYTE,
+                                can_activate,
+                            );
+                            input.reset();
+                            metric_input(metrics, index, input, limits);
+                            if ctrl.is_active() {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
                         input.ready = Some(Received {
                             bytes: input.body_used,
                             framing: Framing::parse(input.prefix[4])?,

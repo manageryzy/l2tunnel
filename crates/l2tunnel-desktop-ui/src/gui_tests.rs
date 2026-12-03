@@ -400,6 +400,13 @@ fn management_import_uri_click_handles_common_hub_and_malformed_uris() -> Result
         tun: None,
         routes: Vec::new(),
         dns: Vec::new(),
+        engine: None,
+        fec: None,
+        compression: None,
+        device_mtu: None,
+        path_mtu: None,
+        quic_datagram: None,
+        quic_cc: None,
         secrets: local::share_uri::HubShareSecrets::default(),
     };
     let encoded_hub = hub
@@ -425,6 +432,14 @@ fn management_import_uri_click_handles_common_hub_and_malformed_uris() -> Result
     assert!(
         ui_state.profiles.share_uri_input.is_empty(),
         "share_uri_input must clear after successful hub import"
+    );
+    assert!(
+        ui_state
+            .profiles
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.hub && !e.serve && e.name == hub_name),
+        "Hub Share URI import must open directly in the Desktop GUI profile editor"
     );
     Ok(())
 }

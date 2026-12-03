@@ -50,6 +50,27 @@ would require a different transport and security contract. Server trust remains
 the configured certificate/root policy; the requested TLS server name does not
 replace server identity authentication.
 
+On Linux/Android IPv4 full-duplex `--carrier tcp` sessions where both peers
+hold `CAP_NET_RAW`, `retained_tls::Adapter` (`retained_tls_capsule.rs`) can
+negotiate a single-connection, zero-`iptables` raw TCP capsule after the genuine
+TCP + TLS 1.3 + Noise `Framing::Bootstrap` handshake completes: peers perform a
+strict request-response `0x7e` / `0x7d` exchange on the TLS stream (client
+initiates, server replies after receiving client's signal), attach a
+1-instruction `SO_ATTACH_FILTER` drop filter + best-effort `TCP_REPAIR = 1` via
+`l2tunnel_platform_linux::silence_tcp_socket` to the held `TcpStream` (client
+on reading server's `0x7e`, server on receiving client's first valid tagged raw
+capsule), and carry post-handshake records inside `0x17 0x03 0x03 <len>` TLS
+1.3 Application Data cover + a 4-byte SHA-256 session-derived `capsule_tag` +
+1-byte `Framing` discriminator (`Bootstrap`/`Final`) over `SOCK_RAW`
+(`IP_HDRINCL`) while preserving the inner Noise AEAD protection of Common
+Records. Whenever either peer is unprivileged, non-Linux, IPv6, or half-duplex,
+`0x7d` is exchanged and both sides remain on the standard kernel TLS 1.3 stream.
+
+Genuine QUIC (`--carrier quic`, `l2tunnel-quic`) uses a loss-tolerant BBR
+controller (`tunnel_bbr::TunnelBbr`) with UDP GSO disabled
+(`enable_segmentation_offload(false)`) so 10% Bernoulli packet loss does not
+collapse the outer DATAGRAM send rate.
+
 ## Exact application framing and admission estimates
 
 | Transport | Initial setup | Selected final records | Observable send boundary |

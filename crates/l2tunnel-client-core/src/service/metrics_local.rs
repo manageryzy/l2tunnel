@@ -247,10 +247,17 @@ pub(super) fn project(source: Source<'_>, sampled_ms: u64) -> Metrics {
 }
 
 impl Handle {
-    /// Counters of the running Common session; `None` when none is running.
+    /// Counters of the running Common or Hub session; `None` when none is running.
     pub fn metrics(&self) -> Option<Metrics> {
+        let sampled_ms = u64::try_from(self.0.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (snapshot, role) = {
             let state = self.0.lock();
+            if let Some(ObservedBackend::HubClient(hub)) = &state.backend {
+                return Some(hub.metrics_view(sampled_ms));
+            }
+            if let Some(ObservedBackend::HubServer(hub)) = &state.backend {
+                return Some(hub.metrics_view(sampled_ms));
+            }
             (
                 Self::snapshot_locked(&state),
                 state
@@ -259,7 +266,6 @@ impl Handle {
                     .map_or(Role::Unconfigured, Prepared::role),
             )
         };
-        let sampled_ms = u64::try_from(self.0.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let observation = self.observation(&snapshot)?;
         let status = observation.common.as_ref()?;
         let table = self.live_meters().map(|(_, _, table)| table);

@@ -366,6 +366,20 @@ impl Receiver {
     pub fn stats(&self) -> ReceiverStats {
         self.stats
     }
+    /// Update the expected peer repair ratio (`numerator / denominator`) so
+    /// gap-request timing stays aligned across live FEC tuning without dropping state.
+    pub fn set_repair_ratio(
+        &mut self,
+        repair_numerator: u32,
+        repair_denominator: u32,
+    ) -> Result<(), Error> {
+        let mut next = self.config;
+        next.repair_numerator = repair_numerator;
+        next.repair_denominator = repair_denominator;
+        next.validate()?;
+        self.config = next;
+        Ok(())
+    }
     /// Bounded read-only scan of actual source, equation and ordered stream retention.
     pub fn buffer_snapshot(&self) -> crate::diagnostics::ReceiverBuffers {
         let positions = self.config.flow_sources + self.config.window;

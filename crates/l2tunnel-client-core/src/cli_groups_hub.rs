@@ -37,6 +37,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
                 "--udp-bind",
                 "--tcp-bind",
                 "--quic-bind",
+                "--raw-bind",
                 "--vxlan-bind",
                 "--client-to-client",
                 "--noise",
@@ -80,7 +81,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
         "import" => (&["--uri", "--output", "--name", "--device"], &[]),
         "validate" => (&["--config"], &[]),
         "status" | "peers" | "fdb" => (&[], &[]),
-        "kick" => (&["--peer-id"], &[]),
+        "kick" | "revoke-peer" => (&["--peer-id"], &[]),
         "unquarantine" => (&["--domain-id", "--peer-id"], &[]),
         _ => return None,
     })
@@ -230,6 +231,7 @@ pub(super) fn parse(
             let udp_bind = parse_addr_opt(options, "--udp-bind")?;
             let tcp_bind = parse_addr_opt(options, "--tcp-bind")?;
             let quic_bind = parse_addr_opt(options, "--quic-bind")?;
+            let raw_bind = parse_addr_opt(options, "--raw-bind")?;
             let vxlan_bind = parse_addr_opt(options, "--vxlan-bind")?;
             let mut domains = parse_domains(options.get("--domain"))?;
             let igmp_snooping = flag("--igmp-snooping");
@@ -271,6 +273,7 @@ pub(super) fn parse(
                 udp_bind,
                 tcp_bind,
                 quic_bind,
+                raw_bind,
                 vxlan_bind,
                 domains,
                 host_tuns,
@@ -554,20 +557,24 @@ pub(super) fn parse(
                 peer_id: None,
             })
         }
-        "kick" => {
+        "kick" | "revoke-peer" => {
             let socket = PathBuf::from(
                 options
                     .get("--control-socket")
-                    .ok_or_else(|| usage("hub kick requires --control-socket PATH"))?,
+                    .ok_or_else(|| usage(format!("hub {verb} requires --control-socket PATH")))?,
             );
             let peer_id: u32 = options
                 .get("--peer-id")
-                .ok_or_else(|| usage("hub kick requires --peer-id ID"))?
+                .ok_or_else(|| usage(format!("hub {verb} requires --peer-id ID")))?
                 .parse()
                 .map_err(|_| usage("invalid --peer-id"))?;
             Ok(HubCommand::Control {
                 socket,
-                cmd: "kick",
+                cmd: if verb == "revoke-peer" {
+                    "revoke_peer"
+                } else {
+                    "kick"
+                },
                 domain_id: None,
                 peer_id: Some(peer_id),
             })

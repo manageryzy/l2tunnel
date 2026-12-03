@@ -30,6 +30,7 @@ fn current_basic_request_and_optional_free_response_bytes_are_literal()
             compression: Compression::Lz4,
             proxy: None,
             common: None,
+            hub: None,
         }),
     };
     let expected = r#"{"version":1,"ok":true,"code":"ok","state":{"epoch":2,"phase":"idle","compression":"lz4"}}"#;

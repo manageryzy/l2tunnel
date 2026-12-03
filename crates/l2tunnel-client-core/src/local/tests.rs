@@ -34,6 +34,7 @@ fn response() -> Response {
             compression: Compression::Lz4,
             proxy: None,
             common: None,
+            hub: None,
         }),
     }
 }

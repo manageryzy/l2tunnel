@@ -103,6 +103,15 @@ impl Handle {
 
     /// The controls of the live session.
     pub(super) fn tuning_view(&self) -> Result<TuningView, &'static str> {
+        {
+            let state = self.0.lock();
+            if let Some(super::ObservedBackend::HubClient(hub)) = &state.backend {
+                return Ok(hub.tuning_view());
+            }
+            if matches!(state.backend, Some(super::ObservedBackend::HubServer(_))) {
+                return Err("unsupported");
+            }
+        }
         let (frame, current) = self.tuning_frame()?;
         let profile = &frame.requested;
         let active_family = current.map(|cfg| family_tag(cfg.descriptor().profile()));

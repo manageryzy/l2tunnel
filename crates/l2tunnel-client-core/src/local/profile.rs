@@ -29,10 +29,14 @@ pub const SERVICE_OPTIONS: &[&str] = &[
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileRole {
-    /// Client: `connect` options.
+    /// Client: `connect` options (1-to-1 Common).
     Connect,
-    /// Server: `serve` options.
+    /// Server: `serve` options (1-to-1 Common).
     Serve,
+    /// Multi-client Hub client: `hub-connect` options (`--config client-<name>.json` + overrides).
+    HubConnect,
+    /// Multi-client Hub server: `hub-serve` options (`--config hub-server.json`).
+    HubServe,
 }
 impl ProfileRole {
     /// The run command this role uses.
@@ -40,6 +44,8 @@ impl ProfileRole {
         match self {
             Self::Connect => "connect",
             Self::Serve => "serve",
+            Self::HubConnect => "hub-connect",
+            Self::HubServe => "hub-serve",
         }
     }
 }
@@ -220,20 +226,49 @@ pub fn bounded_text(text: &str) -> String {
 /// Short description from well-known options.
 pub fn describe(document: &ProfileDocument) -> String {
     let get = |key: &str| document.options.get(key).map(String::as_str);
-    let mut parts = vec![get("--carrier").unwrap_or("no carrier").to_owned()];
-    if let Some(traffic) = get("--traffic") {
-        parts.push(traffic.to_owned());
+    match document.role {
+        ProfileRole::HubConnect => {
+            let mut parts = vec!["hub".to_owned()];
+            if let Some(carrier) = get("--carrier") {
+                parts.push(carrier.to_owned());
+            }
+            if let Some(device) = get("--device") {
+                parts.push(format!("device {device}"));
+            }
+            if let Some(remote) = get("--remote") {
+                parts.push(remote.to_owned());
+            } else if let Some(cfg) = get("--config") {
+                parts.push(cfg.to_owned());
+            }
+            bounded_text(&parts.join(" · "))
+        }
+        ProfileRole::HubServe => {
+            let mut parts = vec!["hub-server".to_owned()];
+            if let Some(mode) = get("--mode") {
+                parts.push(mode.to_owned());
+            }
+            if let Some(cfg) = get("--config") {
+                parts.push(cfg.to_owned());
+            }
+            bounded_text(&parts.join(" · "))
+        }
+        ProfileRole::Connect | ProfileRole::Serve => {
+            let mut parts = vec![get("--carrier").unwrap_or("no carrier").to_owned()];
+            if let Some(traffic) = get("--traffic") {
+                parts.push(traffic.to_owned());
+            }
+            if let Some(device) = get("--device") {
+                parts.push(format!("device {device}"));
+            }
+            if let Some(endpoint) = get("--remote")
+                .or_else(|| get("--udp-peer"))
+                .or_else(|| get("--listen"))
+            {
+                parts.push(endpoint.to_owned());
+            }
+            bounded_text(&parts.join(" · "))
+        }
     }
-    if let Some(device) = get("--device") {
-        parts.push(format!("device {device}"));
-    }
-    if let Some(endpoint) = get("--remote")
-        .or_else(|| get("--udp-peer"))
-        .or_else(|| get("--listen"))
-    {
-        parts.push(endpoint.to_owned());
-    }
-    bounded_text(&parts.join(" · "))
 }
 
 #[cfg(test)]

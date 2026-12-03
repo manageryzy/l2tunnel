@@ -797,15 +797,22 @@ private fun ProfileEditorDialog(
                         .testTag(UiTestTags.EDITOR_VXLAN_VNI_INPUT),
                 )
             }
-            if (!initial.isHub && carrier == "raw-packet") {
-                Text("Fake TCP Suite & TLS Bootstrap", style = MaterialTheme.typography.labelMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AndroidVpnProfile.SUPPORTED_RAW_SUITES.forEach { suite ->
-                        FilterChip(
-                            selected = rawSuite == suite,
-                            onClick = { rawSuite = suite },
-                            label = { Text(suite.uppercase()) },
-                        )
+            if ((!initial.isHub && carrier == "raw-packet") ||
+                (initial.isHub && cover in setOf("tcp", "quic", "raw-packet"))
+            ) {
+                Text(
+                    if (initial.isHub) "Hub TLS / SNI Verification" else "Fake TCP Suite & TLS Bootstrap",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                if (!initial.isHub && carrier == "raw-packet") {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AndroidVpnProfile.SUPPORTED_RAW_SUITES.forEach { suite ->
+                            FilterChip(
+                                selected = rawSuite == suite,
+                                onClick = { rawSuite = suite },
+                                label = { Text(suite.uppercase()) },
+                            )
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

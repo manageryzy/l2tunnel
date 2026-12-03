@@ -2,6 +2,7 @@ use super::*;
 use prepared::{Endpoint, Transport};
 use std::task::Poll;
 mod common;
+mod hub;
 mod proxy;
 pub(super) struct Active {
     runtime: RunFuture,
@@ -199,6 +200,16 @@ pub(super) fn establish(shared: Arc<Shared>, plan: Prepared, accepted: Accepted)
             deadline,
             common::carrier::establish(&shared, &plan, accepted, deadline, profile, *outer)
         ),
+        Transport::HubClient(hub_plan) => selected!(
+            deadline,
+            Box::pin(hub::establish_client(
+                &shared, &plan, accepted, deadline, hub_plan
+            ))
+        ),
+        Transport::HubServer(hub_plan) => selected!(
+            deadline,
+            Box::pin(hub::establish_server(&shared, accepted, deadline, hub_plan))
+        ),
     }
 }
 
@@ -381,7 +392,9 @@ fn commit_ready(
     session: Active,
     accepted: Accepted,
 ) -> Active {
-    state.snapshot.listening = None;
+    if !matches!(session.backend, ObservedBackend::HubServer(_)) {
+        state.snapshot.listening = None;
+    }
     state.snapshot.runtime = session.backend.observe();
     state.backend = Some(session.backend.clone());
     state.snapshot.generation = Some(session.generation);

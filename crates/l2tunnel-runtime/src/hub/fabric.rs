@@ -82,6 +82,10 @@ pub struct HubFabric {
     peer_link_local: BTreeMap<HubPeerId, bool>,
     routing_control_packets: u64,
     io_buf: Vec<u8>,
+    /// Reusable scratch key buffers eliminating per-tick heap allocations in `poll_host_uplinks`.
+    scratch_tap_domains: Vec<DomainId>,
+    scratch_vrfs: Vec<u32>,
+    scratch_peer_ids: Vec<HubPeerId>,
 }
 
 impl HubFabric {
@@ -114,6 +118,9 @@ impl HubFabric {
             peer_link_local: BTreeMap::new(),
             routing_control_packets: 0,
             io_buf: vec![0u8; l2tunnel_device::READ_BUFFER_BYTES],
+            scratch_tap_domains: Vec::with_capacity(8),
+            scratch_vrfs: Vec::with_capacity(8),
+            scratch_peer_ids: Vec::with_capacity(64),
         })
     }
 
@@ -429,77 +436,94 @@ impl HubFabric {
             }
         }
 
-        // 2. Poll per-domain host TAP uplinks.
-        let tap_domains: Vec<DomainId> = self.host_taps.keys().copied().collect();
-        for domain in tap_domains {
-            while processed < budget {
-                let len = match self
-                    .host_taps
-                    .get_mut(&domain)
-                    .map(|dev| dev.receive(&mut self.io_buf))
-                {
-                    Some(Ok(Some(n))) => n,
-                    _ => break,
-                };
-                processed += 1;
-                let frame = self.io_buf[..len].to_vec();
-                if let Some(sw) = self.l2_switch.as_mut() {
-                    let dec =
-                        sw.forward_in_domain(domain, SwitchPort::HostTap(domain), &frame, now);
-                    for delivery in dec.deliveries {
-                        self.emit_l2_delivery(delivery.port, delivery.vni, delivery.frame);
+        // 2. Poll per-domain host TAP uplinks (zero per-tick key allocation).
+        if !self.host_taps.is_empty() {
+            self.scratch_tap_domains.clear();
+            self.scratch_tap_domains
+                .extend(self.host_taps.keys().copied());
+            for idx in 0..self.scratch_tap_domains.len() {
+                let domain = self.scratch_tap_domains[idx];
+                while processed < budget {
+                    let len = match self
+                        .host_taps
+                        .get_mut(&domain)
+                        .map(|dev| dev.receive(&mut self.io_buf))
+                    {
+                        Some(Ok(Some(n))) => n,
+                        _ => break,
+                    };
+                    processed += 1;
+                    let frame = self.io_buf[..len].to_vec();
+                    if let Some(sw) = self.l2_switch.as_mut() {
+                        let dec =
+                            sw.forward_in_domain(domain, SwitchPort::HostTap(domain), &frame, now);
+                        for delivery in dec.deliveries {
+                            self.emit_l2_delivery(delivery.port, delivery.vni, delivery.frame);
+                        }
                     }
                 }
             }
         }
 
-        // 3. Poll per-VRF host TUN uplinks (`L3SharedTun`).
-        let vrfs: Vec<u32> = self.host_tuns.keys().copied().collect();
-        for vrf_id in vrfs {
-            while processed < budget {
-                let len = match self
-                    .host_tuns
-                    .get_mut(&vrf_id)
-                    .map(|dev| dev.receive(&mut self.io_buf))
-                {
-                    Some(Ok(Some(n))) => n,
-                    _ => break,
-                };
-                processed += 1;
-                let pkt = self.io_buf[..len].to_vec();
-                if classify_ip_routing_control(&pkt).is_some() {
-                    self.routing_control_packets = self.routing_control_packets.saturating_add(1);
-                }
-                if let Some(router) = self.l3_router.as_mut()
-                    && let EgressRouteAction::ToPeer { peer } = router.route_from_host(vrf_id, &pkt)
-                    && let Some(tx) = self.clients.get(&peer)
-                {
-                    let _ = tx.try_send(pkt);
+        // 3. Poll per-VRF host TUN uplinks (`L3SharedTun`, zero per-tick key allocation).
+        if !self.host_tuns.is_empty() {
+            self.scratch_vrfs.clear();
+            self.scratch_vrfs.extend(self.host_tuns.keys().copied());
+            for idx in 0..self.scratch_vrfs.len() {
+                let vrf_id = self.scratch_vrfs[idx];
+                while processed < budget {
+                    let len = match self
+                        .host_tuns
+                        .get_mut(&vrf_id)
+                        .map(|dev| dev.receive(&mut self.io_buf))
+                    {
+                        Some(Ok(Some(n))) => n,
+                        _ => break,
+                    };
+                    processed += 1;
+                    let pkt = self.io_buf[..len].to_vec();
+                    if classify_ip_routing_control(&pkt).is_some() {
+                        self.routing_control_packets =
+                            self.routing_control_packets.saturating_add(1);
+                    }
+                    if let Some(router) = self.l3_router.as_mut()
+                        && let EgressRouteAction::ToPeer { peer } =
+                            router.route_from_host(vrf_id, &pkt)
+                        && let Some(tx) = self.clients.get(&peer)
+                    {
+                        let _ = tx.try_send(pkt);
+                    }
                 }
             }
         }
 
         // 4. Poll dedicated per-peer OS TAP/TUN devices (`L2PerPeerTap` / `L3PerPeerTun`).
-        let peer_ids: Vec<HubPeerId> = self.per_peer_devices.keys().copied().collect();
-        for peer_id in peer_ids {
-            while processed < budget {
-                let len = match self
-                    .per_peer_devices
-                    .get_mut(&peer_id)
-                    .map(|dev| dev.receive(&mut self.io_buf))
-                {
-                    Some(Ok(Some(n))) => n,
-                    _ => break,
-                };
-                processed += 1;
-                let pkt = self.io_buf[..len].to_vec();
-                if self.mode == HubFabricMode::L3PerPeerTun
-                    && classify_ip_routing_control(&pkt).is_some()
-                {
-                    self.routing_control_packets = self.routing_control_packets.saturating_add(1);
-                }
-                if let Some(tx) = self.clients.get(&peer_id) {
-                    let _ = tx.try_send(pkt);
+        if !self.per_peer_devices.is_empty() {
+            self.scratch_peer_ids.clear();
+            self.scratch_peer_ids
+                .extend(self.per_peer_devices.keys().copied());
+            for idx in 0..self.scratch_peer_ids.len() {
+                let peer_id = self.scratch_peer_ids[idx];
+                while processed < budget {
+                    let len = match self
+                        .per_peer_devices
+                        .get_mut(&peer_id)
+                        .map(|dev| dev.receive(&mut self.io_buf))
+                    {
+                        Some(Ok(Some(n))) => n,
+                        _ => break,
+                    };
+                    processed += 1;
+                    let pkt = self.io_buf[..len].to_vec();
+                    if self.mode == HubFabricMode::L3PerPeerTun
+                        && classify_ip_routing_control(&pkt).is_some()
+                    {
+                        self.routing_control_packets =
+                            self.routing_control_packets.saturating_add(1);
+                    }
+                    if let Some(tx) = self.clients.get(&peer_id) {
+                        let _ = tx.try_send(pkt);
+                    }
                 }
             }
         }

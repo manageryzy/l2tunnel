@@ -12,6 +12,8 @@ impl ObservedBackend {
     fn meters(&self) -> Option<(Instant, Arc<l2tunnel_meters::Table>)> {
         match self {
             Self::SecureUdpCommon(backend) => backend.meters(),
+            Self::HubClient(hub) => Some(hub.meters()),
+            Self::HubServer(hub) => Some(hub.meters()),
             #[cfg(unix)]
             Self::Proxy(backend) => backend.meters(),
             #[cfg(not(unix))]
@@ -92,12 +94,52 @@ impl Handle {
         limit: u16,
     ) -> Result<MeterPage, &'static str> {
         crate::local::check_request(prefix, cursor, limit)?;
-        let switcher = {
+        enum RemoteBackend {
+            Common(l2tunnel_runtime::secure_udp::transport::CommonControlHandle),
+            Hub(Arc<hub_backend::HubClientBackend>, u64),
+        }
+        let backend = {
             let state = self.0.lock();
+            let generation = state.snapshot.generation.map_or(0, OperationId::value);
             match &state.backend {
-                Some(ObservedBackend::SecureUdpCommon(backend)) => backend.switcher.clone(),
-                Some(ObservedBackend::Proxy(_)) => return Err("remote_unavailable"),
+                Some(ObservedBackend::SecureUdpCommon(backend)) => {
+                    RemoteBackend::Common(backend.switcher.clone())
+                }
+                Some(ObservedBackend::HubClient(hub)) => {
+                    RemoteBackend::Hub(Arc::clone(hub), generation)
+                }
+                Some(ObservedBackend::Proxy(_) | ObservedBackend::HubServer(_)) => {
+                    return Err("remote_unavailable");
+                }
                 None => return Err("not_running"),
+            }
+        };
+        let switcher = match backend {
+            RemoteBackend::Common(s) => s,
+            RemoteBackend::Hub(hub, generation) => {
+                let remote_m = hub
+                    .control()
+                    .request_remote_meters(std::time::Duration::from_secs(5))
+                    .await
+                    .map_err(|e| match e.kind() {
+                        io::ErrorKind::TimedOut => "peer_timeout",
+                        _ => "remote_unavailable",
+                    })?;
+                let table = hub_backend::build_hub_meter_table(
+                    &remote_m,
+                    remote_m.tx_packets,
+                    remote_m.rx_packets,
+                    self.sampled_ms().saturating_mul(1000),
+                );
+                let (entries, next) = page(&table, prefix, cursor, limit);
+                return Ok(MeterPage {
+                    side: MeterSide::Remote,
+                    generation,
+                    sampled_ms: self.sampled_ms(),
+                    age_ms: Some(0),
+                    entries,
+                    next,
+                });
             }
         };
         let reply = switcher

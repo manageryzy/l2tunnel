@@ -343,6 +343,7 @@ mod tests {
                 phase: "Quiescing".into(),
                 compression: crate::local::Compression::Off,
                 common: None,
+                hub: None,
                 proxy: Some(crate::local::ProxySnapshot {
                     common: None,
                     digest: "ff".repeat(32),

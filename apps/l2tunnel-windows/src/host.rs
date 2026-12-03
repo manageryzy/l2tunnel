@@ -492,6 +492,75 @@ mod native {
             let pinned_wintun = pinned_wintun.clone();
             let default_addr = default_addr.clone();
             let ctrl = prep_mtu.clone();
+            match doc.role {
+                l2tunnel_client_core::local::ProfileRole::HubServe => {
+                    return l2tunnel_client_core::hub_config::prepare_hub_profile_with_attachment(
+                        doc, None,
+                    );
+                }
+                l2tunnel_client_core::local::ProfileRole::HubConnect => {
+                    let cfg_path = doc.options.get("--config").ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "hub-connect profile requires --config FILE",
+                        )
+                    })?;
+                    let hub_cfg = l2tunnel_client_core::hub_config::HubClientFileConfig::load(
+                        Path::new(cfg_path),
+                    )?;
+                    let (layer, _) = hub_cfg.validate()?;
+                    let uses_vxlan = hub_cfg.vxlan_bind.is_some()
+                        && hub_cfg.vxlan_peer.is_some()
+                        && hub_cfg.vni.is_some();
+                    let has_device =
+                        doc.options.contains_key("--device") || hub_cfg.device.is_some();
+                    let attachment = if uses_vxlan || !has_device {
+                        None
+                    } else if layer == PacketLayer::Ethernet {
+                        let req = NativeAttachmentRequest {
+                            layer: PacketLayer::Ethernet,
+                            mtu: hub_cfg.device_mtu,
+                            peer: hub_cfg.remote,
+                            device_name: doc
+                                .options
+                                .get("--device")
+                                .map(String::as_str)
+                                .or(hub_cfg.device.as_deref()),
+                            address_override: None,
+                            tap_mac: None,
+                        };
+                        Some(deferred_tap_attachment(req, ctrl)?)
+                    } else {
+                        let address = default_addr.clone();
+                        let mtu = hub_cfg.device_mtu;
+                        let peer = hub_cfg.remote;
+                        Some(if let Some((dll, sha256)) = pinned_wintun {
+                            deferred_wintun_attachment(dll, sha256, address, mtu, peer, ctrl)?
+                        } else {
+                            let mtu_host = Arc::new(WindowsDevice::new(ctrl.clone()));
+                            Attachment::deferred_native(PacketLayer::Ip, move || {
+                                let address = address.clone();
+                                let ctrl = ctrl.clone();
+                                async move {
+                                    let (dll, sha256) = discover_wintun(skip_acl_check)?;
+                                    let config = crate::cli::device_config(
+                                        &dll, &sha256, &address, mtu, peer,
+                                    )?;
+                                    let mut creating = crate::setup::Setup::spawn(move || {
+                                        Device::open_with_mtu(&config, Some(ctrl))
+                                    })?;
+                                    creating.finish().await.map(Native::new)
+                                }
+                            })
+                            .with_device_mtu(mtu_host)
+                        })
+                    };
+                    return l2tunnel_client_core::hub_config::prepare_hub_profile_with_attachment(
+                        doc, attachment,
+                    );
+                }
+                _ => {}
+            }
             prepare_profile_document(doc, move |req| match req.layer {
                 PacketLayer::Ethernet => deferred_tap_attachment(req, ctrl),
                 PacketLayer::Ip => {

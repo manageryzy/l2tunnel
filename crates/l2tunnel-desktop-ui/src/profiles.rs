@@ -27,8 +27,10 @@ pub struct Editor {
     pub original: Option<(String, u64)>,
     /// Profile name.
     pub name: String,
-    /// Server profile (`serve` options).
+    /// Server profile (`serve` or `hub-serve` options).
     pub serve: bool,
+    /// Multi-client Hub v2 profile (`hub-connect` or `hub-serve`).
+    pub hub: bool,
     /// Values of the labeled options.
     pub values: BTreeMap<String, String>,
     /// Other options as raw rows.
@@ -66,11 +68,15 @@ impl Editor {
     pub fn from_document(name: String, document: ProfileDocument) -> Self {
         let mut editor = Self {
             name,
-            serve: document.role == ProfileRole::Serve,
+            serve: matches!(document.role, ProfileRole::Serve | ProfileRole::HubServe),
+            hub: matches!(
+                document.role,
+                ProfileRole::HubConnect | ProfileRole::HubServe
+            ),
             ..Self::default()
         };
         for (key, value) in document.options {
-            if profile_fields::find(&key).is_some() {
+            if editor.hub || profile_fields::find(&key).is_some() {
                 editor.values.insert(key, value);
             } else {
                 editor.extra.push((key, value));
@@ -95,9 +101,11 @@ impl Editor {
         let carrier = self.carrier();
         let mut options = BTreeMap::new();
         for (key, value) in &self.values {
-            // Fields of another role or carrier are kept out of the document.
-            let shown =
-                profile_fields::find(key).is_none_or(|field| field.shown(self.serve, &carrier));
+            let shown = if self.hub {
+                true
+            } else {
+                profile_fields::find(key).is_none_or(|field| field.shown(self.serve, &carrier))
+            };
             if shown && !value.trim().is_empty() {
                 options.insert(key.clone(), value.trim().to_owned());
             }
@@ -114,13 +122,15 @@ impl Editor {
                 return Err(format!("{key} appears twice"));
             }
         }
+        let role = match (self.hub, self.serve) {
+            (false, false) => ProfileRole::Connect,
+            (false, true) => ProfileRole::Serve,
+            (true, false) => ProfileRole::HubConnect,
+            (true, true) => ProfileRole::HubServe,
+        };
         let document = ProfileDocument {
             version: PROFILE_VERSION,
-            role: if self.serve {
-                ProfileRole::Serve
-            } else {
-                ProfileRole::Connect
-            },
+            role,
             options,
         };
         document.validate().map_err(str::to_owned)?;
@@ -132,13 +142,27 @@ impl Editor {
         if let Err(reason) = validate_profile_name(self.name.trim()) {
             out.errors.push(format!("Name: {reason}"));
         }
-        let field_check = profile_fields::validate(
-            self.serve,
-            |option| self.value(option),
-            |path| Path::new(path).is_file(),
-        );
-        out.errors.extend(field_check.errors);
-        out.warnings.extend(field_check.warnings);
+        if self.hub {
+            match self.value("--config") {
+                Some(path) if !path.trim().is_empty() => {
+                    if !Path::new(path.trim()).is_file() {
+                        out.warnings
+                            .push(format!("Hub config file not found yet: {}", path.trim()));
+                    }
+                }
+                _ => out.errors.push(
+                    "Hub profile requires --config (client-*.json or hub-server.json)".into(),
+                ),
+            }
+        } else {
+            let field_check = profile_fields::validate(
+                self.serve,
+                |option| self.value(option),
+                |path| Path::new(path).is_file(),
+            );
+            out.errors.extend(field_check.errors);
+            out.warnings.extend(field_check.warnings);
+        }
         if out.errors.is_empty()
             && let Err(reason) = self.document()
         {
@@ -228,6 +252,8 @@ pub fn section(ui: &mut egui::Ui, model: &mut Model, state: &mut ProfileState) -
                 ui.weak(match profile.role {
                     Some(ProfileRole::Connect) => "client",
                     Some(ProfileRole::Serve) => "server",
+                    Some(ProfileRole::HubConnect) => "hub client",
+                    Some(ProfileRole::HubServe) => "hub server",
                     None => "unknown role",
                 });
                 if profile.default {
@@ -399,23 +425,17 @@ fn import_share_uri(model: &mut Model, state: &mut ProfileState) {
                     |h| h.join(".local/share/l2tunnel/hub-clients"),
                 );
             let out_dir = base.join(&name);
-            match hub.materialize_client_config(&out_dir, Some(&name), None) {
-                Ok(res) => {
+            match hub.to_profile_document(&out_dir, Some(&name), None) {
+                Ok((doc, res)) => {
                     state.share_uri_input.clear();
+                    state.editor = Some(Editor::from_document(name, doc));
                     model.notice = if res.generated_keys {
                         format!(
-                            "Imported public hub URI to {} (generated fresh keys; register noise_pub={} member_pub={} on hub-server.json). Run: l2tunneld hub-connect --config {}",
-                            res.client_config.display(),
-                            res.client_noise_public_hex,
-                            res.member_public_hex,
-                            res.client_config.display()
+                            "Imported public Hub v2 URI into editor (fresh keys written 0600; register noise_pub={} member_pub={} on hub-server.json). Review and click Save.",
+                            res.client_noise_public_hex, res.member_public_hex,
                         )
                     } else {
-                        format!(
-                            "Imported hub client config to {} (0600). Run: l2tunneld hub-connect --config {}",
-                            res.client_config.display(),
-                            res.client_config.display()
-                        )
+                        "Imported Hub v2 provisioning URI into editor (0600). Click Save to add to daemon profiles and Connect!".into()
                     };
                 }
                 Err(error) => model.notice = format!("Hub share URI import failed: {error}"),
@@ -550,6 +570,12 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 ui.radio_value(&mut editor.serve, true, "server (waits for a client)");
             });
             ui.end_row();
+            ui.label("Topology");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut editor.hub, false, "1-to-1 Common");
+                ui.radio_value(&mut editor.hub, true, "Multi-Client Hub v2");
+            });
+            ui.end_row();
         });
     let carrier = editor.carrier();
     let devices: Vec<String> = model
@@ -559,35 +585,87 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
         .filter(|device| device.layer.is_some())
         .map(|device| device.name.clone())
         .collect();
-    for group in GROUPS {
-        let visible: Vec<_> = FIELDS
-            .iter()
-            .filter(|field| field.group == group && field.shown(editor.serve, &carrier))
-            .collect();
-        if visible.is_empty() {
-            continue;
-        }
+    if editor.hub {
         ui.add_space(10.0);
-        ui.strong(group);
-        egui::Grid::new(("profile-group", group))
+        ui.strong(if editor.serve {
+            "Multi-Client Hub v2 Server"
+        } else {
+            "Multi-Client Hub v2 Client"
+        });
+        egui::Grid::new("profile-hub-group")
             .num_columns(3)
             .spacing([12.0, 6.0])
             .min_col_width(170.0)
             .show(ui, |ui| {
-                for field in visible {
-                    let label = field.label(editor.serve);
-                    let text = if field.required {
-                        format!("{label} *")
-                    } else {
-                        label.to_owned()
-                    };
-                    ui.label(text).on_hover_text(field.option);
-                    let value = editor.values.entry(field.option.to_owned()).or_default();
-                    input(ui, field, value, &devices, browser);
-                    ui.add(egui::Label::new(egui::RichText::new(field.help).weak()).wrap());
-                    ui.end_row();
+                ui.label("Config file *").on_hover_text("--config");
+                let cfg_val = editor.values.entry("--config".to_owned()).or_default();
+                ui.horizontal(|ui| {
+                    ui.add_sized([INPUT_WIDTH - 80.0, 22.0], egui::TextEdit::singleline(cfg_val));
+                    if ui.button("Browse").clicked() {
+                        *browser = Some(Browser::open("--config", cfg_val));
+                    }
+                });
+                ui.weak(if editor.serve {
+                    "hub-server.json"
+                } else {
+                    "client-<name>.json"
+                });
+                ui.end_row();
+                if !editor.serve {
+                    for (opt, label, hint) in [
+                        ("--carrier", "Carrier override", "quic | quic-like | media-like | tls-like | openvpn-like | tcp | raw-packet"),
+                        ("--remote", "Remote override", "IP:PORT (optional)"),
+                        ("--device", "Local device", "l2t0 / tap0 (optional)"),
+                        ("--engine", "Data engine", "swift-fec | swift-arq | direct | legacy"),
+                        ("--fec", "FEC repair ratio", "off | 1/8 | 1/4 | 1/3"),
+                        ("--compression", "Compression", "none | lz4"),
+                        ("--device-mtu", "Device MTU", "1500..9000"),
+                        ("--path-mtu", "Path MTU", "1200..1500"),
+                        ("--quic-cc", "QUIC congestion", "bbr | cubic"),
+                        ("--sni", "Cover SNI", "google.com (optional)"),
+                    ] {
+                        ui.label(label).on_hover_text(opt);
+                        let val = editor.values.entry(opt.to_owned()).or_default();
+                        ui.add_sized(
+                            [INPUT_WIDTH, 22.0],
+                            egui::TextEdit::singleline(val).hint_text(hint),
+                        );
+                        ui.weak(hint);
+                        ui.end_row();
+                    }
                 }
             });
+    } else {
+        for group in GROUPS {
+            let visible: Vec<_> = FIELDS
+                .iter()
+                .filter(|field| field.group == group && field.shown(editor.serve, &carrier))
+                .collect();
+            if visible.is_empty() {
+                continue;
+            }
+            ui.add_space(10.0);
+            ui.strong(group);
+            egui::Grid::new(("profile-group", group))
+                .num_columns(3)
+                .spacing([12.0, 6.0])
+                .min_col_width(170.0)
+                .show(ui, |ui| {
+                    for field in visible {
+                        let label = field.label(editor.serve);
+                        let text = if field.required {
+                            format!("{label} *")
+                        } else {
+                            label.to_owned()
+                        };
+                        ui.label(text).on_hover_text(field.option);
+                        let value = editor.values.entry(field.option.to_owned()).or_default();
+                        input(ui, field, value, &devices, browser);
+                        ui.add(egui::Label::new(egui::RichText::new(field.help).weak()).wrap());
+                        ui.end_row();
+                    }
+                });
+        }
     }
     ui.add_space(10.0);
     let header = format!("Other options ({})", editor.extra.len());

@@ -796,3 +796,58 @@ async fn cancelled_borrowed_accept_preserves_listener_reuse_and_endpoint_isolati
     assert_eq!(&bytes[..len], b"isolated");
     Ok(())
 }
+
+#[tokio::test]
+async fn hub_high_throughput_tuning_bbr_raw_datagram_and_parallel_accept() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    prof.control_window_bytes = 262_144;
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?;
+    let ccfg = ClientConfig::from_der_roots(&[der], prof, limits)?.with_transport_tuning(tuning)?;
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let server = ServerEndpoint::from_std_socket(std_sock, &scfg)?;
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let accept_fut = async {
+        let incoming = server.accept_incoming().await?;
+        incoming.authenticate(&members, base_cfg).await
+    };
+    let (a, b) = tokio::try_join!(
+        client.connect(server.local_addr()?, "quic.test", &member, base_cfg),
+        accept_fut,
+    )?;
+    let (ac, at, ar) = a.into_parts();
+    let (bc, bt, br) = b.into_parts();
+    let (mut ac_r, mut ac_w) = ac.into_split();
+    let (mut bc_r, mut bc_w) = bc.into_split();
+
+    // Independent lock-free control stream halves work bidirectionally.
+    ac_w.write_all(b"ctrl-ping").await?;
+    let mut ctrl_buf = [0u8; 9];
+    bc_r.read_exact(&mut ctrl_buf).await?;
+    assert_eq!(&ctrl_buf, b"ctrl-ping");
+    bc_w.write_all(b"ctrl-pong").await?;
+    ac_r.read_exact(&mut ctrl_buf).await?;
+    assert_eq!(&ctrl_buf, b"ctrl-pong");
+
+    // Raw zero-overhead QUIC DATAGRAM exchange works bidirectionally.
+    let max_dg = at.max_datagram_size().ok_or("missing max_datagram_size")?;
+    assert!(max_dg >= 1200, "unexpected max_datagram_size={max_dg}");
+    let payload = Bytes::from(vec![0x5a; 1180]);
+    at.send_raw_wait(payload.clone()).await?;
+    let rx = br.receive_raw().await?;
+    assert_eq!(rx, payload);
+    bt.try_send_raw(Bytes::from_static(b"hub-datagram-reply"))?;
+    let rx2 = ar.receive_raw().await?;
+    assert_eq!(&rx2[..], b"hub-datagram-reply");
+    Ok(())
+}

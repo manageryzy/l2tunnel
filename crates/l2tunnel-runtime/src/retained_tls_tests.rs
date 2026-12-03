@@ -494,6 +494,7 @@ pub(super) fn framing_pair(capacity: usize) -> io::Result<(Adapter, DuplexStream
         },
         setup_deadline: Instant::now() + Duration::from_secs(10),
         limits: limits(),
+        capsule: None,
     };
     Ok((adapter(link)?, peer))
 }
