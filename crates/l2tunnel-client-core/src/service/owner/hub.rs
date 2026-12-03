@@ -73,7 +73,7 @@ pub(super) async fn establish_client(
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = (plan, layer);
+            let _ = (plan, _layer);
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
