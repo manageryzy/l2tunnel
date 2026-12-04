@@ -251,13 +251,16 @@ impl Authenticated {
             }) {
                 return Err(invalid("maintained binding requires unscoped IPv6 endpoints"));
             }
+            let allow_wildcard_local = requested.kind == Kind::QuicDatagram
+                && lane.info.peer_member.is_none()
+                && lane.local.port() != 0;
             if lane.info.config != expected
                 || lane.info.member != first.info.member
                 || lane.info.server != first.info.server
                 || lane.info.peer_member.is_some() != first.info.peer_member.is_some()
                 || lane.local.is_ipv4() != first.local.is_ipv4()
                 || lane.local.is_ipv4() != lane.peer.is_ipv4()
-                || lane.local.ip().is_unspecified()
+                || (lane.local.ip().is_unspecified() && !allow_wildcard_local)
                 || lane.peer.ip().is_unspecified()
                 || lane
                     .info
@@ -280,7 +283,7 @@ impl Authenticated {
                 [lane.peer, lane.local]
             };
             for endpoint in endpoints {
-                bind_endpoint(&mut h, endpoint);
+                bind_endpoint_family(&mut h, endpoint);
             }
         }
         if let Some(second) = lanes[1]
@@ -307,18 +310,6 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn bind_endpoint(hash: &mut digest::Context, endpoint: SocketAddr) {
-    match endpoint {
-        SocketAddr::V4(address) => {
-            hash.update(&[4]);
-            hash.update(&address.ip().octets());
-        }
-        SocketAddr::V6(address) => {
-            hash.update(&[6]);
-            hash.update(&address.ip().octets());
-            hash.update(&address.flowinfo().to_be_bytes());
-            hash.update(&address.scope_id().to_be_bytes());
-        }
-    }
-    hash.update(&endpoint.port().to_be_bytes());
+fn bind_endpoint_family(hash: &mut digest::Context, endpoint: SocketAddr) {
+    hash.update(&[if endpoint.is_ipv4() { 4 } else { 6 }]);
 }

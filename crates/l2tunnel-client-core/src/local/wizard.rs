@@ -738,25 +738,6 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         None
     };
 
-    let mut srv_maint_path: Option<PathBuf> = None;
-    let mut cli_maint_path: Option<PathBuf> = None;
-    if let Some(c_bind) = client_bind_for_maintained {
-        let maint_bytes = build_maintained_policy_json(
-            req.carrier.as_str(),
-            c_bind,
-            req.server_endpoint,
-            req.path_mtu,
-        )
-        .map_err(invalid)?;
-        let sm = server_dir.join("maintained-policy.json");
-        let cm = client_dir.join("maintained-policy.json");
-        write_file(&sm, &maint_bytes, false)?;
-        write_file(&cm, &maint_bytes, false)?;
-        srv_maint_path = Some(sm);
-        cli_maint_path = Some(cm);
-    }
-
-    // 6. Build server and client ProfileDocuments.
     let server_bind = req.server_bind.unwrap_or_else(|| {
         if req.carrier.uses_maintained_policy() {
             req.server_endpoint
@@ -772,6 +753,29 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
             )
         }
     });
+
+    let mut srv_maint_path: Option<PathBuf> = None;
+    let mut cli_maint_path: Option<PathBuf> = None;
+    if let Some(c_bind) = client_bind_for_maintained {
+        let srv_maint_bytes =
+            build_maintained_policy_json(req.carrier.as_str(), c_bind, server_bind, req.path_mtu)
+                .map_err(invalid)?;
+        let cli_maint_bytes = build_maintained_policy_json(
+            req.carrier.as_str(),
+            c_bind,
+            req.server_endpoint,
+            req.path_mtu,
+        )
+        .map_err(invalid)?;
+        let sm = server_dir.join("maintained-policy.json");
+        let cm = client_dir.join("maintained-policy.json");
+        write_file(&sm, &srv_maint_bytes, false)?;
+        write_file(&cm, &cli_maint_bytes, false)?;
+        srv_maint_path = Some(sm);
+        cli_maint_path = Some(cm);
+    }
+
+    // 6. Build server and client ProfileDocuments.
 
     let mut srv_opts = BTreeMap::new();
     srv_opts.insert("--record-profile".into(), "common".into());
@@ -1095,6 +1099,52 @@ mod tests {
                 maintained_cli::read(&raw, conn)?;
             }
         }
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_separates_dnat_server_bind_and_public_endpoint_in_maintained_policy() -> io::Result<()>
+    {
+        let base = std::env::temp_dir().join(format!("l2t-wizard-dnat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let public_vip: SocketAddr = "203.0.113.10:24900".parse().map_err(io::Error::other)?;
+        let private_bind: SocketAddr = "10.99.0.2:24900".parse().map_err(io::Error::other)?;
+        let mut req = WizardRequest::simple(
+            "dnat-tcp".into(),
+            WizardCarrier::Tcp,
+            public_vip,
+            Some("allowed.example".into()),
+            base.clone(),
+        );
+        req.crawl = false;
+        req.server_bind = Some(private_bind);
+        let res = generate_pair(&req)?;
+
+        let srv_pol: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            res.server_dir.join("maintained-policy.json"),
+        )?)
+        .map_err(io::Error::other)?;
+        let cli_pol: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            res.client_dir.join("maintained-policy.json"),
+        )?)
+        .map_err(io::Error::other)?;
+        assert_eq!(srv_pol["first"]["server"], private_bind.to_string());
+        assert_eq!(cli_pol["first"]["server"], public_vip.to_string());
+        assert_eq!(
+            res.server_profile
+                .options
+                .get("--listen")
+                .map(String::as_str),
+            Some("10.99.0.2:24900")
+        );
+        assert_eq!(
+            res.client_profile
+                .options
+                .get("--remote")
+                .map(String::as_str),
+            Some("203.0.113.10:24900")
+        );
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

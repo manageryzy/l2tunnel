@@ -1426,6 +1426,14 @@ async fn accept_inner<R: RawBacking>(
     let mut output = vec![0; setup.config.cover.limits().max_packet_bytes];
     let mut server_nonce = nonce(entropy)?;
     let dynamic_client = setup.gate.path.is_dynamic_client();
+    let unconnected_udp = dynamic_client && matches!(socket, SocketBacking::Udp(_));
+    let connected_peer = if unconnected_udp {
+        setup.gate.path.client
+    } else if dynamic_client {
+        socket.peer_addr()?
+    } else {
+        setup.gate.path.client
+    };
     let ticket = loop {
         report.bootstrap(statistics, None);
         let now = Instant::now();
@@ -1437,7 +1445,7 @@ async fn accept_inner<R: RawBacking>(
         } else {
             quota.refill.min(deadline)
         };
-        let received_peer: Option<(io::Result<usize>, SocketAddr)> = if dynamic_client {
+        let received_peer: Option<(io::Result<usize>, SocketAddr)> = if unconnected_udp {
             tokio::select! {
                 received = socket.recv_from_udp(&mut input), if ready => {
                     match received {
@@ -1450,7 +1458,7 @@ async fn accept_inner<R: RawBacking>(
         } else {
             tokio::select! {
                 received = socket.recv(&mut input), if ready => {
-                    Some((received, setup.gate.path.client))
+                    Some((received, connected_peer))
                 }
                 _ = sleep_until(wake) => None,
             }
@@ -1481,7 +1489,7 @@ async fn accept_inner<R: RawBacking>(
             gate::GateEvent::Retry(retry) => {
                 let length = gate_packet(setup, &retry, next_outer, &mut output)?;
                 report.bootstrap(statistics, None);
-                let accepted = if dynamic_client {
+                let accepted = if unconnected_udp {
                     timeout_at(deadline, socket.send_to_udp(&output[..length], src_addr))
                         .await
                         .map_err(|_| Error::Deadline)?
@@ -1498,7 +1506,7 @@ async fn accept_inner<R: RawBacking>(
                 server_nonce = nonce(entropy)?;
             }
             gate::GateEvent::Accepted(ticket) => {
-                if dynamic_client {
+                if unconnected_udp {
                     socket.connect_udp(src_addr).await?;
                 }
                 break ticket;

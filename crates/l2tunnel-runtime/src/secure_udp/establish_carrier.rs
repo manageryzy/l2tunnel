@@ -133,7 +133,7 @@ impl Outer {
             l2tunnel_device::PacketLayer::Ip => 2,
         }]);
         for endpoint in [client, server] {
-            bind_endpoint(&mut hash, endpoint);
+            bind_endpoint_family(&mut hash, endpoint);
         }
         let mut binding = [0; 32];
         binding.copy_from_slice(hash.finish().as_ref());
@@ -345,20 +345,8 @@ pub async fn connect(
         .await
 }
 
-pub(super) fn bind_endpoint(hash: &mut digest::Context, endpoint: SocketAddr) {
-    match endpoint {
-        SocketAddr::V4(address) => {
-            hash.update(&[4]);
-            hash.update(&address.ip().octets());
-        }
-        SocketAddr::V6(address) => {
-            hash.update(&[6]);
-            hash.update(&address.ip().octets());
-            hash.update(&address.flowinfo().to_be_bytes());
-            hash.update(&address.scope_id().to_be_bytes());
-        }
-    }
-    hash.update(&endpoint.port().to_be_bytes());
+pub(super) fn bind_endpoint_family(hash: &mut digest::Context, endpoint: SocketAddr) {
+    hash.update(&[if endpoint.is_ipv4() { 4 } else { 6 }]);
 }
 fn outer_error(error: wire_carrier::Error) -> Error {
     Error::Io(match error {

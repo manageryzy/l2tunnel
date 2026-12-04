@@ -90,7 +90,7 @@ class CarrierCase:
     quic_wire_defense: str = "standard"
     quic_prefer_low_sport: bool = False
     tls_fragment_hello: bool = False
-    tcp_raw_capsule: str = "auto"
+    tcp_raw_capsule: str = "off"
     https_authority: str = "allowed.example"
     https_path: str = "/api/v1/stream"
     require_m1_timestamp: bool = False
@@ -1136,7 +1136,7 @@ def generate_carrier_bundle(
                         pol_doc["transport"]["kind"] = "https"
                         pol_path.write_text(json.dumps(pol_doc, indent=2) + "\n")
 
-    if case.carrier == "tcp" and case.tcp_raw_capsule != "auto":
+    if case.carrier == "tcp":
         srv_opts["--tcp-raw-capsule"] = case.tcp_raw_capsule
         cli_opts["--tcp-raw-capsule"] = case.tcp_raw_capsule
 
@@ -1266,7 +1266,7 @@ def _generate_hub_bundle(
                 srv_obj["https_path"] = case.https_path
             if case.quic_wire_defense == "obfs":
                 srv_obj["quic_obfs_key_hex"] = case.obfs_key_hex or DEFAULT_TEST_OBFS_KEY_HEX
-        if case.carrier == "tcp" and case.tcp_raw_capsule != "auto":
+        if case.carrier == "tcp":
             srv_obj["tcp_raw_capsule"] = case.tcp_raw_capsule
         if case.require_m1_timestamp:
             srv_obj["require_m1_timestamp"] = True
@@ -1294,8 +1294,7 @@ def _generate_hub_bundle(
             if case.quic_prefer_low_sport:
                 cli_obj["quic_prefer_low_sport"] = True
         if case.carrier == "tcp":
-            if case.tcp_raw_capsule != "auto":
-                cli_obj["tcp_raw_capsule"] = case.tcp_raw_capsule
+            cli_obj["tcp_raw_capsule"] = case.tcp_raw_capsule
             if case.tls_fragment_hello:
                 cli_obj["tls_fragment_hello"] = True
         cli_cfg_path.write_text(json.dumps(cli_obj, indent=2) + "\n")

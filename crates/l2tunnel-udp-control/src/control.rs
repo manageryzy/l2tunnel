@@ -211,7 +211,7 @@ impl ControlEngine {
             return Err(Error::Malformed);
         }
         let tag_at = HEADER + length;
-        if !verify_mac(
+        if !verify_mac_family(
             &self.receive_key,
             DOMAIN,
             &bytes[..tag_at],
@@ -308,7 +308,7 @@ impl ControlEngine {
         output[28..30].copy_from_slice(&length_wire.to_be_bytes());
         output[30..32].fill(0);
         let tag_at = HEADER + length;
-        let tag = mac(&self.send_key, DOMAIN, &output[..tag_at], self.config.path);
+        let tag = mac_family(&self.send_key, DOMAIN, &output[..tag_at], self.config.path);
         output[tag_at..tag_at + TAG].copy_from_slice(&tag);
         let total = length + CONTROL_OVERHEAD;
         let cost = total + self.config.outer_overhead;

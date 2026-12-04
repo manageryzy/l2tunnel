@@ -101,8 +101,14 @@ fn all_public_policy_fields_change_the_digest_or_are_explicitly_rejected() -> io
         |s| s.bootstrap_receive_packets_per_interval += 1,
         |s| s.gate.base_profile[0] ^= 1,
         |s| s.gate.key_id += 1,
-        |s| s.gate.path.client.set_port(41003),
-        |s| s.gate.path.server.set_port(41004),
+        |s| {
+            s.gate.path.client =
+                std::net::SocketAddr::from(([0x2001, 0x0db8, 0, 0, 0, 0, 0, 1], 41001))
+        },
+        |s| {
+            s.gate.path.server =
+                std::net::SocketAddr::from(([0x2001, 0x0db8, 0, 0, 0, 0, 0, 2], 41002))
+        },
         |s| s.gate.cookie_ttl += Duration::from_nanos(1),
         |s| s.gate.handshake_timeout += Duration::from_nanos(1),
         |s| s.gate.pending_sessions += 1,

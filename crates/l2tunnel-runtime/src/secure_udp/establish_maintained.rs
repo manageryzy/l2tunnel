@@ -67,8 +67,7 @@ fn validate_shape(
     };
     if actual != expected
         || config.binding.outer != proof.binding()
-        || config.gate.path.client != client
-        || config.gate.path.server != server
+        || !config.gate.path.matches_observed(client, server)
     {
         return Err(Error::Configuration(
             "maintained original role/path/authentication binding",

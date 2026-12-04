@@ -240,11 +240,10 @@ impl Profile {
         if raw.outer.is_some() || self.carrier.is_some() {
             return Err(invalid("Common profile already bound"));
         }
-        let expected = (
-            self.settings.gate.path.client,
-            self.settings.gate.path.server,
-        );
-        if outer.lane_endpoints()[0] != Some(expected)
+        let first_ok = outer.lane_endpoints()[0].is_some_and(|(client, server)| {
+            self.settings.gate.path.matches_observed(client, server)
+        });
+        if !first_ok
             || outer.info().member.0 != self.settings.member.0
             || outer.info().config.layer != self.connection.layer
             || outer.duplex() != self.connection.duplex

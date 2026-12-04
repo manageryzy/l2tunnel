@@ -265,7 +265,7 @@ impl Default for CarrierHardening {
         Self {
             udp_obfs: None,
             udp_replay_window_secs: None,
-            tcp_raw_capsule: l2tunnel_hub::TcpRawCapsuleMode::Auto,
+            tcp_raw_capsule: l2tunnel_hub::TcpRawCapsuleMode::Off,
             quic_disguise: l2tunnel_quic::QuicDisguise::Legacy,
             quic_wire_defense: l2tunnel_quic::QuicWireDefense::Standard,
             quic_prefer_low_sport: false,

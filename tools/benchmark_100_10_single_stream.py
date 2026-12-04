@@ -317,6 +317,8 @@ def run_hub_cell(
             srv_cfg = json.loads(srv_cfg_path.read_text())
             if carrier == "raw-packet":
                 srv_cfg["raw_mark"] = RAW_MARK
+            if carrier == "tcp":
+                srv_cfg["tcp_raw_capsule"] = "on"
             srv_cfg_path.write_text(json.dumps(srv_cfg, indent=2))
 
             cli_cfg_path = tmp / "client-bench.json"
@@ -327,6 +329,8 @@ def run_hub_cell(
             cli_cfg["path_mtu"] = 1400
             if carrier == "raw-packet":
                 cli_cfg["raw_mark"] = RAW_MARK
+            if carrier == "tcp":
+                cli_cfg["tcp_raw_capsule"] = "on"
             cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2))
 
             srv_log = (tmp / "srv.log").open("w")
@@ -532,6 +536,8 @@ def run_p2p_cell(
                         },
                         "transport": {"kind": "tls", "record_timeout_micros": 5_000_000},
                     }))
+                    srv_args += ["--tcp-raw-capsule", "on"]
+                    cli_args += ["--tcp-raw-capsule", "on"]
                     cover_arg = "tls-like"
                 else:
                     mpol.write_text(json.dumps({

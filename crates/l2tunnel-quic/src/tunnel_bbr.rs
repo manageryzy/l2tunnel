@@ -18,16 +18,26 @@ use std::time::{Duration, Instant};
 use quinn_proto::RttEstimator;
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
-const INITIAL_WINDOW_BYTES: u64 = 1024 * 1024;
-const MIN_WINDOW_BYTES: u64 = 64 * 1024;
+const INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
+const MIN_WINDOW_BYTES: u64 = 16 * 1024;
+const WAN_MIN_WINDOW_BYTES: u64 = 64 * 1024;
 const MAX_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const BW_WINDOW_ROUNDS: usize = 10;
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
-const MIN_BDP_RTT_MICROS: u64 = 5_000;
-/// 6-round ProbeBW cwnd gain cycle (permille).
-/// Uses >= 2.2x BDP cwnd headroom so 10% lost datagrams and 10% lost ACKs
-/// never stall `bytes_in_flight` against `cwnd`, while sustained queue buildup drains at 1.5x.
-const PROBE_BW_GAINS_PERMILLE: [u64; 6] = [2600, 1800, 2200, 2200, 2200, 2200];
+const MIN_BDP_RTT_MICROS: u64 = 500;
+const LOW_RTT_THRESHOLD: Duration = Duration::from_millis(15);
+/// 6-round ProbeBW cwnd gain cycle (permille) on clean links (<1.5% baseline loss).
+/// Rides cleanly at the bottleneck rate without overflowing hard token-bucket policers.
+const PROBE_BW_CLEAN_GAINS_PERMILLE: [u64; 6] = [1250, 750, 1000, 1000, 1000, 1000];
+/// 6-round ProbeBW cwnd gain cycle (permille) on low-RTT (<15 ms) links with random loss,
+/// providing flight headroom without bursting past shallow token-bucket policers.
+const PROBE_BW_LOSSY_LAN_GAINS_PERMILLE: [u64; 6] = [1750, 1100, 1450, 1450, 1450, 1450];
+/// 6-round ProbeBW cwnd gain cycle (permille) on higher-RTT (>=15 ms) links with random loss,
+/// keeping >=2.2x BDP headroom so lost datagrams and ACKs never stall cwnd.
+const PROBE_BW_LOSSY_WAN_GAINS_PERMILLE: [u64; 6] = [2600, 1800, 2200, 2200, 2200, 2200];
+/// Excess loss above baseline (permille) treated as a hard policer / congestion wall
+/// rather than random link loss, suppressing `1/(1-p)` bandwidth inflation and trimming cwnd.
+const POLICER_EXCESS_LOSS_PERMILLE: u64 = 180;
 
 /// Factory constructing [`TunnelBbr`] controllers for Quinn QUIC endpoints.
 #[derive(Clone, Copy, Debug, Default)]
@@ -88,6 +98,13 @@ struct TunnelBbr {
     startup_no_gain_rounds: u8,
     /// Consecutive rounds with sustained RTT inflation above min_rtt.
     inflated_rounds: u8,
+    /// Estimated baseline non-congestion path loss ratio (permille, 0..=250), updated
+    /// only on non-probe-up rounds so hard policer drops during ProbeUp do not inflate it.
+    baseline_loss_permille: u64,
+    /// Last applied cwnd gain (permille) for classifying the completed round.
+    last_round_gain_permille: u64,
+    /// Consecutive rounds exceeding the policer/congestion excess-loss threshold.
+    high_loss_rounds: u8,
     /// ProbeBW cycle index.
     cycle_idx: usize,
 }
@@ -95,7 +112,7 @@ struct TunnelBbr {
 impl TunnelBbr {
     fn new(config: TunnelBbrConfig, now: Instant, current_mtu: u16) -> Self {
         let mtu = u64::from(current_mtu.max(1200));
-        let min_cwnd = MIN_WINDOW_BYTES.max(mtu.saturating_mul(16));
+        let min_cwnd = MIN_WINDOW_BYTES.max(mtu.saturating_mul(12));
         let max_cwnd = config.max_window.max(min_cwnd);
         let init_cwnd = config.initial_window.clamp(min_cwnd, max_cwnd);
         Self {
@@ -121,6 +138,9 @@ impl TunnelBbr {
             startup_ref_bw: 0,
             startup_no_gain_rounds: 0,
             inflated_rounds: 0,
+            baseline_loss_permille: 0,
+            last_round_gain_permille: 1_000,
+            high_loss_rounds: 0,
             cycle_idx: 0,
         }
     }
@@ -154,6 +174,16 @@ impl TunnelBbr {
         self.latest_rtt > self.min_rtt.saturating_add(margin)
     }
 
+    fn effective_min_cwnd(&self) -> u64 {
+        if !self.min_rtt.is_zero() && self.min_rtt < LOW_RTT_THRESHOLD {
+            self.min_cwnd
+        } else {
+            WAN_MIN_WINDOW_BYTES
+                .max(self.current_mtu.saturating_mul(16))
+                .clamp(self.min_cwnd, self.max_cwnd)
+        }
+    }
+
     fn target_cwnd_for_gain(&self, gain_permille: u64) -> u64 {
         if self.max_bw_bps == 0 {
             return self.cwnd;
@@ -163,7 +193,7 @@ impl TunnelBbr {
             u128::from(self.max_bw_bps).saturating_mul(u128::from(rtt_us)) / 1_000_000u128;
         let scaled = bdp_bytes.saturating_mul(u128::from(gain_permille)) / 1_000u128;
         let target = u64::try_from(scaled).unwrap_or(self.max_cwnd);
-        target.clamp(self.min_cwnd, self.max_cwnd)
+        target.clamp(self.effective_min_cwnd(), self.max_cwnd)
     }
 
     fn finish_round(&mut self, now: Instant) {
@@ -180,21 +210,100 @@ impl TunnelBbr {
         self.round_lost_bytes = 0;
         self.round_had_app_limited = false;
 
+        let total = acked.saturating_add(lost);
+        let round_loss_permille = if total > 0 {
+            lost.saturating_mul(1000) / total
+        } else {
+            0
+        };
+        let is_low_rtt = !self.min_rtt.is_zero() && self.min_rtt < LOW_RTT_THRESHOLD;
+        let min_cwnd = self.effective_min_cwnd();
+        let prev_max_bw = self.max_bw_bps;
+
+        // Update baseline non-congestion path loss only on rounds that are NOT overshooting
+        // a clean link's bottleneck (Startup with moderate loss, or ProbeBw drain/cruise rounds).
+        // On a clean policed LAN, drain/cruise rounds see ~0% loss while ProbeUp sees policer
+        // drops; isolating baseline loss prevents ProbeUp policer drops from engaging lossy gains.
+        if total > 0 {
+            let update_baseline = match self.mode {
+                Mode::Startup => round_loss_permille <= 220,
+                Mode::ProbeBw => {
+                    self.last_round_gain_permille <= 1_000
+                        || (self.baseline_loss_permille >= 15
+                            && self.cycle_idx != 0
+                            && round_loss_permille <= 250)
+                }
+            };
+            if update_baseline {
+                let clamped = round_loss_permille.min(250);
+                // Ignore tiny ACK/ping-only rounds (<16 MTU) when decaying loss downward so
+                // quiet intervals never erase measured path loss on a lossy WAN.
+                if clamped < 15 && total < self.current_mtu.saturating_mul(16) {
+                    // Keep existing baseline_loss_permille unchanged.
+                } else {
+                    self.baseline_loss_permille = if self.round_count <= 1 {
+                        clamped
+                    } else if clamped < 15 {
+                        (self.baseline_loss_permille + clamped) / 2
+                    } else {
+                        (self.baseline_loss_permille.saturating_mul(3) + clamped) / 4
+                    };
+                }
+            }
+        }
+
+        let excess_margin = if is_low_rtt {
+            POLICER_EXCESS_LOSS_PERMILLE
+        } else {
+            250
+        };
+        let excess_loss = round_loss_permille
+            > self.baseline_loss_permille.saturating_add(excess_margin)
+            && total >= self.current_mtu.saturating_mul(24);
+        if excess_loss {
+            self.high_loss_rounds = self.high_loss_rounds.saturating_add(1);
+        } else {
+            self.high_loss_rounds = 0;
+        }
+        // On low-RTT LANs a hard policer wall must be trimmed immediately; on higher-RTT WANs
+        // require three consecutive excess-loss rounds without router queuing so normal shaper
+        // plus random-loss variance never collapses cwnd.
+        let policer_wall = if is_low_rtt {
+            excess_loss
+        } else {
+            self.high_loss_rounds >= 3 && !self.is_queue_inflated()
+        };
+
+        let wan_round_loss =
+            !is_low_rtt && round_loss_permille >= 15 && total >= self.current_mtu.saturating_mul(4);
+        let lossy_path = !policer_wall && (self.baseline_loss_permille >= 15 || wan_round_loss);
+
+        let mut wire_bps = 0u64;
         if acked > 0 {
             // Delivered bytes/sec = acked * 1e6 / elapsed_us.
             let delivered_bps = u64::try_from(
                 u128::from(acked).saturating_mul(1_000_000u128) / u128::from(elapsed_us),
             )
             .unwrap_or(u64::MAX);
-            // Compensate for non-congestion random loss up to 25% so wire delivery
-            // converges to the full physical link rate instead of (1 - p) * link_rate.
-            let total = acked.saturating_add(lost).max(1);
-            let loss_permille = (lost.saturating_mul(1000) / total).min(250);
-            let wire_bps = u64::try_from(
-                u128::from(delivered_bps).saturating_mul(1000u128)
-                    / u128::from(1000u64.saturating_sub(loss_permille).max(750)),
-            )
-            .unwrap_or(delivered_bps);
+            // Compensate only for measured non-congestion random loss (>=1.5%).
+            // Clean policed LANs keep baseline_loss_permille ~ 0, avoiding 1/(1-p) rate runaway;
+            // higher-RTT WANs use the observed loss up to 25% so wire delivery converges to full rate.
+            wire_bps = if lossy_path {
+                let comp = if is_low_rtt {
+                    self.baseline_loss_permille.min(220)
+                } else {
+                    round_loss_permille
+                        .max(self.baseline_loss_permille)
+                        .min(250)
+                };
+                u64::try_from(
+                    u128::from(delivered_bps).saturating_mul(1000u128)
+                        / u128::from(1000u64.saturating_sub(comp).max(750)),
+                )
+                .unwrap_or(delivered_bps)
+            } else {
+                delivered_bps
+            };
             self.record_bw(wire_bps, app_limited);
         }
 
@@ -207,7 +316,10 @@ impl TunnelBbr {
 
         match self.mode {
             Mode::Startup => {
-                if !app_limited {
+                // Only evaluate Startup plateau when the pipe actually carried meaningful load
+                // (>= half of cwnd), so small reverse-path ACK rounds never falsely exit Startup.
+                let meaningful_load = !app_limited && total >= self.cwnd / 2;
+                if meaningful_load {
                     let threshold = self.startup_ref_bw.saturating_mul(115) / 100;
                     if self.max_bw_bps > threshold && self.max_bw_bps > 0 {
                         self.startup_ref_bw = self.max_bw_bps;
@@ -215,30 +327,69 @@ impl TunnelBbr {
                     } else if self.max_bw_bps > 0 {
                         self.startup_no_gain_rounds = self.startup_no_gain_rounds.saturating_add(1);
                     }
-                    if self.startup_no_gain_rounds >= 4 || sustained_inflation {
+                    if self.startup_no_gain_rounds >= 3 || sustained_inflation || policer_wall {
                         self.mode = Mode::ProbeBw;
-                        self.cycle_idx = 1; // Start with one drain round after Startup.
+                        self.cycle_idx = 0; // Next ProbeBw round enters index 1 (drain).
                     }
+                } else if sustained_inflation || policer_wall {
+                    self.mode = Mode::ProbeBw;
+                    self.cycle_idx = 0;
                 }
                 if self.mode == Mode::Startup && self.max_bw_bps > 0 {
-                    let target = self.target_cwnd_for_gain(2_600);
-                    self.cwnd = self.cwnd.max(target).clamp(self.min_cwnd, self.max_cwnd);
+                    let gain = if lossy_path { 2_600 } else { 1_500 };
+                    self.last_round_gain_permille = gain;
+                    let target = self.target_cwnd_for_gain(gain);
+                    self.cwnd = self.cwnd.max(target).clamp(min_cwnd, self.max_cwnd);
+                } else if policer_wall {
+                    self.last_round_gain_permille = 850;
+                    let target = self.target_cwnd_for_gain(850);
+                    self.cwnd = self.cwnd.min(target).clamp(min_cwnd, self.max_cwnd);
                 }
             }
             Mode::ProbeBw => {
-                self.cycle_idx = (self.cycle_idx + 1) % PROBE_BW_GAINS_PERMILLE.len();
-                let mut gain = PROBE_BW_GAINS_PERMILLE[self.cycle_idx];
-                if sustained_inflation {
-                    gain = 1500;
+                // If bandwidth jumped >15% on a WAN after a quiet/ACK-only phase, re-enter
+                // Startup immediately so bulk transfers reach full BDP within a few RTTs.
+                if !is_low_rtt
+                    && !policer_wall
+                    && !sustained_inflation
+                    && prev_max_bw > 0
+                    && wire_bps > prev_max_bw.saturating_mul(115) / 100
+                {
+                    self.mode = Mode::Startup;
+                    self.startup_ref_bw = self.max_bw_bps;
+                    self.startup_no_gain_rounds = 0;
+                    let gain = if lossy_path { 2_600 } else { 1_500 };
+                    self.last_round_gain_permille = gain;
+                    let target = self.target_cwnd_for_gain(gain);
+                    self.cwnd = self.cwnd.max(target).clamp(min_cwnd, self.max_cwnd);
+                    return;
                 }
+                self.cycle_idx = (self.cycle_idx + 1) % PROBE_BW_CLEAN_GAINS_PERMILLE.len();
+                let mut gain = if lossy_path {
+                    if is_low_rtt {
+                        PROBE_BW_LOSSY_LAN_GAINS_PERMILLE[self.cycle_idx]
+                    } else {
+                        PROBE_BW_LOSSY_WAN_GAINS_PERMILLE[self.cycle_idx]
+                    }
+                } else {
+                    PROBE_BW_CLEAN_GAINS_PERMILLE[self.cycle_idx]
+                };
+                if sustained_inflation {
+                    gain = gain.min(1_500);
+                }
+                if policer_wall {
+                    gain = 850;
+                }
+                self.last_round_gain_permille = gain;
                 let target = self.target_cwnd_for_gain(gain);
-                // Smooth adjustments downward while allowing quick upward probing.
-                if target >= self.cwnd {
+                if policer_wall {
+                    self.cwnd = self.cwnd.min(target).max(min_cwnd);
+                } else if target >= self.cwnd {
                     self.cwnd = target;
                 } else {
                     self.cwnd = ((self.cwnd * 3) + target) / 4;
                 }
-                self.cwnd = self.cwnd.clamp(self.min_cwnd, self.max_cwnd);
+                self.cwnd = self.cwnd.clamp(min_cwnd, self.max_cwnd);
             }
         }
     }
@@ -264,7 +415,18 @@ impl TunnelBbr {
             self.min_rtt_at = now;
         }
         if self.mode == Mode::Startup && !self.is_queue_inflated() {
-            self.cwnd = self.cwnd.saturating_add(bytes).min(self.max_cwnd);
+            let is_low_rtt = !self.min_rtt.is_zero() && self.min_rtt < LOW_RTT_THRESHOLD;
+            if is_low_rtt && self.max_bw_bps > 0 {
+                let startup_gain = if self.baseline_loss_permille >= 15 {
+                    1_750
+                } else {
+                    1_500
+                };
+                let cap = self.target_cwnd_for_gain(startup_gain).max(self.cwnd);
+                self.cwnd = self.cwnd.saturating_add(bytes).min(cap).min(self.max_cwnd);
+            } else {
+                self.cwnd = self.cwnd.saturating_add(bytes).min(self.max_cwnd);
+            }
         }
     }
 }
@@ -298,9 +460,9 @@ impl Controller for TunnelBbr {
             self.round_had_app_limited = true;
         }
         let min_round = if self.min_rtt.is_zero() {
-            Duration::from_millis(20)
+            Duration::from_millis(10)
         } else {
-            (self.min_rtt / 2).max(Duration::from_millis(5))
+            (self.min_rtt / 2).max(Duration::from_millis(2))
         };
         let elapsed = now.saturating_duration_since(self.round_start);
         let pkt_crossed = largest_packet_num_acked.is_some_and(|p| p >= self.round_end_pkt);
@@ -328,6 +490,8 @@ impl Controller for TunnelBbr {
             self.startup_ref_bw = 0;
             self.startup_no_gain_rounds = 0;
             self.inflated_rounds = 0;
+            self.high_loss_rounds = 0;
+            self.last_round_gain_permille = 1_000;
             self.round_start = now;
             self.round_acked_bytes = 0;
             self.round_lost_bytes = 0;
@@ -336,7 +500,7 @@ impl Controller for TunnelBbr {
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.current_mtu = u64::from(new_mtu.max(1200));
-        self.min_cwnd = MIN_WINDOW_BYTES.max(self.current_mtu.saturating_mul(16));
+        self.min_cwnd = MIN_WINDOW_BYTES.max(self.current_mtu.saturating_mul(12));
         self.cwnd = self.cwnd.clamp(self.min_cwnd, self.max_cwnd);
     }
 
@@ -420,5 +584,79 @@ mod tests {
         ctl.on_congestion_event(now, now, true, 50_000);
         assert_eq!(ctl.window(), ctl.min_cwnd);
         assert_eq!(ctl.mode, Mode::Startup);
+    }
+
+    #[test]
+    fn tunnel_bbr_controls_bursts_on_low_rtt_100m_policer() {
+        let start = Instant::now();
+        let mut ctl = TunnelBbr::new(TunnelBbrConfig::new(), start, 1350);
+        let lan_rtt = Duration::from_micros(500);
+        let round_dur = Duration::from_millis(2);
+        let mut now = start;
+        let mut pkt = 1u64;
+        // 100 Mbps policer delivers at most 25_000 bytes per 2 ms round; any excess is dropped.
+        let policer_cap = 25_000u64;
+        for _ in 0..30 {
+            let send = ctl.window();
+            let acked = send.min(policer_cap);
+            let lost = send.saturating_sub(acked);
+            pkt += (send / 1350).max(1);
+            ctl.on_sent(now, send, pkt);
+            now += round_dur;
+            if lost > 0 {
+                ctl.on_congestion_event(now, now - lan_rtt, false, lost);
+            }
+            ctl.on_ack_sample(now, acked, false, lan_rtt, lan_rtt);
+            ctl.on_end_acks(now, 0, false, Some(pkt));
+        }
+        assert!(
+            ctl.baseline_loss_permille < 15,
+            "clean policed LAN must keep baseline loss < 15 permille, got {}",
+            ctl.baseline_loss_permille
+        );
+        assert!(
+            ctl.max_bw_bps <= 16_000_000,
+            "policer drops must not trigger 1/(1-p) rate runaway, got {} B/s",
+            ctl.max_bw_bps
+        );
+        assert!(
+            ctl.window() <= 64 * 1024,
+            "low-RTT 100 Mbps policed LAN cwnd must stay bounded <= 64 KiB, got {}",
+            ctl.window()
+        );
+    }
+
+    #[test]
+    fn tunnel_bbr_recovers_full_wan_bdp_after_small_ack_only_rounds() {
+        let start = Instant::now();
+        let mut ctl = TunnelBbr::new(TunnelBbrConfig::new(), start, 1350);
+        let base_rtt = Duration::from_millis(70);
+        let mut now = start;
+        let mut pkt = 1u64;
+        // Simulate 10 reverse-direction ACK-only rounds (small traffic) before bulk download starts.
+        for _ in 0..10 {
+            pkt += 5;
+            ctl.on_sent(now, 4_000, pkt);
+            now += base_rtt;
+            ctl.on_ack_sample(now, 4_000, false, base_rtt, base_rtt);
+            ctl.on_end_acks(now, 0, false, Some(pkt));
+        }
+        // Now start a 100 Mbps / 70 ms / 10%-loss bulk download.
+        for _ in 0..15 {
+            let sent = ctl.window().min(875_000);
+            let acked = sent * 9 / 10;
+            let lost = sent - acked;
+            pkt += (sent / 1350).max(1);
+            ctl.on_sent(now, sent, pkt);
+            now += base_rtt;
+            ctl.on_congestion_event(now, now - base_rtt, false, lost);
+            ctl.on_ack_sample(now, acked, false, base_rtt, base_rtt);
+            ctl.on_end_acks(now, 0, false, Some(pkt));
+        }
+        assert!(
+            ctl.window() >= 700_000,
+            "expected WAN cwnd >= 700 KB after ACK-only phase, got {}",
+            ctl.window()
+        );
     }
 }

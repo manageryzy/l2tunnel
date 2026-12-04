@@ -194,8 +194,8 @@ impl<I: PacketIo + Send + 'static> RawOuter<I> {
                     l2tunnel_device::PacketLayer::Ethernet => 1,
                     l2tunnel_device::PacketLayer::Ip => 2,
                 }]);
-                super::carrier::bind_endpoint(&mut hash, client);
-                super::carrier::bind_endpoint(&mut hash, server);
+                super::carrier::bind_endpoint_family(&mut hash, client);
+                super::carrier::bind_endpoint_family(&mut hash, server);
             } else {
                 hash.update(&[0]);
             }

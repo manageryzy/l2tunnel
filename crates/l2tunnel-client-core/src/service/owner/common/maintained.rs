@@ -358,10 +358,14 @@ async fn tls_lanes(
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 let peer_addr = stream.peer_addr()?;
-                if local_addr != path.client || peer_addr != path.server {
+                if !path.matches_observed(local_addr, peer_addr) {
                     return Err(invalid("actual TLS client endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
+                let lowat_bytes = l2tunnel_auth::configure_tcp_stream_notsent_lowat(
+                    &stream,
+                    limits.tcp_notsent_lowat_bytes()?,
+                )?;
                 let frag = l2tunnel_auth::fragment::FragmentingIo::new(stream, true);
                 let connection = l2tunnel_auth::client_connect_io(
                     frag,
@@ -374,9 +378,18 @@ async fn tls_lanes(
                 .await
                 .map_err(io::Error::other)?;
                 check(deadline)?;
-                return retained_tls::Link::full_generic(
-                    connection, local_addr, peer_addr, None, deadline, limits,
-                );
+                let mut link = retained_tls::Link::full_generic(
+                    connection,
+                    local_addr,
+                    peer_addr,
+                    lowat_bytes,
+                    deadline,
+                    limits,
+                )?;
+                if allow_capsule {
+                    link = link.with_raw_capsule(retained_tls::RawCapsuleConfig::decline(true));
+                }
+                return Ok(link);
             }
             for path in paths.into_iter().flatten() {
                 check(deadline)?;
@@ -390,16 +403,15 @@ async fn tls_lanes(
                     trace_socket_error("client-connect", path.client, path.server, error);
                 })?;
                 check(deadline)?;
-                if stream.local_addr()? != path.client || stream.peer_addr()? != path.server {
+                let local_addr = stream.local_addr()?;
+                let peer_addr = stream.peer_addr()?;
+                if !path.matches_observed(local_addr, peer_addr) {
                     return Err(invalid("actual TLS client endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
                 if allow_capsule && settings.second.is_none() && capsule_config.is_none() {
                     capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
-                        true,
-                        path.client,
-                        path.server,
-                        &stream,
+                        true, local_addr, peer_addr, &stream,
                     ));
                 }
                 let connection = l2tunnel_auth::client_connect(
@@ -442,17 +454,17 @@ async fn tls_lanes(
                     trace_socket_error("server-accept", path.server, path.client, error);
                 })?;
                 check(deadline)?;
-                if peer != path.client || stream.local_addr()? != path.server {
+                let local_addr = stream.local_addr()?;
+                if !path.matches_observed(peer, local_addr) {
                     return Err(invalid("actual TLS server endpoints differ"));
                 }
                 stream.set_nodelay(true)?;
-                if allow_capsule && settings.second.is_none() && capsule_config.is_none() {
-                    capsule_config = Some(retained_tls::RawCapsuleConfig::probe(
-                        false,
-                        path.server,
-                        path.client,
-                        &stream,
-                    ));
+                if settings.second.is_none() && capsule_config.is_none() {
+                    capsule_config = Some(if allow_capsule {
+                        retained_tls::RawCapsuleConfig::probe(false, local_addr, peer, &stream)
+                    } else {
+                        retained_tls::RawCapsuleConfig::passive_server_decline()
+                    });
                 }
                 let connection = l2tunnel_auth::server_accept(
                     stream,
@@ -527,7 +539,7 @@ async fn https_lane(
             check(deadline)?;
             let local_addr = stream.local_addr()?;
             let peer_addr = stream.peer_addr()?;
-            if local_addr != path.client || peer_addr != path.server {
+            if !path.matches_observed(local_addr, peer_addr) {
                 return Err(invalid("actual HTTPS client endpoints differ"));
             }
             stream.set_nodelay(true)?;
@@ -589,7 +601,7 @@ async fn https_lane(
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 stream.set_nodelay(true)?;
-                if peer != path.client {
+                if !path.is_dynamic_client() && peer != path.client {
                     // Serve decoy to foreign active probers without failing setup.
                     let tls_clone = tls.clone();
                     let members_clone = members.clone();
@@ -608,7 +620,7 @@ async fn https_lane(
                     });
                     continue;
                 }
-                if local_addr != path.server {
+                if !path.matches_observed(peer, local_addr) {
                     return Err(invalid("actual HTTPS server endpoints differ"));
                 }
                 match l2tunnel_https::server_full(stream, tls, members, h2_cfg.clone(), deadline)
@@ -703,9 +715,9 @@ async fn quic_lanes(
                     .await
                     .map_err(io::Error::other)?;
                 check(deadline)?;
-                if value.local_addr().map_err(io::Error::other)? != path.client
-                    || value.peer_addr() != path.server
-                {
+                let local_addr = value.local_addr().map_err(io::Error::other)?;
+                let peer_addr = value.peer_addr();
+                if !path.matches_observed(local_addr, peer_addr) {
                     return Err(invalid("actual QUIC client endpoints differ"));
                 }
                 values.push(value);
@@ -754,9 +766,9 @@ async fn quic_lanes(
                     .await
                     .map_err(io::Error::other)?;
                 check(deadline)?;
-                if value.local_addr().map_err(io::Error::other)? != path.server
-                    || value.peer_addr() != path.client
-                {
+                let local_addr = value.local_addr().map_err(io::Error::other)?;
+                let peer_addr = value.peer_addr();
+                if !path.matches_observed(peer_addr, local_addr) {
                     return Err(invalid("actual QUIC server endpoints differ"));
                 }
                 values.push(value);

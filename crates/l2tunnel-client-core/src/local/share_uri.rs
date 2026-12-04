@@ -1122,7 +1122,7 @@ impl HubShareProfile {
         }
         if let Some(cap) = &self.tcp_raw_capsule
             && !cap.is_empty()
-            && cap != "auto"
+            && cap != "off"
         {
             pairs.push(("tcp_capsule", percent_encode(cap)));
         }
@@ -1441,7 +1441,7 @@ impl HubShareProfile {
             quic_wire_defense: (cfg.quic_wire_defense != "standard")
                 .then(|| cfg.quic_wire_defense.clone()),
             quic_prefer_low_sport: cfg.quic_prefer_low_sport.then_some(true),
-            tcp_raw_capsule: (cfg.tcp_raw_capsule != "auto").then(|| cfg.tcp_raw_capsule.clone()),
+            tcp_raw_capsule: (cfg.tcp_raw_capsule != "off").then(|| cfg.tcp_raw_capsule.clone()),
             secrets,
         };
         share.validate()?;
@@ -1597,7 +1597,7 @@ impl HubShareProfile {
             tcp_raw_capsule: self
                 .tcp_raw_capsule
                 .clone()
-                .unwrap_or_else(|| "auto".to_owned()),
+                .unwrap_or_else(|| "off".to_owned()),
         };
         client_cfg.validate().map_err(|e| err(e.to_string()))?;
 

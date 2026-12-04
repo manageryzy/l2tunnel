@@ -329,10 +329,10 @@ impl HubClientOffer {
             ActiveCarrier::Quic => Self {
                 preferred_mode: HubDataPlaneMode::SwiftFec,
                 preferred_protection: HubProtectionSuite::OuterTransportOnly,
-                fec_numerator: 1,
-                fec_denominator: 4,
+                fec_numerator: 0,
+                fec_denominator: 8,
                 swift_window: 64,
-                path_mtu: 1300,
+                path_mtu: 1400,
                 ..Self::default()
             },
             ActiveCarrier::HttpsH2 => Self {
@@ -514,7 +514,7 @@ impl Default for HubServerTransportPolicy {
             default_idle_timeout_secs: 90,
             udp_replay_window_secs: 120,
             require_m1_timestamp: false,
-            tcp_raw_capsule: TcpRawCapsuleMode::Auto,
+            tcp_raw_capsule: TcpRawCapsuleMode::Off,
         }
     }
 }

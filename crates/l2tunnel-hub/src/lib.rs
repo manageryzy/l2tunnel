@@ -998,12 +998,29 @@ mod tests {
         let decoded = AssignedDebugInfo::decode(&encoded)?;
         assert_eq!(decoded, info);
 
-        // TCP raw capsule requires inner Noise AEAD (never OuterTransportOnly) and falls back
-        // cleanly to Direct + OuterTransportOnly when either peer lacks TCP_RAW_CAPSULE.
+        // TCP raw capsule defaults to Off (kernel TLS Direct + OuterTransportOnly) and, when
+        // explicitly opted in via Auto/On, requires inner Noise AEAD (never OuterTransportOnly).
         let tcp_offer = HubClientOffer::for_carrier(ActiveCarrier::TcpTls);
-        let tcp_capsule = HubNegotiatedProfile::negotiate(
+        let tcp_default = HubNegotiatedProfile::negotiate(
             Some(&tcp_offer),
             &policy,
+            0,
+            ActiveCarrier::TcpTls,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_eq!(tcp_default.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        assert_eq!(tcp_default.mode, HubDataPlaneMode::Direct);
+        assert_eq!(
+            tcp_default.protection,
+            HubProtectionSuite::OuterTransportOnly
+        );
+
+        let mut capsule_policy = policy;
+        capsule_policy.tcp_raw_capsule = TcpRawCapsuleMode::Auto;
+        let tcp_capsule = HubNegotiatedProfile::negotiate(
+            Some(&tcp_offer),
+            &capsule_policy,
             0,
             ActiveCarrier::TcpTls,
             None,
@@ -1013,7 +1030,7 @@ mod tests {
         assert_eq!(tcp_capsule.mode, HubDataPlaneMode::SwiftFec);
         assert_eq!(tcp_capsule.protection, HubProtectionSuite::ChaCha20Poly1305);
 
-        let mut unpriv_policy = policy;
+        let mut unpriv_policy = capsule_policy;
         unpriv_policy.allowed_capabilities &= !capabilities::TCP_RAW_CAPSULE;
         let tcp_fallback = HubNegotiatedProfile::negotiate(
             Some(&tcp_offer),

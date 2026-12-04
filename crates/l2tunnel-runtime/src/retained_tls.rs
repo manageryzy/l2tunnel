@@ -1017,15 +1017,18 @@ impl Adapter {
             }
         }
         if progressed
-            && self.output.iter().any(|output| {
+            && (self.output.iter().any(|output| {
                 output
                     .pending
                     .as_ref()
                     .is_some_and(|pending| pending.receipt.is_none())
-            })
+            }) || self
+                .capsule
+                .as_ref()
+                .is_some_and(|capsule| capsule.has_pending_signal()))
         {
-            // A completed class can expose another queued record on the same
-            // lane without a new socket edge. Polling its token must not stall.
+            // A completed class or newly queued capsule reply can expose another queued
+            // write on the same lane without a new socket edge. Polling must not stall.
             cx.waker().wake_by_ref();
         }
         if progressed || self.receive_ready() {
@@ -1304,9 +1307,15 @@ fn poll_read(
                             }
                             continue;
                         }
+                        let framing = Framing::parse(input.prefix[4])?;
+                        if framing == Framing::Final
+                            && let Some(ctrl) = capsule.as_mut()
+                        {
+                            ctrl.on_peer_final_without_signal();
+                        }
                         input.ready = Some(Received {
                             bytes: input.body_used,
-                            framing: Framing::parse(input.prefix[4])?,
+                            framing,
                             received_at: now,
                             lane: index,
                         });

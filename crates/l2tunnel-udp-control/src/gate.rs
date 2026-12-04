@@ -576,7 +576,7 @@ fn parse(bytes: &[u8], key: &Secret, config: Config, profile: [u8; 32]) -> Optio
         || frame[4..8] != config.key_id.to_be_bytes()
         || frame[8..24] == [0; 16]
         || frame[48..80] != profile
-        || !verify_mac(
+        || !verify_mac_family(
             key,
             ADMISSION_DOMAIN,
             &frame[..112],
@@ -589,7 +589,7 @@ fn parse(bytes: &[u8], key: &Secret, config: Config, profile: [u8; 32]) -> Optio
     Some(frame)
 }
 fn sign(frame: &mut GateFrame, key: &Secret, path: Path) {
-    let value = mac(key, ADMISSION_DOMAIN, &frame[..112], path);
+    let value = mac_family(key, ADMISSION_DOMAIN, &frame[..112], path);
     frame[112..].copy_from_slice(&value);
 }
 fn ticket(
@@ -599,9 +599,9 @@ fn ticket(
     role: u8,
     deadline: Duration,
 ) -> Result<PathTicket, Error> {
-    let mut context = Vec::with_capacity(142);
+    let mut context = Vec::with_capacity(110);
     context.extend_from_slice(&frame[4..112]);
-    context.extend_from_slice(&path_bytes(config.path));
+    context.extend_from_slice(&path_family_bytes(config.path));
     let mut hash = digest::Context::new(&digest::SHA256);
     hash.update(b"l2tunnel/openvpn-like/control-session/v1\0");
     hash.update(&context);

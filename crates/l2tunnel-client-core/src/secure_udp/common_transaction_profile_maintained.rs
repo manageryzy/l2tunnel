@@ -117,20 +117,11 @@ impl Profile {
         for path in [Some(settings.first), settings.second] {
             hash.update(&[u8::from(path.is_some())]);
             if let Some(path) = path {
+                // Bind IP address family (which determines IP overhead) rather than mutable
+                // L3/L4 addresses so Common maintained carriers traverse DNAT/SNAT cleanly
+                // while remaining authenticated by TLS, Ed25519 member, admission, and Noise keys.
                 for endpoint in [path.client, path.server] {
-                    match endpoint {
-                        std::net::SocketAddr::V4(value) => {
-                            hash.update(&[4]);
-                            hash.update(&value.ip().octets());
-                        }
-                        std::net::SocketAddr::V6(value) => {
-                            hash.update(&[6]);
-                            hash.update(&value.ip().octets());
-                            hash.update(&value.flowinfo().to_be_bytes());
-                            hash.update(&value.scope_id().to_be_bytes());
-                        }
-                    }
-                    hash.update(&endpoint.port().to_be_bytes());
+                    hash.update(&[if endpoint.is_ipv4() { 4 } else { 6 }]);
                 }
             }
         }
@@ -207,12 +198,16 @@ impl Profile {
             .maintained
             .as_ref()
             .ok_or_else(|| invalid("maintained selection absent"))?;
+        let (obs_client, obs_server) = outer.endpoints()?;
         if value.outer.is_some()
             || self.raw.is_some()
             || self.carrier.is_some()
             || outer.requested() != value.settings.request(self.connection)?
             || outer.common_configuration() != self.maintained_session()?
-            || outer.endpoints()? != (value.settings.first.client, value.settings.first.server)
+            || !value
+                .settings
+                .first
+                .matches_observed(obs_client, obs_server)
             || outer.info()?.member.0 != self.settings.member.0
         {
             return Err(invalid(
@@ -225,12 +220,12 @@ impl Profile {
             .zip([Some(value.settings.first), value.settings.second])
         {
             if let (Some(lane), Some(path)) = (lane, path) {
-                let endpoints = if lane.info.peer_member.is_none() {
+                let (lane_client, lane_server) = if lane.info.peer_member.is_none() {
                     (lane.local, lane.peer)
                 } else {
                     (lane.peer, lane.local)
                 };
-                if endpoints != (path.client, path.server) {
+                if !path.matches_observed(lane_client, lane_server) {
                     return Err(invalid("actual maintained tuple differs"));
                 }
             }

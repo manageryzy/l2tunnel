@@ -199,7 +199,7 @@ fn forged_cookie_even_with_admission_key_cannot_allocate() {
         .unwrap();
     let mut echo = client.poll(Duration::ZERO).unwrap().unwrap();
     echo[80] ^= 1;
-    let tag = mac(
+    let tag = mac_family(
         &Secret::new([1; 32]),
         b"l2tunnel/openvpn-like/admission/v1\0",
         &echo[..112],
@@ -682,5 +682,72 @@ fn hello_v2_blocks_legacy_cross_ip_delayed_and_post_restart_replays() -> Result<
         legacy_server.receive(nat_client, &hello_v2, [12; 16], now)?,
         GateEvent::Retry(_)
     ));
+    Ok(())
+}
+
+#[test]
+fn dnat_translated_server_address_completes_gate_and_control_exchange() -> Result<(), Error> {
+    let mut cli_cfg = config();
+    cli_cfg.path = Path {
+        client: "198.51.100.2:43101".parse().unwrap(),
+        server: "203.0.113.10:24900".parse().unwrap(),
+    };
+    let mut srv_cfg = cli_cfg;
+    srv_cfg.path = Path {
+        client: "198.51.100.2:43101".parse().unwrap(),
+        server: "10.99.0.2:24900".parse().unwrap(),
+    };
+    assert_eq!(cli_cfg.profile_digest()?, srv_cfg.profile_digest()?);
+
+    let mut client = ClientGate::new(cli_cfg, Secret::new([1; 32]), [9; 16], Duration::ZERO)?;
+    let mut server = ServerGate::new(
+        srv_cfg,
+        Secret::new([1; 32]),
+        Secret::new([2; 32]),
+        Duration::ZERO,
+    )?;
+    let hello = client.poll(Duration::ZERO)?.ok_or(Error::Malformed)?;
+    let GateEvent::Retry(retry) =
+        server.receive(srv_cfg.path.client, &hello, [3; 16], Duration::ZERO)?
+    else {
+        panic!("expected Retry across DNAT");
+    };
+    let cli_ticket = client
+        .receive_retry(cli_cfg.path.server, &retry, Duration::ZERO)?
+        .ok_or(Error::Malformed)?;
+    let echo = client.poll(Duration::ZERO)?.ok_or(Error::Malformed)?;
+    let GateEvent::Accepted(srv_ticket) =
+        server.receive(srv_cfg.path.client, &echo, [4; 16], Duration::ZERO)?
+    else {
+        panic!("expected Accepted across DNAT");
+    };
+    assert_eq!(cli_ticket.session(), srv_ticket.session());
+
+    // ControlEngine records also authenticate cleanly across DNAT.
+    let mut cli_ctrl = ControlEngine::new(cli_ticket, Duration::ZERO)?;
+    let mut srv_ctrl = ControlEngine::new(srv_ticket, Duration::ZERO)?;
+    let mut buf = vec![0; cli_ctrl.max_datagram_bytes()];
+    assert_eq!(cli_ctrl.write(b"dnat-payload", Duration::ZERO)?, 12);
+    let n = cli_ctrl
+        .poll(Duration::ZERO, &mut buf)?
+        .ok_or(Error::Malformed)?;
+    assert_eq!(
+        srv_ctrl.receive(srv_cfg.path.client, &buf[..n], Duration::ZERO)?,
+        ReceiveOutcome::Fresh
+    );
+    let mut out = [0; 32];
+    let got = srv_ctrl.read(&mut out, Duration::ZERO)?;
+    assert_eq!(&out[..got], b"dnat-payload");
+
+    // Cross-family mismatch still diverges profile_digest and fails gate authentication.
+    let v6_cfg = Config::new(
+        Path {
+            client: "[2001:db8::2]:43101".parse().unwrap(),
+            server: "[2001:db8::1]:24900".parse().unwrap(),
+        },
+        [9; 32],
+        7,
+    )?;
+    assert_ne!(cli_cfg.profile_digest()?, v6_cfg.profile_digest()?);
     Ok(())
 }

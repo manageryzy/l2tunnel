@@ -74,6 +74,7 @@ fn derive_capsule_tag(primary_session_id: [u8; 16]) -> [u8; CAPSULE_TAG_BYTES] {
 /// Configuration attached to a full-duplex `retained_tls::Link` to negotiate raw TCP capsule.
 pub struct RawCapsuleConfig {
     is_client: bool,
+    passive_decline: bool,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     capable: Option<LinuxRawCapsuleHandle>,
 }
@@ -112,7 +113,11 @@ impl RawCapsuleConfig {
             }
             _ => None,
         };
-        Self { is_client, capable }
+        Self {
+            is_client,
+            passive_decline: false,
+            capable,
+        }
     }
 
     /// Non-Linux constructor: always negotiates kernel TLS 1.3 fallback (`0x7d`).
@@ -123,7 +128,33 @@ impl RawCapsuleConfig {
         _peer: SocketAddr,
         _tcp: &tokio::net::TcpStream,
     ) -> Self {
-        Self { is_client }
+        Self {
+            is_client,
+            passive_decline: false,
+        }
+    }
+
+    /// Explicitly decline raw TCP capsule while still participating in the `0x7d` handshake
+    /// (used e.g. by clients with `ClientHello` record splitting when `tcp_raw_capsule != off`).
+    pub fn decline(is_client: bool) -> Self {
+        Self {
+            is_client,
+            passive_decline: false,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            capable: None,
+        }
+    }
+
+    /// Server-side passive decline (`tcp_raw_capsule = off`): never blocks TX or initiates
+    /// negotiation, but replies `0x7d` if a peer sends `0x7e`/`0x7d` so mismatched settings
+    /// fall back cleanly to kernel TLS 1.3.
+    pub fn passive_server_decline() -> Self {
+        Self {
+            is_client: false,
+            passive_decline: true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            capable: None,
+        }
     }
 }
 
@@ -153,6 +184,7 @@ enum Phase {
 /// Per-adapter raw TCP capsule controller owned by `retained_tls::Adapter`.
 pub(crate) struct RawCapsuleController {
     is_client: bool,
+    passive_decline: bool,
     local_capable: bool,
     phase: Phase,
     local_signal_sent: bool,
@@ -215,6 +247,7 @@ impl RawCapsuleController {
         };
         Self {
             is_client: config.is_client,
+            passive_decline: config.passive_decline,
             local_capable,
             phase: Phase::Idle,
             local_signal_sent: false,
@@ -275,11 +308,36 @@ impl RawCapsuleController {
         if self.phase != Phase::Idle {
             return;
         }
+        if self.passive_decline {
+            if self.peer_signal.is_some() {
+                self.phase = Phase::Negotiating;
+                self.queue_local_signal();
+                self.maybe_complete_transition(can_activate);
+            }
+            return;
+        }
         self.phase = Phase::Negotiating;
         if self.is_client || self.peer_signal.is_some() {
             self.queue_local_signal();
         }
         self.maybe_complete_transition(can_activate);
+    }
+
+    /// Peer started sending normal `Framing::Final` records without sending `0x7e`/`0x7d`
+    /// (e.g., `tcp_raw_capsule = off` or legacy client). Immediately enter kernel TLS fallback.
+    pub(crate) fn on_peer_final_without_signal(&mut self) {
+        if self.is_client || self.peer_signal.is_some() {
+            return;
+        }
+        if self.phase == Phase::Idle || self.phase == Phase::Negotiating {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                self.handle = None;
+            }
+            self.phase = Phase::Fallback;
+            wake_slot(&self.tx_waker);
+            wake_slot(&self.rx_waker);
+        }
     }
 
     fn queue_local_signal(&mut self) {
@@ -336,7 +394,8 @@ impl RawCapsuleController {
             return;
         }
         self.peer_signal = Some(ready);
-        if self.phase == Phase::Negotiating {
+        if self.phase == Phase::Negotiating || self.passive_decline {
+            self.phase = Phase::Negotiating;
             self.queue_local_signal();
         }
         self.maybe_complete_transition(can_activate);
@@ -664,5 +723,75 @@ fn wake_slot(slot: &Arc<Mutex<Option<Waker>>>) {
         && let Some(waker) = guard.take()
     {
         waker.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flush_signal(ctrl: &mut RawCapsuleController) -> Option<Vec<u8>> {
+        if !ctrl.has_pending_signal() {
+            return None;
+        }
+        let mut sink = Vec::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let pinned: Pin<&mut Vec<u8>> = Pin::new(&mut sink);
+        assert!(
+            ctrl.poll_write_signal(pinned, true, &mut cx)
+                .is_ok_and(|p| p)
+        );
+        Some(sink)
+    }
+
+    #[test]
+    fn client_decline_and_server_ready_fall_back_cleanly() -> io::Result<()> {
+        let sid = [7u8; 16];
+        let mut client = RawCapsuleController::new(RawCapsuleConfig::decline(true), sid, 1400);
+        let mut server = RawCapsuleController::new(RawCapsuleConfig::decline(false), sid, 1400);
+
+        client.begin_final_negotiation(true);
+        assert!(client.is_negotiating());
+        let cli_sig =
+            flush_signal(&mut client).ok_or_else(|| io::Error::other("client emits 0x7d"))?;
+        assert_eq!(cli_sig[4], CAPSULE_DECLINE_FRAMING_BYTE);
+
+        server.begin_final_negotiation(true);
+        server.on_peer_signal(false, true);
+        let srv_sig =
+            flush_signal(&mut server).ok_or_else(|| io::Error::other("server replies 0x7d"))?;
+        assert_eq!(srv_sig[4], CAPSULE_DECLINE_FRAMING_BYTE);
+        assert!(server.is_fallback());
+
+        client.on_peer_signal(false, true);
+        assert!(client.is_fallback());
+        Ok(())
+    }
+
+    #[test]
+    fn passive_server_decline_handles_both_capsule_probe_and_plain_final_client() -> io::Result<()>
+    {
+        let sid = [9u8; 16];
+        // Case A: client probes with 0x7e -> passive server replies 0x7d and enters Fallback.
+        let mut srv_a =
+            RawCapsuleController::new(RawCapsuleConfig::passive_server_decline(), sid, 1400);
+        srv_a.begin_final_negotiation(true);
+        assert!(!srv_a.is_negotiating());
+        assert!(!srv_a.has_pending_signal());
+        srv_a.on_peer_signal(true, true);
+        let reply =
+            flush_signal(&mut srv_a).ok_or_else(|| io::Error::other("server replies 0x7d"))?;
+        assert_eq!(reply[4], CAPSULE_DECLINE_FRAMING_BYTE);
+        assert!(srv_a.is_fallback());
+
+        // Case B: client sends plain Framing::Final (tcp_raw_capsule=off) -> server enters Fallback immediately.
+        let mut srv_b = RawCapsuleController::new(RawCapsuleConfig::decline(false), sid, 1400);
+        srv_b.begin_final_negotiation(true);
+        assert!(srv_b.is_negotiating());
+        srv_b.on_peer_final_without_signal();
+        assert!(srv_b.is_fallback());
+        assert!(!srv_b.has_pending_signal());
+        Ok(())
     }
 }

@@ -144,7 +144,7 @@ fn default_quic_wire_defense() -> String {
 }
 
 fn default_tcp_raw_capsule() -> String {
-    "auto".to_owned()
+    "off".to_owned()
 }
 
 fn default_udp_replay_window_secs() -> u64 {

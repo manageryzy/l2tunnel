@@ -921,6 +921,9 @@ pub struct HubSessionPipeline {
     adaptive_last_check_micros: u64,
     adaptive_last_sources: u64,
     adaptive_last_retransmits: u64,
+    adaptive_clean_windows: u8,
+    adaptive_lossy_windows: u8,
+    adaptive_downstep_threshold: u8,
 }
 
 impl HubSessionPipeline {
@@ -992,6 +995,9 @@ impl HubSessionPipeline {
             adaptive_last_check_micros: now_micros,
             adaptive_last_sources: 0,
             adaptive_last_retransmits: 0,
+            adaptive_clean_windows: 0,
+            adaptive_lossy_windows: 0,
+            adaptive_downstep_threshold: 8,
         })
     }
 
@@ -1789,12 +1795,17 @@ impl HubSessionPipeline {
         }
 
         // Loss-driven adaptive FEC scaling (only when ADAPTIVE_FEC is enabled and mode == SwiftFec).
-        // Respects the negotiated (fec_numerator, fec_denominator) as the stable baseline floor so
-        // an explicitly configured ratio never oscillates downward while actively absorbing loss,
-        // while scaling upward automatically if residual ARQ retransmissions climb.
+        // Respects the negotiated (fec_numerator, fec_denominator) as the floor (which defaults to
+        // 0/8 on QUIC so clean links carry zero repair overhead, while ramping up immediately on
+        // genuine loss and stepping down gently with hysteresis once loss clears).
+        let check_interval = if self.metrics.fec_numerator == 0 {
+            50_000
+        } else {
+            250_000
+        };
         if prof.mode == HubDataPlaneMode::SwiftFec
             && (prof.capabilities & capabilities::ADAPTIVE_FEC) != 0
-            && now_micros.saturating_sub(self.adaptive_last_check_micros) >= 250_000
+            && now_micros.saturating_sub(self.adaptive_last_check_micros) >= check_interval
             && let Some(sender) = &mut self.swift_sender
         {
             self.adaptive_last_check_micros = now_micros;
@@ -1803,28 +1814,94 @@ impl HubSessionPipeline {
             let d_retx = st
                 .retransmits
                 .saturating_sub(self.adaptive_last_retransmits);
-            self.adaptive_last_sources = st.sources;
-            self.adaptive_last_retransmits = st.retransmits;
-            if d_src >= 256 {
+            let min_samples = if self.metrics.fec_numerator == 0 {
+                48
+            } else {
+                256
+            };
+            if d_src >= min_samples {
+                self.adaptive_last_sources = st.sources;
+                self.adaptive_last_retransmits = st.retransmits;
                 let residual_permille = (d_retx.saturating_mul(1000)) / d_src.max(1);
                 let base_num = prof.fec_numerator;
                 let base_den = prof.fec_denominator.max(1);
-                let (cand_num, cand_den): (u16, u16) = if residual_permille >= 250 {
+                let cur_num = self.metrics.fec_numerator;
+                let cur_den = self.metrics.fec_denominator.max(1);
+                // Require at least 3 retransmits before leaving 0/8 so an isolated stray drop
+                // on a clean policed LAN does not engage persistent FEC overhead. On low-RTT
+                // LANs (<15 ms), also require two consecutive lossy windows so a brief Startup
+                // burst against a hard policer never locks in repair overhead, and cap the
+                // initial jump from 0/8 at 1/4 until sustained loss is confirmed over 250 ms.
+                let low_rtt_lan = st.smoothed_rtt_micros > 0 && st.smoothed_rtt_micros < 15_000;
+                let from_zero_noise = cur_num == 0 && (d_retx < 3 || residual_permille < 20);
+                let (new_num, new_den): (u16, u16) = if from_zero_noise {
+                    self.adaptive_lossy_windows = 0;
+                    self.adaptive_clean_windows = self.adaptive_clean_windows.saturating_add(1);
+                    (0, base_den)
+                } else if cur_num == 0 {
+                    self.adaptive_clean_windows = 0;
+                    self.adaptive_lossy_windows = self.adaptive_lossy_windows.saturating_add(1);
+                    if low_rtt_lan && self.adaptive_lossy_windows < 2 {
+                        (0, base_den)
+                    } else if residual_permille >= 35 {
+                        (1, 4)
+                    } else {
+                        (1, 6)
+                    }
+                } else if residual_permille >= 250 {
+                    self.adaptive_clean_windows = 0;
                     (1, 2) // >=25% sustained residual ARQ loss -> 50% FEC
                 } else if residual_permille >= 150 {
+                    self.adaptive_clean_windows = 0;
                     (1, 3) // >=15% sustained residual ARQ loss -> 33% FEC
-                } else if residual_permille >= 30 {
-                    (1, 4) // 3..15% residual ARQ loss -> 25% FEC
-                } else if residual_permille >= 8 {
-                    (1, 6) // 0.8..3% residual ARQ loss -> 16.7% FEC
+                } else if residual_permille >= 35 {
+                    self.adaptive_clean_windows = 0;
+                    (1, 4) // 3.5..15% residual ARQ loss -> 25% FEC
+                } else if residual_permille >= 12 {
+                    self.adaptive_clean_windows = 0;
+                    // Keep current ratio if already stronger than 1/6 (FEC is actively absorbing loss).
+                    if u32::from(cur_num) * 6 >= u32::from(cur_den) {
+                        (cur_num, cur_den)
+                    } else {
+                        (1, 6)
+                    }
+                } else if residual_permille >= 5 {
+                    self.adaptive_clean_windows = 0;
+                    if u32::from(cur_num) * 8 >= u32::from(cur_den) {
+                        (cur_num, cur_den)
+                    } else {
+                        (1, 8)
+                    }
                 } else {
-                    (base_num, base_den)
+                    self.adaptive_lossy_windows = 0;
+                    self.adaptive_clean_windows = self.adaptive_clean_windows.saturating_add(1);
+                    if self.adaptive_clean_windows >= self.adaptive_downstep_threshold {
+                        self.adaptive_clean_windows = 0;
+                        // Step down one tier at a time so lossy links where FEC absorbed loss
+                        // do not oscillate sharply to 0%.
+                        match (cur_num, cur_den) {
+                            (1, 2) => (1, 3),
+                            (1, 3) => (1, 4),
+                            (1, 4) => (1, 6),
+                            (1, 6) => (1, 8),
+                            _ => (base_num, base_den),
+                        }
+                    } else {
+                        (cur_num, cur_den)
+                    }
                 };
+                // If stepping down caused loss to reappear immediately, lengthen future cooldown.
+                let stepping_up = u32::from(new_num) * u32::from(cur_den)
+                    > u32::from(cur_num) * u32::from(new_den);
+                if stepping_up && cur_num > 0 {
+                    self.adaptive_downstep_threshold =
+                        self.adaptive_downstep_threshold.saturating_mul(2).min(64);
+                }
                 // Never go below the negotiated baseline ratio (cross-multiply to compare).
-                let (new_num, new_den) = if u32::from(cand_num) * u32::from(base_den)
-                    >= u32::from(base_num) * u32::from(cand_den)
+                let (new_num, new_den) = if u32::from(new_num) * u32::from(base_den)
+                    >= u32::from(base_num) * u32::from(new_den)
                 {
-                    (cand_num, cand_den)
+                    (new_num, new_den)
                 } else {
                     (base_num, base_den)
                 };
@@ -1869,8 +1946,8 @@ fn swift_config_for(prof: &HubNegotiatedProfile) -> io::Result<SwiftConfig> {
         max_packet,
         flush_micros: 250,
         feedback_micros: 1_000,
-        tail_micros: 10_000,
-        min_rto_micros: 80_000,
+        tail_micros: 2_000,
+        min_rto_micros: 8_000,
         max_rto_micros: 1_000_000,
     };
     cfg.validate().map_err(|e| {

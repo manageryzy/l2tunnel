@@ -45,6 +45,24 @@ impl Path {
     pub fn is_dynamic_client(self) -> bool {
         self.client.ip().is_unspecified() && self.client.port() == 0
     }
+
+    /// Whether an observed `(client, server)` endpoint pair satisfies this configured `Path`.
+    ///
+    /// For fixed paths, both client and server addresses must match exactly.
+    /// For dynamic-client paths (`0.0.0.0:0` or `[::]:0`), `server` must match exactly while
+    /// `client` must be a nonzero, non-unspecified, non-multicast address of the same IP family.
+    pub fn matches_observed(self, client: SocketAddr, server: SocketAddr) -> bool {
+        if server != self.server {
+            return false;
+        }
+        if self.is_dynamic_client() {
+            client.is_ipv4() == self.client.is_ipv4()
+                && client.port() != 0
+                && !client.ip().is_multicast()
+        } else {
+            client == self.client
+        }
+    }
 }
 
 /// All bounds are included in the computed gate profile digest.
@@ -124,7 +142,7 @@ impl Config {
         let mut context = digest::Context::new(&digest::SHA256);
         context.update(b"l2tunnel/openvpn-like/control-profile/v1\0");
         context.update(&self.base_profile);
-        context.update(&path_bytes(self.path));
+        context.update(&path_family_bytes(self.path));
         for value in [
             u64::from(self.key_id),
             micros(self.cookie_ttl)?,
@@ -307,6 +325,17 @@ fn add(time: Duration, delay: Duration) -> Result<Duration, Error> {
     micros(end)?;
     Ok(end)
 }
+/// Address-family tag (`4` = IPv4, `6` = IPv6) for shared cross-NAT digests.
+///
+/// Mutable L3/L4 addresses can be translated by DNAT/SNAT gateways between client and server,
+/// while both peers agree on the IP family (which governs IP header overhead accounting) and
+/// authenticate via TLS/Ed25519/admission/Noise keys rather than IP addresses.
+pub(crate) fn path_family_bytes(path: Path) -> [u8; 2] {
+    [
+        if path.client.is_ipv4() { 4 } else { 6 },
+        if path.server.is_ipv4() { 4 } else { 6 },
+    ]
+}
 fn path_bytes(path: Path) -> [u8; 38] {
     let mut output = [0; 38];
     for (address, output) in [path.client, path.server]
@@ -331,6 +360,23 @@ fn hash_array(value: digest::Digest) -> [u8; 32] {
     let mut bytes = [0; 32];
     bytes.copy_from_slice(value.as_ref());
     bytes
+}
+fn mac_family(key: &Secret, domain: &[u8], frame: &[u8], path: Path) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &key.0[..]);
+    let mut context = hmac::Context::with_key(&key);
+    context.update(domain);
+    context.update(frame);
+    context.update(&path_family_bytes(path));
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(context.sign().as_ref());
+    bytes
+}
+fn verify_mac_family(key: &Secret, domain: &[u8], frame: &[u8], path: Path, tag: &[u8]) -> bool {
+    let mut input = Vec::with_capacity(domain.len() + frame.len() + 2);
+    input.extend_from_slice(domain);
+    input.extend_from_slice(frame);
+    input.extend_from_slice(&path_family_bytes(path));
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, &key.0[..]), &input, tag).is_ok()
 }
 fn mac(key: &Secret, domain: &[u8], frame: &[u8], path: Path) -> [u8; 32] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, &key.0[..]);

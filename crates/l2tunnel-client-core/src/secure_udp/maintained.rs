@@ -46,16 +46,26 @@ impl Settings {
                     "maintained IPv6 scope and flow identifiers are not yet supported",
                 ));
             }
-            for address in [path.client, path.server] {
-                if address.port() == 0
-                    || address.ip().is_unspecified()
-                    || address.ip().is_multicast()
-                    || matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
-                {
-                    return Err(invalid(
-                        "maintained endpoints require explicit nonzero unicast addresses",
-                    ));
-                }
+            let allow_dynamic_client =
+                connection.duplex == Duplex::Full && path.is_dynamic_client();
+            if path.server.port() == 0
+                || path.server.ip().is_unspecified()
+                || path.server.ip().is_multicast()
+                || matches!(path.server.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
+            {
+                return Err(invalid(
+                    "maintained endpoints require explicit nonzero unicast addresses",
+                ));
+            }
+            if !allow_dynamic_client
+                && (path.client.port() == 0
+                    || path.client.ip().is_unspecified()
+                    || path.client.ip().is_multicast()
+                    || matches!(path.client.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast()))
+            {
+                return Err(invalid(
+                    "maintained endpoints require explicit nonzero unicast addresses",
+                ));
             }
             if path.client.is_ipv4() != path.server.is_ipv4() || path.client == path.server {
                 return Err(invalid(
