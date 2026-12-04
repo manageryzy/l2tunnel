@@ -612,9 +612,9 @@ class MainActivity : ComponentActivity() {
         try {
             val active = profilesState.firstOrNull { it.id == activeProfileIdState }
             val version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.1"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.2"
             } catch (_: Exception) {
-                "0.3.1"
+                "0.3.2"
             }
             val json = DiagnosticsExporter.buildReportJson(
                 appVersion = version,
