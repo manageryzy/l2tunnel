@@ -34,7 +34,7 @@ pub(super) fn parse(verb: &str, options: &BTreeMap<String, String>) -> Result<Qu
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    usage("carrier switch needs --target quic-like|media-like|tls-like")
+                    usage("carrier switch needs --target quic-like|media-like|tls-like|stun-like")
                 })?;
             Ok(Query::Switch { target })
         }

@@ -615,6 +615,8 @@ pub enum ActiveCarrier {
     MediaLike,
     /// Direct UDP with TLS-like cover (`ConnectionId` demux).
     TlsLike,
+    /// Direct UDP with RFC 8489 STUN-like cover (`ConnectionId` demux).
+    StunLike,
     /// UDP OpenVPN-like outer handshake (`session_id` demux).
     OpenVpnLike,
     /// Maintained TCP/TLS 1.3 connection.

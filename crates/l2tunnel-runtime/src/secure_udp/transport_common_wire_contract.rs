@@ -60,6 +60,7 @@ impl CommonTransactionContract {
                 cover::Appearance::QuicLike => 1,
                 cover::Appearance::MediaLike => 2,
                 cover::Appearance::TlsLike => 3,
+                cover::Appearance::StunLike => 4,
             },
         ]);
         for value in [

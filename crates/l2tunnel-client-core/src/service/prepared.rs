@@ -254,7 +254,7 @@ pub struct CarrierHardening {
     pub tcp_raw_capsule: l2tunnel_hub::TcpRawCapsuleMode,
     /// QUIC ALPN / framing disguise (`Legacy` or `Http3Masquerade`).
     pub quic_disguise: l2tunnel_quic::QuicDisguise,
-    /// QUIC outer UDP wire defense (`Standard`, `DummyPrelude`, or `KeyedObfs`).
+    /// QUIC outer UDP wire defense (`Standard`, `DummyPrelude`, `KeyedObfs`, `StunPrelude`, `StunCover`, or `StunAuto`).
     pub quic_wire_defense: l2tunnel_quic::QuicWireDefense,
     /// Prefer client UDP `sport <= dport` when binding ephemeral QUIC sockets.
     pub quic_prefer_low_sport: bool,

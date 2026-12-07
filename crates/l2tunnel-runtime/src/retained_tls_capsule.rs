@@ -85,6 +85,25 @@ struct LinuxRawCapsuleHandle {
     peer: SocketAddrV4,
     raw_sock: Arc<HubRawSocket>,
     tcp_fd: OwnedFd,
+    observed_ip_mtu: Option<u16>,
+}
+
+/// Fixed IPv4 + TCP + TLS Application Data cover + capsule tag + framing byte overhead (`50 B`).
+const RAW_CAPSULE_WIRE_OVERHEAD_BYTES: usize = 40 + 5 + 4 + 1;
+
+/// Returns `true` when `max_record_bytes` plus raw TCP capsule headers fits unfragmented inside
+/// `observed_ip_mtu` (or when no kernel `IP_MTU` estimate was available).
+pub(crate) const fn raw_capsule_fits_ip_mtu(
+    max_record_bytes: usize,
+    observed_ip_mtu: Option<u16>,
+) -> bool {
+    let Some(mtu) = observed_ip_mtu else {
+        return true;
+    };
+    let Some(wire_bytes) = max_record_bytes.checked_add(RAW_CAPSULE_WIRE_OVERHEAD_BYTES) else {
+        return false;
+    };
+    wire_bytes <= mtu as usize
 }
 
 impl RawCapsuleConfig {
@@ -101,12 +120,16 @@ impl RawCapsuleConfig {
             (SocketAddr::V4(local_v4), SocketAddr::V4(peer_v4)) => {
                 let raw = HubRawSocket::open_shared(DEFAULT_HUB_RAW_MARK).ok();
                 let fd = std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok();
+                let observed_ip_mtu =
+                    l2tunnel_platform_linux::query_socket_ip_mtu(std::os::fd::AsFd::as_fd(tcp))
+                        .ok();
                 match (raw, fd) {
                     (Some(raw_sock), Some(tcp_fd)) => Some(LinuxRawCapsuleHandle {
                         local: local_v4,
                         peer: peer_v4,
                         raw_sock: Arc::new(raw_sock),
                         tcp_fd,
+                        observed_ip_mtu,
                     }),
                     _ => None,
                 }
@@ -235,11 +258,16 @@ impl RawCapsuleController {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = max_record_bytes;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let (local_capable, handle, capsule_tag) = (
-            config.capable.is_some(),
-            config.capable,
-            derive_capsule_tag(primary_session_id),
-        );
+        let (local_capable, handle, capsule_tag) = {
+            let usable = config
+                .capable
+                .filter(|h| raw_capsule_fits_ip_mtu(max_record_bytes, h.observed_ip_mtu));
+            (
+                usable.is_some(),
+                usable,
+                derive_capsule_tag(primary_session_id),
+            )
+        };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let local_capable = {
             let _ = primary_session_id;
@@ -793,5 +821,18 @@ mod tests {
         assert!(srv_b.is_fallback());
         assert!(!srv_b.has_pending_signal());
         Ok(())
+    }
+
+    #[test]
+    fn raw_capsule_declines_when_record_exceeds_observed_ip_mtu() {
+        assert!(raw_capsule_fits_ip_mtu(1430, None));
+        assert!(raw_capsule_fits_ip_mtu(1430, Some(1500)));
+        assert!(raw_capsule_fits_ip_mtu(1430, Some(1492)));
+        assert!(raw_capsule_fits_ip_mtu(1430, Some(1480)));
+        assert!(!raw_capsule_fits_ip_mtu(1430, Some(1479)));
+        // 1200-byte constrained route declines default 1430 B record (1480 > 1200)
+        // while permitting a tuned 1130 B record (1180 <= 1200).
+        assert!(!raw_capsule_fits_ip_mtu(1430, Some(1200)));
+        assert!(raw_capsule_fits_ip_mtu(1130, Some(1200)));
     }
 }

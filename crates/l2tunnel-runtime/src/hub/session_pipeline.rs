@@ -1528,6 +1528,27 @@ impl HubSessionPipeline {
         }
     }
 
+    /// Lower the local outer path MTU / fragment ceiling after a raw socket `EMSGSIZE`.
+    ///
+    /// In `Direct` mode this immediately shrinks outbound fragments without resetting keys;
+    /// in Swift mode it updates reported `path_mtu` while keeping fixed symbol width intact.
+    pub fn clamp_path_mtu_on_emsgsize(&mut self, observed_ip_mtu: u16, overhead_bytes: u16) {
+        let Some(prof) = self.negotiated.as_mut() else {
+            return;
+        };
+        let clamped_mtu = observed_ip_mtu.clamp(MIN_HUB_MTU, prof.path_mtu);
+        if clamped_mtu < prof.path_mtu {
+            prof.path_mtu = clamped_mtu;
+            self.metrics.path_mtu = clamped_mtu;
+        }
+        if self.swift_sender.is_none() {
+            let new_dg = clamped_mtu.saturating_sub(overhead_bytes).max(512);
+            if new_dg < prof.max_datagram_payload {
+                prof.max_datagram_payload = new_dg;
+            }
+        }
+    }
+
     fn handle_fragment(
         &mut self,
         now_micros: u64,

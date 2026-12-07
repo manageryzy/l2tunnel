@@ -549,6 +549,7 @@ pub const fn appearance_to_u8(appearance: Appearance) -> u8 {
         Appearance::QuicLike => 0,
         Appearance::MediaLike => 1,
         Appearance::TlsLike => 2,
+        Appearance::StunLike => 3,
     }
 }
 
@@ -558,6 +559,7 @@ pub const fn appearance_from_u8(raw: u8) -> Option<Appearance> {
         0 => Some(Appearance::QuicLike),
         1 => Some(Appearance::MediaLike),
         2 => Some(Appearance::TlsLike),
+        3 => Some(Appearance::StunLike),
         _ => None,
     }
 }
@@ -1846,11 +1848,28 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     &mut pkt_buf,
                 )
                 .is_ok()
-                && send_raw_ipv4(&pkt_buf).is_ok()
             {
-                ip_id = ip_id.wrapping_add(1).max(1);
-                let tcp_payload_len = slen + if tls_like_cover { 5 } else { 0 };
-                seq = seq.wrapping_add(tcp_payload_len as u32);
+                match send_raw_ipv4(&pkt_buf) {
+                    Ok(()) => {
+                        ip_id = ip_id.wrapping_add(1).max(1);
+                        let tcp_payload_len = slen + if tls_like_cover { 5 } else { 0 };
+                        seq = seq.wrapping_add(tcp_payload_len as u32);
+                    }
+                    Err(err) => {
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        if err.raw_os_error() == Some(90) {
+                            let fallback =
+                                u16::try_from(pkt_buf.len().saturating_sub(1)).unwrap_or(1200);
+                            let probed = l2tunnel_platform_linux::probe_ipv4_route_mtu(remote)
+                                .ok()
+                                .filter(|&m| usize::from(m) < pkt_buf.len())
+                                .unwrap_or(fallback);
+                            pipeline.clamp_path_mtu_on_emsgsize(probed, 88);
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        let _ = err;
+                    }
+                }
             }
         }
 

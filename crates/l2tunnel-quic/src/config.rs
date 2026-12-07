@@ -499,8 +499,8 @@ impl ClientConfig {
         Ok(self)
     }
 
-    /// Configure outer UDP wire defense ([`QuicWireDefense::Standard`],
-    /// [`QuicWireDefense::DummyPrelude`], or [`QuicWireDefense::KeyedObfs`]).
+    /// Configure outer UDP wire defense (`Standard`, `DummyPrelude`, `KeyedObfs`,
+    /// `StunPrelude`, `StunCover`, or `StunAuto`).
     pub fn with_wire_defense(mut self, defense: QuicWireDefense) -> Result<Self, Error> {
         defense.validate()?;
         self.wire_defense = defense;
@@ -744,8 +744,8 @@ impl ServerConfig {
         Ok(self)
     }
 
-    /// Configure outer UDP wire defense ([`QuicWireDefense::Standard`],
-    /// [`QuicWireDefense::DummyPrelude`], or [`QuicWireDefense::KeyedObfs`]).
+    /// Configure outer UDP wire defense (`Standard`, `DummyPrelude`, `KeyedObfs`,
+    /// `StunPrelude`, `StunCover`, or `StunAuto`).
     pub fn with_wire_defense(mut self, defense: QuicWireDefense) -> Result<Self, Error> {
         defense.validate()?;
         self.wire_defense = defense;

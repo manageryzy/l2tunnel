@@ -7,6 +7,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod stun;
+
 use core::fmt;
 
 /// Largest complete encoded UDP payload accepted by this codec.
@@ -17,6 +19,8 @@ pub const QUIC_ESTABLISHED_OVERHEAD: usize = 13;
 pub const MEDIA_OVERHEAD: usize = 14;
 /// TLS 1.3 record header (5 bytes), eight-byte connection identifier and four-byte packet number.
 pub const TLS_OVERHEAD: usize = 17;
+/// Worst-case RFC 8489 STUN Binding Request overhead (`20` hdr + `4` attr hdr + `3` alignment pad + `8` `FINGERPRINT`).
+pub const STUN_OVERHEAD: usize = stun::REQUEST_PAYLOAD_MAX_OVERHEAD;
 
 const QUIC_VERSION: u32 = 1;
 const QUIC_INITIAL: u8 = 0xc3;
@@ -37,6 +41,8 @@ pub enum Appearance {
     MediaLike,
     /// TLS 1.3 record framing (`0x16 0x03 0x01` handshake / `0x17 0x03 0x03` data), without TLS crypto.
     TlsLike,
+    /// RFC 8489 STUN Binding Request framing (`0x0001`, magic cookie, payload attribute, trailing `FINGERPRINT`).
+    StunLike,
 }
 
 /// Outer framing phase; this marker never proves handshake completion.
@@ -113,6 +119,8 @@ pub enum OuterSequence {
     Media(u16),
     /// Complete four-byte unprotected TLS-like packet number.
     Tls(PacketNumber),
+    /// Complete four-byte unprotected packet number carried in bytes `8..12` of the STUN Transaction ID.
+    Stun(PacketNumber),
 }
 
 /// Borrowed result of structural validation, without cryptographic acceptance.
@@ -193,6 +201,11 @@ impl Config {
                 }
                 Ok(TLS_OVERHEAD)
             }
+            (Appearance::StunLike, _) => {
+                let total = stun::encoded_len(None, Some(protected_bytes))
+                    .map_err(|_| Error::PacketTooLarge)?;
+                Ok(total - protected_bytes)
+            }
         }
     }
 
@@ -263,6 +276,25 @@ impl Config {
                 output[13..17].copy_from_slice(&meta.packet_number.0.to_be_bytes());
                 TLS_OVERHEAD
             }
+            (Appearance::StunLike, phase) => {
+                let mut txid = [0_u8; 12];
+                txid[0..8].copy_from_slice(&self.ids.peer.0);
+                txid[8..12].copy_from_slice(&meta.packet_number.0.to_be_bytes());
+                let attr_type = match phase {
+                    Phase::Handshake => stun::ATTR_OPTIONAL_DATA,
+                    Phase::Established => stun::ATTR_PADDING,
+                };
+                return stun::encode_binding_request_with_payload(
+                    txid,
+                    attr_type,
+                    protected,
+                    &mut output[..total],
+                )
+                .map_err(|err| match err {
+                    stun::StunError::OutputTooSmall => Error::OutputTooSmall,
+                    _ => Error::PacketTooLarge,
+                });
+            }
         };
         output[offset..total].copy_from_slice(protected);
         Ok(total)
@@ -280,6 +312,7 @@ impl Config {
             Appearance::QuicLike => self.decode_quic(packet),
             Appearance::MediaLike => self.decode_media(packet),
             Appearance::TlsLike => self.decode_tls(packet),
+            Appearance::StunLike => self.decode_stun(packet),
         }
     }
 
@@ -402,6 +435,40 @@ impl Config {
         Ok(Decoded {
             phase,
             sequence: OuterSequence::Tls(PacketNumber(read_u32(fixed, 13)?)),
+            media_timestamp: None,
+            protected,
+        })
+    }
+
+    fn decode_stun(self, packet: &[u8]) -> Result<Decoded<'_>, Error> {
+        let decoded = stun::decode_message(packet).map_err(|err| match err {
+            stun::StunError::Truncated => Error::Truncated,
+            _ => Error::Malformed,
+        })?;
+        if !decoded.has_fingerprint || decoded.msg_type != stun::MSG_BINDING_REQUEST {
+            return Err(Error::Malformed);
+        }
+        let Some((attr_type, protected)) = decoded.payload else {
+            return Err(Error::Malformed);
+        };
+        let phase = match attr_type {
+            stun::ATTR_OPTIONAL_DATA => Phase::Handshake,
+            stun::ATTR_PADDING => Phase::Established,
+            _ => return Err(Error::Malformed),
+        };
+        if decoded.transaction_id[0..8] != self.ids.local.0 {
+            return Err(Error::IdentifierMismatch);
+        }
+        self.validate_body(protected.len())?;
+        let number = u32::from_be_bytes([
+            decoded.transaction_id[8],
+            decoded.transaction_id[9],
+            decoded.transaction_id[10],
+            decoded.transaction_id[11],
+        ]);
+        Ok(Decoded {
+            phase,
+            sequence: OuterSequence::Stun(PacketNumber(number)),
             media_timestamp: None,
             protected,
         })

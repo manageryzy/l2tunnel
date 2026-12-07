@@ -1148,3 +1148,292 @@ async fn quic_http3_masquerade_authenticates_members_and_serves_404_decoy_to_pro
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn quic_stun_prelude_completes_rfc8489_exchange_before_initial() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(QuicWireDefense::StunPrelude)?;
+    let ccfg = ClientConfig::from_der_roots(&[der], prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(QuicWireDefense::StunPrelude)?;
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let server_addr = server.local_addr()?;
+
+    let relay_front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_addr = relay_front.local_addr()?;
+    // Record `(is_c2s, bytes)` in wire order.
+    type WireTimeline = Arc<std::sync::Mutex<Vec<(bool, Vec<u8>)>>>;
+    let timeline: WireTimeline = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client_addr: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let tl_ref = Arc::clone(&timeline);
+    let c_ref = Arc::clone(&client_addr);
+    let rf = Arc::clone(&relay_front);
+    let rb = Arc::clone(&relay_back);
+    let relay = tokio::spawn(async move {
+        let mut fbuf = vec![0u8; 4096];
+        let mut bbuf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                res = rf.recv_from(&mut fbuf) => if let Ok((n, src)) = res {
+                    if let Ok(mut g) = c_ref.lock() { *g = Some(src); }
+                    if let Ok(mut v) = tl_ref.lock() { v.push((true, fbuf[..n].to_vec())); }
+                    let _ = rb.send_to(&fbuf[..n], server_addr).await;
+                },
+                res = rb.recv_from(&mut bbuf) => if let Ok((n, _)) = res {
+                    if let Ok(mut v) = tl_ref.lock() { v.push((false, bbuf[..n].to_vec())); }
+                    let dst = c_ref.lock().ok().and_then(|g| *g);
+                    if let Some(dst) = dst { let _ = rf.send_to(&bbuf[..n], dst).await; }
+                },
+            }
+        }
+    });
+
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let (a, b) = tokio::try_join!(
+        client.connect(relay_addr, "quic.test", &member, base_cfg),
+        server.accept(&members, base_cfg),
+    )?;
+    let (_ac, at, ar) = a.into_parts();
+    let (_bc, bt, br) = b.into_parts();
+    for seq in 0u32..40 {
+        let msg = format!("stun-prelude-ok-{seq:02}");
+        at.send_raw_wait(Bytes::from(msg.clone())).await?;
+        let rx = tokio::time::timeout(Duration::from_secs(2), br.receive_raw()).await??;
+        assert_eq!(&rx[..], msg.as_bytes());
+    }
+    bt.try_send_raw(Bytes::from_static(b"stun-prelude-pong"))?;
+    assert_eq!(&ar.receive_raw().await?[..], b"stun-prelude-pong");
+
+    let _ = stop_tx.send(true);
+    let _ = relay.await;
+    let events = timeline
+        .lock()
+        .map_err(|_| io::Error::other("lock"))?
+        .clone();
+    assert!(events.len() >= 4);
+    assert!(events[0].0, "first wire packet must be client->server");
+    let req = l2tunnel_cover::stun::decode_message(&events[0].1)
+        .map_err(|e| io::Error::other(format!("decode stun req: {e:?}")))?;
+    assert_eq!(req.msg_type, l2tunnel_cover::stun::MSG_BINDING_REQUEST);
+    assert!(req.has_fingerprint);
+    assert_eq!(req.payload, None);
+
+    // Find first QUIC Long Header Initial c2s packet and confirm server 0x0101 preceded it.
+    let first_quic_idx = events
+        .iter()
+        .position(|(c2s, pkt)| *c2s && !pkt.is_empty() && (pkt[0] & 0xC0) == 0xC0)
+        .ok_or_else(|| io::Error::other("missing QUIC Initial"))?;
+    let resp_before_initial = events[..first_quic_idx].iter().any(|(c2s, pkt)| {
+        !*c2s
+            && l2tunnel_cover::stun::decode_message(pkt).is_ok_and(|d| {
+                d.msg_type == l2tunnel_cover::stun::MSG_BINDING_RESPONSE
+                    && d.transaction_id == req.transaction_id
+                    && d.mapped_addr.is_some()
+                    && d.has_fingerprint
+            })
+    });
+    assert!(
+        resp_before_initial,
+        "expected matched STUN 0x0101 response before QUIC Initial #1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_stun_cover_wraps_every_packet_with_paired_txids() -> TestResult {
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1400;
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(QuicWireDefense::StunCover)?;
+    let ccfg = ClientConfig::from_der_roots(&[der], prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(QuicWireDefense::StunCover)?;
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let server_addr = server.local_addr()?;
+
+    let relay_front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let relay_addr = relay_front.local_addr()?;
+    type WireTimeline = Arc<std::sync::Mutex<Vec<(bool, Vec<u8>)>>>;
+    let timeline: WireTimeline = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client_addr: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let tl_ref = Arc::clone(&timeline);
+    let c_ref = Arc::clone(&client_addr);
+    let rf = Arc::clone(&relay_front);
+    let rb = Arc::clone(&relay_back);
+    let relay = tokio::spawn(async move {
+        let mut fbuf = vec![0u8; 4096];
+        let mut bbuf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => if *stop_rx.borrow() { break; },
+                res = rf.recv_from(&mut fbuf) => if let Ok((n, src)) = res {
+                    if let Ok(mut g) = c_ref.lock() { *g = Some(src); }
+                    if let Ok(mut v) = tl_ref.lock() { v.push((true, fbuf[..n].to_vec())); }
+                    let _ = rb.send_to(&fbuf[..n], server_addr).await;
+                },
+                res = rb.recv_from(&mut bbuf) => if let Ok((n, _)) = res {
+                    if let Ok(mut v) = tl_ref.lock() { v.push((false, bbuf[..n].to_vec())); }
+                    let dst = c_ref.lock().ok().and_then(|g| *g);
+                    if let Some(dst) = dst { let _ = rf.send_to(&bbuf[..n], dst).await; }
+                },
+            }
+        }
+    });
+
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let (a, b) = tokio::try_join!(
+        client.connect(relay_addr, "quic.test", &member, base_cfg),
+        server.accept(&members, base_cfg),
+    )?;
+    let (_ac, at, ar) = a.into_parts();
+    let (_bc, bt, br) = b.into_parts();
+    at.send_raw_wait(Bytes::from(vec![0x5C; 1100])).await?;
+    assert_eq!(&br.receive_raw().await?[..], &[0x5C; 1100]);
+    bt.try_send_raw(Bytes::from(vec![0xC5; 1050]))?;
+    assert_eq!(&ar.receive_raw().await?[..], &[0xC5; 1050]);
+
+    let _ = stop_tx.send(true);
+    let _ = relay.await;
+    let events = timeline
+        .lock()
+        .map_err(|_| io::Error::other("lock"))?
+        .clone();
+    assert!(events.len() >= 6);
+    let mut seen_c2s_req_txids = std::collections::HashSet::new();
+    let mut matched_s2c_responses = 0usize;
+    for (c2s, pkt) in &events {
+        assert!(
+            l2tunnel_cover::stun::is_stun_packet(pkt),
+            "non-STUN packet observed on StunCover wire (len={})",
+            pkt.len()
+        );
+        let d = l2tunnel_cover::stun::decode_message(pkt)
+            .map_err(|e| io::Error::other(format!("decode stun pkt: {e:?}")))?;
+        assert!(d.has_fingerprint, "missing STUN FINGERPRINT");
+        assert!(d.payload.is_some(), "expected encapsulated QUIC payload");
+        if *c2s && d.msg_type == l2tunnel_cover::stun::MSG_BINDING_REQUEST {
+            seen_c2s_req_txids.insert(d.transaction_id);
+        }
+        if !*c2s && d.msg_type == l2tunnel_cover::stun::MSG_BINDING_RESPONSE {
+            assert!(d.mapped_addr.is_some(), "0x0101 missing XOR-MAPPED-ADDRESS");
+            if seen_c2s_req_txids.contains(&d.transaction_id) {
+                matched_s2c_responses += 1;
+            }
+        }
+    }
+    assert!(
+        matched_s2c_responses >= 1,
+        "expected server to pair 0x0101 responses with client 0x0001 transaction IDs"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_stun_auto_server_serves_standard_prelude_and_cover_clients_concurrently() -> TestResult
+{
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key_der = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1400;
+    let limits = EndpointLimits {
+        max_connections: 8,
+        pending_connections: 8,
+        ..EndpointLimits::default()
+    };
+    let tuning = TransportTuning::high_throughput_hub();
+
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key_der, prof, limits)?
+        .with_transport_tuning(tuning)?
+        .with_wire_defense(QuicWireDefense::StunAuto)?;
+    let server = Arc::new(ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?);
+    let server_addr = server.local_addr()?;
+
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let modes = [
+        ("std", QuicWireDefense::Standard),
+        ("prelude", QuicWireDefense::StunPrelude),
+        ("cover", QuicWireDefense::StunCover),
+    ];
+
+    let srv_task = {
+        let server = Arc::clone(&server);
+        let members = members.clone();
+        tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            for _ in 0..3 {
+                let conn = server.accept(&members, base_cfg).await?;
+                accepted.push(conn);
+            }
+            let mut retained = Vec::new();
+            for conn in accepted {
+                let (c, tx, rx) = conn.into_parts();
+                let payload = rx.receive_raw().await?;
+                tx.try_send_raw(payload)?;
+                retained.push((c, tx, rx));
+            }
+            Ok::<_, Error>(retained)
+        })
+    };
+
+    let mut clients = Vec::new();
+    for (tag, mode) in modes {
+        let ccfg = ClientConfig::from_der_roots(std::slice::from_ref(&der), prof, limits)?
+            .with_transport_tuning(tuning)?
+            .with_wire_defense(mode)?;
+        let ep = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+        let conn = ep
+            .connect(server_addr, "quic.test", &member, base_cfg)
+            .await?;
+        clients.push((tag, ep, conn));
+    }
+
+    // Send distinct datagrams on all three concurrent connections and wait for echo.
+    let mut active_clients = Vec::new();
+    for (tag, ep, conn) in clients {
+        let (_c, tx, rx) = conn.into_parts();
+        let msg = format!("auto-echo-{tag}");
+        tx.send_raw_wait(Bytes::from(msg.clone())).await?;
+        active_clients.push((msg, ep, _c, tx, rx));
+    }
+    let _accepted = srv_task.await.map_err(io::Error::other)??;
+    for (msg, _ep, _c, _tx, rx) in active_clients {
+        let echoed = tokio::time::timeout(Duration::from_secs(2), rx.receive_raw()).await??;
+        assert_eq!(&echoed[..], msg.as_bytes());
+    }
+    Ok(())
+}

@@ -275,6 +275,25 @@ pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     Ok(out)
 }
 
+fn observed_ipv4_route_mtu(addr: SocketAddr) -> Option<u16> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let v4 = match addr {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(v6) => v6
+                .ip()
+                .to_ipv4_mapped()
+                .map(|ip4| std::net::SocketAddrV4::new(ip4, v6.port())),
+        }?;
+        l2tunnel_platform_linux::probe_ipv4_route_mtu(v4).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = addr;
+        None
+    }
+}
+
 fn cover_for_session(
     appearance: Appearance,
     local_cid: u64,
@@ -1444,6 +1463,26 @@ fn peek_udp_cover(datagram: &[u8]) -> Option<PeekedUdpCover> {
             });
         }
     }
+    if l2tunnel_cover::stun::is_stun_packet(datagram)
+        && let Ok(decoded) = l2tunnel_cover::stun::decode_message(datagram)
+        && decoded.has_fingerprint
+        && decoded.msg_type == l2tunnel_cover::stun::MSG_BINDING_REQUEST
+        && let Some((attr_type, _)) = decoded.payload
+    {
+        let phase = match attr_type {
+            l2tunnel_cover::stun::ATTR_OPTIONAL_DATA => CoverPhase::Handshake,
+            l2tunnel_cover::stun::ATTR_PADDING => CoverPhase::Established,
+            _ => return None,
+        };
+        let cid_bytes: [u8; 8] = decoded.transaction_id[0..8].try_into().ok()?;
+        return Some(PeekedUdpCover {
+            appearance: Appearance::StunLike,
+            phase,
+            dst_cid: Some(u64::from_be_bytes(cid_bytes)),
+            src_cid: None,
+            ssrc: None,
+        });
+    }
     None
 }
 
@@ -1452,6 +1491,7 @@ fn active_carrier_for_appearance(appearance: Appearance) -> ActiveCarrier {
         Appearance::QuicLike => ActiveCarrier::QuicLike,
         Appearance::MediaLike => ActiveCarrier::MediaLike,
         Appearance::TlsLike => ActiveCarrier::TlsLike,
+        Appearance::StunLike => ActiveCarrier::StunLike,
     }
 }
 
@@ -1621,6 +1661,46 @@ async fn run_udp_demux_loop(
                         ssrc: ssrc_opt,
                     }) = peek_udp_cover(datagram)
                     else {
+                        // Answer bare RFC 8489 STUN Binding Requests (`0x0001` with FINGERPRINT
+                        // and no payload attribute) so `stun-like` clients complete a standard
+                        // bidirectional `0x0001 <-> 0x0101` transaction on the exact 5-tuple.
+                        if l2tunnel_cover::stun::is_stun_packet(datagram) {
+                            if let Ok(decoded) = l2tunnel_cover::stun::decode_message(datagram)
+                                && decoded.has_fingerprint
+                                && decoded.msg_type == l2tunnel_cover::stun::MSG_BINDING_REQUEST
+                                && decoded.payload.is_none()
+                            {
+                                let mapped = match src_addr {
+                                    SocketAddr::V4(v4) => l2tunnel_cover::stun::MappedAddr::V4(
+                                        v4.ip().octets(),
+                                        v4.port(),
+                                    ),
+                                    SocketAddr::V6(v6) => {
+                                        if let Some(ip4) = v6.ip().to_ipv4_mapped() {
+                                            l2tunnel_cover::stun::MappedAddr::V4(
+                                                ip4.octets(),
+                                                v6.port(),
+                                            )
+                                        } else {
+                                            l2tunnel_cover::stun::MappedAddr::V6(
+                                                v6.ip().octets(),
+                                                v6.port(),
+                                            )
+                                        }
+                                    }
+                                };
+                                let mut stun_resp =
+                                    [0u8; l2tunnel_cover::stun::BARE_RESPONSE_V6_BYTES];
+                                if let Ok(rn) = l2tunnel_cover::stun::encode_bare_binding_response(
+                                    decoded.transaction_id,
+                                    mapped,
+                                    &mut stun_resp,
+                                ) {
+                                    let _ = socket.try_send_to(&stun_resp[..rn], src_addr);
+                                }
+                            }
+                            continue;
+                        }
                         // Also demux OpenVPN-like (`P_CONTROL_HARD_RESET_CLIENT_V2`, `P_CONTROL_V1`, `P_DATA_V2`)
                         // on the exact same shared UDP socket!
                         if let Some(ovpn) = openvpn_carrier::peek_openvpn_udp(datagram) {
@@ -2208,9 +2288,16 @@ async fn run_udp_demux_loop(
                                 } else {
                                     None
                                 };
+                                let mut effective_policy = transport_policy;
+                                if let Some(mtu) = observed_ipv4_route_mtu(src_addr) {
+                                    effective_policy.max_path_mtu = effective_policy
+                                        .max_path_mtu
+                                        .min(mtu)
+                                        .max(l2tunnel_hub::MIN_HUB_MTU);
+                                }
                                 let neg = HubNegotiatedProfile::negotiate(
                                     offer.as_ref(),
-                                    &transport_policy,
+                                    &effective_policy,
                                     record.quotas.max_bps,
                                     carrier_kind,
                                     None,
@@ -2627,6 +2714,22 @@ async fn handle_tcp_client(
     let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
     let mut resolved_peer: Option<HubPeerId> = None;
     let mut negotiated: Option<HubNegotiatedProfile> = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tcp_observed_mtu = {
+        use std::os::fd::AsFd;
+        l2tunnel_platform_linux::query_socket_ip_mtu(tls_io.tcp_ref().as_fd()).ok()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let tcp_observed_mtu: Option<u16> = None;
+    let mut effective_tcp_policy = transport_policy;
+    if tcp_capsule_demux.is_some()
+        && let Some(mtu) = tcp_observed_mtu
+    {
+        effective_tcp_policy.max_path_mtu = effective_tcp_policy
+            .max_path_mtu
+            .min(mtu)
+            .max(l2tunnel_hub::MIN_HUB_MTU);
+    }
     responder
         .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
             let offer = if init_payload.is_empty() {
@@ -2650,7 +2753,7 @@ async fn handle_tcp_client(
             };
             let neg = HubNegotiatedProfile::negotiate(
                 offer.as_ref(),
-                &transport_policy,
+                &effective_tcp_policy,
                 record.quotas.max_bps,
                 ActiveCarrier::TcpTls,
                 None,
@@ -3776,6 +3879,9 @@ async fn connect_hub_udp(
     init_payload.extend_from_slice(&id_key.public_key().0);
     init_payload.extend_from_slice(&sig);
     if let Some(mut offer) = transport_offer {
+        if let Some(mtu) = observed_ipv4_route_mtu(remote) {
+            offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
+        }
         if offer.timestamp_secs == 0 {
             offer.timestamp_secs = unix_now_secs();
             if offer.timestamp_secs != 0 {
@@ -3848,8 +3954,42 @@ async fn connect_hub_udp(
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let m1_wire = wire_buf[..n1].to_vec();
 
-    // Stage 1: M1 -> M2 with bounded deadline-driven retries.
+    // Stage 0 (stun-like only): best-effort 1-RTT bare RFC 8489 STUN Binding exchange
+    // (`0x0001` -> `0x0101` with `XOR-MAPPED-ADDRESS` + `FINGERPRINT`) before Noise M1.
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
+    if appearance == Appearance::StunLike
+        && let Ok(txid) = random_bytes::<12>()
+    {
+        let mut probe = [0u8; l2tunnel_cover::stun::BARE_REQUEST_BYTES];
+        if let Ok(pn) = l2tunnel_cover::stun::encode_bare_binding_request(txid, &mut probe)
+            && socket.send_to(&probe[..pn], remote).await.is_ok()
+        {
+            let probe_wait = Duration::from_millis(350)
+                .min(overall_deadline.saturating_duration_since(Instant::now()));
+            let probe_deadline = Instant::now() + probe_wait;
+            loop {
+                let rem = probe_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, socket.recv_from(&mut rx_buf)).await {
+                    Ok(Ok((rn, _)))
+                        if l2tunnel_cover::stun::decode_message(&rx_buf[..rn]).is_ok_and(|d| {
+                            d.has_fingerprint
+                                && d.msg_type == l2tunnel_cover::stun::MSG_BINDING_RESPONSE
+                                && d.transaction_id == txid
+                        }) =>
+                    {
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    // Stage 1: M1 -> M2 with bounded deadline-driven retries.
     let mut m1_attempts: u32 = 0;
     let mut retry_delay = HUB_UDP_RETRY_INITIAL;
     let assigned = 'm2_exchange: loop {
@@ -4169,6 +4309,14 @@ async fn connect_hub_tcp(
         && let Some(offer) = effective_offer.as_mut()
     {
         offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
+    } else if let Some(offer) = effective_offer.as_mut() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsFd;
+            if let Ok(mtu) = l2tunnel_platform_linux::query_socket_ip_mtu(tcp.as_fd()) {
+                offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
+            }
+        }
     }
 
     let member = MemberKey::from_pkcs8(&member_pkcs8)
@@ -4571,6 +4719,9 @@ async fn connect_hub_openvpn(
     init_payload.extend_from_slice(&id_key.public_key().0);
     init_payload.extend_from_slice(&sig);
     if let Some(mut offer) = transport_offer {
+        if let Some(mtu) = observed_ipv4_route_mtu(remote) {
+            offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
+        }
         if offer.timestamp_secs == 0 {
             offer.timestamp_secs = unix_now_secs();
             if offer.timestamp_secs != 0 {
@@ -5316,6 +5467,9 @@ async fn connect_hub_udp_obfs(
     init_payload.extend_from_slice(&id_key.public_key().0);
     init_payload.extend_from_slice(&sig);
     if let Some(mut offer) = transport_offer {
+        if let Some(mtu) = observed_ipv4_route_mtu(remote) {
+            offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
+        }
         if offer.timestamp_secs == 0 {
             offer.timestamp_secs = unix_now_secs();
             if offer.timestamp_secs != 0 {

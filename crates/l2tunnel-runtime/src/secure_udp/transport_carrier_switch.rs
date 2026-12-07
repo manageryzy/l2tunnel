@@ -85,6 +85,8 @@ pub enum CarrierTarget {
     UdpMediaLike = 2,
     /// UDP with TLS 1.3 record-like outer cover (`tls-like`).
     UdpTlsLike = 3,
+    /// UDP with RFC 8489 STUN-like outer cover (`stun-like`).
+    UdpStunLike = 4,
 }
 
 impl CarrierTarget {
@@ -94,6 +96,7 @@ impl CarrierTarget {
             Self::UdpQuicLike => "quic-like",
             Self::UdpMediaLike => "media-like",
             Self::UdpTlsLike => "tls-like",
+            Self::UdpStunLike => "stun-like",
         }
     }
 
@@ -103,6 +106,7 @@ impl CarrierTarget {
             "quic-like" => Some(Self::UdpQuicLike),
             "media-like" => Some(Self::UdpMediaLike),
             "tls-like" => Some(Self::UdpTlsLike),
+            "stun-like" => Some(Self::UdpStunLike),
             _ => None,
         }
     }
@@ -113,6 +117,7 @@ impl CarrierTarget {
             Self::UdpQuicLike => Appearance::QuicLike,
             Self::UdpMediaLike => Appearance::MediaLike,
             Self::UdpTlsLike => Appearance::TlsLike,
+            Self::UdpStunLike => Appearance::StunLike,
         }
     }
 
@@ -122,6 +127,7 @@ impl CarrierTarget {
             Appearance::QuicLike => Self::UdpQuicLike,
             Appearance::MediaLike => Self::UdpMediaLike,
             Appearance::TlsLike => Self::UdpTlsLike,
+            Appearance::StunLike => Self::UdpStunLike,
         }
     }
 
@@ -130,6 +136,7 @@ impl CarrierTarget {
             1 => Some(Self::UdpQuicLike),
             2 => Some(Self::UdpMediaLike),
             3 => Some(Self::UdpTlsLike),
+            4 => Some(Self::UdpStunLike),
             _ => None,
         }
     }

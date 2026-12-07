@@ -58,7 +58,12 @@ impl Carriers {
             Self::UdpEndpoints => {
                 matches!(
                     carrier,
-                    "" | "quic-like" | "media-like" | "tls-like" | "udp-obfs" | "openvpn-like"
+                    "" | "quic-like"
+                        | "media-like"
+                        | "tls-like"
+                        | "stun-like"
+                        | "udp-obfs"
+                        | "openvpn-like"
                 )
             }
             Self::RemoteListen => matches!(carrier, "raw-packet" | "tcp" | "https" | "quic"),
@@ -155,6 +160,7 @@ pub const FIELDS: &[Field] = &[
             "quic-like",
             "media-like",
             "tls-like",
+            "stun-like",
             "udp-obfs",
             "openvpn-like",
             "raw-packet",
@@ -218,7 +224,7 @@ pub const FIELDS: &[Field] = &[
             "--udp-cover",
             "Bootstrap cover",
             "Connection",
-            Kind::Choice(&["quic-like", "media-like", "tls-like"]),
+            Kind::Choice(&["quic-like", "media-like", "tls-like", "stun-like"]),
             "Explicit bootstrap cover required by OpenVPN, raw-packet, TCP, and QUIC carriers.",
         )
     },

@@ -67,6 +67,7 @@ impl Handle {
             udp_choice("quic-like", "UDP · QUIC-like"),
             udp_choice("media-like", "UDP · Media-like (RTP)"),
             udp_choice("tls-like", "UDP · TLS-like"),
+            udp_choice("stun-like", "UDP · STUN-like (RFC 8489)"),
             CarrierChoice {
                 id: "tcp".into(),
                 label: "TCP / TLS".into(),

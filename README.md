@@ -31,8 +31,8 @@ codecs.
 
 | Area | Implemented Scope | Verification & Open Gates |
 | --- | --- | --- |
-| **1-to-1 Common Runtime** (`l2tunnel`, `l2tunnel-runtime`, `l2tunneld`) | Authenticated UDP (`quic-like`, `media-like`, `tls-like`, `openvpn-like`), `raw-packet` TCP (with optional `--udp-cover tls-like`), TCP/TLS 1.3 (`tcp`, `--sni`, `--server-pin`), and genuine Quinn `quic` (`--server-pin`). Carries TAP, TUN, and RFC 7348 VXLAN/VTEP across Swift, Aligned, Packed, Compact, Rolling, Striped, Research, and TCP-proxy profiles with live FEC/MTU tuning, live speed-budget updates (`1 Mbit/s..=10 Gbit/s`), make-before-break UDP cover switching, RFC 1928/1929 SOCKS5, CSR meters, and in-process `TunnelTestV1`. | Contract-tested, Linux netns qualified (`100/10`–`300/30` impaired TUN; 80-cell OpenGFW inline DPI lab; VXLAN VLAN/interop). Multi-core scaling past the single-core 1-to-1 TUN CPU ceiling, state-retaining outage recovery, and 48/49 `mode-catalog.toml` parity gates remain open. |
-| **Multi-Client Hub** (`l2tunnel-hub`, `l2tunnel-switch`, `l2tunnel-router`) | Up to 1,024 authenticated peers (v2 Noise IK/IKpsk2 + Ed25519 binding) sharing one server across simultaneous mixed carriers (`quic-like`, `media-like`, `tls-like`, `tcp`, `quic`) with sharded per-peer UDP workers, NAT roaming, read-only M2 `AssignedDebugInfo`, server-forced multi-VNI VXLAN, L2 ring/BUM/IGMP protection, strict-RPF L3 routing (`client_to_client=disabled` default), and per-peer TAP/TUN for native Linux STP & FRR/BIRD OSPF/BGP. | Contract-tested & 4-scenario Linux netns verified (`l2-vxlan`, `l2-ring-and-mcast`, `l3-shared-tun`, `l3-per-peer-tun`; **>1.14 Gbit/s** aggregate release throughput). See [docs/modules/multi-client-hub.md](docs/modules/multi-client-hub.md). |
+| **1-to-1 Common Runtime** (`l2tunnel`, `l2tunnel-runtime`, `l2tunneld`) | Authenticated UDP (`quic-like`, `media-like`, `tls-like`, `stun-like` RFC 8489 Binding + `FINGERPRINT`, `openvpn-like`, full-packet `udp-obfs`), `raw-packet` TCP (with optional `--udp-cover tls-like` and automatic Linux `IP_MTU` clamping), TCP/TLS 1.3 (`tcp`, `--sni`, `--server-pin`, optional `ClientHello` record splitting, `--tcp-raw-capsule off\|auto\|on` defaulting to `off`), genuine HTTP/2 `https`, and genuine Quinn `quic` (`--server-pin`, optional RFC 9114 HTTP/3 framing, RFC 7983 `stun-prelude` / `stun` / `stun-auto` multiplexing, `keyed-obfs`). Carries TAP, TUN, and RFC 7348 VXLAN/VTEP across Swift (`4 × 512` default baseline, `~18–22 MiB` `RssAnon`), Aligned, Packed, Compact, Rolling, Striped, Research, and TCP-proxy profiles with live FEC/MTU tuning, live speed-budget updates (`1 Mbit/s..=10 Gbit/s`), make-before-break UDP cover switching, RFC 1928/1929 SOCKS5, CSR meters, and in-process `TunnelTestV1`. | Contract-tested, Linux netns qualified (`100/10`–`300/30` impaired TUN; 288-cell isolated packet-inspection & active-probe lab; VXLAN VLAN/interop). Multi-core scaling past the single-core 1-to-1 TUN CPU ceiling, state-retaining outage recovery, and 48/49 `mode-catalog.toml` parity gates remain open. |
+| **Multi-Client Hub** (`l2tunnel-hub`, `l2tunnel-switch`, `l2tunnel-router`) | Up to 1,024 authenticated peers (v2 Noise IK/IKpsk2 + Ed25519 binding) sharing one server across simultaneous mixed carriers (`quic-like`, `media-like`, `tls-like`, `stun-like`, `openvpn-like`, `udp-obfs`, `tcp`, `https`, `quic` with backward-compatible `stun-auto` multiplexing, `raw-packet`) with sharded per-peer UDP workers, automatic Linux `IP_MTU` and reactive `EMSGSIZE` clamping, NAT roaming, read-only M2 `AssignedDebugInfo`, server-forced multi-VNI VXLAN, L2 ring/BUM/IGMP protection, strict-RPF L3 routing (`client_to_client=disabled` default), and per-peer TAP/TUN for native Linux STP & FRR/BIRD OSPF/BGP. | Contract-tested & 4-scenario Linux netns verified (`l2-vxlan`, `l2-ring-and-mcast`, `l3-shared-tun`, `l3-per-peer-tun`; **>1.14 Gbit/s** aggregate release throughput). See [docs/modules/multi-client-hub.md](docs/modules/multi-client-hub.md). |
 | **CLI & Desktop GUI** (`l2tunnelctl`, `l2tunnel-desktop-ui`) | Shared Local API v5 (Unix socket / Windows named pipe), 21 grouped CLI commands (including `wizard`, `policy`, `plan`, `hub`, `carrier`, `tune`, `socks`, `meters`, `test`), and nonprivileged `egui` desktop GUI (`l2tunnel-linux-gui`, `l2tunnel-windows-gui`). | Contract-tested & Linux GUI verified; elevated installer qualification (`DGUI-13`) remains open. |
 | **Windows** (`apps/l2tunnel-windows`) | Multi-profile & single-profile Windows service, Wintun L3, TAP-Windows6 L2, driverless VXLAN L2, IP Helper route ownership, DPAPI secret sealing, UAC auto-install, sleep/wake reconnect, and `l2tunnel-windows-gui`. | Cross-compiled (`x86_64` / `aarch64`), Wine unit-tested, and live x64 Wintun hardware connected; formal `Verify-L2TunnelWindows.ps1`, Windows TAP/VXLAN L2, and ARM64 receipts remain open. See [apps/l2tunnel-windows/README.md](apps/l2tunnel-windows/README.md). |
 | **Android** (`clients/android`) | Jetpack Compose + Material You `VpnService` client (strictly L3 TUN) backed by cross-compiled `l2tunnel-android-service` (`arm64-v8a` / `x86_64`), `AndroidKeyStore` AES-256-GCM sealing, GeoIP/ASN redirect rules, per-app split tunneling, live tuning, and `l2tunnel://` URI import/export. | JVM unit-tested & live emulator-verified on Android 12 (API 32) and Android 15 (API 35); physical Android device qualification (`CL-35`, `TEST-14`) remains open. See [clients/android/README.md](clients/android/README.md). |
@@ -44,7 +44,10 @@ codecs.
 ### 1. One-Step 1-to-1 Setup Wizard
 
 Generate server/client bundles, keys, pinned TLS certificates, `run-server.sh`,
-and a ready-to-import `l2tunnel://v1/connect?...` share URI in one command:
+and a ready-to-import `l2tunnel://v1/connect?...` share URI in one command
+(`--carrier` accepts `quic-like`, `media-like`, `tls-like`, `stun-like`,
+`openvpn-like`, `tcp`, `https`, `quic`, and `raw-packet`, with automatic
+per-carrier overhead plan tuning):
 
 ```sh
 l2tunnelctl wizard init \
@@ -216,12 +219,21 @@ and Linux `AsyncFd` (`work/hub-live-20261128/speed_receipt.json`):
 
 ### Additional Verified Receipts
 
-- **All-protocol & jumbo MTU (`Internal MTU > Capsule MTU`):** all 7 runnable
-  Common carriers plus segmented jumbo profiles up to `9000/1400` at
-  **472.97 Mbit/s** (`tcpdump` max wire IP `1397 B <= 1400 B`) in
-  [work/protocol-matrix-20261126/RESULTS.md](work/protocol-matrix-20261126/RESULTS.md).
-- **OpenGFW inline DPI lab:** 80-cell carrier survival and fingerprinting
-  receipt in [work/opengfw-20261127/RESULTS.md](work/opengfw-20261127/RESULTS.md).
+- **All-protocol & jumbo MTU (`Internal MTU > Capsule MTU`):** all 13 runnable
+  Common speed regression cells pass (`9000/1400` jumbo at **477.36 Mbit/s**) in
+  [work/bench-stun-pmtu-20261207/RESULTS.md](work/bench-stun-pmtu-20261207/RESULTS.md)
+  (historical baseline `472.97 Mbit/s`, `tcpdump` max wire IP `1397 B <= 1400 B`
+  preserved in [work/protocol-matrix-20261126/RESULTS.md](work/protocol-matrix-20261126/RESULTS.md)).
+- **STUN multiplexing, automatic `IP_MTU` clamping & baseline RSS:** 8/8
+  isolated Linux netns scenarios pass (concurrent `standard`/`stun-prelude`/`stun`
+  on one `stun-auto` listener, auto-clamped `path_mtu: 1200` on Hub `stun-like`,
+  `raw-packet`, and `tcp` raw capsule with zero `EMSGSIZE`, Common raw-capsule
+  auto-decline at `MTU 1200`, native `wizard init` `stun-like`/`https`/`raw-packet`,
+  and `17.86–21.83 MiB` `RssAnon`) in
+  [work/bench-stun-pmtu-20261207/stun_pmtu_rss.json](work/bench-stun-pmtu-20261207/stun_pmtu_rss.json).
+- **Isolated packet-inspection & active-probe lab:** 288/288 carrier matrix
+  cells executed with 0 failures and 5/5 active-probe scenarios passing in
+  [work/packet-lab-stun-pmtu-20261207/RESULTS.md](work/packet-lab-stun-pmtu-20261207/RESULTS.md).
 - **Android 15 real-UI E2E:** GeoIP/ASN redirect rules, live cover switching,
   and jumbo `4096 B` internal over `1300 B` capsule cap (`max wire IP 1297 B`)
   in [work/android-e2e-20261126/RESULTS.md](work/android-e2e-20261126/RESULTS.md).
@@ -332,6 +344,7 @@ inside owned namespaces.
 - [Complete Python-to-Rust mode parity](docs/mode-parity.md) & [mode-catalog.toml](config/mode-catalog.toml)
 - [TUN active flow control and QoS](docs/flow-control.md)
 - [Internal management, VXLAN and UDP covers](docs/overlay-and-carriers.md)
+- [Transport carrier hardening](docs/modules/carrier-hardening.md)
 - [CLI/GUI client architecture](docs/client-design.md)
 - [Bridge and `tc/netem` validation plan](docs/testing.md) & [Common native matrix](tools/common_native_matrix.md)
 - [Coding and verification conventions](CONTRIBUTING.md)

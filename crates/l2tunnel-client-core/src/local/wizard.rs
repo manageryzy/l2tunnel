@@ -43,26 +43,36 @@ pub enum WizardCarrier {
     TlsLike,
     /// Direct UDP with minimal RTP/media-like cover framing.
     MediaLike,
+    /// Direct UDP with RFC 8489 STUN-like cover framing.
+    StunLike,
     /// UDP with outer TLS 1.3 OpenVPN-like handshake + `--sni` + `--server-pin`.
     OpenVpnLike,
     /// Maintained TCP/TLS 1.3 carrier + `--sni` + `--server-pin`.
     Tcp,
+    /// Genuine maintained HTTPS / HTTP/2 carrier (`l2tunnel-https`) + `--sni` + `--server-pin`.
+    Https,
     /// Genuine maintained Quinn QUIC carrier + `--server-pin`.
     Quic,
+    /// Raw-packet IPv4 TCP-to-raw Fake TCP carrier + `--sni` + `--server-pin`.
+    RawPacket,
 }
 
 impl WizardCarrier {
-    /// Parse a carrier name (`quic-like`, `tls-like`, `media-like`, `openvpn-like`, `tcp`, `quic`).
+    /// Parse a carrier name
+    /// (`quic-like`, `tls-like`, `media-like`, `stun-like`, `openvpn-like`, `tcp`, `https`, `quic`, `raw-packet`).
     pub fn parse(raw: &str) -> io::Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "quic-like" => Ok(Self::QuicLike),
             "tls-like" => Ok(Self::TlsLike),
             "media-like" => Ok(Self::MediaLike),
+            "stun-like" => Ok(Self::StunLike),
             "openvpn-like" => Ok(Self::OpenVpnLike),
             "tcp" | "tls" | "tcp-tls" => Ok(Self::Tcp),
+            "https" | "h2" => Ok(Self::Https),
             "quic" => Ok(Self::Quic),
+            "raw-packet" | "raw" | "fake-tcp" => Ok(Self::RawPacket),
             other => Err(invalid(format!(
-                "unsupported wizard carrier '{other}' (expected quic-like, tls-like, media-like, openvpn-like, tcp, or quic)"
+                "unsupported wizard carrier '{other}' (expected quic-like, tls-like, media-like, stun-like, openvpn-like, tcp, https, quic, or raw-packet)"
             ))),
         }
     }
@@ -73,25 +83,47 @@ impl WizardCarrier {
             Self::QuicLike => "quic-like",
             Self::TlsLike => "tls-like",
             Self::MediaLike => "media-like",
+            Self::StunLike => "stun-like",
             Self::OpenVpnLike => "openvpn-like",
             Self::Tcp => "tcp",
+            Self::Https => "https",
             Self::Quic => "quic",
+            Self::RawPacket => "raw-packet",
         }
     }
 
     /// Whether this carrier uses outer TLS certificates (`--ca`, `--cert`, `--key`, `--server-pin`).
     pub fn uses_outer_tls(self) -> bool {
-        matches!(self, Self::OpenVpnLike | Self::Tcp | Self::Quic)
+        matches!(
+            self,
+            Self::OpenVpnLike | Self::Tcp | Self::Https | Self::Quic | Self::RawPacket
+        )
     }
 
     /// Whether this carrier supports independent ClientHello `--sni` override.
     pub fn supports_sni(self) -> bool {
-        matches!(self, Self::OpenVpnLike | Self::Tcp)
+        matches!(
+            self,
+            Self::OpenVpnLike | Self::Tcp | Self::Https | Self::RawPacket
+        )
     }
 
     /// Whether this carrier requires a `maintained-policy.json` file.
     pub fn uses_maintained_policy(self) -> bool {
-        matches!(self, Self::Tcp | Self::Quic)
+        matches!(self, Self::Tcp | Self::Https | Self::Quic)
+    }
+
+    /// Whether this carrier requires a `raw-policy.json` (`raw-common-carrier-v1`) file.
+    pub fn uses_raw_policy(self) -> bool {
+        matches!(self, Self::RawPacket)
+    }
+
+    /// Safe default outer path MTU (`1400` for `raw-packet` to avoid `EMSGSIZE` on PPPoE/tunnel underlays).
+    pub const fn default_path_mtu(self) -> u16 {
+        match self {
+            Self::RawPacket => 1400,
+            _ => 1500,
+        }
     }
 }
 
@@ -136,8 +168,7 @@ pub struct WizardRequest {
     pub carrier: WizardCarrier,
     /// Public server endpoint (`IP:PORT`) that clients will connect to.
     pub server_endpoint: SocketAddr,
-    /// Optional server listen address override (defaults to `0.0.0.0:<port>` for UDP/openvpn-like
-    /// and `server_endpoint` for maintained `tcp`/`quic`).
+    /// Optional server listen address override (defaults to `server_endpoint`; set when behind DNAT).
     pub server_bind: Option<SocketAddr>,
     /// Optional local client bind address for maintained `tcp`/`quic` policies.
     pub client_bind: Option<SocketAddr>,
@@ -181,7 +212,7 @@ impl WizardRequest {
             layer: "tun".to_owned(),
             noise: "ik".to_owned(),
             device_mtu: 1500,
-            path_mtu: 1500,
+            path_mtu: carrier.default_path_mtu(),
             tun_server_cidr: "10.231.0.1/30".to_owned(),
             tun_client_cidr: "10.231.0.2/30".to_owned(),
             output_dir,
@@ -472,8 +503,9 @@ pub(crate) fn build_maintained_policy_json(
     let path_mtu_usize = usize::from(path_mtu);
     let ip_overhead = if server_endpoint.is_ipv6() { 48 } else { 28 };
     let policy = match carrier {
-        "tcp" => {
-            let max_record = path_mtu_usize.saturating_sub(70).max(1200);
+        "tcp" | "https" => {
+            let max_record = path_mtu_usize.saturating_sub(70).max(512);
+            let kind = if carrier == "https" { "https" } else { "tls" };
             serde_json::json!({
                 "version": 1,
                 "first": {
@@ -490,7 +522,7 @@ pub(crate) fn build_maintained_policy_json(
                     "framing_bytes": 5,
                 },
                 "transport": {
-                    "kind": "tls",
+                    "kind": kind,
                     "record_timeout_micros": 1_000_000_u64,
                 },
             })
@@ -547,6 +579,44 @@ pub(crate) fn build_maintained_policy_json(
     serde_json::to_vec_pretty(&policy).map_err(|e| format!("serialize maintained policy: {e}"))
 }
 
+/// Default nonzero Linux `SO_MARK` emitted for generated `raw-packet` profiles.
+pub(crate) const DEFAULT_WIZARD_RAW_MARK: u32 = 1;
+
+/// Build a canonical strict `raw-policy.json` (`raw-common-carrier-v1`) accepted by
+/// `raw_packet::common::Settings::from_json`.
+pub(crate) fn build_raw_policy_json(
+    local: SocketAddr,
+    peer: SocketAddr,
+    path_mtu: u16,
+) -> Result<Vec<u8>, String> {
+    if !local.is_ipv4() || !peer.is_ipv4() {
+        return Err("raw-packet carrier requires IPv4 local and peer endpoints".to_owned());
+    }
+    let policy = serde_json::json!({
+        "version": 1,
+        "profile": "raw-common-carrier-v1",
+        "forward": {
+            "local": local.to_string(),
+            "peer": peer.to_string(),
+        },
+        "reverse": null,
+        "packet": {
+            "mtu": usize::from(path_mtu),
+            "protection": "aead",
+            "queue_packets": 64,
+            "horizon_bytes": 1_048_576,
+            "minimum_transfer_bytes": 65_536,
+            "bytes_per_second": 12_500_000,
+            "packets_per_second": 100_000,
+            "burst_bytes": 65_536,
+            "burst_packets": 256,
+            "max_key_packets": 1_073_741_824_u64,
+            "max_key_bytes": 68_719_476_736_u64,
+        },
+    });
+    serde_json::to_vec_pretty(&policy).map_err(|e| format!("serialize raw policy: {e}"))
+}
+
 /// Generate a complete, matched server + client credential set, profiles,
 /// ready-to-run server command, and one-click `l2tunnel://v1/connect?...` share link.
 pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
@@ -557,8 +627,18 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     if !matches!(req.noise.as_str(), "ik" | "ikpsk2") {
         return Err(invalid("noise must be 'ik' or 'ikpsk2'"));
     }
-    if !(1280..=65519).contains(&req.device_mtu) || req.path_mtu < 1280 {
+    let min_path_mtu = if req.server_endpoint.is_ipv6() {
+        1280
+    } else {
+        576
+    };
+    if !(1280..=65519).contains(&req.device_mtu) || req.path_mtu < min_path_mtu {
         return Err(invalid("invalid device_mtu / path_mtu bounds"));
+    }
+    if req.carrier.uses_raw_policy() && !req.server_endpoint.is_ipv4() {
+        return Err(invalid(
+            "raw-packet wizard requires an IPv4 --server endpoint",
+        ));
     }
     if req.server_endpoint.port() == 0
         || req.server_endpoint.ip().is_unspecified()
@@ -605,7 +685,12 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         WizardCarrier::QuicLike => "quic-like".to_owned(),
         WizardCarrier::TlsLike => "tls-like".to_owned(),
         WizardCarrier::MediaLike => "media-like".to_owned(),
-        WizardCarrier::OpenVpnLike | WizardCarrier::Tcp | WizardCarrier::Quic => {
+        WizardCarrier::StunLike => "stun-like".to_owned(),
+        WizardCarrier::RawPacket => "tls-like".to_owned(),
+        WizardCarrier::OpenVpnLike
+        | WizardCarrier::Tcp
+        | WizardCarrier::Https
+        | WizardCarrier::Quic => {
             if let Some(report) = &crawl_report {
                 report.recommended_cover.clone()
             } else if matches!(req.carrier, WizardCarrier::Quic) {
@@ -714,65 +799,84 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         cli_ca_path = Some(cc);
     }
 
-    // 5. Materialize matching tuned Common plan (and maintained-policy.json for tcp/quic).
+    // 5. Materialize matching carrier-aware tuned Common plan (plus maintained/raw policy when needed).
     let is_tap = req.layer.eq_ignore_ascii_case("tap");
-    let plan_bytes = if req.device_mtu == 1500 && req.path_mtu == 1500 && !is_tap {
-        share_uri::DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
-    } else {
-        share_uri::tune_default_plan_json_for_layer(req.device_mtu, req.path_mtu, is_tap)
+    let plan_overhead = share_uri::common_plan_overhead_bytes(
+        req.carrier.as_str(),
+        &cover,
+        req.server_endpoint.is_ipv6(),
+    );
+    let plan_bytes =
+        if req.device_mtu == 1500 && req.path_mtu == 1500 && !is_tap && plan_overhead.is_none() {
+            share_uri::DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
+        } else {
+            share_uri::tune_default_plan_json_for_carrier(
+                req.device_mtu,
+                req.path_mtu,
+                is_tap,
+                plan_overhead,
+            )
             .map_err(|e| invalid(e.to_string()))?
-    };
+        };
     let srv_plan_path = server_dir.join("common-plan.json");
     let cli_plan_path = client_dir.join("common-plan.json");
     write_file(&srv_plan_path, &plan_bytes, false)?;
     write_file(&cli_plan_path, &plan_bytes, false)?;
 
-    let client_bind_for_maintained = if req.carrier.uses_maintained_policy() {
-        let default_bind = if req.server_endpoint.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 43101)
+    let client_bind_for_policy =
+        if req.carrier.uses_maintained_policy() || req.carrier.uses_raw_policy() {
+            let default_bind = if req.server_endpoint.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 43101)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43101)
+            };
+            Some(req.client_bind.unwrap_or(default_bind))
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43101)
+            None
         };
-        Some(req.client_bind.unwrap_or(default_bind))
-    } else {
-        None
-    };
 
-    let server_bind = req.server_bind.unwrap_or_else(|| {
-        if req.carrier.uses_maintained_policy() {
-            req.server_endpoint
-        } else if req.server_endpoint.is_ipv6() {
-            SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                req.server_endpoint.port(),
-            )
-        } else {
-            SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                req.server_endpoint.port(),
-            )
-        }
-    });
+    // Common's secure UDP CLI requires a concrete unicast server endpoint; use `--server-bind`
+    // explicitly when listening on a different private address behind DNAT.
+    let server_bind = req.server_bind.unwrap_or(req.server_endpoint);
 
     let mut srv_maint_path: Option<PathBuf> = None;
     let mut cli_maint_path: Option<PathBuf> = None;
-    if let Some(c_bind) = client_bind_for_maintained {
-        let srv_maint_bytes =
-            build_maintained_policy_json(req.carrier.as_str(), c_bind, server_bind, req.path_mtu)
+    let mut srv_raw_path: Option<PathBuf> = None;
+    let mut cli_raw_path: Option<PathBuf> = None;
+    if let Some(c_bind) = client_bind_for_policy {
+        if req.carrier.uses_maintained_policy() {
+            let srv_maint_bytes = build_maintained_policy_json(
+                req.carrier.as_str(),
+                c_bind,
+                server_bind,
+                req.path_mtu,
+            )
+            .map_err(invalid)?;
+            let cli_maint_bytes = build_maintained_policy_json(
+                req.carrier.as_str(),
+                c_bind,
+                req.server_endpoint,
+                req.path_mtu,
+            )
+            .map_err(invalid)?;
+            let sm = server_dir.join("maintained-policy.json");
+            let cm = client_dir.join("maintained-policy.json");
+            write_file(&sm, &srv_maint_bytes, false)?;
+            write_file(&cm, &cli_maint_bytes, false)?;
+            srv_maint_path = Some(sm);
+            cli_maint_path = Some(cm);
+        } else if req.carrier.uses_raw_policy() {
+            let srv_raw_bytes =
+                build_raw_policy_json(server_bind, c_bind, req.path_mtu).map_err(invalid)?;
+            let cli_raw_bytes = build_raw_policy_json(c_bind, req.server_endpoint, req.path_mtu)
                 .map_err(invalid)?;
-        let cli_maint_bytes = build_maintained_policy_json(
-            req.carrier.as_str(),
-            c_bind,
-            req.server_endpoint,
-            req.path_mtu,
-        )
-        .map_err(invalid)?;
-        let sm = server_dir.join("maintained-policy.json");
-        let cm = client_dir.join("maintained-policy.json");
-        write_file(&sm, &srv_maint_bytes, false)?;
-        write_file(&cm, &cli_maint_bytes, false)?;
-        srv_maint_path = Some(sm);
-        cli_maint_path = Some(cm);
+            let sr = server_dir.join("raw-policy.json");
+            let cr = client_dir.join("raw-policy.json");
+            write_file(&sr, &srv_raw_bytes, false)?;
+            write_file(&cr, &cli_raw_bytes, false)?;
+            srv_raw_path = Some(sr);
+            cli_raw_path = Some(cr);
+        }
     }
 
     // 6. Build server and client ProfileDocuments.
@@ -820,9 +924,27 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         if let Some(m) = &srv_maint_path {
             srv_opts.insert("--maintained-policy".into(), m.display().to_string());
         }
+        if req.carrier == WizardCarrier::Https {
+            if let Some(auth) = sni_opt.as_ref().or(server_name_opt.as_ref()) {
+                srv_opts.insert("--https-authority".into(), auth.clone());
+            }
+            srv_opts.insert("--https-path".into(), "/api/v1/stream".into());
+        }
+    } else if req.carrier.uses_raw_policy() {
+        srv_opts.insert("--listen".into(), server_bind.to_string());
+        srv_opts.insert("--udp-cover".into(), cover.clone());
+        srv_opts.insert("--raw-mark".into(), DEFAULT_WIZARD_RAW_MARK.to_string());
+        if let Some(r) = &srv_raw_path {
+            srv_opts.insert("--raw-policy".into(), r.display().to_string());
+        }
     } else {
         srv_opts.insert("--udp-bind".into(), server_bind.to_string());
-        srv_opts.insert("--udp-peer".into(), "0.0.0.0:0".into());
+        let dynamic_peer = if server_bind.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        srv_opts.insert("--udp-peer".into(), dynamic_peer.into());
         if req.carrier == WizardCarrier::OpenVpnLike {
             srv_opts.insert("--udp-cover".into(), cover.clone());
         }
@@ -873,6 +995,19 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         if let Some(m) = &cli_maint_path {
             cli_opts.insert("--maintained-policy".into(), m.display().to_string());
         }
+        if req.carrier == WizardCarrier::Https {
+            if let Some(auth) = sni_opt.as_ref().or(server_name_opt.as_ref()) {
+                cli_opts.insert("--https-authority".into(), auth.clone());
+            }
+            cli_opts.insert("--https-path".into(), "/api/v1/stream".into());
+        }
+    } else if req.carrier.uses_raw_policy() {
+        cli_opts.insert("--remote".into(), req.server_endpoint.to_string());
+        cli_opts.insert("--udp-cover".into(), cover.clone());
+        cli_opts.insert("--raw-mark".into(), DEFAULT_WIZARD_RAW_MARK.to_string());
+        if let Some(r) = &cli_raw_path {
+            cli_opts.insert("--raw-policy".into(), r.display().to_string());
+        }
     } else {
         let local_bind = if req.server_endpoint.is_ipv6() {
             "[::]:0"
@@ -909,10 +1044,15 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
 
     // 7. Build full-provisioning & public-only l2tunnel://v1/connect share links.
     let share_carrier = match req.carrier {
-        WizardCarrier::QuicLike | WizardCarrier::TlsLike | WizardCarrier::MediaLike => None,
+        WizardCarrier::QuicLike
+        | WizardCarrier::TlsLike
+        | WizardCarrier::MediaLike
+        | WizardCarrier::StunLike => None,
         WizardCarrier::OpenVpnLike => Some("openvpn-like".to_owned()),
         WizardCarrier::Tcp => Some("tcp".to_owned()),
+        WizardCarrier::Https => Some("https".to_owned()),
         WizardCarrier::Quic => Some("quic".to_owned()),
+        WizardCarrier::RawPacket => Some("raw-packet".to_owned()),
     };
     let mut share_profile = ShareProfile {
         name: Some(req.name.trim().to_owned()),
@@ -926,7 +1066,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         server_name: server_name_opt.clone(),
         server_pin: server_pin_bytes,
         ca_der: ca_der_bytes,
-        client_bind: client_bind_for_maintained.map(|a| a.to_string()),
+        client_bind: client_bind_for_policy.map(|a| a.to_string()),
         tun_mtu: req.device_mtu,
         path_mtu: req.path_mtu,
         handshake_seconds: 30,
@@ -1040,9 +1180,12 @@ mod tests {
         for (carrier, want_sni, want_pin) in [
             (WizardCarrier::QuicLike, false, false),
             (WizardCarrier::TlsLike, false, false),
+            (WizardCarrier::StunLike, false, false),
             (WizardCarrier::OpenVpnLike, true, true),
             (WizardCarrier::Tcp, true, true),
+            (WizardCarrier::Https, true, true),
             (WizardCarrier::Quic, false, true),
+            (WizardCarrier::RawPacket, true, true),
         ] {
             let out = base.join(carrier.as_str());
             let mut req = WizardRequest::simple(
@@ -1098,6 +1241,47 @@ mod tests {
                 };
                 maintained_cli::read(&raw, conn)?;
             }
+            if carrier.uses_raw_policy() {
+                assert_eq!(
+                    res.client_profile
+                        .options
+                        .get("--max-path-mtu")
+                        .map(String::as_str),
+                    Some("1400")
+                );
+                assert!(!doc.options.contains_key("--udp-bind"));
+                assert!(!doc.options.contains_key("--udp-peer"));
+                assert_eq!(doc.options.get("--raw-mark").map(String::as_str), Some("1"));
+                let raw_path = doc
+                    .options
+                    .get("--raw-policy")
+                    .ok_or_else(|| invalid("missing --raw-policy"))?;
+                let raw = std::fs::read(raw_path)?;
+                crate::raw_packet::common::Settings::from_json(&raw)?;
+            }
+        }
+        // Constrained IPv4 path MTU (1200 B) is accepted for direct UDP stun-like and raw-packet.
+        for carrier in [WizardCarrier::StunLike, WizardCarrier::RawPacket] {
+            let out = base.join(format!("mtu1200-{}", carrier.as_str()));
+            let mut req = WizardRequest::simple(
+                format!("m1200-{}", carrier.as_str()),
+                carrier,
+                server,
+                Some("google.com".into()),
+                out,
+            );
+            req.crawl = false;
+            req.path_mtu = 1200;
+            let res = generate_pair(&req)?;
+            assert_eq!(
+                res.client_profile
+                    .options
+                    .get("--max-path-mtu")
+                    .map(String::as_str),
+                Some("1200")
+            );
+            let decoded = ShareProfile::decode(&res.share_uri).map_err(io::Error::other)?;
+            assert_eq!(decoded.path_mtu, 1200);
         }
         let _ = std::fs::remove_dir_all(&base);
         Ok(())

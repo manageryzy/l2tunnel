@@ -3,7 +3,7 @@
 Status: Phases 1–6 and field-fix follow-ups implemented and Linux-lab verified
 across both 1-to-1 Common and Multi-Client Hub v2 using 100% pure Rust
 (`rustls 0.23.45`, `quinn 0.11.11`, `h2 0.4.19`, `ring 0.17.14`, `chacha20 0.10.2`)
-with zero `unsafe` and zero new external crates (`CH-01..CH-14`, `CH-16..CH-19`
+with zero `unsafe` and zero new external crates (`CH-01..CH-14`, `CH-16..CH-24`
 closed). External WAN ISP measurements and physical Windows/Android field
 qualification remain open (`CH-15`).
 
@@ -58,14 +58,27 @@ Rust server-side ECH will be adopted directly once `rustls` adds support.
    - Wired on Hub v2 (`udp_obfs_bind`, `udp_obfs_key`, `HubClientCarrier::UdpObfs`,
      zero cleartext `L2H2`, `0..=64 B` random handshake tail padding) and Common
      (`--carrier udp-obfs --obfs-key|--obfs-key-file` via `UdpBacking`).
-3. **Genuine QUIC hardening (`CH-06..CH-08`):**
+3. **Genuine QUIC hardening & RFC 7983 STUN multiplexing (`CH-06..CH-08`, `CH-20..CH-21`):**
+   - Pure `#![no_std]`, zero-`unsafe` RFC 8489 STUN Binding codec
+     (`l2tunnel-cover::stun`): `0x0001` Binding Request, `0x0101` Binding
+     Response, `0x0020` `XOR-MAPPED-ADDRESS` (IPv4/IPv6), `0x0026` `PADDING`,
+     `0x8026` comprehension-optional payload attribute, `0x8028` IEEE 802.3
+     CRC-32 `FINGERPRINT` (XOR `0x5354554E`), and RFC 7983 `is_stun_packet`.
    - Pure-Rust `DefenseUdpSocket` (`quinn::AsyncUdpSocket`) supporting
      `QuicWireDefense::Standard`, `DummyPrelude` (clearing top 2 header bits
-     `0xC0` with `grease_quic_bit(false)` on `EndpointConfig` so server prelude
-     stripping has 0% false-positive drops on 1-RTT Short Headers), and
-     `KeyedObfs` (full-packet ChaCha20 XOR preserving `TunnelBbr`,
-     `TransportTuning`, raw `DATAGRAM`, and connection migration, with `-8 B`
-     MTU reserve).
+     `0xC0`), `KeyedObfs` (full-packet ChaCha20 XOR, `-8 B` MTU reserve),
+     `StunPrelude` (`stun-prelude`: bounded pre-connect `0x0001 -> 0x0101`
+     exchange on the same UDP socket before QUIC Initial #1, reverse check
+     replies, and 25 s RFC 7675 consent refreshes), `StunCover` (`stun`:
+     per-datagram RFC 8489 framing with paired per-peer bounded transaction ID
+     queues and `-59 B` max MTU reserve), and backward-compatible server
+     `StunAuto` (`stun-auto`: concurrently serves legacy `Standard`,
+     `StunPrelude`, and `StunCover` clients on one UDP listener; `hub add-peer`
+     defaults clients to `stun-prelude`). Non-standard demux modes set
+     `grease_quic_bit(false)` on `EndpointConfig` so RFC 7983 high-bit
+     separation has 0% false-positive drops on 1-RTT Short Headers, while
+     preserving `TunnelBbr`, `TransportTuning`, raw `DATAGRAM`, and connection
+     migration.
    - Client `sport <= dport` socket bind policy (`bind_client_udp_for_remote` /
      `--quic-prefer-low-sport`).
    - Minimal pure-Rust RFC 9114 HTTP/3 framing (`QuicDisguise::Http3Masquerade`,
@@ -92,6 +105,30 @@ Rust server-side ECH will be adopted directly once `rustls` adds support.
      `HubServerFileConfig`/`HubClientFileConfig` (all `#[serde(default)]` for
      backward compatibility), `l2tunnel://v1/hub-connect` share URIs, Desktop UI,
      Android native/Kotlin codecs, and `carrier_posture_warnings` in Local API v5.
+6. **Direct UDP `stun-like` cover, Linux `IP_MTU` clamping, default plan memory & wizard carriers (`CH-22..CH-24`):**
+   - `Appearance::StunLike` (`STUN_OVERHEAD = 35`, `32..=35 B` 4-byte-aligned
+     overhead, `ActiveCarrier::StunLike`, `CarrierTarget::UdpStunLike`) across
+     `l2tunnel-cover`, Hub v2 shared UDP demux (8-byte CID in `txid[0..8]`, bare
+     fingerprinted `0x0001 -> 0x0101` probe responses, and best-effort 1-RTT
+     client probe on connect), Common UDP/bootstrap accounting, live UDP cover
+     switching, Share URIs, Desktop UI, and Android cover/carrier allowlists.
+   - Linux `IP_MTU` / `IPV6_MTU` socket querying (`query_socket_ip_mtu`) and
+     zero-packet IPv4 route MTU probing (`probe_ipv4_route_mtu`) in
+     `l2tunnel-platform-linux` automatically clamp negotiated `path_mtu` on Hub
+     `tcp` raw capsule, Hub `raw-packet` (replacing hardcoded `1400` in
+     userspace TCP bootstrap), and Hub direct UDP carriers, add reactive
+     `EMSGSIZE` clamping in `run_fake_tcp_packet_session`, and automatically
+     decline Common `retained_tls_capsule` when unfragmented records exceed
+     observed `IP_MTU`.
+   - Reduced the bundled default Common Swift plan from `16 × 4,096` sources
+     (`retained_bytes` 1.12 GiB) to `4 × 512` sources (`retained_bytes` 64 MiB,
+     preserving the 1 Gbps rate ceiling and scaling up automatically for jumbo
+     `> 1500` MTU tuning), lowering live `l2tunneld` `RssAnon` to
+     `17.86–21.83 MiB`.
+   - Extended `l2tunnelctl wizard init` and `ShareProfile` import with native
+     `stun-like`, `https`, and `raw-packet` support, IPv4 `path_mtu` floor down
+     to `576` (`1280` for IPv6), per-carrier Swift datagram overhead tuning,
+     and concrete direct-UDP default `server_bind`.
 
 ## Checklist
 
@@ -114,3 +151,8 @@ Rust server-side ECH will be adopted directly once `rustls` adds support.
 - [x] [CH-17] Enable port-preserving DNAT and dynamic-client SNAT compatibility across Common `https`, `tcp`, `quic`, `raw-packet`, and `wizard init` (`--server` vs `--server-bind`) by binding IP address family rather than mutable L3/L4 addresses in shared cross-wire digests while retaining full observed-endpoint return-path cookie binding. Evidence: [UDP control lib](../../crates/l2tunnel-udp-control/src/lib.rs), [UDP control gate](../../crates/l2tunnel-udp-control/src/gate.rs), [UDP control engine](../../crates/l2tunnel-udp-control/src/control.rs), [maintained profile](../../crates/l2tunnel-client-core/src/secure_udp/common_transaction_profile_maintained.rs), [wizard](../../crates/l2tunnel-client-core/src/local/wizard.rs) (`dnat_translated_server_address_completes_gate_and_control_exchange` and `wizard_separates_dnat_server_bind_and_public_endpoint_in_maintained_policy` passing; 9/9 isolated 3-namespace DNAT and DNAT+SNAT 64 KiB echo checks passing across `https`, `tcp`, `quic`, and `raw-packet`).
 - [x] [CH-18] Tune Hub v2 QUIC congestion control (`TunnelBbr`) and adaptive Swift FEC for rate-policed low-RTT links (500 us BDP RTT floor, isolated baseline random-loss tracking preventing `1/(1-p)` policer runaway, 16 KiB LAN / 64 KiB WAN minimum cwnd, 8 ms Swift `min_rto_micros`, `0/8` default QUIC FEC floor with fast loss-driven ramp and low-RTT startup hysteresis) while preserving wire compatibility and `100/10 Mbps 70 ms 10%` WAN performance. Evidence: [TunnelBbr](../../crates/l2tunnel-quic/src/tunnel_bbr.rs), [Hub session pipeline](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs), [Hub transport profile](../../crates/l2tunnel-hub/src/transport_profile.rs) (31/31 `l2tunnel-quic` tests including policed-LAN and post-ACK WAN recovery unit tests passing; 100 Mbps ingress-policer LAN `swift-fec` improved from `15.2/7.5` to `61.0/77.9 Mbps` TUN and `7.1/8.4` to `65.1/70.4 Mbps` TAP, `swift-arq` `82.2/90.2 Mbps`; `100/10 Mbps 70 ms 10%` single-stream QUIC benchmark 12/12 PASS across 2 consecutive runs: `hub-l3-quic` `69.8/7.2` and `61.5/7.2 Mbps`, `hub-l2-quic` `59.0/6.9` and `68.1/7.3 Mbps`, `p2p-l3-quic` `58.2/6.6` and `57.2/7.2 Mbps`).
 - [x] [CH-19] Re-verify release `l2tunneld`/`l2tunnelctl` across workspace checks, isolated speed regression matrices, and the 288-cell packet-inspection + 5-probe matrix with zero leaked namespaces. Evidence: release `l2tunneld` SHA-256 `93ac4031ef9a6608845db6ff7415af4f8c7aeeeff8c7724193b91b1d5d845882`; `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline --locked`, workspace tests, and Python lab tests passing; [Common 13-cell speed receipt](../../work/bench-field-fixes-20261204/RESULTS.md) (`13/13` PASS, `448.53 Mbps` jumbo 9000/1400) and [Hub v2 16-cell speed receipt](../../work/bench-field-fixes-20261204/hub_speed.json) (`16/16` PASS, `1329.04 Mbps` TCP DL, `483.59 Mbps` QUIC clean DL, `58.16 Mbps` QUIC 70 ms 10% DL); [288-cell matrix + 5-probe report](../../work/packet-lab-field-fixes-20261204/RESULTS.md) (`5/5` probes PASS; 2 transient timeout cells re-verified `4/4` clean in [recheck report](../../work/packet-lab-field-fixes-20261204-recheck/RESULTS.md)); `ip netns list` confirmed zero leaked lab namespaces.
+- [x] [CH-20] Implement a pure `#![no_std]` zero-`unsafe` RFC 8489 STUN Binding codec (`0x0001`/`0x0101`, `XOR-MAPPED-ADDRESS` IPv4/IPv6, RFC 5780 `PADDING` `0x0026`, comprehension-optional `0x8026`, IEEE CRC-32 `FINGERPRINT` `0x8028`, RFC 7983 `is_stun_packet`) in `l2tunnel-cover::stun`. Evidence: [STUN codec](../../crates/l2tunnel-cover/src/stun.rs) (`cargo test -p l2tunnel-cover`: 28/28 tests passing, including RFC 5769 §2.2/§2.3 IPv4 and IPv6 vectors).
+- [x] [CH-21] Add RFC 7983 QUIC/STUN socket multiplexing modes (`stun-prelude`, `stun`, and backward-compatible server `stun-auto` with `grease_quic_bit(false)`, bounded pre-connect `0x0001`/`0x0101` exchange, RFC 7675 consent refresh, paired transaction IDs, and `-59 B` max MTU reserve for `stun`/`stun-auto`) across `l2tunnel-quic`, Hub v2 (`hub add-peer` defaults `stun-auto` server to `stun-prelude` client), Common CLI, and Desktop UI. Evidence: [QUIC obfs socket](../../crates/l2tunnel-quic/src/obfs_socket.rs), [QUIC owned endpoint](../../crates/l2tunnel-quic/src/owned_endpoint.rs), [QUIC tests](../../crates/l2tunnel-quic/src/tests.rs) (3/3 new loopback integration tests passing), and [netns receipt](../../work/bench-stun-pmtu-20261207/stun_pmtu_rss.json) (`hub_quic_stun_auto_mixed` concurrent `standard`, `stun-prelude`, and `stun` clients passing on one UDP listener).
+- [x] [CH-22] Add direct UDP `stun-like` cover (`Appearance::StunLike`, `ActiveCarrier::StunLike`, `CarrierTarget::UdpStunLike`) across `l2tunnel-cover`, Hub v2 (including shared UDP demux and best-effort 1-RTT bare RFC 8489 probe on connect), Common UDP/bootstrap accounting, live UDP cover switching, Share URIs, and Desktop UI. Evidence: [cover codec](../../crates/l2tunnel-cover/src/lib.rs), [Hub runtime](../../crates/l2tunnel-runtime/src/hub/mod.rs), [Hub tests](../../crates/l2tunnel-runtime/src/hub/tests.rs) (10/10 passing including live `tls-like -> stun-like` switch), and [netns receipt](../../work/bench-stun-pmtu-20261207/stun_pmtu_rss.json) (`hub_udp_stun_like_mtu1200` and `common_wizard_stun_like_mtu1200` passing).
+- [x] [CH-23] Add Linux `IP_MTU` socket/route probing (`query_socket_ip_mtu`, `probe_ipv4_route_mtu`) and automatic path MTU clamping across Hub `tcp` raw capsule, Hub `raw-packet` userspace TCP bootstrap and packet phase, Hub direct UDP carriers, reactive `EMSGSIZE` clamping in `run_fake_tcp_packet_session`, and automatic raw-capsule decline in Common `retained_tls_capsule`. Evidence: [Linux platform adapter](../../crates/l2tunnel-platform-linux/src/lib.rs) (6/6 tests), [retained TLS capsule](../../crates/l2tunnel-runtime/src/retained_tls_capsule.rs), [Hub raw listener](../../crates/l2tunnel-runtime/src/hub/raw_listener.rs), and [netns receipt](../../work/bench-stun-pmtu-20261207/stun_pmtu_rss.json) (`hub_raw_packet_mtu1200`, `hub_tcp_capsule_on_mtu1200`, `common_tcp_capsule_on_mtu1200_fallback` passing with zero `EMSGSIZE`).
+- [x] [CH-24] Reduce bundled default Common plan baseline memory from 16 Swift channels × 4,096 sources (`retained_bytes` 1.12 GiB) to 4 × 512 (`retained_bytes` 64 MiB, 1 Gbps rate ceiling preserved), add native `stun-like`, `https`, and `raw-packet` support (plus carrier-specific overhead tuning and concrete default UDP `server_bind`) to `wizard init` and `ShareProfile` import, and verify full regressions. Evidence: [default Common plan](../../crates/l2tunnel-client-core/resources/default_common_plan.json), [wizard](../../crates/l2tunnel-client-core/src/local/wizard.rs), [share URI](../../crates/l2tunnel-client-core/src/local/share_uri.rs); release `l2tunneld` SHA-256 `575c4160207e9280f2b49aa3009ebb1d0ffc2daaceac7dce03f1dd05347ede4c`, `l2tunnelctl` `fc514c854cc883d1e4579ccc517213f5fc6d919c6cf11ee48119915a99f8b234`; [13-cell speed receipt](../../work/bench-stun-pmtu-20261207/RESULTS.md) (`13/13` PASS, `477.36 Mbps` jumbo 9000/1400), [8-case netns & RSS receipt](../../work/bench-stun-pmtu-20261207/stun_pmtu_rss.json) (`8/8` PASS, live `RssAnon` `17.86–21.83 MiB`), [288-cell matrix + 5-probe receipt](../../work/packet-lab-stun-pmtu-20261207/RESULTS.md) (`288/288` executed, `0` failed, `36/36` `observe-all`, `5/5` probes PASS, zero leaked namespaces).

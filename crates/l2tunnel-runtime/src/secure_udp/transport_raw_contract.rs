@@ -295,6 +295,7 @@ pub(super) fn bind_covers(
             cover::Appearance::QuicLike => 1,
             cover::Appearance::MediaLike => 2,
             cover::Appearance::TlsLike => 3,
+            cover::Appearance::StunLike => 4,
         }]);
         for n in [
             config.limits().max_packet_bytes,

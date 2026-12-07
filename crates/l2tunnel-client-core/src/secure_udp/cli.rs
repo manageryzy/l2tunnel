@@ -370,11 +370,13 @@ fn selection_for(
         Some("quic-like" | "udp-obfs") => l2tunnel_cover::Appearance::QuicLike,
         Some("media-like") => l2tunnel_cover::Appearance::MediaLike,
         Some("tls-like") => l2tunnel_cover::Appearance::TlsLike,
+        Some("stun-like") => l2tunnel_cover::Appearance::StunLike,
         Some("tcp" | "quic" | "https") if maintained_selected => {
             match required(options, "--udp-cover")? {
                 "quic-like" => l2tunnel_cover::Appearance::QuicLike,
                 "media-like" => l2tunnel_cover::Appearance::MediaLike,
                 "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+                "stun-like" => l2tunnel_cover::Appearance::StunLike,
                 _ => return Err(input("maintained Common requires explicit bootstrap cover")),
             }
         }
@@ -383,9 +385,10 @@ fn selection_for(
                 "quic-like" => l2tunnel_cover::Appearance::QuicLike,
                 "media-like" => l2tunnel_cover::Appearance::MediaLike,
                 "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+                "stun-like" => l2tunnel_cover::Appearance::StunLike,
                 _ => {
                     return Err(input(
-                        "raw Common requires explicit inner quic-like, media-like or tls-like cover",
+                        "raw Common requires explicit inner quic-like, media-like, tls-like or stun-like cover",
                     ));
                 }
             }
@@ -395,9 +398,10 @@ fn selection_for(
                 "quic-like" => l2tunnel_cover::Appearance::QuicLike,
                 "media-like" => l2tunnel_cover::Appearance::MediaLike,
                 "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+                "stun-like" => l2tunnel_cover::Appearance::StunLike,
                 _ => {
                     return Err(input(
-                        "OpenVPN Common requires explicit inner cover quic-like, media-like or tls-like",
+                        "OpenVPN Common requires explicit inner cover quic-like, media-like, tls-like or stun-like",
                     ));
                 }
             }
@@ -1455,6 +1459,9 @@ fn parse_carrier_hardening(
         hardening.quic_wire_defense = match raw_def.trim().to_ascii_lowercase().as_str() {
             "standard" => l2tunnel_quic::QuicWireDefense::Standard,
             "prelude" => l2tunnel_quic::QuicWireDefense::default_prelude(),
+            "stun-prelude" => l2tunnel_quic::QuicWireDefense::StunPrelude,
+            "stun" | "stun-cover" => l2tunnel_quic::QuicWireDefense::StunCover,
+            "stun-auto" => l2tunnel_quic::QuicWireDefense::StunAuto,
             "obfs" => {
                 let raw_key = obfs_key.ok_or_else(|| {
                     input("--quic-wire-defense obfs requires --obfs-key HEX64 or --obfs-key-file PATH")
@@ -1468,7 +1475,7 @@ fn parse_carrier_hardening(
             }
             _ => {
                 return Err(input(
-                    "invalid --quic-wire-defense (expected standard|prelude|obfs)",
+                    "invalid --quic-wire-defense (expected standard|prelude|obfs|stun-prelude|stun|stun-auto)",
                 ));
             }
         };

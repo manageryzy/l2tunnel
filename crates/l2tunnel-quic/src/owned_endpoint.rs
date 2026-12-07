@@ -51,10 +51,23 @@ impl Drivers {
     }
 }
 /// References from Quinn runtime tasks cannot retain this application lifetime.
-pub(super) struct Owner(Arc<Lifetime>);
+pub(super) struct Owner {
+    lifetime: Arc<Lifetime>,
+    stun_prelude: Option<Arc<crate::obfs_socket::StunPreludeController>>,
+}
+impl Owner {
+    pub(super) async fn prepare_peer(&self, peer: SocketAddr, max_wait: std::time::Duration) {
+        if let Some(ctrl) = &self.stun_prelude {
+            ctrl.perform_exchange(peer, max_wait).await;
+        }
+    }
+}
 impl Clone for Owner {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            lifetime: self.lifetime.clone(),
+            stun_prelude: self.stun_prelude.clone(),
+        }
     }
 }
 struct Lifetime(Arc<Drivers>);
@@ -76,6 +89,7 @@ struct OwnedRuntime {
     drivers: Arc<Drivers>,
     wire_defense: QuicWireDefense,
     is_server: bool,
+    stun_prelude: Option<Arc<crate::obfs_socket::StunPreludeController>>,
 }
 impl Runtime for OwnedRuntime {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn AsyncTimer>> {
@@ -83,7 +97,12 @@ impl Runtime for OwnedRuntime {
     }
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         let base = TokioRuntime.wrap_udp_socket(socket)?;
-        crate::obfs_socket::DefenseUdpSocket::wrap(base, &self.wire_defense, self.is_server)
+        crate::obfs_socket::DefenseUdpSocket::wrap(
+            base,
+            &self.wire_defense,
+            self.is_server,
+            self.stun_prelude.clone(),
+        )
     }
     fn now(&self) -> Instant {
         TokioRuntime.now()
@@ -206,7 +225,7 @@ impl Drop for Driver {
 #[cfg(test)]
 impl Owner {
     pub(super) fn force_endpoint_first(&self) {
-        self.0
+        self.lifetime
             .0
             .endpoint_first
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -244,15 +263,23 @@ pub(super) fn from_std_socket(
         .and_then(|n| n.checked_add(1))
         .ok_or(Error::Configuration("QUIC driver capacity overflow"))?;
     let is_server = server.is_some();
+    let stun_prelude = (!is_server
+        && matches!(
+            wire_defense,
+            QuicWireDefense::StunPrelude | QuicWireDefense::StunAuto
+        ))
+    .then(crate::obfs_socket::StunPreludeController::new);
     let drivers = Arc::new(Drivers::new(limit));
-    let owner = Owner(Arc::new(Lifetime(drivers.clone())));
+    let owner = Owner {
+        lifetime: Arc::new(Lifetime(drivers.clone())),
+        stun_prelude: stun_prelude.clone(),
+    };
     socket.set_nonblocking(true)?;
     let mut endpoint_cfg = quinn::EndpointConfig::default();
-    if matches!(wire_defense, QuicWireDefense::DummyPrelude { .. }) {
-        // RFC 9287 Fixed-Bit greasing randomly clears bit 6 (0x40) on 50% of 1-RTT
-        // Short Header packets, colliding with DummyPrelude's `(byte[0] & 0xC0) == 0x00`
-        // discriminator on the server. Disable Fixed-Bit greasing under DummyPrelude so
-        // every genuine QUIC packet keeps bit 6 set and prelude stripping has 0% drops.
+    if wire_defense.requires_fixed_quic_bit() {
+        // RFC 9287 Fixed-Bit greasing randomly clears bit 6 (0x40) on 1-RTT Short Header
+        // packets. Disable Fixed-Bit greasing whenever RFC 7983 demultiplexing or prelude
+        // stripping is active so genuine QUIC packets keep bit 6 set.
         endpoint_cfg.grease_quic_bit(false);
     }
     let endpoint = quinn::Endpoint::new(
@@ -263,6 +290,7 @@ pub(super) fn from_std_socket(
             drivers,
             wire_defense,
             is_server,
+            stun_prelude,
         }),
     )?;
     Ok((endpoint, owner))
@@ -288,11 +316,15 @@ mod tests {
     #[tokio::test]
     async fn bounded_driver_set_rejects_excess_and_post_abandonment_spawns() -> io::Result<()> {
         let drivers = Arc::new(Drivers::new(1));
-        let owner = Owner(Arc::new(Lifetime(drivers.clone())));
+        let owner = Owner {
+            lifetime: Arc::new(Lifetime(drivers.clone())),
+            stun_prelude: None,
+        };
         let runtime = OwnedRuntime {
             drivers: drivers.clone(),
             wire_defense: QuicWireDefense::Standard,
             is_server: false,
+            stun_prelude: None,
         };
         let drops = Arc::new(AtomicUsize::new(0));
         runtime.spawn(pending(drops.clone()));
@@ -339,11 +371,15 @@ mod tests {
     async fn endpoint_first_teardown_polls_each_inner_driver_exactly_once() -> io::Result<()> {
         let drivers = Arc::new(Drivers::new(2));
         drivers.endpoint_first.store(true, Ordering::SeqCst);
-        let owner = Owner(Arc::new(Lifetime(drivers.clone())));
+        let owner = Owner {
+            lifetime: Arc::new(Lifetime(drivers.clone())),
+            stun_prelude: None,
+        };
         let runtime = OwnedRuntime {
             drivers: drivers.clone(),
             wire_defense: QuicWireDefense::Standard,
             is_server: false,
+            stun_prelude: None,
         };
         let endpoint_polls = Arc::new(AtomicUsize::new(0));
         let connection_polls = Arc::new(AtomicUsize::new(0));

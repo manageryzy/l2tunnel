@@ -1,6 +1,6 @@
 //! `wizard` local CLI command group:
 //! - `l2tunnelctl wizard crawl <DOMAIN[:PORT]> [--json]`
-//! - `l2tunnelctl wizard init --carrier quic-like|tls-like|media-like|openvpn-like|tcp|quic
+//! - `l2tunnelctl wizard init --carrier quic-like|tls-like|media-like|stun-like|openvpn-like|tcp|https|quic|raw-packet
 //!       --server IP:PORT --output DIR [--look-like DOMAIN] [--name NAME]
 //!       [--noise ik|ikpsk2] [--layer tun|tap] [--device-mtu N] [--path-mtu N]
 //!       [--tun-server CIDR] [--tun-client CIDR] [--server-bind IP:PORT]

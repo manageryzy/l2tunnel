@@ -177,6 +177,9 @@ impl ClientEndpoint {
         let cfg = session_config(base, profile)?;
         timeout(self.config.limits.handshake_timeout, async {
             let (conn_cfg, wire_name) = self.config.connect_config(name)?;
+            let prelude_budget = (self.config.limits.handshake_timeout / 4)
+                .min(std::time::Duration::from_millis(700));
+            self.owner.prepare_peer(peer, prelude_budget).await;
             let connection = self
                 .endpoint
                 .connect_with(conn_cfg, peer, &wire_name)

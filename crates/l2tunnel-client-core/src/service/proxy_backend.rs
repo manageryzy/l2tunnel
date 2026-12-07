@@ -131,7 +131,7 @@ impl ProxyFrame {
         let cover = |appearance| match appearance {
             l2tunnel_cover::Appearance::QuicLike => Some(local::ProxyCommonCover::QuicLike),
             l2tunnel_cover::Appearance::MediaLike => Some(local::ProxyCommonCover::MediaLike),
-            l2tunnel_cover::Appearance::TlsLike => None,
+            l2tunnel_cover::Appearance::TlsLike | l2tunnel_cover::Appearance::StunLike => None,
         };
         let requested_cover = cover(frame.requested_cover)?;
         let effective_cover = match frame.effective_cover {

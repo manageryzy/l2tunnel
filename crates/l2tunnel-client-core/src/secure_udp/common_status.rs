@@ -1387,6 +1387,7 @@ mod observe {
                 l2tunnel_cover::Appearance::QuicLike => "quic-like",
                 l2tunnel_cover::Appearance::MediaLike => "media-like",
                 l2tunnel_cover::Appearance::TlsLike => "tls-like",
+                l2tunnel_cover::Appearance::StunLike => "stun-like",
             };
             let original_carrier = profile
                 .carrier_binding()

@@ -702,6 +702,7 @@ pub fn parse_hub_carrier(carrier: &str) -> io::Result<ActiveCarrier> {
         "quic-like" => Ok(ActiveCarrier::QuicLike),
         "media-like" => Ok(ActiveCarrier::MediaLike),
         "tls-like" => Ok(ActiveCarrier::TlsLike),
+        "stun-like" => Ok(ActiveCarrier::StunLike),
         "openvpn-like" => Ok(ActiveCarrier::OpenVpnLike),
         "udp-obfs" => Ok(ActiveCarrier::UdpObfs),
         "tcp" => Ok(ActiveCarrier::TcpTls),
@@ -709,7 +710,7 @@ pub fn parse_hub_carrier(carrier: &str) -> io::Result<ActiveCarrier> {
         "quic" => Ok(ActiveCarrier::Quic),
         "raw-packet" => Ok(ActiveCarrier::RawPacket),
         other => Err(invalid(format!(
-            "invalid carrier '{other}' (expected quic-like|media-like|tls-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)"
+            "invalid carrier '{other}' (expected quic-like|media-like|tls-like|stun-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)"
         ))),
     }
 }
@@ -753,7 +754,8 @@ pub fn parse_quic_disguise(
     }
 }
 
-/// Parse a `quic_wire_defense` setting (`"standard"`, `"prelude"`, or `"obfs"`).
+/// Parse a `quic_wire_defense` setting
+/// (`"standard"`, `"prelude"`, `"obfs"`, `"stun-prelude"`, `"stun"`, or `"stun-auto"`).
 pub fn parse_quic_wire_defense(
     text: &str,
     obfs_key_hex: Option<&str>,
@@ -761,6 +763,9 @@ pub fn parse_quic_wire_defense(
     match text.trim().to_ascii_lowercase().as_str() {
         "" | "standard" => Ok(l2tunnel_quic::QuicWireDefense::Standard),
         "prelude" => Ok(l2tunnel_quic::QuicWireDefense::default_prelude()),
+        "stun-prelude" => Ok(l2tunnel_quic::QuicWireDefense::StunPrelude),
+        "stun" | "stun-cover" => Ok(l2tunnel_quic::QuicWireDefense::StunCover),
+        "stun-auto" => Ok(l2tunnel_quic::QuicWireDefense::StunAuto),
         "obfs" => {
             let hex = obfs_key_hex.ok_or_else(|| {
                 invalid("quic_wire_defense='obfs' requires a 64-hex obfuscation key")
@@ -774,7 +779,7 @@ pub fn parse_quic_wire_defense(
             })
         }
         other => Err(invalid(format!(
-            "invalid quic_wire_defense '{other}' (expected standard|prelude|obfs)"
+            "invalid quic_wire_defense '{other}' (expected standard|prelude|obfs|stun-prelude|stun|stun-auto)"
         ))),
     }
 }
@@ -1660,6 +1665,10 @@ impl HubClientFileConfig {
             "tls-like" => HubClientCarrier::Udp {
                 remote: self.remote,
                 appearance: Appearance::TlsLike,
+            },
+            "stun-like" => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::StunLike,
             },
             "openvpn-like" => HubClientCarrier::OpenVpnLike {
                 remote: self.remote,
@@ -2772,7 +2781,11 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
         },
         tls_fragment_hello: false,
         quic_disguise: server_cfg.quic_disguise.clone(),
-        quic_wire_defense: server_cfg.quic_wire_defense.clone(),
+        quic_wire_defense: if server_cfg.quic_wire_defense == "stun-auto" {
+            "stun-prelude".to_owned()
+        } else {
+            server_cfg.quic_wire_defense.clone()
+        },
         quic_prefer_low_sport: false,
         tcp_raw_capsule: server_cfg.tcp_raw_capsule.clone(),
     };

@@ -85,7 +85,7 @@ pub(super) const HELP: &str =
       (SOCKS5 entry over a connected client TCP-proxy profile; non-loopback listen
        addresses require an explicit --allow CIDR list)
   carrier show
-  carrier switch --target quic-like|media-like|tls-like
+  carrier switch --target quic-like|media-like|tls-like|stun-like
       (live make-before-break UDP carrier/cover switch inside the active session
        without reconnecting or dropping inner flows)
   test speed [--download] [--streams 1..8] [--seconds 1..30] [--detach]
@@ -118,7 +118,7 @@ pub(super) const HELP: &str =
        evaluation and exact minimal TUN route compilation)
   wizard crawl DOMAIN[:PORT] [--timeout 1..15]
       (read-only TLS 1.3 + UDP/QUIC appearance probe of a public cover domain, e.g. google.com)
-  wizard init --carrier quic-like|tls-like|media-like|openvpn-like|tcp|quic --server IP:PORT --output DIR
+  wizard init --carrier quic-like|tls-like|media-like|stun-like|openvpn-like|tcp|https|quic|raw-packet --server IP:PORT --output DIR
               [--look-like DOMAIN] [--name NAME] [--noise ik|ikpsk2] [--layer tun|tap]
               [--device-mtu N] [--path-mtu N] [--tun-server CIDR] [--tun-client CIDR]
               [--server-bind IP:PORT] [--client-bind IP:PORT] [--offline]
@@ -129,7 +129,7 @@ pub(super) const HELP: &str =
            [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--quic-bind IP:PORT] [--vxlan-bind IP:PORT]
            [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
            [--domain ID[:VNI[:TAP]],...] [--ext-vtep DOM:PEER:IP:PORT,...] [--host-tun VRF:DEV,...] [--igmp-snooping]
-  hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|tcp|quic --remote IP:PORT
+  hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|stun-like|tcp|https|quic|raw-packet --remote IP:PORT
                [--device DEV] [--domain-id ID] [--forced-vni VNI] [--vlan-trunk VID:DOM:VNI,...]
                [--allowed-macs MAC,...] [--client-isolation] [--max-macs N]
                [--allowed-ips CIDR,...] [--assigned-ipv4 IP] [--assigned-ipv6 IP] [--vrf-id N]

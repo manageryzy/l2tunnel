@@ -255,9 +255,12 @@ pub fn show(
                                 ("quic-like", "quic-like (UDP QUIC cover, NAT-friendly)"),
                                 ("tls-like", "tls-like (UDP TLS cover, NAT-friendly)"),
                                 ("media-like", "media-like (UDP RTP/media cover)"),
+                                ("stun-like", "stun-like (UDP RFC 8489 STUN cover)"),
                                 ("openvpn-like", "openvpn-like (UDP + TLS 1.3 SNI + Pin)"),
                                 ("tcp", "tcp (TCP/TLS 1.3 + SNI + Pin)"),
+                                ("https", "https (HTTPS / HTTP/2 + SNI + Pin)"),
                                 ("quic", "quic (Genuine Quinn QUIC + Pin)"),
+                                ("raw-packet", "raw-packet (Fake TCP IPv4 + SNI + Pin)"),
                             ] {
                                 ui.selectable_value(&mut state.wizard.carrier, val.to_owned(), desc);
                             }

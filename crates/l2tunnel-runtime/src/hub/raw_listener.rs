@@ -301,10 +301,20 @@ async fn handle_raw_client(
     let idle_ms = u64::try_from(handshake_timeout.as_millis())
         .unwrap_or(15_000)
         .max(4_000);
+    let observed_route_mtu = l2tunnel_platform_linux::probe_ipv4_route_mtu(client_v4).ok();
+    let bootstrap_mtu =
+        observed_route_mtu.map_or(1400, |m| 1400_usize.min(usize::from(m)).max(576));
+    let mut effective_policy = transport_policy;
+    if let Some(mtu) = observed_route_mtu {
+        effective_policy.max_path_mtu = effective_policy
+            .max_path_mtu
+            .min(mtu)
+            .max(l2tunnel_hub::MIN_HUB_MTU);
+    }
     let tcp_cfg = l2tunnel_raw_tcp::Config {
         local: local_v4,
         peer: client_v4,
-        mtu: 1400,
+        mtu: bootstrap_mtu,
         send_bytes: 65_535,
         receive_bytes: 65_535,
         packet_slots: 64,
@@ -398,7 +408,7 @@ async fn handle_raw_client(
             };
             let neg = HubNegotiatedProfile::negotiate(
                 offer.as_ref(),
-                &transport_policy,
+                &effective_policy,
                 record.quotas.max_bps,
                 ActiveCarrier::RawPacket,
                 None,
@@ -577,9 +587,14 @@ pub async fn connect_hub_raw_packet(
             "raw-packet hub client requires an IPv4 remote address",
         ));
     };
-    // Resolve local IPv4 source address toward `remote_v4` via an unconnected UDP route lookup.
+    // Resolve local IPv4 source address and cached kernel IP_MTU toward `remote_v4`
+    // via a local connected UDP route lookup (emits zero packets).
     let route_probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
     route_probe.connect(remote_v4)?;
+    let observed_route_mtu = {
+        use std::os::fd::AsFd;
+        l2tunnel_platform_linux::query_socket_ip_mtu(route_probe.as_fd()).ok()
+    };
     let local_ip = match route_probe.local_addr()? {
         SocketAddr::V4(v4) => *v4.ip(),
         SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
@@ -651,10 +666,12 @@ pub async fn connect_hub_raw_packet(
     let idle_ms = u64::try_from(handshake_timeout.as_millis())
         .unwrap_or(15_000)
         .max(4_000);
+    let bootstrap_mtu =
+        observed_route_mtu.map_or(1400, |m| 1400_usize.min(usize::from(m)).max(576));
     let tcp_cfg = l2tunnel_raw_tcp::Config {
         local: local_v4,
         peer: remote_v4,
-        mtu: 1400,
+        mtu: bootstrap_mtu,
         send_bytes: 65_535,
         receive_bytes: 65_535,
         packet_slots: 64,
@@ -717,7 +734,10 @@ pub async fn connect_hub_raw_packet(
         &mut rng,
     )
     .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    if let Some(offer) = transport_offer {
+    if let Some(mut offer) = transport_offer {
+        if let Some(mtu) = observed_route_mtu {
+            offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
+        }
         let encoded = offer.encode().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("hub offer: {e:?}"))
         })?;

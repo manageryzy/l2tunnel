@@ -15,29 +15,38 @@ and the v1 handshake unchanged.
      `l2tunnel_hub::PeerRegistry`, and echoes read-only server-assigned debug
      metadata (`AssignedDebugInfo`: `forced_vni`, `domain_id`, `vrf_id`,
      `assigned_ipv4/v6`, `isolated`, `peer_name`) encrypted inside Message 2.
-   - One `HubServer` simultaneously accepts all 7 carriers into the exact same
+   - One `HubServer` simultaneously accepts all mixed carriers into the exact same
      L2/VXLAN or L3 fabric via bounded drop-tail `VirtualPort`s:
-     UDP cover appearances (`quic-like`, `media-like`, `tls-like`) and real
-     OpenVPN-like (`openvpn-like`: `P_CONTROL_HARD_RESET_CLIENT_V2`/`SERVER_V2`,
+     UDP cover appearances (`quic-like`, `media-like`, `tls-like`, and RFC 8489
+     `stun-like` with 8-byte `SessionCid` in `txid[0..8]`, bare fingerprinted
+     `0x0001 -> 0x0101 + XOR-MAPPED-ADDRESS + FINGERPRINT` probe responses, and
+     a best-effort 1-RTT client connect probe) and real OpenVPN-like
+     (`openvpn-like`: `P_CONTROL_HARD_RESET_CLIENT_V2`/`SERVER_V2`,
      `P_CONTROL_V1`, `P_DATA_V2` with 24-bit peer ID) coexisting on a single
      shared UDP socket ($O(1)$ demux by server-assigned 64-bit `SessionCid`,
      32-bit `SessionSsrc`, or 24-bit OpenVPN `peer_id`, sharded onto dedicated
      per-peer workers with `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` and 64-packet
-     batch `try_recv_from`), TCP/TLS 1.3 (`--sni` + `--server-pin`,
-     `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, 64-frame coalesced stream writes, plus
-     Linux/Android IPv4 single-connection zero-`iptables` raw TCP capsule
-     negotiation via capability bit `TCP_RAW_CAPSULE = 1 << 10`: real TCP + TLS
-     1.3 + Noise v2 handshake, then `SO_ATTACH_FILTER` BPF-silenced `TcpStream`
-     + shared `SOCK_RAW` TLS 1.3 Application Data `0x17 0x03 0x03 <len>` cover
-     with mandatory inner Noise AEAD and automatic kernel TLS 1.3 fallback when
-     unprivileged, non-Linux, IPv6, or connecting to legacy `v0.3.0` peers),
-     genuine Quinn `quic` (`TunnelBbr` loss-tolerant BBR congestion control,
+     batch `try_recv_from`), full-packet ChaCha20-XOR `udp-obfs`, TCP/TLS 1.3
+     (`--sni` + `--server-pin`, `TCP_NODELAY`, `TCP_NOTSENT_LOWAT`, 64-frame
+     coalesced stream writes, plus optional opt-in Linux/Android IPv4
+     single-connection zero-`iptables` raw TCP capsule negotiation via
+     capability bit `TCP_RAW_CAPSULE = 1 << 10`, defaulting to `off`, with real
+     TCP + TLS 1.3 + Noise v2 handshake, `SO_ATTACH_FILTER` BPF-silenced
+     `TcpStream` + shared `SOCK_RAW` TLS 1.3 Application Data `0x17 0x03 0x03 <len>`
+     cover, mandatory inner Noise AEAD, automatic Linux `IP_MTU` clamping, and
+     automatic kernel TLS 1.3 fallback), genuine HTTP/2 `https`, genuine Quinn
+     `quic` (`TunnelBbr` loss-tolerant and policer-aware BBR congestion control,
      UDP GSO disabled via `enable_segmentation_offload(false)`, 4 MiB windows,
      parallel `accept_incoming()`, RFC 9221 `DATAGRAM` data plane decoupled into
-     64-datagram batched reader + backpressured `send_raw_wait` writer tasks),
-     and Linux/Android Fake TCP `raw-packet` (real userspace 3-way TCP +
-     TLS 1.3 + Noise v2 over a non-listening `SO_MARK` raw socket transitioning
-     into ACK-independent Fake TCP packet phase with optional `tls-like` cover).
+     64-datagram batched reader + backpressured `send_raw_wait` writer tasks,
+     optional RFC 9114 HTTP/3 framing, `keyed-obfs`, and RFC 7983
+     `stun-prelude` / `stun` / backward-compatible server `stun-auto`
+     multiplexing where `hub add-peer` defaults `stun-auto` servers to
+     `stun-prelude` clients), and Linux/Android Fake TCP `raw-packet` (real
+     userspace 3-way TCP + TLS 1.3 + Noise v2 over a non-listening `SO_MARK`
+     raw socket transitioning into ACK-independent Fake TCP packet phase with
+     optional `tls-like` cover, automatic Linux route-MTU clamping, and reactive
+     `EMSGSIZE` `path_mtu` clamping).
    - **Hub v2 Transport Negotiation & Unified P2P Data/Control Plane (`l2tunnel-hub::transport_profile`, `l2tunnel-runtime::hub::session_pipeline`):**
      - Backward-compatible M1 `HubClientOffer` (`L2HC`, 36 B) and M2
        `HubNegotiatedProfile` (`L2HP`, 40 B under `AssignedDebugInfo` flag
@@ -52,7 +61,7 @@ and the v1 handshake unchanged.
        with optional explicit cap), keepalive/RTT/dead-peer expiry, live
        in-band tuning (`fec`, `compression`, `device_mtu`, `path_mtu`,
        `rate_budget_bps`), live UDP cover switching (`quic-like` / `media-like`
-       / `tls-like`), remote CSR meters, in-band tunnel ping/speed tests, and
+       / `tls-like` / `stun-like`), remote CSR meters, in-band tunnel ping/speed tests, and
        live `add_peer` / `revoke_peer` without restarting the hub.
      - Unified into `l2tunneld daemon` (`ProfileRole::{HubConnect, HubServe}`),
        Local API v5 (`HubStatusSnapshot`, `metrics`, local+remote `meters`,

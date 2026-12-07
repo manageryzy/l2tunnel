@@ -345,6 +345,7 @@ impl HubClientOffer {
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike
+            | ActiveCarrier::StunLike
             | ActiveCarrier::OpenVpnLike
             | ActiveCarrier::UdpObfs
             | ActiveCarrier::RawPacket => Self {
@@ -632,6 +633,7 @@ impl HubNegotiatedProfile {
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike
+            | ActiveCarrier::StunLike
             | ActiveCarrier::OpenVpnLike
             | ActiveCarrier::UdpObfs
             | ActiveCarrier::RawPacket => true,
@@ -666,14 +668,15 @@ impl HubNegotiatedProfile {
             ActiveCarrier::Quic => 0, // Quinn max_datagram_size already excludes QUIC header
             ActiveCarrier::TcpTls => {
                 if use_tcp_raw_capsule {
-                    80 // IPv4(20) + TCP(20) + TLS-cover(5) + AEAD(26) + tag/framing
+                    88 // IPv4(20) + TCP(20) + TLS-cover(5) + AEAD/HMAC(<=42) + framing
                 } else {
                     16
                 }
             }
             ActiveCarrier::HttpsH2 => 24,
-            ActiveCarrier::RawPacket => 80,
+            ActiveCarrier::RawPacket => 88,
             ActiveCarrier::UdpObfs => 104, // IP(20/40)+UDP(8)+ObfsSalt(8)+InnerCid(9)+AEAD(<=26)+headroom
+            ActiveCarrier::StunLike => 116, // IP(20/40)+UDP(8)+STUN(<=35)+AEAD(<=26)+Ctrl(2)+headroom
             ActiveCarrier::QuicLike
             | ActiveCarrier::MediaLike
             | ActiveCarrier::TlsLike

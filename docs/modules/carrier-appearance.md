@@ -118,6 +118,28 @@ formats and browser interoperability are not implemented here. RTP header parsin
 media endpoint interoperability and classifier behavior are separate claims.
 [RTP fixed header](https://www.rfc-editor.org/rfc/rfc3550.html#section-5.1)
 
+## Subsequent appearances (`tls-like` and `stun-like`)
+
+Later extensions added two bounded, allocation-free, zero-`unsafe` `#![no_std]`
+profiles under the same `Config` / `Error` trust boundary (preserving the
+historical `CVR-01..CVR-05` record below):
+
+- **`Appearance::TlsLike` (`tls-like`):** 17-byte TLS 1.3 Application Data
+  record layout over UDP (`TLS_OVERHEAD = 17`), carrying the connection ID and
+  4-byte outer packet number without fabricating TLS cryptographic protection.
+- **`Appearance::StunLike` (`stun-like`, `l2tunnel-cover::stun`, `CH-20`, `CH-22`):**
+  RFC 8489 STUN Binding framing (`0x0001` Request / `0x0101` Response, magic
+  cookie `0x2112A442`) with `txid[0..8]` holding the 8-byte connection ID and
+  `txid[8..12]` holding the big-endian `PacketNumber`, opaque inner bytes inside
+  comprehension-optional attribute `0x8026` padded to a 4-byte boundary, and a
+  trailing IEEE 802.3 CRC-32 `FINGERPRINT` (`0x8028`, XOR `0x5354554E`). Wire
+  overhead is `32..=35` bytes (`STUN_OVERHEAD = 35` ceiling). The companion
+  `l2tunnel-cover::stun` module also provides RFC 5769-verified bare Binding
+  Request/Response helpers with `XOR-MAPPED-ADDRESS` (`0x0020`, IPv4/IPv6),
+  RFC 5780 `PADDING` (`0x0026`), and RFC 7983 `is_stun_packet` first-byte
+  demuxing (`0x00..=0x03`) used by `l2tunnel-quic`. This is bounded framing and
+  NAT-traversal probing, not a full ICE/TURN/WebRTC stack.
+
 ## Bounds, errors and trust
 
 `max_packet_bytes` is the complete encoded UDP payload ceiling, excluding IP/UDP

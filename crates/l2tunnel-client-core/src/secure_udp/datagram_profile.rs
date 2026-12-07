@@ -163,11 +163,13 @@ impl Common {
             l2tunnel_cover::Appearance::QuicLike => 13,
             l2tunnel_cover::Appearance::MediaLike => 14,
             l2tunnel_cover::Appearance::TlsLike => l2tunnel_cover::TLS_OVERHEAD,
+            l2tunnel_cover::Appearance::StunLike => l2tunnel_cover::STUN_OVERHEAD,
         };
         let handshake_header = match self.appearance {
             l2tunnel_cover::Appearance::QuicLike => 30,
             l2tunnel_cover::Appearance::MediaLike => 14,
             l2tunnel_cover::Appearance::TlsLike => l2tunnel_cover::TLS_OVERHEAD,
+            l2tunnel_cover::Appearance::StunLike => l2tunnel_cover::STUN_OVERHEAD,
         };
         let ids = |domain: &[u8]| -> io::Result<[u8; 8]> {
             public_digest(domain, peers)[..8]

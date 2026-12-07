@@ -1325,6 +1325,24 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
         .ok_or_else(|| io::Error::other("alice closed"))?;
     assert_eq!(got2, p2);
 
+    alice
+        .switch_udp_cover(Appearance::StunLike, Duration::from_secs(2))
+        .await?;
+    let p3 = ipv4_pkt(ip_a, ip_b, 17, 64, 5557);
+    assert!(alice.send_packet(p3.clone()));
+    let got3 = tokio::time::timeout(Duration::from_secs(2), bob.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bob missed stun-like pkt"))?
+        .ok_or_else(|| io::Error::other("bob closed"))?;
+    assert_eq!(got3, p3);
+    let p4 = ipv4_pkt(ip_b, ip_a, 17, 64, 5558);
+    assert!(bob.send_packet(p4.clone()));
+    let got4 = tokio::time::timeout(Duration::from_secs(2), alice.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "alice missed stun-like pkt"))?
+        .ok_or_else(|| io::Error::other("alice closed"))?;
+    assert_eq!(got4, p4);
+
     // 2. Live tuning (FEC 1/3 + LZ4 + jumbo 9000 MTU + 200 Mbps rate budget) on QUIC DATAGRAM!
     let tuned = bob
         .live_tune(

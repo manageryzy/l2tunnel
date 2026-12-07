@@ -1896,6 +1896,7 @@ fn setup_with_physical_overhead(
         cover::Appearance::QuicLike => 30,
         cover::Appearance::MediaLike => cover::MEDIA_OVERHEAD,
         cover::Appearance::TlsLike => cover::TLS_OVERHEAD,
+        cover::Appearance::StunLike => cover::STUN_OVERHEAD,
     };
     let protected = config
         .gate
@@ -1904,15 +1905,20 @@ fn setup_with_physical_overhead(
         .checked_add(gate::CONTROL_OVERHEAD + l2tunnel_recovery::DATA_HEADER_BYTES + 1)
         .ok_or(Error::Configuration("bootstrap lengths"))?;
     let actual_overhead = config.cover.overhead(cover::Phase::Handshake, protected)?;
+    let gate_overhead = config
+        .cover
+        .overhead(cover::Phase::Handshake, gate::GATE_BYTES + 1)?;
     let max_wire = protected
         .checked_add(actual_overhead)
         .ok_or(Error::Configuration("covered lengths"))?;
+    let overhead_matches = if config.cover.appearance() == cover::Appearance::StunLike {
+        // STUN attributes pad to a 4-byte boundary, so exact overhead is 32..=35 bytes.
+        actual_overhead <= cover_bytes && gate_overhead <= cover_bytes
+    } else {
+        actual_overhead == cover_bytes && gate_overhead == cover_bytes
+    };
     if config.gate.outer_overhead != physical + 1 + cover_bytes
-        || actual_overhead != cover_bytes
-        || config
-            .cover
-            .overhead(cover::Phase::Handshake, gate::GATE_BYTES + 1)?
-            != cover_bytes
+        || !overhead_matches
         || max_wire > config.cover.limits().max_packet_bytes
         || max_wire
             .checked_add(physical)
@@ -1938,6 +1944,7 @@ fn setup_with_physical_overhead(
             cover::Appearance::QuicLike => 1,
             cover::Appearance::MediaLike => 2,
             cover::Appearance::TlsLike => 3,
+            cover::Appearance::StunLike => 4,
         },
     ]);
     for field in [

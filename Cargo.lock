@@ -2564,6 +2564,7 @@ dependencies = [
  "bytes",
  "l2tunnel-auth",
  "l2tunnel-core",
+ "l2tunnel-cover",
  "l2tunnel-device",
  "l2tunnel-security",
  "quinn",

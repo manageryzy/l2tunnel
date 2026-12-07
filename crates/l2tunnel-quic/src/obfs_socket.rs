@@ -10,9 +10,23 @@
 //! - [`QuicWireDefense::KeyedObfs`] (keyed per-datagram ChaCha20 XOR via
 //!   [`l2tunnel_security::udp_obfs::UdpObfs`]): masks every QUIC packet including
 //!   Initial / version headers into uniform-entropy UDP datagrams.
+//! - [`QuicWireDefense::StunPrelude`]: RFC 7983 multiplexed RFC 8489 STUN Binding
+//!   exchange (`0x0001` / `0x0101` with `XOR-MAPPED-ADDRESS` and `FINGERPRINT`)
+//!   before QUIC Initial plus periodic RFC 7675 consent refreshes, with zero
+//!   per-packet overhead on QUIC datagrams.
+//! - [`QuicWireDefense::StunCover`]: per-datagram RFC 8489 STUN Binding
+//!   encapsulation (`0x0001` / `0x0101` with paired transaction IDs,
+//!   `XOR-MAPPED-ADDRESS`, RFC 5780 `PADDING`, and `FINGERPRINT`).
+//! - [`QuicWireDefense::StunAuto`]: server-side RFC 7983 auto-demultiplexing
+//!   supporting standard QUIC, `stun-prelude`, and `stun` clients simultaneously
+//!   on the same UDP socket (acts as `StunPrelude` if selected on a client).
 //! - [`bind_client_udp_for_remote`]: samples local ephemeral ports with
 //!   `sport <= dport` when `dport > 1024`.
 
+use l2tunnel_cover::stun::{
+    self, ATTR_PADDING, BARE_REQUEST_BYTES, BARE_RESPONSE_V6_BYTES, MSG_BINDING_REQUEST,
+    MSG_BINDING_RESPONSE, MappedAddr, RESPONSE_V6_PAYLOAD_MAX_OVERHEAD,
+};
 use l2tunnel_security::udp_obfs::{OBFS_SALT_BYTES, UdpObfs};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
@@ -20,7 +34,7 @@ use quinn::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -29,6 +43,7 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 /// Default minimum random dummy-prelude payload length in bytes.
@@ -39,6 +54,20 @@ pub const DEFAULT_PRELUDE_MAX_BYTES: usize = 128;
 pub const MAX_PRELUDE_BYTES: usize = 512;
 const PRELUDE_TTL: Duration = Duration::from_secs(60);
 const PRELUDE_MAX_DESTS: usize = 256;
+/// RFC 7675 STUN consent freshness interval (slightly under the 30 s default).
+const STUN_CONSENT_INTERVAL: Duration = Duration::from_secs(25);
+/// Minimum interval between server-initiated reverse STUN Binding checks per peer.
+const STUN_REVERSE_CHECK_COOLDOWN: Duration = Duration::from_secs(10);
+/// Maximum concurrent peer entries tracked for STUN transaction pairing and auto-demux.
+const MAX_STUN_PEERS: usize = 4096;
+/// Idle expiration for tracked STUN peer entries.
+const STUN_PEER_TTL: Duration = Duration::from_secs(180);
+/// Bounded recent unmatched inbound STUN Binding Request transaction IDs per peer.
+const MAX_PENDING_TXIDS: usize = 64;
+/// Bounded recent outbound prelude transaction IDs per destination.
+const MAX_PRELUDE_TXIDS: usize = 4;
+/// Stack-allocated STUN wrap buffer threshold to avoid per-packet heap allocation on the hot path.
+const STUN_STACK_BUF_BYTES: usize = 2048;
 
 /// Outer UDP wire defense applied beneath Quinn's [`AsyncUdpSocket`] boundary.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -56,11 +85,21 @@ pub enum QuicWireDefense {
         max_bytes: usize,
     },
     /// Full-packet ChaCha20 XOR obfuscation (`UdpObfs`, +8 B random salt per packet),
-    /// eliminating all cleartext QUIC headers and TLS SNI on the wire.
+    /// masking QUIC headers on the wire.
     KeyedObfs {
         /// 32-byte non-zero pre-shared obfuscation key.
         key: Zeroizing<[u8; 32]>,
     },
+    /// RFC 7983 multiplexed RFC 8489 STUN Binding exchange before QUIC Initial plus
+    /// periodic RFC 7675 consent refreshes, with zero per-packet data overhead.
+    StunPrelude,
+    /// Per-datagram RFC 8489 STUN Binding encapsulation (`0x0001` / `0x0101` with paired
+    /// transaction IDs, `XOR-MAPPED-ADDRESS`, `PADDING`, and `FINGERPRINT`).
+    StunCover,
+    /// Server-side RFC 7983 auto-demultiplexing serving `Standard`, `StunPrelude`, and
+    /// `StunCover` clients concurrently on the same UDP port. On a client endpoint this
+    /// behaves identically to [`QuicWireDefense::StunPrelude`].
+    StunAuto,
 }
 
 impl fmt::Debug for QuicWireDefense {
@@ -76,6 +115,9 @@ impl fmt::Debug for QuicWireDefense {
                 .field("max_bytes", max_bytes)
                 .finish(),
             Self::KeyedObfs { .. } => f.write_str("QuicWireDefense::KeyedObfs([REDACTED])"),
+            Self::StunPrelude => f.write_str("QuicWireDefense::StunPrelude"),
+            Self::StunCover => f.write_str("QuicWireDefense::StunCover"),
+            Self::StunAuto => f.write_str("QuicWireDefense::StunAuto"),
         }
     }
 }
@@ -89,18 +131,27 @@ impl QuicWireDefense {
         }
     }
 
-    /// Extra outer wire bytes added to every QUIC UDP datagram (`8` for `KeyedObfs`, `0` otherwise).
+    /// Extra outer wire bytes added to every QUIC UDP datagram.
     pub const fn wire_overhead_bytes(&self) -> usize {
         match self {
-            Self::Standard | Self::DummyPrelude { .. } => 0,
+            Self::Standard | Self::DummyPrelude { .. } | Self::StunPrelude => 0,
             Self::KeyedObfs { .. } => OBFS_SALT_BYTES,
+            Self::StunCover | Self::StunAuto => RESPONSE_V6_PAYLOAD_MAX_OVERHEAD,
         }
+    }
+
+    /// Whether RFC 9287 Fixed-Bit greasing must be disabled for clean RFC 7983 demultiplexing.
+    pub const fn requires_fixed_quic_bit(&self) -> bool {
+        matches!(
+            self,
+            Self::DummyPrelude { .. } | Self::StunPrelude | Self::StunCover | Self::StunAuto
+        )
     }
 
     /// Validate bounds and key non-zeroness.
     pub fn validate(&self) -> Result<(), crate::Error> {
         match self {
-            Self::Standard => Ok(()),
+            Self::Standard | Self::StunPrelude | Self::StunCover | Self::StunAuto => Ok(()),
             Self::DummyPrelude {
                 min_bytes,
                 max_bytes,
@@ -160,6 +211,464 @@ pub fn bind_client_udp_for_remote(
     Ok((sock, actual <= dport))
 }
 
+#[derive(Default)]
+struct PreludePeerEntry {
+    last_sent: Option<Instant>,
+    last_confirmed: Option<Instant>,
+    pending_txids: VecDeque<[u8; 12]>,
+}
+
+/// Shared handle coordinating a bounded client-side RFC 8489 STUN Binding exchange
+/// on the exact bound Quinn UDP socket before `ClientEndpoint::connect` emits QUIC Initial.
+#[derive(Default)]
+pub(super) struct StunPreludeController {
+    socket: Mutex<Option<Arc<dyn AsyncUdpSocket>>>,
+    peers: Mutex<HashMap<SocketAddr, PreludePeerEntry>>,
+    notify: Notify,
+}
+
+impl fmt::Debug for StunPreludeController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StunPreludeController")
+    }
+}
+
+impl StunPreludeController {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn attach_socket(&self, socket: Arc<dyn AsyncUdpSocket>) {
+        let mut guard = match self.socket.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(socket);
+    }
+
+    fn record_outbound_txid(&self, peer: SocketAddr, txid: [u8; 12], now: Instant) {
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if map.len() >= PRELUDE_MAX_DESTS && !map.contains_key(&peer) {
+            map.retain(|_, entry| {
+                entry
+                    .last_sent
+                    .is_some_and(|ts| now.saturating_duration_since(ts) < STUN_PEER_TTL)
+            });
+            if map.len() >= PRELUDE_MAX_DESTS
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_sent)
+                    .map(|(addr, _)| *addr)
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(peer).or_default();
+        entry.last_sent = Some(now);
+        if entry.pending_txids.len() >= MAX_PRELUDE_TXIDS {
+            entry.pending_txids.pop_front();
+        }
+        entry.pending_txids.push_back(txid);
+    }
+
+    fn needs_consent_refresh(&self, peer: SocketAddr, now: Instant) -> bool {
+        let map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        map.get(&peer)
+            .and_then(|entry| entry.last_sent)
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= STUN_CONSENT_INTERVAL)
+    }
+
+    fn is_confirmed_since(&self, peer: SocketAddr, since: Instant) -> bool {
+        let map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        map.get(&peer)
+            .and_then(|entry| entry.last_confirmed)
+            .is_some_and(|ts| ts >= since)
+    }
+
+    fn on_binding_response(&self, src: SocketAddr, txid: [u8; 12]) {
+        let now = Instant::now();
+        let matched = {
+            let mut map = match self.peers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let lookup_key = if map.contains_key(&src) {
+                Some(src)
+            } else {
+                // Handle dual-stack IPv4-mapped IPv6 addresses reported by `recvmsg`.
+                unmap_v4_addr(src).filter(|v4| map.contains_key(v4))
+            };
+            if let Some(key) = lookup_key
+                && let Some(entry) = map.get_mut(&key)
+                && let Some(pos) = entry.pending_txids.iter().position(|t| *t == txid)
+            {
+                entry.pending_txids.remove(pos);
+                entry.last_confirmed = Some(now);
+                entry.last_sent = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if matched {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn send_bare_request(&self, sock: &dyn AsyncUdpSocket, peer: SocketAddr) -> io::Result<()> {
+        let txid = random_txid()?;
+        let mut req = [0_u8; BARE_REQUEST_BYTES];
+        let n = stun::encode_bare_binding_request(txid, &mut req)
+            .map_err(|e| io::Error::other(format!("stun request encode: {e:?}")))?;
+        let now = Instant::now();
+        self.record_outbound_txid(peer, txid, now);
+        let tx = Transmit {
+            destination: peer,
+            ecn: None,
+            contents: &req[..n],
+            segment_size: None,
+            src_ip: None,
+        };
+        match sock.try_send(&tx) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Ok(mut map) = self.peers.lock()
+                    && let Some(entry) = map.get_mut(&peer)
+                {
+                    entry.pending_txids.retain(|t| *t != txid);
+                    if entry.pending_txids.is_empty() {
+                        entry.last_sent = None;
+                    }
+                }
+                Err(e)
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Perform up to two RFC 8489 STUN Binding Request/Response probes on the bound socket
+    /// before QUIC Initial is transmitted. Always returns within `max_wait` (best-effort so
+    /// a lost probe never blocks QUIC indefinitely).
+    pub(super) async fn perform_exchange(&self, peer: SocketAddr, max_wait: Duration) {
+        if max_wait.is_zero() {
+            return;
+        }
+        let sock = {
+            let guard = match self.socket.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.clone()
+        };
+        let Some(sock) = sock else {
+            return;
+        };
+        let started = Instant::now();
+        let deadline = started + max_wait;
+        let attempt_wait =
+            (max_wait / 2).clamp(Duration::from_millis(80), Duration::from_millis(350));
+
+        for _ in 0..2 {
+            let now = Instant::now();
+            if now >= deadline || self.is_confirmed_since(peer, started) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Err(err) = self.send_bare_request(sock.as_ref(), peer) {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    tokio::time::sleep(Duration::from_millis(20).min(deadline - now)).await;
+                    continue;
+                }
+                return;
+            }
+            if self.is_confirmed_since(peer, started) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = attempt_wait.min(remaining);
+            if wait.is_zero() {
+                return;
+            }
+            let _ = tokio::time::timeout(wait, notified).await;
+            if self.is_confirmed_since(peer, started) {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PeerWireMode {
+    Plain,
+    StunCover,
+}
+
+struct StunPeerState {
+    mode: PeerWireMode,
+    last_seen: Instant,
+    last_reverse_check: Option<Instant>,
+    pending_txids: VecDeque<[u8; 12]>,
+}
+
+impl StunPeerState {
+    fn new(mode: PeerWireMode, now: Instant) -> Self {
+        Self {
+            mode,
+            last_seen: now,
+            last_reverse_check: None,
+            pending_txids: VecDeque::new(),
+        }
+    }
+
+    fn push_txid(&mut self, txid: [u8; 12]) {
+        if self.pending_txids.len() >= MAX_PENDING_TXIDS {
+            self.pending_txids.pop_front();
+        }
+        self.pending_txids.push_back(txid);
+    }
+}
+
+#[derive(Default)]
+struct StunPeerTable {
+    peers: Mutex<HashMap<SocketAddr, StunPeerState>>,
+}
+
+impl StunPeerTable {
+    fn prune_if_full(map: &mut HashMap<SocketAddr, StunPeerState>, peer: SocketAddr, now: Instant) {
+        if map.len() < MAX_STUN_PEERS || map.contains_key(&peer) {
+            return;
+        }
+        map.retain(|_, st| now.saturating_duration_since(st.last_seen) < STUN_PEER_TTL);
+        if map.len() >= MAX_STUN_PEERS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen)
+                .map(|(addr, _)| *addr)
+        {
+            map.remove(&oldest);
+        }
+    }
+
+    fn note_plain(&self, peer: SocketAddr) {
+        let now = Instant::now();
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Self::prune_if_full(&mut map, peer, now);
+        map.entry(peer)
+            .and_modify(|st| {
+                st.mode = PeerWireMode::Plain;
+                st.last_seen = now;
+            })
+            .or_insert_with(|| StunPeerState::new(PeerWireMode::Plain, now));
+    }
+
+    fn note_bare_request_should_reverse_check(&self, peer: SocketAddr) -> bool {
+        let now = Instant::now();
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Self::prune_if_full(&mut map, peer, now);
+        let entry = map
+            .entry(peer)
+            .or_insert_with(|| StunPeerState::new(PeerWireMode::Plain, now));
+        entry.last_seen = now;
+        let allow = entry
+            .last_reverse_check
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= STUN_REVERSE_CHECK_COOLDOWN);
+        if allow {
+            entry.last_reverse_check = Some(now);
+        }
+        allow
+    }
+
+    fn note_stun_cover_rx(&self, peer: SocketAddr, request_txid: Option<[u8; 12]>) {
+        let now = Instant::now();
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Self::prune_if_full(&mut map, peer, now);
+        let entry = map
+            .entry(peer)
+            .or_insert_with(|| StunPeerState::new(PeerWireMode::StunCover, now));
+        entry.mode = PeerWireMode::StunCover;
+        entry.last_seen = now;
+        if let Some(txid) = request_txid {
+            entry.push_txid(txid);
+        }
+    }
+
+    fn pop_txid(&self, peer: SocketAddr) -> Option<[u8; 12]> {
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        map.get_mut(&peer)
+            .and_then(|st| st.pending_txids.pop_front())
+    }
+
+    fn mode_and_pop_txid(&self, peer: SocketAddr) -> (PeerWireMode, Option<[u8; 12]>) {
+        let mut map = match self.peers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match map.get_mut(&peer) {
+            Some(st) if st.mode == PeerWireMode::StunCover => {
+                (PeerWireMode::StunCover, st.pending_txids.pop_front())
+            }
+            _ => (PeerWireMode::Plain, None),
+        }
+    }
+}
+
+fn random_txid() -> io::Result<[u8; 12]> {
+    let mut txid = [0_u8; 12];
+    SystemRandom::new()
+        .fill(&mut txid)
+        .map_err(|_| io::Error::other("system randomness unavailable"))?;
+    Ok(txid)
+}
+
+fn unmap_v4_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip4| SocketAddr::new(IpAddr::V4(ip4), v6.port())),
+        SocketAddr::V4(_) => None,
+    }
+}
+
+fn to_mapped_addr(addr: SocketAddr) -> MappedAddr {
+    match unmap_v4_addr(addr).unwrap_or(addr) {
+        SocketAddr::V4(v4) => MappedAddr::V4(v4.ip().octets(), v4.port()),
+        SocketAddr::V6(v6) => MappedAddr::V6(v6.ip().octets(), v6.port()),
+    }
+}
+
+fn send_bare_stun_response(sock: &dyn AsyncUdpSocket, dst: SocketAddr, txid: [u8; 12]) {
+    let mut resp = [0_u8; BARE_RESPONSE_V6_BYTES];
+    if let Ok(n) = stun::encode_bare_binding_response(txid, to_mapped_addr(dst), &mut resp) {
+        let tx = Transmit {
+            destination: dst,
+            ecn: None,
+            contents: &resp[..n],
+            segment_size: None,
+            src_ip: None,
+        };
+        let _ = sock.try_send(&tx);
+    }
+}
+
+fn send_bare_stun_request_best_effort(sock: &dyn AsyncUdpSocket, dst: SocketAddr) {
+    let Ok(txid) = random_txid() else {
+        return;
+    };
+    let mut req = [0_u8; BARE_REQUEST_BYTES];
+    if let Ok(n) = stun::encode_bare_binding_request(txid, &mut req) {
+        let tx = Transmit {
+            destination: dst,
+            ecn: None,
+            contents: &req[..n],
+            segment_size: None,
+            src_ip: None,
+        };
+        let _ = sock.try_send(&tx);
+    }
+}
+
+fn send_stun_wrapped_single(
+    sock: &dyn AsyncUdpSocket,
+    transmit: &Transmit,
+    chunk: &[u8],
+    reply_txid: Option<[u8; 12]>,
+) -> io::Result<()> {
+    let (msg_type, txid, mapped) = match reply_txid {
+        Some(tid) => (
+            MSG_BINDING_RESPONSE,
+            tid,
+            Some(to_mapped_addr(transmit.destination)),
+        ),
+        None => (MSG_BINDING_REQUEST, random_txid()?, None),
+    };
+    let needed = stun::encoded_len(mapped, Some(chunk.len()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("stun len: {e:?}")))?;
+    if needed <= STUN_STACK_BUF_BYTES {
+        let mut stack = [0_u8; STUN_STACK_BUF_BYTES];
+        let n = stun::encode_message(
+            msg_type,
+            txid,
+            mapped,
+            Some((ATTR_PADDING, chunk)),
+            &mut stack,
+        )
+        .map_err(|e| io::Error::other(format!("stun encode: {e:?}")))?;
+        let single = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &stack[..n],
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        };
+        sock.try_send(&single)
+    } else {
+        let mut heap = vec![0_u8; needed];
+        let n = stun::encode_message(
+            msg_type,
+            txid,
+            mapped,
+            Some((ATTR_PADDING, chunk)),
+            &mut heap,
+        )
+        .map_err(|e| io::Error::other(format!("stun encode: {e:?}")))?;
+        let single = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &heap[..n],
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        };
+        sock.try_send(&single)
+    }
+}
+
+fn compact_slice_into(
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+    src_idx: usize,
+    dst_idx: usize,
+    start: usize,
+    end: usize,
+) {
+    let plain_len = end - start;
+    if dst_idx == src_idx {
+        if start != 0 {
+            bufs[src_idx].copy_within(start..end, 0);
+        }
+    } else {
+        let tmp = bufs[src_idx][start..end].to_vec();
+        bufs[dst_idx][..plain_len].copy_from_slice(&tmp);
+        meta[dst_idx] = meta[src_idx];
+    }
+    meta[dst_idx].len = plain_len;
+    meta[dst_idx].stride = plain_len;
+}
+
 enum Mode {
     PreludeClient {
         min_bytes: usize,
@@ -168,6 +677,10 @@ enum Mode {
     },
     PreludeServer,
     Obfs(Arc<UdpObfs>),
+    StunPreludeClient(Arc<StunPreludeController>),
+    StunPreludeServer(StunPeerTable),
+    StunCover(StunPeerTable),
+    StunAutoServer(StunPeerTable),
 }
 
 impl fmt::Debug for Mode {
@@ -184,6 +697,10 @@ impl fmt::Debug for Mode {
                 .finish(),
             Self::PreludeServer => f.write_str("PreludeServer"),
             Self::Obfs(_) => f.write_str("Obfs"),
+            Self::StunPreludeClient(_) => f.write_str("StunPreludeClient"),
+            Self::StunPreludeServer(_) => f.write_str("StunPreludeServer"),
+            Self::StunCover(_) => f.write_str("StunCover"),
+            Self::StunAutoServer(_) => f.write_str("StunAutoServer"),
         }
     }
 }
@@ -201,6 +718,7 @@ impl DefenseUdpSocket {
         inner: Arc<dyn AsyncUdpSocket>,
         defense: &QuicWireDefense,
         is_server: bool,
+        stun_prelude: Option<Arc<StunPreludeController>>,
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         match defense {
             QuicWireDefense::Standard => Ok(inner),
@@ -234,6 +752,30 @@ impl DefenseUdpSocket {
                     inner,
                     mode: Mode::Obfs(obfs),
                 }))
+            }
+            QuicWireDefense::StunPrelude => {
+                let mode = if is_server {
+                    Mode::StunPreludeServer(StunPeerTable::default())
+                } else {
+                    let ctrl = stun_prelude.unwrap_or_default();
+                    ctrl.attach_socket(Arc::clone(&inner));
+                    Mode::StunPreludeClient(ctrl)
+                };
+                Ok(Arc::new(Self { inner, mode }))
+            }
+            QuicWireDefense::StunCover => Ok(Arc::new(Self {
+                inner,
+                mode: Mode::StunCover(StunPeerTable::default()),
+            })),
+            QuicWireDefense::StunAuto => {
+                let mode = if is_server {
+                    Mode::StunAutoServer(StunPeerTable::default())
+                } else {
+                    let ctrl = stun_prelude.unwrap_or_default();
+                    ctrl.attach_socket(Arc::clone(&inner));
+                    Mode::StunPreludeClient(ctrl)
+                };
+                Ok(Arc::new(Self { inner, mode }))
             }
         }
     }
@@ -281,8 +823,7 @@ impl DefenseUdpSocket {
         rng.fill(&mut prelude)
             .map_err(|_| io::Error::other("system randomness unavailable"))?;
         // Clear both bit 7 (QUIC Long Header) and bit 6 (QUIC Fixed Bit / Short Header)
-        // so neither stateless QUIC Initial parsers nor the server's Quinn stack mistake
-        // the prelude for a QUIC packet.
+        // so the server's demux separates the prelude cleanly from genuine QUIC packets.
         prelude[0] &= 0x3F;
         let prelude_tx = Transmit {
             destination,
@@ -291,8 +832,6 @@ impl DefenseUdpSocket {
             segment_size: None,
             src_ip: None,
         };
-        // Best-effort non-blocking prelude; if socket temporarily returns WouldBlock,
-        // revert the timestamp so the next retry sends the prelude first.
         match self.inner.try_send(&prelude_tx) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -303,6 +842,20 @@ impl DefenseUdpSocket {
             }
             Err(_) => Ok(()),
         }
+    }
+
+    fn send_stun_transmit(&self, transmit: &Transmit, table: &StunPeerTable) -> io::Result<()> {
+        if let Some(seg) = transmit.segment_size
+            && seg > 0
+        {
+            for chunk in transmit.contents.chunks(seg) {
+                let txid = table.pop_txid(transmit.destination);
+                send_stun_wrapped_single(self.inner.as_ref(), transmit, chunk, txid)?;
+            }
+            return Ok(());
+        }
+        let txid = table.pop_txid(transmit.destination);
+        send_stun_wrapped_single(self.inner.as_ref(), transmit, transmit.contents, txid)
     }
 }
 
@@ -321,12 +874,50 @@ impl AsyncUdpSocket for DefenseUdpSocket {
                 self.maybe_send_prelude(transmit.destination, *min_bytes, *max_bytes, sent_to)?;
                 self.inner.try_send(transmit)
             }
-            Mode::PreludeServer => self.inner.try_send(transmit),
+            Mode::PreludeServer | Mode::StunPreludeServer(_) => self.inner.try_send(transmit),
+            Mode::StunPreludeClient(ctrl) => {
+                if ctrl.needs_consent_refresh(transmit.destination, Instant::now()) {
+                    let _ = ctrl.send_bare_request(self.inner.as_ref(), transmit.destination);
+                }
+                self.inner.try_send(transmit)
+            }
+            Mode::StunCover(table) => self.send_stun_transmit(transmit, table),
+            Mode::StunAutoServer(table) => {
+                let (mode, first_txid) = table.mode_and_pop_txid(transmit.destination);
+                match mode {
+                    PeerWireMode::Plain => self.inner.try_send(transmit),
+                    PeerWireMode::StunCover => {
+                        if let Some(seg) = transmit.segment_size
+                            && seg > 0
+                        {
+                            let mut next_txid = first_txid;
+                            for chunk in transmit.contents.chunks(seg) {
+                                let tid = next_txid
+                                    .take()
+                                    .or_else(|| table.pop_txid(transmit.destination));
+                                send_stun_wrapped_single(
+                                    self.inner.as_ref(),
+                                    transmit,
+                                    chunk,
+                                    tid,
+                                )?;
+                            }
+                            Ok(())
+                        } else {
+                            send_stun_wrapped_single(
+                                self.inner.as_ref(),
+                                transmit,
+                                transmit.contents,
+                                first_txid,
+                            )
+                        }
+                    }
+                }
+            }
             Mode::Obfs(obfs) => {
                 if let Some(seg) = transmit.segment_size
                     && seg > 0
                 {
-                    // Split any segmented transmit into individual obfuscated datagrams.
                     let rng = SystemRandom::new();
                     for chunk in transmit.contents.chunks(seg) {
                         let mut salt = [0u8; OBFS_SALT_BYTES];
@@ -383,10 +974,153 @@ impl AsyncUdpSocket for DefenseUdpSocket {
                         continue;
                     }
                     if kept != i {
-                        let mut tmp = vec![0u8; len];
-                        tmp.copy_from_slice(&bufs[i][..len]);
-                        bufs[kept][..len].copy_from_slice(&tmp);
-                        meta[kept] = meta[i];
+                        compact_slice_into(bufs, meta, i, kept, 0, len);
+                    }
+                    kept += 1;
+                }
+                if kept > 0 {
+                    return Poll::Ready(Ok(kept));
+                }
+            },
+            Mode::StunPreludeClient(ctrl) => loop {
+                let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+                let mut kept = 0usize;
+                for i in 0..count {
+                    let len = meta[i].len;
+                    let src = meta[i].addr;
+                    let pkt = &bufs[i][..len];
+                    if stun::is_stun_packet(pkt) {
+                        if let Ok(decoded) = stun::decode_message(pkt)
+                            && decoded.has_fingerprint
+                        {
+                            if decoded.msg_type == MSG_BINDING_RESPONSE {
+                                ctrl.on_binding_response(src, decoded.transaction_id);
+                            } else if decoded.msg_type == MSG_BINDING_REQUEST
+                                && decoded.payload_range.is_none()
+                            {
+                                send_bare_stun_response(
+                                    self.inner.as_ref(),
+                                    src,
+                                    decoded.transaction_id,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if len == 0 {
+                        continue;
+                    }
+                    if kept != i {
+                        compact_slice_into(bufs, meta, i, kept, 0, len);
+                    }
+                    kept += 1;
+                }
+                if kept > 0 {
+                    return Poll::Ready(Ok(kept));
+                }
+            },
+            Mode::StunPreludeServer(table) => loop {
+                let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+                let mut kept = 0usize;
+                for i in 0..count {
+                    let len = meta[i].len;
+                    let src = meta[i].addr;
+                    let pkt = &bufs[i][..len];
+                    if stun::is_stun_packet(pkt) {
+                        if let Ok(decoded) = stun::decode_message(pkt)
+                            && decoded.has_fingerprint
+                            && decoded.msg_type == MSG_BINDING_REQUEST
+                            && decoded.payload_range.is_none()
+                        {
+                            send_bare_stun_response(
+                                self.inner.as_ref(),
+                                src,
+                                decoded.transaction_id,
+                            );
+                            if table.note_bare_request_should_reverse_check(src) {
+                                send_bare_stun_request_best_effort(self.inner.as_ref(), src);
+                            }
+                        }
+                        continue;
+                    }
+                    if len == 0 {
+                        continue;
+                    }
+                    if kept != i {
+                        compact_slice_into(bufs, meta, i, kept, 0, len);
+                    }
+                    kept += 1;
+                }
+                if kept > 0 {
+                    return Poll::Ready(Ok(kept));
+                }
+            },
+            Mode::StunCover(table) => loop {
+                let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+                let mut kept = 0usize;
+                for i in 0..count {
+                    let len = meta[i].len;
+                    let src = meta[i].addr;
+                    let pkt = &bufs[i][..len];
+                    if !stun::is_stun_packet(pkt) {
+                        continue;
+                    }
+                    let Ok(decoded) = stun::decode_message(pkt) else {
+                        continue;
+                    };
+                    if !decoded.has_fingerprint {
+                        continue;
+                    }
+                    let req_txid =
+                        (decoded.msg_type == MSG_BINDING_REQUEST).then_some(decoded.transaction_id);
+                    if let Some((start, end)) = decoded.payload_range
+                        && end > start
+                    {
+                        table.note_stun_cover_rx(src, req_txid);
+                        compact_slice_into(bufs, meta, i, kept, start, end);
+                        kept += 1;
+                    } else if let Some(txid) = req_txid {
+                        send_bare_stun_response(self.inner.as_ref(), src, txid);
+                    }
+                }
+                if kept > 0 {
+                    return Poll::Ready(Ok(kept));
+                }
+            },
+            Mode::StunAutoServer(table) => loop {
+                let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+                let mut kept = 0usize;
+                for i in 0..count {
+                    let len = meta[i].len;
+                    let src = meta[i].addr;
+                    let pkt = &bufs[i][..len];
+                    if stun::is_stun_packet(pkt) {
+                        if let Ok(decoded) = stun::decode_message(pkt)
+                            && decoded.has_fingerprint
+                        {
+                            let req_txid = (decoded.msg_type == MSG_BINDING_REQUEST)
+                                .then_some(decoded.transaction_id);
+                            if let Some((start, end)) = decoded.payload_range
+                                && end > start
+                            {
+                                table.note_stun_cover_rx(src, req_txid);
+                                compact_slice_into(bufs, meta, i, kept, start, end);
+                                kept += 1;
+                            } else if let Some(txid) = req_txid {
+                                send_bare_stun_response(self.inner.as_ref(), src, txid);
+                                if table.note_bare_request_should_reverse_check(src) {
+                                    send_bare_stun_request_best_effort(self.inner.as_ref(), src);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if len == 0 {
+                        continue;
+                    }
+                    table.note_plain(src);
+                    if kept != i {
+                        compact_slice_into(bufs, meta, i, kept, 0, len);
                     }
                     kept += 1;
                 }
@@ -430,14 +1164,22 @@ impl AsyncUdpSocket for DefenseUdpSocket {
 
     fn max_transmit_segments(&self) -> usize {
         match self.mode {
-            Mode::Obfs(_) => 1,
-            Mode::PreludeClient { .. } | Mode::PreludeServer => self.inner.max_transmit_segments(),
+            Mode::Obfs(_) | Mode::StunCover(_) | Mode::StunAutoServer(_) => 1,
+            Mode::PreludeClient { .. }
+            | Mode::PreludeServer
+            | Mode::StunPreludeClient(_)
+            | Mode::StunPreludeServer(_) => self.inner.max_transmit_segments(),
         }
     }
 
     fn max_receive_segments(&self) -> usize {
         match self.mode {
-            Mode::Obfs(_) | Mode::PreludeServer => 1,
+            Mode::Obfs(_)
+            | Mode::PreludeServer
+            | Mode::StunPreludeClient(_)
+            | Mode::StunPreludeServer(_)
+            | Mode::StunCover(_)
+            | Mode::StunAutoServer(_) => 1,
             Mode::PreludeClient { .. } => self.inner.max_receive_segments(),
         }
     }

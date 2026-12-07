@@ -613,7 +613,11 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 ui.end_row();
                 if !editor.serve {
                     for (opt, label, hint) in [
-                        ("--carrier", "Carrier override", "quic | https | udp-obfs | quic-like | media-like | tls-like | openvpn-like | tcp | raw-packet"),
+                        (
+                            "--carrier",
+                            "Carrier override",
+                            "quic | https | udp-obfs | quic-like | media-like | tls-like | stun-like | openvpn-like | tcp | raw-packet",
+                        ),
                         ("--remote", "Remote override", "IP:PORT (optional)"),
                         ("--device", "Local device", "l2t0 / tap0 (optional)"),
                         ("--engine", "Data engine", "swift-fec | swift-arq | direct | legacy"),
@@ -623,7 +627,11 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                         ("--path-mtu", "Path MTU", "1200..1500"),
                         ("--quic-cc", "QUIC congestion", "bbr | cubic"),
                         ("--quic-disguise", "QUIC disguise", "legacy | h3"),
-                        ("--quic-wire-defense", "QUIC wire defense", "standard | prelude | obfs"),
+                        (
+                            "--quic-wire-defense",
+                            "QUIC wire defense",
+                            "standard | prelude | obfs | stun-prelude | stun | stun-auto",
+                        ),
                         ("--quic-prefer-low-sport", "QUIC low sport", "true | false"),
                         ("--sni", "Cover SNI", "allowed.example (optional)"),
                         ("--tls-fragment-hello", "Fragment ClientHello", "true | false"),

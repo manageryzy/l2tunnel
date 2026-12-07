@@ -82,7 +82,7 @@ pub(super) fn inspection(profile: &Profile, role: Role) -> io::Result<Vec<Value>
     output.push(bounded(json!({"event":"secure_udp_common_plan","schema":1,"api_version":4,
         "backend":"common_records_v2","requested":true,"validated":true,"authenticated":false,
         "role":match role{Role::Initiator=>"initiator",Role::Responder=>"responder"},
-        "carrier":match profile.settings().cover.appearance{l2tunnel_cover::Appearance::QuicLike=>"quic-like",l2tunnel_cover::Appearance::MediaLike=>"media-like",l2tunnel_cover::Appearance::TlsLike=>"tls-like"},
+        "carrier":match profile.settings().cover.appearance{l2tunnel_cover::Appearance::QuicLike=>"quic-like",l2tunnel_cover::Appearance::MediaLike=>"media-like",l2tunnel_cover::Appearance::TlsLike=>"tls-like",l2tunnel_cover::Appearance::StunLike=>"stun-like"},
         "configuration":profile.configuration()?.0,"envelope":profile.envelope().as_bytes(),
         "catalog":profile.catalog().root().as_bytes(),"catalog_members":profile.catalog().descriptors().len(),
         "initial":CanonicalConfiguration::from_configuration(profile.initial())?,

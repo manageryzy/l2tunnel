@@ -128,6 +128,7 @@ impl UdpClientProfile {
             "quic-like" => l2tunnel_cover::Appearance::QuicLike,
             "media-like" => l2tunnel_cover::Appearance::MediaLike,
             "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+            "stun-like" => l2tunnel_cover::Appearance::StunLike,
             _ => return Err(invalid("unsupported UDP cover")),
         };
         let pattern = match manifest.noise_profile.as_str() {
@@ -470,6 +471,7 @@ impl AndroidClientProfile {
             "quic-like" => l2tunnel_cover::Appearance::QuicLike,
             "media-like" => l2tunnel_cover::Appearance::MediaLike,
             "tls-like" => l2tunnel_cover::Appearance::TlsLike,
+            "stun-like" => l2tunnel_cover::Appearance::StunLike,
             _ => return Err(invalid("unsupported UDP/raw cover")),
         };
         let pattern = match manifest.noise_profile.as_str() {
@@ -1132,7 +1134,7 @@ where
     };
 
     match carrier {
-        "quic-like" | "media-like" | "tls-like" => {
+        "quic-like" | "media-like" | "tls-like" | "stun-like" => {
             if opts
                 .get("--server-pin")
                 .is_some_and(|s| !s.trim().is_empty())
@@ -1150,6 +1152,7 @@ where
             let appearance = match carrier {
                 "quic-like" => l2tunnel_cover::Appearance::QuicLike,
                 "media-like" => l2tunnel_cover::Appearance::MediaLike,
+                "stun-like" => l2tunnel_cover::Appearance::StunLike,
                 _ => l2tunnel_cover::Appearance::TlsLike,
             };
             let local: SocketAddr = opts

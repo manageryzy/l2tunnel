@@ -169,7 +169,10 @@ impl ShareProfile {
         if !self.peer.contains(':') {
             return Err(err("peer must include :port"));
         }
-        if !matches!(self.cover.as_str(), "quic-like" | "media-like" | "tls-like") {
+        if !matches!(
+            self.cover.as_str(),
+            "quic-like" | "media-like" | "tls-like" | "stun-like"
+        ) {
             return Err(err(format!("unsupported UDP cover: {}", self.cover)));
         }
         if let Some(sni) = &self.sni {
@@ -199,8 +202,8 @@ impl ShareProfile {
         if !(1280..=65519).contains(&self.tun_mtu) {
             return Err(err("mtu must be in 1280..=65519"));
         }
-        if !(1280..=65535).contains(&self.path_mtu) {
-            return Err(err("path_mtu must be in 1280..=65535"));
+        if !(576..=65535).contains(&self.path_mtu) {
+            return Err(err("path_mtu must be in 576..=65535"));
         }
         if !(1..=120).contains(&self.handshake_seconds) {
             return Err(err("hs must be in 1..=120"));
@@ -529,14 +532,14 @@ impl ShareProfile {
         };
         let raw_carrier = opt("--carrier").unwrap_or("quic-like").to_owned();
         let (carrier, cover) = match raw_carrier.as_str() {
-            "quic-like" | "media-like" | "tls-like" => (None, raw_carrier),
-            "openvpn-like" | "tcp" | "quic" | "raw-packet" => (
+            "quic-like" | "media-like" | "tls-like" | "stun-like" => (None, raw_carrier),
+            "openvpn-like" | "tcp" | "https" | "quic" | "raw-packet" => (
                 Some(raw_carrier),
                 opt("--udp-cover").unwrap_or("tls-like").to_owned(),
             ),
             other => {
                 return Err(err(format!(
-                    "share URIs support quic-like/media-like/tls-like/openvpn-like/tcp/quic/raw-packet, got {other}"
+                    "share URIs support quic-like/media-like/tls-like/stun-like/openvpn-like/tcp/https/quic/raw-packet, got {other}"
                 )));
             }
         };
@@ -667,10 +670,11 @@ impl ShareProfile {
     ) -> Result<ProfileDocument, ShareUriError> {
         self.validate()?;
         let effective_carrier = self.effective_carrier();
-        let is_maintained = matches!(effective_carrier, "tcp" | "quic");
+        let is_maintained = matches!(effective_carrier, "tcp" | "https" | "quic");
+        let is_raw = effective_carrier == "raw-packet";
         let is_outer_tls = matches!(
             effective_carrier,
-            "openvpn-like" | "tcp" | "quic" | "raw-packet"
+            "openvpn-like" | "tcp" | "https" | "quic" | "raw-packet"
         );
 
         let mut options = BTreeMap::new();
@@ -693,10 +697,23 @@ impl ShareProfile {
         if is_maintained {
             options.insert("--remote".into(), self.peer.clone());
             options.insert("--udp-cover".into(), self.cover.clone());
+            if effective_carrier == "https" {
+                if let Some(auth) = self.sni.as_ref().or(self.server_name.as_ref()) {
+                    options.insert("--https-authority".into(), auth.clone());
+                }
+                options.insert("--https-path".into(), "/api/v1/stream".into());
+            }
+        } else if is_raw {
+            options.insert("--remote".into(), self.peer.clone());
+            options.insert("--udp-cover".into(), self.cover.clone());
+            options.insert(
+                "--raw-mark".into(),
+                crate::local::wizard::DEFAULT_WIZARD_RAW_MARK.to_string(),
+            );
         } else {
             options.insert("--udp-bind".into(), "0.0.0.0:0".into());
             options.insert("--udp-peer".into(), self.peer.clone());
-            if matches!(effective_carrier, "openvpn-like" | "raw-packet") {
+            if effective_carrier == "openvpn-like" {
                 options.insert("--udp-cover".into(), self.cover.clone());
             }
         }
@@ -734,14 +751,26 @@ impl ShareProfile {
                 .layer
                 .as_deref()
                 .is_some_and(|l| l.eq_ignore_ascii_case("tap"));
-            let plan_path = materialize_common_plan(dir, self.tun_mtu, self.path_mtu, is_tap)?;
+            let is_ipv6 = self
+                .peer
+                .parse::<SocketAddr>()
+                .map(|a| a.is_ipv6())
+                .unwrap_or_else(|_| self.peer.starts_with('['));
+            let overhead = common_plan_overhead_bytes(effective_carrier, &self.cover, is_ipv6);
+            let plan_path = materialize_common_plan_for_carrier(
+                dir,
+                self.tun_mtu,
+                self.path_mtu,
+                is_tap,
+                overhead,
+            )?;
             options.insert(
                 "--common-transaction-plan".into(),
                 plan_path.display().to_string(),
             );
             if is_maintained {
                 let server_addr: SocketAddr = self.peer.parse().map_err(|_| {
-                    err("maintained tcp/quic share URI requires numeric IP:port peer")
+                    err("maintained tcp/https/quic share URI requires numeric IP:port peer")
                 })?;
                 let c_bind: SocketAddr = match &self.client_bind {
                     Some(b) => b
@@ -764,6 +793,22 @@ impl ShareProfile {
                 .map_err(err)?;
                 let mp = write_key_file(dir, "maintained-policy.json", &policy_bytes)?;
                 options.insert("--maintained-policy".into(), mp.display().to_string());
+            } else if is_raw {
+                let server_addr: SocketAddr = self
+                    .peer
+                    .parse()
+                    .map_err(|_| err("raw-packet share URI requires numeric IPv4:port peer"))?;
+                let c_bind: SocketAddr = match &self.client_bind {
+                    Some(b) => b
+                        .parse()
+                        .map_err(|_| err("invalid bind= in raw-packet share URI"))?,
+                    None => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 43101),
+                };
+                let policy_bytes =
+                    crate::local::wizard::build_raw_policy_json(c_bind, server_addr, self.path_mtu)
+                        .map_err(err)?;
+                let rp = write_key_file(dir, "raw-policy.json", &policy_bytes)?;
+                options.insert("--raw-policy".into(), rp.display().to_string());
             }
             if let Some(ca) = &self.ca_der {
                 let p = write_key_file(dir, "ca.der", ca)?;
@@ -942,6 +987,7 @@ impl HubShareProfile {
             "quic-like"
                 | "media-like"
                 | "tls-like"
+                | "stun-like"
                 | "openvpn-like"
                 | "udp-obfs"
                 | "tcp"
@@ -950,7 +996,7 @@ impl HubShareProfile {
                 | "raw-packet"
         ) {
             return Err(err(format!(
-                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)",
+                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|stun-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)",
                 self.carrier
             )));
         }
@@ -1716,17 +1762,32 @@ fn read_raw_32(path: &Path) -> Result<[u8; 32], ShareUriError> {
         .map_err(|_| err(format!("{} must be exactly 32 bytes", path.display())))
 }
 
-fn materialize_common_plan(
+/// Compute exact Swift compact-record outer overhead in bytes for a Common carrier so
+/// wizard-generated and share-URI-imported `common-plan.json` plans match `transport_common_contract`.
+pub(crate) fn common_plan_overhead_bytes(carrier: &str, cover: &str, is_ipv6: bool) -> Option<u16> {
+    match carrier {
+        "tcp" | "https" => Some(91), // 70 charged overhead + 21 compact record protection
+        "quic" => Some(if is_ipv6 { 197 } else { 177 }), // (48|28) + 128 + 21
+        "raw-packet" => Some(if cover == "tls-like" { 66 } else { 61 }), // 40 + (5|0) + 21
+        "openvpn-like" => Some(if is_ipv6 { 70 } else { 50 }), // (48|28) + 1 + 21
+        _ if is_ipv6 => Some(69),    // 48 IPv6/UDP + 21 compact record protection
+        _ => None,                   // default_common_plan.json already uses 49 B (28 + 21)
+    }
+}
+
+fn materialize_common_plan_for_carrier(
     dir: &Path,
     tun_mtu: u16,
     path_mtu: u16,
     tap_layer: bool,
+    overhead_bytes: Option<u16>,
 ) -> Result<PathBuf, ShareUriError> {
-    let plan_bytes = if tun_mtu == 1500 && path_mtu == 1500 && !tap_layer {
-        DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
-    } else {
-        tune_default_plan_json_for_layer(tun_mtu, path_mtu, tap_layer)?
-    };
+    let plan_bytes =
+        if tun_mtu == 1500 && path_mtu == 1500 && !tap_layer && overhead_bytes.is_none() {
+            DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
+        } else {
+            tune_default_plan_json_for_carrier(tun_mtu, path_mtu, tap_layer, overhead_bytes)?
+        };
     let path = dir.join("common-plan.json");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1740,13 +1801,24 @@ fn materialize_common_plan(
     Ok(path)
 }
 
+#[cfg(test)]
 pub(crate) fn tune_default_plan_json_for_layer(
     tun_mtu: u16,
     path_mtu: u16,
     tap_layer: bool,
 ) -> Result<Vec<u8>, ShareUriError> {
+    tune_default_plan_json_for_carrier(tun_mtu, path_mtu, tap_layer, None)
+}
+
+pub(crate) fn tune_default_plan_json_for_carrier(
+    tun_mtu: u16,
+    path_mtu: u16,
+    tap_layer: bool,
+    overhead_bytes: Option<u16>,
+) -> Result<Vec<u8>, ShareUriError> {
     use l2tunnel::live_tuning::{self, Setting};
-    use l2tunnel::record_configuration::{DESCRIPTOR_BYTES, Descriptor};
+    use l2tunnel::record_configuration::{DESCRIPTOR_BYTES, Descriptor, Profile};
+    use l2tunnel_management::Role;
 
     let mut doc: serde_json::Value = serde_json::from_str(DEFAULT_COMMON_PLAN_JSON)
         .map_err(|e| err(format!("invalid bundled default plan: {e}")))?;
@@ -1777,6 +1849,31 @@ pub(crate) fn tune_default_plan_json_for_layer(
             "cannot tune plan for mtu={tun_mtu}, pmtu={path_mtu}: {e}"
         ))
     })?;
+    if let Some(ovh) = overhead_bytes {
+        let datagram = usize::from(path_mtu)
+            .checked_sub(usize::from(ovh))
+            .ok_or_else(|| {
+                err(format!(
+                    "path_mtu {path_mtu} smaller than carrier overhead {ovh}"
+                ))
+            })?;
+        if let Profile::Swift {
+            mut forward,
+            mut reverse,
+        } = *tuned.profile()
+        {
+            forward.codec.datagram_bytes = datagram;
+            reverse.codec.datagram_bytes = datagram;
+            tuned = Descriptor::new(
+                tuned.path_mtu(),
+                tuned.duplex(),
+                *tuned.direction(Role::Client).common(),
+                *tuned.direction(Role::Server).common(),
+                Profile::Swift { forward, reverse },
+            )
+            .map_err(|e| err(format!("cannot adjust plan carrier overhead: {e}")))?;
+        }
+    }
     if tap_layer {
         tuned = tuned
             .with_tap_layer()
@@ -1796,6 +1893,19 @@ pub(crate) fn tune_default_plan_json_for_layer(
             .unwrap_or(0);
         if cur < min_pending {
             native["pending_bytes"] = serde_json::json!(min_pending);
+        }
+    }
+    if (tun_mtu > 1500 || path_mtu > 1500)
+        && let Some(tx) = doc.get_mut("transaction")
+    {
+        let scale = u64::from(tun_mtu.max(path_mtu)).div_ceil(1500);
+        let cur = tx
+            .get("retained_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let target = cur.saturating_mul(scale);
+        if target > cur {
+            tx["retained_bytes"] = serde_json::json!(target);
         }
     }
     serde_json::to_vec_pretty(&doc).map_err(|e| err(format!("cannot serialize tuned plan: {e}")))
@@ -2439,5 +2549,45 @@ mod tests {
         }
         // AnyShareUri rejects unknown prefix
         assert!(AnyShareUri::decode("l2tunnel://v2/hub?foo=bar").is_err());
+    }
+
+    #[test]
+    fn default_common_plan_has_bounded_baseline_memory_and_tunes_across_mtus()
+    -> Result<(), ShareUriError> {
+        use l2tunnel::record_configuration::{Descriptor, Profile};
+        let doc: serde_json::Value =
+            serde_json::from_str(DEFAULT_COMMON_PLAN_JSON).map_err(|e| err(e.to_string()))?;
+        let retained = doc["transaction"]["retained_bytes"]
+            .as_u64()
+            .ok_or_else(|| err("missing retained_bytes"))?;
+        assert!(
+            retained <= 64 * 1024 * 1024,
+            "default retained_bytes should stay <= 64 MiB (got {retained})"
+        );
+        let hex_str = doc["catalog"][0]
+            .as_str()
+            .ok_or_else(|| err("missing catalog[0]"))?;
+        let desc = Descriptor::decode(&hex_decode_vec(hex_str)?).map_err(|e| err(e.to_string()))?;
+        match desc.profile() {
+            Profile::Swift { forward, reverse } => {
+                assert!(forward.channels <= 4);
+                assert!(forward.channels * forward.codec.flow_sources <= 4096);
+                assert_eq!(forward.channels, reverse.channels);
+                assert_eq!(forward.codec.flow_sources, reverse.codec.flow_sources);
+            }
+            other => return Err(err(format!("unexpected default profile: {other:?}"))),
+        }
+        // Verify TUN + TAP tuning including constrained 1200 B path MTU and 9000 B jumbo inner MTU.
+        for (dev_mtu, path_mtu, tap) in [
+            (1500, 1500, false),
+            (1500, 1200, false),
+            (1500, 1400, false),
+            (9000, 1500, false),
+            (1500, 1500, true),
+        ] {
+            let bytes = tune_default_plan_json_for_layer(dev_mtu, path_mtu, tap)?;
+            assert!(!bytes.is_empty());
+        }
+        Ok(())
     }
 }

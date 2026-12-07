@@ -299,6 +299,7 @@ impl JoiningTail {
                 cover::Appearance::QuicLike => cover::QUIC_ESTABLISHED_OVERHEAD,
                 cover::Appearance::MediaLike => cover::MEDIA_OVERHEAD,
                 cover::Appearance::TlsLike => cover::TLS_OVERHEAD,
+                cover::Appearance::StunLike => cover::STUN_OVERHEAD,
             }
     }
     fn empty(cover: cover::Config, settings: Settings, end: Instant, now: Instant) -> Self {

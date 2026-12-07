@@ -330,9 +330,15 @@ impl HubClientBackend {
 
     pub(crate) fn carrier_switch_view(&self) -> CarrierSwitchView {
         let cur = self.current_carrier();
-        let is_udp_cover = matches!(cur.as_str(), "quic-like" | "media-like" | "tls-like");
+        let is_udp_cover = matches!(
+            cur.as_str(),
+            "quic-like" | "media-like" | "tls-like" | "stun-like"
+        );
         let reason = if !is_udp_cover {
-            Some("live UDP cover switching is supported on quic-like/media-like/tls-like Hub sessions".to_owned())
+            Some(
+                "live UDP cover switching is supported on quic-like/media-like/tls-like/stun-like Hub sessions"
+                    .to_owned(),
+            )
         } else {
             None
         };
@@ -356,6 +362,7 @@ impl HubClientBackend {
                 choice("quic-like", "UDP · QUIC-like"),
                 choice("media-like", "UDP · Media-like (RTP)"),
                 choice("tls-like", "UDP · TLS-like"),
+                choice("stun-like", "UDP · STUN-like (RFC 8489)"),
                 CarrierChoice {
                     id: "openvpn-like".into(),
                     label: "UDP · OpenVPN-like".into(),
@@ -395,10 +402,14 @@ impl HubClientBackend {
             "quic-like" => Appearance::QuicLike,
             "media-like" => Appearance::MediaLike,
             "tls-like" => Appearance::TlsLike,
+            "stun-like" => Appearance::StunLike,
             _ => return Err("unsupported_carrier"),
         };
         let cur = self.current_carrier();
-        if !matches!(cur.as_str(), "quic-like" | "media-like" | "tls-like") {
+        if !matches!(
+            cur.as_str(),
+            "quic-like" | "media-like" | "tls-like" | "stun-like"
+        ) {
             return Err("unsupported_carrier");
         }
         self.control

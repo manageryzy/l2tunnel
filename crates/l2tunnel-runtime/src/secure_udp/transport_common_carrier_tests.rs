@@ -92,6 +92,7 @@ fn selected_kind(
             cover::Appearance::QuicLike => 30,
             cover::Appearance::MediaLike => cover::MEDIA_OVERHEAD,
             cover::Appearance::TlsLike => cover::TLS_OVERHEAD,
+            cover::Appearance::StunLike => cover::STUN_OVERHEAD,
         };
     setup.binding.configuration = contract.expected_configuration().0;
     Ok((setup, contract))

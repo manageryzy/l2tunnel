@@ -143,7 +143,12 @@ private fun UdpCoverSwitchCard(
     connected: Boolean,
     onSwitchCover: (String) -> Unit,
 ) {
-    val covers = listOf("quic-like" to "QUIC-like", "media-like" to "Media-like", "tls-like" to "TLS-like")
+    val covers = listOf(
+        "quic-like" to "QUIC-like",
+        "media-like" to "Media-like",
+        "tls-like" to "TLS-like",
+        "stun-like" to "STUN-like",
+    )
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),

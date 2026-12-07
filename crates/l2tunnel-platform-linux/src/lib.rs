@@ -139,6 +139,67 @@ pub fn silence_tcp_socket(fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// Query the Linux/Android kernel's current path MTU (`IP_MTU` / `IPV6_MTU`) cached for
+/// a connected socket descriptor, clamped into `576..=u16::MAX`.
+///
+/// Requires no privileges and emits no network packets.
+#[allow(unsafe_code)]
+pub fn query_socket_ip_mtu(fd: BorrowedFd<'_>) -> io::Result<u16> {
+    let mut mtu: libc::c_int = 0;
+    let mut len: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid live borrowed descriptor; `mtu` and `len` are valid initialized
+    // stack storage for the duration of this synchronous `getsockopt` call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU,
+            std::ptr::from_mut(&mut mtu).cast::<libc::c_void>(),
+            std::ptr::from_mut(&mut len),
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOPROTOOPT) {
+            len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: same as above for dual-stack / IPv6 sockets.
+            let rc6 = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_MTU,
+                    std::ptr::from_mut(&mut mtu).cast::<libc::c_void>(),
+                    std::ptr::from_mut(&mut len),
+                )
+            };
+            if rc6 < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            return Err(err);
+        }
+    }
+    if mtu < 576 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel reported IP path MTU below IPv4 minimum (576)",
+        ));
+    }
+    let clamped = mtu.min(i32::from(u16::MAX)) as u16;
+    Ok(clamped)
+}
+
+/// Query the kernel's route/cached IPv4 path MTU toward `remote` via a local connected
+/// UDP socket lookup (`IP_MTU`). Emits zero packets and requires no elevated privileges.
+pub fn probe_ipv4_route_mtu(remote: std::net::SocketAddrV4) -> io::Result<u16> {
+    let sock = std::net::UdpSocket::bind(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::UNSPECIFIED,
+        0,
+    ))?;
+    sock.connect(remote)?;
+    query_socket_ip_mtu(sock.as_fd())
+}
+
 fn open_tun_device_node() -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true)
@@ -292,6 +353,24 @@ mod tests {
         let client = std::net::TcpStream::connect(addr)?;
         let (_server, _) = listener.accept()?;
         silence_tcp_socket(std::os::fd::AsFd::as_fd(&client))?;
+        Ok(())
+    }
+    #[test]
+    fn query_ip_mtu_reports_valid_loopback_mtu() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (_server, _) = listener.accept()?;
+        let tcp_mtu = query_socket_ip_mtu(std::os::fd::AsFd::as_fd(&client))?;
+        assert!(tcp_mtu >= 1500, "unexpected loopback TCP IP_MTU {tcp_mtu}");
+        let route_mtu = probe_ipv4_route_mtu(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            443,
+        ))?;
+        assert!(
+            route_mtu >= 1500,
+            "unexpected loopback route IP_MTU {route_mtu}"
+        );
         Ok(())
     }
 }

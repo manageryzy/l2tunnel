@@ -115,6 +115,7 @@ impl Cover {
             cover::Appearance::QuicLike => 1,
             cover::Appearance::MediaLike => 2,
             cover::Appearance::TlsLike => 3,
+            cover::Appearance::StunLike => 4,
         }]);
         hash.update(&self.initiator_connection.0);
         hash.update(&self.responder_connection.0);

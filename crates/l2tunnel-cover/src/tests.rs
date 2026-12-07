@@ -83,8 +83,14 @@ fn retained_outgoing_validation_keeps_direction_and_exact_grammar() -> Result<()
                     (Appearance::QuicLike, Phase::Established) => 1,
                     (Appearance::MediaLike, _) => 8,
                     (Appearance::TlsLike, _) => 5,
+                    (Appearance::StunLike, _) => 8,
                 };
                 packet[identifier] ^= 1;
+                if appearance == Appearance::StunLike {
+                    let fp_pos = packet.len() - 8;
+                    let fp = stun::crc32_ieee(&packet[..fp_pos]) ^ stun::FINGERPRINT_XOR;
+                    packet[fp_pos + 4..].copy_from_slice(&fp.to_be_bytes());
+                }
                 assert_eq!(
                     sender.decode_outgoing(&packet),
                     Err(Error::IdentifierMismatch)
@@ -305,6 +311,7 @@ fn smallest_configured_packet_and_outer_number_extremes_round_trip() -> Result<(
                     Appearance::QuicLike => OuterSequence::Quic(PacketNumber(number)),
                     Appearance::MediaLike => OuterSequence::Media(number as u16),
                     Appearance::TlsLike => OuterSequence::Tls(PacketNumber(number)),
+                    Appearance::StunLike => OuterSequence::Stun(PacketNumber(number)),
                 };
                 assert_eq!(decoded.sequence, expected);
             }
@@ -321,6 +328,8 @@ fn every_length_delimited_packet_prefix_and_trailing_byte_is_rejected() -> Resul
         (Appearance::MediaLike, Phase::Established),
         (Appearance::TlsLike, Phase::Handshake),
         (Appearance::TlsLike, Phase::Established),
+        (Appearance::StunLike, Phase::Handshake),
+        (Appearance::StunLike, Phase::Established),
     ] {
         let (a, b) = fixture(appearance)?;
         for body in [&[0_u8][..], &[1, 0, 2, 0][..], &[0_u8; 1200][..]] {
@@ -639,7 +648,12 @@ fn accepted_outer_metadata_is_not_a_replay_or_authentication_decision() -> Resul
 
 #[test]
 fn bounded_parser_noise_is_rejected_without_panics() -> Result<(), Error> {
-    for appearance in [Appearance::QuicLike, Appearance::MediaLike] {
+    for appearance in [
+        Appearance::QuicLike,
+        Appearance::MediaLike,
+        Appearance::TlsLike,
+        Appearance::StunLike,
+    ] {
         let (_, receiver) = fixture(appearance)?;
         let mut input = [0; 160];
         for first in 0..=u8::MAX {
@@ -648,6 +662,65 @@ fn bounded_parser_noise_is_rejected_without_panics() -> Result<(), Error> {
                 assert!(receiver.decode(&input[..end]).is_err());
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_stun_like_handshake_and_established_wire_and_rejections() -> Result<(), Error> {
+    let (a, b) = fixture(Appearance::StunLike)?;
+    for (phase, expected_attr) in [
+        (Phase::Handshake, stun::ATTR_OPTIONAL_DATA),
+        (Phase::Established, stun::ATTR_PADDING),
+    ] {
+        for len in 1..=19 {
+            let body: std::vec::Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            let packet = encoded(a, phase, &body)?;
+            assert!(stun::is_stun_packet(&packet));
+            assert_eq!(packet.len() % 4, 0);
+            assert!(packet.len() - body.len() <= STUN_OVERHEAD);
+            let raw_stun = stun::decode_message(&packet).map_err(|_| Error::Malformed)?;
+            assert_eq!(raw_stun.msg_type, stun::MSG_BINDING_REQUEST);
+            assert!(raw_stun.has_fingerprint);
+            assert_eq!(raw_stun.payload, Some((expected_attr, body.as_slice())));
+
+            let decoded = b.decode(&packet)?;
+            assert_eq!(decoded.phase, phase);
+            assert_eq!(decoded.protected, body.as_slice());
+            assert_eq!(
+                decoded.sequence,
+                OuterSequence::Stun(meta(phase).packet_number)
+            );
+            assert_eq!(decoded.media_timestamp, None);
+
+            // decode_outgoing validates emitted packet under sender's Config.
+            let outgoing = a.decode_outgoing(&packet)?;
+            assert_eq!(outgoing.protected, body.as_slice());
+
+            // Wrong receiver CID fails IdentifierMismatch (not Malformed) when FINGERPRINT is valid.
+            let mut wrong_cid = packet.clone();
+            wrong_cid[8] ^= 0xff;
+            let fp_pos = wrong_cid.len() - 8;
+            let new_fp = stun::crc32_ieee(&wrong_cid[..fp_pos]) ^ stun::FINGERPRINT_XOR;
+            wrong_cid[fp_pos + 4..].copy_from_slice(&new_fp.to_be_bytes());
+            assert_eq!(b.decode(&wrong_cid), Err(Error::IdentifierMismatch));
+
+            // Corrupted fingerprint is rejected as Malformed.
+            let mut bad_fp = packet;
+            let last = bad_fp.len() - 1;
+            bad_fp[last] ^= 0x01;
+            assert_eq!(b.decode(&bad_fp), Err(Error::Malformed));
+        }
+    }
+    // Cross-appearance rejection against QUIC-like, Media-like, and TLS-like.
+    let stun_pkt = encoded(a, Phase::Established, b"stun-body")?;
+    for other in [
+        Appearance::QuicLike,
+        Appearance::MediaLike,
+        Appearance::TlsLike,
+    ] {
+        let (_, other_rx) = fixture(other)?;
+        assert!(other_rx.decode(&stun_pkt).is_err());
     }
     Ok(())
 }
