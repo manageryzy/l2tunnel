@@ -7,7 +7,7 @@ exclude = ["third_party/smoltcp"]
 smoltcp = { path = "third_party/smoltcp" }
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.92"
 publish = false
