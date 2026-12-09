@@ -69,3 +69,11 @@ platform or simulator mode as implemented or natively qualified.
   test regression (`python3 tools/benchmark_protocol_matrix.py --output ...`),
   confirming zero failed cells, no unexpected throughput regression, and zero
   leaked namespaces (record honestly if running in an unprivileged environment).
+- Before cutting any release, run and pass the full all-carrier-combinations
+  isolated lossy performance regression at `70 ms` RTT and `15%` independent
+  per-direction random packet loss (`100 Mbps`, all 304 Hub v2 + Common TAP/TUN
+  carrier combinations plus the 3 protocol-contract checks):
+  `sudo python3 tools/benchmark_lossy_matrix.py --run --output work/bench-lossy-15pct-<date>`,
+  confirming `304/304` matrix cells PASS, `3/3` contract checks PASS, zero
+  unexpected throughput regressions below per-class floors, and zero leaked
+  namespaces.

@@ -8,7 +8,7 @@
 //! for ACK-independent Fake TCP Swift FEC/ARQ/LZ4/jumbo MTU transport!
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::hub::raw_carrier::{HubRawSocket, parse_ipv4_tcp};
+use crate::hub::raw_carrier::{HubRawSocket, encode_fake_tcp_ack, parse_ipv4_tcp};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::session_pipeline::{HubDataCrypto, HubSessionPipeline};
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -30,6 +30,36 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn seq_gt(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 0x8000_0000
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn seq_ge(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 0x8000_0000
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn advance_seq_max(
+    slot: &std::sync::atomic::AtomicU32,
+    init: &std::sync::atomic::AtomicBool,
+    value: u32,
+) {
+    use std::sync::atomic::Ordering;
+    if !init.swap(true, Ordering::Relaxed) {
+        slot.store(value, Ordering::Relaxed);
+        return;
+    }
+    let mut cur = slot.load(Ordering::Relaxed);
+    while seq_gt(value, cur) {
+        match slot.compare_exchange_weak(cur, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// In-process `l2tunnel_raw_io::PacketIo` adapter bridging a channel of raw IPv4 packets
 /// into `l2tunnel_raw_io::bridge` for the real TCP+TLS+Noise bootstrap phase before
 /// handing off the exact 5-tuple to ACK-independent Fake TCP packet phase.
@@ -39,7 +69,11 @@ struct ChannelPacketIo {
     raw_sock: Arc<HubRawSocket>,
     peer_v4: std::net::SocketAddrV4,
     last_tx_seq: Arc<std::sync::atomic::AtomicU32>,
+    last_tx_init: Arc<std::sync::atomic::AtomicBool>,
     last_rx_ack: Arc<std::sync::atomic::AtomicU32>,
+    last_rx_init: Arc<std::sync::atomic::AtomicBool>,
+    peer_acked_seq: Arc<std::sync::atomic::AtomicU32>,
+    peer_acked_init: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -51,9 +85,15 @@ impl l2tunnel_raw_io::PacketIo for ChannelPacketIo {
                     return Ok(None);
                 }
                 if let Some(parsed) = parse_ipv4_tcp(&pkt) {
-                    let next_ack = parsed.seq.wrapping_add(parsed.payload.len() as u32);
-                    self.last_rx_ack
-                        .store(next_ack, std::sync::atomic::Ordering::Relaxed);
+                    let syn_len = u32::from((parsed.flags & 0x02) != 0);
+                    let next_ack = parsed
+                        .seq
+                        .wrapping_add(parsed.payload.len() as u32)
+                        .wrapping_add(syn_len);
+                    advance_seq_max(&self.last_rx_ack, &self.last_rx_init, next_ack);
+                    if (parsed.flags & 0x10) != 0 {
+                        advance_seq_max(&self.peer_acked_seq, &self.peer_acked_init, parsed.ack);
+                    }
                 }
                 output[..pkt.len()].copy_from_slice(&pkt);
                 Ok(Some(pkt.len()))
@@ -64,9 +104,12 @@ impl l2tunnel_raw_io::PacketIo for ChannelPacketIo {
 
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         if let Some(parsed) = parse_ipv4_tcp(packet) {
-            let next_seq = parsed.seq.wrapping_add(parsed.payload.len() as u32);
-            self.last_tx_seq
-                .store(next_seq, std::sync::atomic::Ordering::Relaxed);
+            let syn_len = u32::from((parsed.flags & 0x02) != 0);
+            let next_seq = parsed
+                .seq
+                .wrapping_add(parsed.payload.len() as u32)
+                .wrapping_add(syn_len);
+            advance_seq_max(&self.last_tx_seq, &self.last_tx_init, next_seq);
         }
         let _ = self.raw_sock.send_to(packet, self.peer_v4)?;
         Ok(())
@@ -297,7 +340,11 @@ async fn handle_raw_client(
     });
 
     let last_tx_seq = Arc::new(AtomicU32::new(1000));
+    let last_tx_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_rx_ack = Arc::new(AtomicU32::new(1000));
+    let last_rx_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer_acked_seq = Arc::new(AtomicU32::new(1000));
+    let peer_acked_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let idle_ms = u64::try_from(handshake_timeout.as_millis())
         .unwrap_or(15_000)
         .max(4_000);
@@ -316,7 +363,11 @@ async fn handle_raw_client(
         peer: client_v4,
         mtu: bootstrap_mtu,
         send_bytes: 65_535,
-        receive_bytes: 65_535,
+        // Advertise a 2 MiB bootstrap receive buffer so RFC 7323 window scaling
+        // (wscale > 0) is negotiated on SYN/SYN-ACK before transitioning to Fake
+        // TCP packet phase; this prevents stateful NATs from dropping bursts past
+        // a single unscaled 65,535-byte TCP window. Freed once bootstrap completes.
+        receive_bytes: 2_097_152,
         packet_slots: 64,
         random_seed: u64::from_be_bytes(random_bytes::<8>()?).max(1),
         ack_delay_millis: 0,
@@ -328,7 +379,11 @@ async fn handle_raw_client(
         raw_sock: Arc::clone(&raw_sock),
         peer_v4: client_v4,
         last_tx_seq: Arc::clone(&last_tx_seq),
+        last_tx_init: Arc::clone(&last_tx_init),
         last_rx_ack: Arc::clone(&last_rx_ack),
+        last_rx_init: Arc::clone(&last_rx_init),
+        peer_acked_seq: Arc::clone(&peer_acked_seq),
+        peer_acked_init: Arc::clone(&peer_acked_init),
     };
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Server, io_adapter)?;
@@ -494,9 +549,23 @@ async fn handle_raw_client(
         })
         .await;
     let _ = ready_rx.await;
+    let pre_sconf_seq = last_tx_seq.load(Ordering::Relaxed);
     write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]).await?;
-    // Allow S_CONF TCP segment to flush out cleanly before switching the 5-tuple to packet phase.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Keep the userspace TCP engine alive until S_CONF is transmitted and
+    // acknowledged by the peer so dropped S_CONF segments retransmit cleanly
+    // on lossy links before switching the 5-tuple to packet phase.
+    let ack_deadline = tokio::time::Instant::now() + handshake_timeout.min(Duration::from_secs(4));
+    loop {
+        let tx_seq = last_tx_seq.load(Ordering::Relaxed);
+        let sent_sconf = last_tx_init.load(Ordering::Relaxed) && seq_gt(tx_seq, pre_sconf_seq);
+        let peer_ack = peer_acked_seq.load(Ordering::Relaxed);
+        if (sent_sconf && peer_acked_init.load(Ordering::Relaxed) && seq_ge(peer_ack, tx_seq))
+            || tokio::time::Instant::now() >= ack_deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let _ = phase_tx.send(true);
     driver_task.abort();
     drop(tls_io);
@@ -662,7 +731,11 @@ pub async fn connect_hub_raw_packet(
     });
 
     let last_tx_seq = Arc::new(AtomicU32::new(1000));
+    let last_tx_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_rx_ack = Arc::new(AtomicU32::new(1000));
+    let last_rx_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer_acked_seq = Arc::new(AtomicU32::new(1000));
+    let peer_acked_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let idle_ms = u64::try_from(handshake_timeout.as_millis())
         .unwrap_or(15_000)
         .max(4_000);
@@ -673,7 +746,11 @@ pub async fn connect_hub_raw_packet(
         peer: remote_v4,
         mtu: bootstrap_mtu,
         send_bytes: 65_535,
-        receive_bytes: 65_535,
+        // Advertise a 2 MiB bootstrap receive buffer so RFC 7323 window scaling
+        // (wscale > 0) is negotiated on SYN/SYN-ACK before transitioning to Fake
+        // TCP packet phase; this prevents stateful NATs from dropping bursts past
+        // a single unscaled 65,535-byte TCP window. Freed once bootstrap completes.
+        receive_bytes: 2_097_152,
         packet_slots: 64,
         random_seed: u64::from_be_bytes(crate::hub::random_bytes::<8>()?).max(1),
         ack_delay_millis: 0,
@@ -685,7 +762,11 @@ pub async fn connect_hub_raw_packet(
         raw_sock: Arc::clone(&raw_sock),
         peer_v4: remote_v4,
         last_tx_seq: Arc::clone(&last_tx_seq),
+        last_tx_init: Arc::clone(&last_tx_init),
         last_rx_ack: Arc::clone(&last_rx_ack),
+        last_rx_init: Arc::clone(&last_rx_init),
+        peer_acked_seq: Arc::clone(&peer_acked_seq),
+        peer_acked_init: Arc::clone(&peer_acked_init),
     };
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Client, io_adapter)?;
@@ -782,12 +863,20 @@ pub async fn connect_hub_raw_packet(
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
     let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
 
+    // Allow the userspace TCP engine to flush its ACK of S_CONF, then emit one
+    // redundant RFC 793 bare ACK on entry to packet phase so lossy links still
+    // transition the server promptly without waiting on a retransmit timeout.
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let _ = phase_tx.send(true);
     driver_task.abort();
     drop(tls_io);
 
     let seq = last_tx_seq.load(Ordering::Relaxed);
     let ack = last_rx_ack.load(Ordering::Relaxed);
+    let mut handoff_ack = Vec::with_capacity(40);
+    if encode_fake_tcp_ack(local_v4, remote_v4, 1, seq, ack, &mut handoff_ack).is_ok() {
+        let _ = raw_sock.send_to(&handoff_ack, remote_v4);
+    }
     let (vport, port_handle) = virtual_port_pair(layer, crate::hub::HUB_PORT_QUEUE_CAPACITY)?;
     let to_fabric = vport.to_fabric_sender();
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
@@ -853,4 +942,35 @@ pub async fn connect_hub_raw_packet(
         io::ErrorKind::Unsupported,
         "raw-packet hub client is only supported on Linux and Android",
     ))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::{advance_seq_max, seq_ge, seq_gt};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn wrapping_sequence_tracker_ignores_retransmits_across_u32_wrap() {
+        let slot = AtomicU32::new(0);
+        let init = AtomicBool::new(false);
+
+        advance_seq_max(&slot, &init, u32::MAX - 10);
+        assert!(init.load(Ordering::Relaxed));
+        assert_eq!(slot.load(Ordering::Relaxed), u32::MAX - 10);
+
+        // Older retransmit must not rewind tracked high-water mark.
+        advance_seq_max(&slot, &init, u32::MAX - 500);
+        assert_eq!(slot.load(Ordering::Relaxed), u32::MAX - 10);
+
+        // Wrapped forward segment advances past u32::MAX cleanly.
+        advance_seq_max(&slot, &init, 42);
+        assert_eq!(slot.load(Ordering::Relaxed), 42);
+        assert!(seq_gt(42, u32::MAX - 10));
+        assert!(seq_ge(42, 42));
+        assert!(!seq_gt(u32::MAX - 10, 42));
+
+        // Stale pre-wrap retransmit stays ignored.
+        advance_seq_max(&slot, &init, u32::MAX - 2);
+        assert_eq!(slot.load(Ordering::Relaxed), 42);
+    }
 }

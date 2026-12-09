@@ -63,8 +63,8 @@ pub const HUB_SERVER_UDP_SNDBUF: usize = 4 * 1024 * 1024;
 pub const HUB_CLIENT_UDP_RCVBUF: usize = 8 * 1024 * 1024;
 /// Default Hub client UDP/QUIC socket send buffer target (4 MiB).
 pub const HUB_CLIENT_UDP_SNDBUF: usize = 4 * 1024 * 1024;
-/// Default Linux `TCP_NOTSENT_LOWAT` threshold for Hub TCP/TLS sockets (128 KiB).
-pub const HUB_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
+/// Default Linux `TCP_NOTSENT_LOWAT` threshold for Hub TCP/TLS sockets (32 KiB).
+pub const HUB_TCP_NOTSENT_LOWAT: u32 = 32 * 1024;
 
 /// Best-effort kernel UDP socket buffer sizing (`SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` on Linux
 /// with portable `socket2` fallback). Never fails on unprivileged hosts.
@@ -1526,6 +1526,16 @@ impl HubSessionPipeline {
                 u32::from(prof.fec_denominator),
             );
         }
+    }
+
+    /// Current queued outbound frame count in `Direct` mode.
+    pub fn direct_out_len(&self) -> usize {
+        self.direct_out.len()
+    }
+
+    /// True if at least one authenticated control or keepalive frame is queued.
+    pub fn has_control_outbound(&self) -> bool {
+        !self.ctrl_out.is_empty()
     }
 
     /// Lower the local outer path MTU / fragment ceiling after a raw socket `EMSGSIZE`.

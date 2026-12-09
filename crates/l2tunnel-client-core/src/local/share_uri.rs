@@ -1767,11 +1767,12 @@ fn read_raw_32(path: &Path) -> Result<[u8; 32], ShareUriError> {
 pub(crate) fn common_plan_overhead_bytes(carrier: &str, cover: &str, is_ipv6: bool) -> Option<u16> {
     match carrier {
         "tcp" | "https" => Some(91), // 70 charged overhead + 21 compact record protection
-        "quic" => Some(if is_ipv6 { 197 } else { 177 }), // (48|28) + 128 + 21
+        "quic" => Some(if is_ipv6 { 213 } else { 193 }), // (48|28) + 144 wizard QUIC headroom + 21 compact record protection
         "raw-packet" => Some(if cover == "tls-like" { 66 } else { 61 }), // 40 + (5|0) + 21
         "openvpn-like" => Some(if is_ipv6 { 70 } else { 50 }), // (48|28) + 1 + 21
-        _ if is_ipv6 => Some(69),    // 48 IPv6/UDP + 21 compact record protection
-        _ => None,                   // default_common_plan.json already uses 49 B (28 + 21)
+        "udp-obfs" => Some(if is_ipv6 { 77 } else { 57 }), // (48|28) + 8 salt + 21 compact record protection
+        _ if is_ipv6 => Some(69), // 48 IPv6/UDP + 21 compact record protection
+        _ => None,                // default_common_plan.json already uses 49 B (28 + 21)
     }
 }
 

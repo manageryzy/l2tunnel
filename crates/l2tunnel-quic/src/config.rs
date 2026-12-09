@@ -280,14 +280,15 @@ impl TransportTuning {
         }
     }
 
-    /// High-throughput P2P Common transport tuning: loss-tolerant `TunnelBbr` and
-    /// 4 MiB stream windows while preserving the profile's exact DATAGRAM queue geometry.
+    /// High-throughput P2P Common transport tuning: loss-tolerant `TunnelBbr`,
+    /// 4 MiB stream windows, and 4 MiB RX / 256 KiB TX DATAGRAM buffers (matching
+    /// Hub tuning without altering the negotiated wire `policy_digest`).
     pub const fn high_throughput_common() -> Self {
         Self {
             congestion_control: CongestionControl::Bbr,
             stream_window_bytes: Some(4 * 1024 * 1024),
-            datagram_receive_buffer_bytes: None,
-            datagram_send_buffer_bytes: None,
+            datagram_receive_buffer_bytes: Some(4 * 1024 * 1024),
+            datagram_send_buffer_bytes: Some(256 * 1024),
             allow_migration: false,
             enable_plpmtud: false,
         }
@@ -327,7 +328,7 @@ pub struct ClientConfig {
     sni: ClientSni,
     server_pin: Option<ServerIdentity>,
     transport: Arc<quinn::TransportConfig>,
-    tuning: TransportTuning,
+    pub(super) tuning: TransportTuning,
     pub(super) disguise: QuicDisguise,
     pub(super) wire_defense: QuicWireDefense,
     prefer_low_sport: bool,
@@ -341,7 +342,7 @@ pub struct ServerConfig {
     certificates: Vec<Vec<u8>>,
     key: Zeroizing<Vec<u8>>,
     crypto: Arc<quinn::crypto::rustls::QuicServerConfig>,
-    tuning: TransportTuning,
+    pub(super) tuning: TransportTuning,
     pub(super) disguise: QuicDisguise,
     pub(super) wire_defense: QuicWireDefense,
     pub(super) identity: ServerIdentity,

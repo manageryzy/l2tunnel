@@ -926,11 +926,31 @@ pub async fn run_stream_session<R, W, F>(
         }
     });
 
+    // Decouple stream writes into a dedicated writer task so lossy kernel TCP or HTTP/2
+    // backpressure never stalls `in_rx` reads, keepalives, or reverse-direction traffic.
+    const STREAM_WRITE_SLOTS: usize = 4;
+    const STREAM_DIRECT_QUEUE_CAP: usize = 64;
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(STREAM_WRITE_SLOTS);
+    let (pool_tx, mut pool_rx) = mpsc::channel::<Vec<u8>>(STREAM_WRITE_SLOTS);
+    for _ in 0..STREAM_WRITE_SLOTS {
+        let _ = pool_tx.try_send(Vec::with_capacity(64 * 1024));
+    }
+    let write_task = tokio::spawn(async move {
+        while let Some(mut batch) = out_rx.recv().await {
+            if flush_stream_batch(&mut writer, &mut batch).await.is_err() {
+                break;
+            }
+            if batch.capacity() > 512 * 1024 {
+                batch = Vec::with_capacity(64 * 1024);
+            }
+            let _ = pool_tx.try_send(batch);
+        }
+    });
+
     let origin = Instant::now();
     let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
     let mut seal_buf = vec![0u8; 16_384];
     let mut plain_buf = vec![0u8; 16_384];
-    let mut write_batch_buf = Vec::with_capacity(64 * 1024);
     let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
@@ -939,50 +959,76 @@ pub async fn run_stream_session<R, W, F>(
     let mut last_telemetry_us = 0u64;
 
     loop {
+        if out_tx.is_closed() {
+            break;
+        }
         let now = now_us();
         if pipeline.is_idle_expired(now) {
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
 
-        // Coalesce up to 64 ready outbound frames into one contiguous TLS/QUIC write + single flush!
-        let mut staged = 0usize;
-        while staged < 64 {
-            let Some(frame) = pipeline.poll_outbound(now) else {
-                break;
+        // Coalesce ready outbound frames into a pooled write buffer without blocking reads.
+        // Stage up to 64 frames when the writer queue is empty (clean-link throughput), or
+        // tighten to 16 frames while writes are in flight to avoid head-of-line stalls.
+        if out_tx.capacity() > 0 {
+            let batch_limit = if out_tx.capacity() == STREAM_WRITE_SLOTS {
+                64
+            } else {
+                16
             };
-            staged += 1;
-            let res = match &mut crypto {
-                HubDataCrypto::OuterTransportOnly => {
-                    stage_stream_frame(&mut write_batch_buf, &frame.bytes)
-                }
-                _ => {
-                    let need = frame.bytes.len() + 64;
-                    if seal_buf.len() < need {
-                        seal_buf.resize(need, 0);
+            let mut write_batch_buf = pool_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(64 * 1024));
+            write_batch_buf.clear();
+            let mut staged = 0usize;
+            while staged < batch_limit {
+                let Some(frame) = pipeline.poll_outbound(now) else {
+                    break;
+                };
+                staged += 1;
+                let res = match &mut crypto {
+                    HubDataCrypto::OuterTransportOnly => {
+                        stage_stream_frame(&mut write_batch_buf, &frame.bytes)
                     }
-                    match crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf) {
-                        Ok(n) => stage_stream_frame(&mut write_batch_buf, &seal_buf[..n]),
-                        Err(e) => Err(e),
+                    _ => {
+                        let need = frame.bytes.len() + 64;
+                        if seal_buf.len() < need {
+                            seal_buf.resize(need, 0);
+                        }
+                        match crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf) {
+                            Ok(n) => stage_stream_frame(&mut write_batch_buf, &seal_buf[..n]),
+                            Err(e) => Err(e),
+                        }
                     }
+                };
+                if res.is_err() {
+                    break;
                 }
-            };
-            if res.is_err() {
+            }
+            if !write_batch_buf.is_empty() && out_tx.try_send(write_batch_buf).is_err() {
                 break;
             }
-        }
-        if !write_batch_buf.is_empty()
-            && flush_stream_batch(&mut writer, &mut write_batch_buf)
-                .await
-                .is_err()
-        {
-            break;
         }
 
         if now.saturating_sub(last_telemetry_us) >= 50_000 {
             last_telemetry_us = now;
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
+
+        let has_more_outbound =
+            pipeline.has_immediate_outbound(now) || pipeline.has_control_outbound();
+        if has_more_outbound && out_tx.capacity() > 0 && in_rx.is_empty() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let can_admit_fabric =
+            out_tx.capacity() > 0 && pipeline.direct_out_len() < STREAM_DIRECT_QUEUE_CAP;
+        let fabric_batch_cap = if out_tx.capacity() == STREAM_WRITE_SLOTS {
+            64
+        } else {
+            16
+        };
 
         let wait_dur = if rpc.has_active_generator() {
             Duration::from_micros(500)
@@ -1025,7 +1071,12 @@ pub async fn run_stream_session<R, W, F>(
                     rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut no_roam);
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            reserve_res = out_tx.reserve(), if out_tx.capacity() == 0 => {
+                if reserve_res.is_err() {
+                    break;
+                }
+            }
+            n = vport.recv_many_from_fabric(&mut tx_batch, fabric_batch_cap), if can_admit_fabric => {
                 if n == 0 {
                     break;
                 }
@@ -1068,6 +1119,7 @@ pub async fn run_stream_session<R, W, F>(
         }
     }
     read_task.abort();
+    write_task.abort();
     telemetry.update(pipeline.metrics(), pipeline.negotiated());
 }
 
@@ -1799,8 +1851,11 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     F: FnMut(Vec<u8>),
 {
     use crate::hub::raw_carrier::{
-        encode_fake_tcp_packet, parse_ipv4_tcp, unwrap_fake_tcp_payload,
+        encode_fake_tcp_ack, encode_fake_tcp_packet, parse_ipv4_tcp, unwrap_fake_tcp_payload,
     };
+
+    const FAKE_TCP_ACK_BYTES: i32 = 16_384;
+    const FAKE_TCP_ACK_INTERVAL_US: u64 = 20_000;
 
     let origin = Instant::now();
     let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1814,6 +1869,9 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     let mut rpc = ControlRpcState::default();
     let mut ip_id = 1u16;
     let mut last_telemetry_us = 0u64;
+    let mut last_sent_ack = ack;
+    let mut last_ack_tx_us = 0u64;
+    let mut saw_valid_rx_since_ack = false;
 
     loop {
         let now = now_us();
@@ -1854,6 +1912,9 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                         ip_id = ip_id.wrapping_add(1).max(1);
                         let tcp_payload_len = slen + if tls_like_cover { 5 } else { 0 };
                         seq = seq.wrapping_add(tcp_payload_len as u32);
+                        last_sent_ack = ack;
+                        last_ack_tx_us = now;
+                        saw_valid_rx_since_ack = false;
                     }
                     Err(err) => {
                         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1873,6 +1934,23 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             }
         }
 
+        // Emit a bare TCP ACK after authenticated inbound progress during unidirectional
+        // bursts so stateful NAT/firewall TCP windows advance without waiting for reverse data.
+        let unacked_bytes = ack.wrapping_sub(last_sent_ack) as i32;
+        if on_first_valid_rx.is_none()
+            && saw_valid_rx_since_ack
+            && (unacked_bytes >= FAKE_TCP_ACK_BYTES
+                || (unacked_bytes > 0
+                    && now.saturating_sub(last_ack_tx_us) >= FAKE_TCP_ACK_INTERVAL_US))
+            && encode_fake_tcp_ack(local, remote, ip_id, seq, ack, &mut pkt_buf).is_ok()
+            && send_raw_ipv4(&pkt_buf).is_ok()
+        {
+            ip_id = ip_id.wrapping_add(1).max(1);
+            last_sent_ack = ack;
+            last_ack_tx_us = now;
+            saw_valid_rx_since_ack = false;
+        }
+
         if now.saturating_sub(last_telemetry_us) >= 50_000 {
             last_telemetry_us = now;
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
@@ -1883,7 +1961,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
+        let mut wait_dur = if rpc.has_active_generator() {
             Duration::from_micros(500)
         } else {
             pipeline
@@ -1891,6 +1969,9 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 .unwrap_or(Duration::from_millis(250))
                 .min(Duration::from_millis(250))
         };
+        if on_first_valid_rx.is_none() && saw_valid_rx_since_ack && ack != last_sent_ack {
+            wait_dur = wait_dur.min(Duration::from_micros(FAKE_TCP_ACK_INTERVAL_US));
+        }
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
@@ -1961,6 +2042,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                         if let Some(cb) = on_first_valid_rx.take() {
                             cb();
                         }
+                        saw_valid_rx_since_ack = true;
                         pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
                     }
                 }

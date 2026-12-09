@@ -2388,3 +2388,151 @@ async fn hub_https_h2_forwards_packets_fragments_client_hello_and_serves_decoy()
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn hub_stream_session_delivers_inbound_while_outbound_writer_blocks() -> io::Result<()> {
+    use crate::hub::SharedPeerTelemetry;
+    use crate::hub::session_pipeline::{HubDataCrypto, HubSessionPipeline, TAG_DIRECT_RAW};
+    use crate::hub::session_runner::{run_stream_session, stage_stream_frame};
+    use crate::hub::virtual_port::virtual_port_pair;
+    use l2tunnel_device::PacketLayer;
+    use l2tunnel_hub::{
+        ActiveCarrier, HubClientOffer, HubDataPlaneMode, HubNegotiatedProfile,
+        HubServerTransportPolicy,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    struct BlockingWriter;
+    impl AsyncWrite for BlockingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let offer = HubClientOffer::for_carrier(ActiveCarrier::HttpsH2);
+    let policy = HubServerTransportPolicy::default();
+    let neg =
+        HubNegotiatedProfile::negotiate(Some(&offer), &policy, 0, ActiveCarrier::HttpsH2, None)
+            .ok_or_else(|| io::Error::other("negotiate failed"))?;
+    assert_eq!(neg.mode, HubDataPlaneMode::Direct);
+
+    let pipeline = HubSessionPipeline::new(PacketLayer::Ethernet, Some(neg), 0)?;
+    let (vport, fabric_handle) = virtual_port_pair(PacketLayer::Ethernet, 128)?;
+    let (mut peer_tx, session_rx) = tokio::io::duplex(64 * 1024);
+    let (delivered_tx, mut delivered_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let telemetry = SharedPeerTelemetry::new(Some(neg));
+
+    let runner = tokio::spawn(run_stream_session(
+        session_rx,
+        BlockingWriter,
+        pipeline,
+        HubDataCrypto::OuterTransportOnly,
+        vport,
+        move |pkt| {
+            let _ = delivered_tx.try_send(pkt);
+        },
+        telemetry,
+        None,
+        shutdown_rx,
+        None,
+    ));
+
+    // Saturate outbound fabric queue against the permanently stalled writer.
+    for i in 0u16..200 {
+        let mut frame = vec![0xaa; 1000];
+        frame[..2].copy_from_slice(&i.to_be_bytes());
+        let _ = fabric_handle.try_send_to_client(frame);
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Inbound frames must still be read and delivered immediately without writer blocking.
+    let mut staged = Vec::new();
+    let payload = b"reverse-packet-while-writer-stalled";
+    let mut direct_frame = Vec::with_capacity(1 + payload.len());
+    direct_frame.push(TAG_DIRECT_RAW);
+    direct_frame.extend_from_slice(payload);
+    stage_stream_frame(&mut staged, &direct_frame)?;
+    peer_tx.write_all(&staged).await?;
+    peer_tx.flush().await?;
+
+    let got = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "inbound stalled behind blocked writer",
+            )
+        })?
+        .ok_or_else(|| io::Error::other("delivered channel closed"))?;
+    assert_eq!(&got[..], payload);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), runner).await;
+    Ok(())
+}
+
+#[test]
+fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> {
+    let cfg = l2tunnel_raw_tcp::Config {
+        local: "192.0.2.2:41234".parse().map_err(io::Error::other)?,
+        peer: "192.0.2.1:44760".parse().map_err(io::Error::other)?,
+        mtu: 1400,
+        send_bytes: 65_535,
+        receive_bytes: 2_097_152,
+        packet_slots: 64,
+        random_seed: 42,
+        ack_delay_millis: 0,
+        keepalive_millis: 5000,
+        idle_timeout_millis: 30_000,
+    };
+    let mut engine = l2tunnel_raw_tcp::TcpEngine::new(
+        cfg,
+        l2tunnel_raw_tcp::Role::Client,
+        l2tunnel_raw_tcp::Millis(0),
+    )
+    .map_err(io::Error::other)?;
+    let _ = engine.poll(l2tunnel_raw_tcp::Millis(0), 16);
+    let syn = engine
+        .pop_packet()
+        .ok_or_else(|| io::Error::other("missing SYN"))?;
+    let ihl = usize::from(syn[0] & 0x0f) * 4;
+    let tcp = &syn[ihl..];
+    let doff = usize::from(tcp[12] >> 4) * 4;
+    let opts = &tcp[20..doff];
+    let mut i = 0;
+    let mut wscale = None;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break,
+            1 => i += 1,
+            3 if i + 2 < opts.len() && opts[i + 1] == 3 => {
+                wscale = Some(opts[i + 2]);
+                break;
+            }
+            _ => {
+                if i + 1 >= opts.len() || opts[i + 1] < 2 {
+                    break;
+                }
+                i += usize::from(opts[i + 1]);
+            }
+        }
+    }
+    assert!(
+        wscale.is_some_and(|shift| shift >= 5),
+        "expected RFC 7323 wscale >= 5 on SYN, got {wscale:?}"
+    );
+    Ok(())
+}

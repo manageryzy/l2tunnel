@@ -1163,6 +1163,10 @@ impl HubServer {
                                 continue;
                             };
                             tune_tcp_stream(&stream);
+                            let _ = l2tunnel_auth::configure_tcp_stream_notsent_lowat(
+                                &stream,
+                                HUB_TCP_NOTSENT_LOWAT,
+                            );
                             let cur_allowlist = h_allowlist.read().map(|g| Arc::clone(&*g)).ok();
                             let Some(cur_allowlist) = cur_allowlist else {
                                 continue;
@@ -1723,11 +1727,36 @@ async fn run_udp_demux_loop(
                                         udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
+                                openvpn_carrier::PeekedOpenVpn::Ack { .. } => {
+                                    // Standard OpenVPN P_ACK_V1 acknowledging P_CONTROL_HARD_RESET_SERVER_V2.
+                                }
                                 openvpn_carrier::PeekedOpenVpn::Handshake {
+                                    opcode,
                                     sender_sid,
                                     body,
-                                    ..
                                 } => {
+                                    // Stateless standard 14-byte empty P_CONTROL_HARD_RESET_CLIENT_V2 ->
+                                    // 26-byte empty P_CONTROL_HARD_RESET_SERVER_V2 prelude (< 2x size,
+                                    // zero allocated state). Legacy non-empty 0x38 M1 remains accepted below.
+                                    if opcode == openvpn_carrier::OVPN_OP_HARD_RESET_CLIENT_V2
+                                        && body.is_empty()
+                                        && datagram.len() == 14
+                                    {
+                                        if let Ok(reset_sid) = random_bytes::<8>()
+                                            && openvpn_carrier::encode_openvpn_handshake(
+                                                openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2,
+                                                reset_sid,
+                                                Some((sender_sid, 0)),
+                                                0,
+                                                &[],
+                                                &mut ovpn_wire_buf,
+                                            )
+                                            .is_ok()
+                                        {
+                                            let _ = socket.send_to(&ovpn_wire_buf, src_addr).await;
+                                        }
+                                        continue;
+                                    }
                                     pending_ovpn.retain(|_, p| p.created.elapsed() < handshake_timeout);
                                     completed_ovpn.retain(|_, c| c.created.elapsed() < handshake_timeout);
                                     if body.len() < 21 || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC {
@@ -1871,11 +1900,17 @@ async fn run_udp_demux_loop(
                                         resp_body.push(HUB_MSG_M2);
                                         resp_body.extend_from_slice(&sess_bytes);
                                         resp_body.extend_from_slice(&m2_buf[..f2.bytes]);
+                                        let (m2_opcode, m2_ack_id, m2_pkt_id) =
+                                            if opcode == openvpn_carrier::OVPN_OP_CONTROL {
+                                                (openvpn_carrier::OVPN_OP_CONTROL, 1, 1)
+                                            } else {
+                                                (openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2, 0, 0)
+                                            };
                                         if openvpn_carrier::encode_openvpn_handshake(
-                                            openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2,
+                                            m2_opcode,
                                             server_sid,
-                                            Some((sender_sid, 0)),
-                                            0,
+                                            Some((sender_sid, m2_ack_id)),
+                                            m2_pkt_id,
                                             &resp_body,
                                             &mut ovpn_wire_buf,
                                         )
@@ -4771,22 +4806,83 @@ async fn connect_hub_openvpn(
     m1_body.extend_from_slice(&session_id.0);
     m1_body.extend_from_slice(&m1_buf[..f1.bytes]);
 
-    let mut m1_wire = Vec::with_capacity(m1_body.len() + 32);
+    const HUB_OVPN_RETRY_INITIAL: Duration = Duration::from_millis(250);
+    const HUB_OVPN_RETRY_MAX: Duration = Duration::from_secs(2);
+    const HUB_OVPN_RESET_WAIT: Duration = Duration::from_millis(200);
+    let started = Instant::now();
+    let overall_deadline = started + handshake_timeout;
+
+    let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
+
+    // Send a standard 14-byte empty P_CONTROL_HARD_RESET_CLIENT_V2 prelude before
+    // transmitting Noise M1 in P_CONTROL_V1. Falls back to legacy embedded 0x38(M1)
+    // automatically if a pre-v0.3.4 server does not answer the empty hard-reset.
+    let mut reset_wire = Vec::with_capacity(14);
     openvpn_carrier::encode_openvpn_handshake(
         openvpn_carrier::OVPN_OP_HARD_RESET_CLIENT_V2,
         client_sid,
         None,
         0,
-        &m1_body,
-        &mut m1_wire,
+        &[],
+        &mut reset_wire,
     )?;
+    let mut prelude_server_sid: Option<[u8; 8]> = None;
+    'hard_reset: for _ in 0..2 {
+        if Instant::now() >= overall_deadline {
+            break;
+        }
+        socket.send_to(&reset_wire, remote).await?;
+        let wait_until = (Instant::now() + HUB_OVPN_RESET_WAIT).min(overall_deadline);
+        loop {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((nr, _))) => {
+                    if let Some(openvpn_carrier::PeekedOpenVpn::Handshake {
+                        opcode: openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2,
+                        sender_sid,
+                        body,
+                    }) = openvpn_carrier::peek_openvpn_udp(&rx_buf[..nr])
+                        && body.is_empty()
+                    {
+                        prelude_server_sid = Some(sender_sid);
+                        break 'hard_reset;
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => break,
+            }
+        }
+    }
 
-    const HUB_OVPN_RETRY_INITIAL: Duration = Duration::from_millis(250);
-    const HUB_OVPN_RETRY_MAX: Duration = Duration::from_secs(2);
-    let started = Instant::now();
-    let overall_deadline = started + handshake_timeout;
+    let mut m1_wire = Vec::with_capacity(m1_body.len() + 32);
+    let used_standard_reset = if let Some(srv_reset_sid) = prelude_server_sid {
+        let mut ack_wire = Vec::with_capacity(22);
+        openvpn_carrier::encode_openvpn_ack(client_sid, srv_reset_sid, 0, &mut ack_wire)?;
+        let _ = socket.send_to(&ack_wire, remote).await;
+        openvpn_carrier::encode_openvpn_handshake(
+            openvpn_carrier::OVPN_OP_CONTROL,
+            client_sid,
+            None,
+            1,
+            &m1_body,
+            &mut m1_wire,
+        )?;
+        true
+    } else {
+        openvpn_carrier::encode_openvpn_handshake(
+            openvpn_carrier::OVPN_OP_HARD_RESET_CLIENT_V2,
+            client_sid,
+            None,
+            0,
+            &m1_body,
+            &mut m1_wire,
+        )?;
+        false
+    };
 
-    let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut m1_attempts = 0u32;
     let mut retry_delay = HUB_OVPN_RETRY_INITIAL;
     let (assigned, server_sid) = 'm2_exchange: loop {
@@ -4816,7 +4912,9 @@ async fn connect_hub_openvpn(
                     else {
                         continue;
                     };
-                    if opcode != openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2
+                    let valid_m2_op = opcode == openvpn_carrier::OVPN_OP_HARD_RESET_SERVER_V2
+                        || (used_standard_reset && opcode == openvpn_carrier::OVPN_OP_CONTROL);
+                    if !valid_m2_op
                         || body.len() < 21
                         || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC
                         || body[4] != HUB_MSG_M2
@@ -4861,11 +4959,12 @@ async fn connect_hub_openvpn(
     cconf_body.extend_from_slice(&cconf_buf[..fc.bytes]);
 
     let mut cconf_wire = Vec::with_capacity(cconf_body.len() + 32);
+    let (cconf_ack_id, cconf_pkt_id) = if used_standard_reset { (1, 2) } else { (0, 1) };
     openvpn_carrier::encode_openvpn_handshake(
         openvpn_carrier::OVPN_OP_CONTROL,
         client_sid,
-        Some((server_sid, 0)),
-        1,
+        Some((server_sid, cconf_ack_id)),
+        cconf_pkt_id,
         &cconf_body,
         &mut cconf_wire,
     )?;
@@ -6103,6 +6202,7 @@ async fn connect_hub_https(
         }
     };
     tune_tcp_stream(&tcp);
+    let _ = l2tunnel_auth::configure_tcp_stream_notsent_lowat(&tcp, HUB_TCP_NOTSENT_LOWAT);
 
     let member = MemberKey::from_pkcs8(&member_pkcs8)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;

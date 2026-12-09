@@ -543,6 +543,10 @@ async fn https_lane(
                 return Err(invalid("actual HTTPS client endpoints differ"));
             }
             stream.set_nodelay(true)?;
+            let _ = l2tunnel_auth::configure_tcp_stream_notsent_lowat(
+                &stream,
+                limits.tcp_notsent_lowat_bytes()?.max(16 * 1024),
+            );
             let h2_cfg = l2tunnel_https::Config::new(
                 authority,
                 h2_path,
@@ -601,6 +605,10 @@ async fn https_lane(
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 stream.set_nodelay(true)?;
+                let _ = l2tunnel_auth::configure_tcp_stream_notsent_lowat(
+                    &stream,
+                    limits.tcp_notsent_lowat_bytes()?.max(16 * 1024),
+                );
                 if !path.is_dynamic_client() && peer != path.client {
                     // Serve decoy to foreign active probers without failing setup.
                     let tls_clone = tls.clone();

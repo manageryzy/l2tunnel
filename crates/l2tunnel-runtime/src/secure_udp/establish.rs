@@ -2170,7 +2170,7 @@ fn received_length(
 /// Includes `ConnectionReset` because Windows Winsock maps ICMP Port Unreachable
 /// on UDP sockets to `WSAECONNRESET` (10054), whereas Unix reports `ECONNREFUSED`.
 pub(super) fn path_loss(error: &io::Error) -> bool {
-    matches!(
+    if matches!(
         error.kind(),
         io::ErrorKind::WouldBlock
             | io::ErrorKind::ConnectionRefused
@@ -2179,7 +2179,15 @@ pub(super) fn path_loss(error: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::NetworkDown
-    )
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(error.raw_os_error(), Some(90 | 105)) {
+        // EMSGSIZE (90) on path-MTU shrink (e.g. 1492 B PPPoE) and ENOBUFS (105).
+        return true;
+    }
+    false
 }
 fn gate_packet(
     setup: Setup,

@@ -1077,6 +1077,22 @@ async fn next_selected_request(requests: &mut Requests) -> Option<Request> {
     }
 }
 
+fn is_transient_native_device_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::NetworkDown
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(error.raw_os_error(), Some(5 | 100 | 105)) {
+        // Linux /dev/net/tun returns EIO (5) / ENETDOWN (100) while a TAP/TUN
+        // interface is momentarily down (e.g. MAC, address, or netns update),
+        // and ENOBUFS (105) under queue pressure.
+        return true;
+    }
+    false
+}
 fn try_native_write<D: NativeDevice>(
     ready: &mut NativeGuard<'_, D>,
     packet: &[u8],
@@ -1087,6 +1103,7 @@ fn try_native_write<D: NativeDevice>(
             ready.clear_ready_matching(tokio::io::Ready::WRITABLE);
             Ok(false)
         }
+        Err(error) if is_transient_native_device_error(&error) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -1104,9 +1121,42 @@ fn try_native_read<D: NativeDevice>(
             ready.clear_ready_matching(tokio::io::Ready::READABLE);
             Ok(None)
         }
+        Err(error) if is_transient_native_device_error(&error) => {
+            ready.clear_ready_matching(tokio::io::Ready::READABLE);
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod transient_error_tests {
+    use super::is_transient_native_device_error;
+    use crate::secure_udp::establish::path_loss;
+    use std::io;
+
+    #[test]
+    fn linux_transient_device_and_udp_path_errors_are_nonfatal() {
+        assert!(path_loss(&io::Error::from_raw_os_error(90))); // EMSGSIZE
+        assert!(path_loss(&io::Error::from_raw_os_error(105))); // ENOBUFS
+        assert!(!path_loss(&io::Error::from_raw_os_error(9))); // EBADF
+        assert!(is_transient_native_device_error(
+            &io::Error::from_raw_os_error(5) // EIO (IFF_UP transition)
+        ));
+        assert!(is_transient_native_device_error(
+            &io::Error::from_raw_os_error(100) // ENETDOWN
+        ));
+        assert!(is_transient_native_device_error(
+            &io::Error::from_raw_os_error(105) // ENOBUFS
+        ));
+        assert!(!is_transient_native_device_error(
+            &io::Error::from_raw_os_error(9) // EBADF
+        ));
+        assert!(!is_transient_native_device_error(
+            &io::Error::from_raw_os_error(22) // EINVAL
+        ));
+    }
+}
+
 /// Finite work admitted before another event/timer/cancellation turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkBudget {

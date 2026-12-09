@@ -127,10 +127,21 @@ pub struct H2Stream {
     driver_task: JoinHandle<()>,
 }
 
+/// Maximum HTTP/2 DATA payload bytes staged in `H2Stream` before awaiting the
+/// background driver task to flush prior frames to the underlying TLS/TCP socket.
+/// Keeps clean LAN links fully pipelined (4 × 16 KiB DATA frames) while preventing
+/// multi-megabyte userspace send-queue bloat on lossy links.
+const MAX_H2_UNFLUSHED_BYTES: u64 = 64 * 1024;
+
 impl H2Stream {
     /// Authenticated session metadata from TLS + HTTP/2 + Ed25519 member exchange.
     pub fn info(&self) -> &SessionInfo {
         &self.info
+    }
+
+    fn unflushed_bytes(&self) -> u64 {
+        self.staged
+            .saturating_sub(self.generation.data.load(Ordering::Acquire))
     }
 
     fn flush_ready(&self) -> bool {
@@ -187,6 +198,15 @@ impl AsyncWrite for H2Stream {
         }
         if data.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if self.unflushed_bytes() >= MAX_H2_UNFLUSHED_BYTES {
+            self.generation.register_flush_waker(cx);
+            if self.generation.is_closed() {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+            if self.unflushed_bytes() >= MAX_H2_UNFLUSHED_BYTES {
+                return Poll::Pending;
+            }
         }
         self.send.reserve_capacity(data.len().min(16_384));
         let capacity = match self.send.poll_capacity(cx) {

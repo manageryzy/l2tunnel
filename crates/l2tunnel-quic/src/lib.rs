@@ -245,6 +245,7 @@ impl ClientEndpoint {
                 (self.endpoint.clone(), self.owner.clone(), permit),
                 stream,
                 profile,
+                self.config.tuning,
                 (info, observed_sni),
                 Direction::ClientToServer,
                 tokens,
@@ -336,6 +337,7 @@ impl IncomingConnection {
                 (self.endpoint, self.owner, self.permit),
                 stream,
                 profile,
+                self.config.tuning,
                 (info, observed_sni),
                 Direction::ServerToClient,
                 tokens,
@@ -580,6 +582,8 @@ struct Session {
     open: AtomicBool,
     info: SessionInfo,
     profile: Profile,
+    datagram_send_buffer_bytes: usize,
+    datagram_receive_buffer_bytes: usize,
     send_direction: Direction,
     observed_sni: Option<String>,
 }
@@ -635,6 +639,7 @@ fn finish_connection(
     resources: (quinn::Endpoint, owned_endpoint::Owner, OwnedSemaphorePermit),
     stream: Stream,
     profile: Profile,
+    tuning: TransportTuning,
     peer: (SessionInfo, Option<String>),
     send_direction: Direction,
     tokens: Tokens,
@@ -647,6 +652,12 @@ fn finish_connection(
     {
         return Err(Error::Protocol("negotiated DATAGRAM capacity too small"));
     }
+    let datagram_receive_buffer_bytes = tuning
+        .datagram_receive_buffer_bytes
+        .unwrap_or(profile.datagram_queue_bytes()?);
+    let datagram_send_buffer_bytes = tuning
+        .datagram_send_buffer_bytes
+        .unwrap_or(profile.datagram_send_queue_bytes()?);
     let session = Arc::new(Session {
         connection,
         _endpoint: resources.0,
@@ -656,6 +667,8 @@ fn finish_connection(
         open: AtomicBool::new(true),
         info,
         profile,
+        datagram_send_buffer_bytes,
+        datagram_receive_buffer_bytes,
         send_direction,
         observed_sni,
     });

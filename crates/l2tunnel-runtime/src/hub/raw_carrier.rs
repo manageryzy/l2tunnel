@@ -178,6 +178,54 @@ pub fn encode_fake_tcp_packet(
     Ok(out.len())
 }
 
+/// Build a 40-byte RFC 791/793 IPv4 + TCP bare `ACK` (zero payload, no TLS cover)
+/// to advance stateful NAT / firewall TCP receive windows during unidirectional bursts.
+pub fn encode_fake_tcp_ack(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    ip_id: u16,
+    seq: u32,
+    ack: u32,
+    out: &mut Vec<u8>,
+) -> io::Result<usize> {
+    out.clear();
+    out.resize(RAW_IPV4_TCP_HEADER_BYTES, 0);
+    // IPv4 header (20 bytes)
+    out[0] = 0x45;
+    out[1] = 0x00;
+    out[2..4].copy_from_slice(&(RAW_IPV4_TCP_HEADER_BYTES as u16).to_be_bytes());
+    out[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    out[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    out[8] = 64;
+    out[9] = 6;
+    out[12..16].copy_from_slice(&src.ip().octets());
+    out[16..20].copy_from_slice(&dst.ip().octets());
+    let ip_ck = finish_checksum(internet_checksum_sum(0, &out[0..20]));
+    out[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+
+    // TCP header (20 bytes, ACK-only)
+    out[20..22].copy_from_slice(&src.port().to_be_bytes());
+    out[22..24].copy_from_slice(&dst.port().to_be_bytes());
+    out[24..28].copy_from_slice(&seq.to_be_bytes());
+    out[28..32].copy_from_slice(&ack.to_be_bytes());
+    out[32] = 0x50;
+    out[33] = 0x10; // ACK
+    out[34..36].copy_from_slice(&65_535u16.to_be_bytes());
+
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src.ip().octets());
+    pseudo[4..8].copy_from_slice(&dst.ip().octets());
+    pseudo[8] = 0;
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&20u16.to_be_bytes());
+    let sum = internet_checksum_sum(0, &pseudo);
+    let sum = internet_checksum_sum(sum, &out[20..]);
+    let tcp_ck = finish_checksum(sum);
+    out[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+
+    Ok(out.len())
+}
+
 /// Strip optional 5-byte `tls-like` Application Data header from a Fake TCP payload.
 pub fn unwrap_fake_tcp_payload(payload: &[u8], tls_like_cover: bool) -> Option<&[u8]> {
     if !tls_like_cover {
@@ -323,6 +371,27 @@ mod tests {
             unwrap_fake_tcp_payload(parsed2.payload, false),
             Some(&body[..])
         );
+
+        // Bare ACK packet (40 B, ACK=0x10, zero payload, ignored by unwrap_fake_tcp_payload).
+        let ack_len = encode_fake_tcp_ack(src, dst, 9, 1021, 9001, &mut pkt)?;
+        assert_eq!(ack_len, RAW_IPV4_TCP_HEADER_BYTES);
+        let parsed_ack = parse_ipv4_tcp(&pkt).ok_or_else(|| io::Error::other("ack parse"))?;
+        assert_eq!(parsed_ack.src, src);
+        assert_eq!(parsed_ack.dst, dst);
+        assert_eq!(parsed_ack.seq, 1021);
+        assert_eq!(parsed_ack.ack, 9001);
+        assert_eq!(parsed_ack.flags, 0x10);
+        assert!(parsed_ack.payload.is_empty());
+        assert_eq!(unwrap_fake_tcp_payload(parsed_ack.payload, false), None);
+        assert_eq!(unwrap_fake_tcp_payload(parsed_ack.payload, true), None);
+        assert_eq!(finish_checksum(internet_checksum_sum(0, &pkt[0..20])), 0);
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&src.ip().octets());
+        pseudo[4..8].copy_from_slice(&dst.ip().octets());
+        pseudo[9] = 6;
+        pseudo[10..12].copy_from_slice(&20u16.to_be_bytes());
+        let tcp_sum = internet_checksum_sum(internet_checksum_sum(0, &pseudo), &pkt[20..]);
+        assert_eq!(finish_checksum(tcp_sum), 0);
         Ok(())
     }
 }

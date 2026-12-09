@@ -1437,3 +1437,46 @@ async fn quic_stun_auto_server_serves_standard_prelude_and_cover_clients_concurr
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn high_throughput_common_reports_actual_datagram_buffer_capacity() -> TestResult {
+    let tuning = TransportTuning::high_throughput_common();
+    assert_eq!(tuning.datagram_send_buffer_bytes, Some(256 * 1024));
+    assert_eq!(tuning.datagram_receive_buffer_bytes, Some(4 * 1024 * 1024));
+
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let der = cert.cert.der().to_vec();
+    let key = cert.signing_key.serialize_der();
+    let mut prof = profile();
+    prof.datagram_format = DatagramFormat::CommonCompact;
+    prof.udp_payload_ceiling = 1400;
+    let limits = EndpointLimits {
+        handshake_timeout: Duration::from_secs(5),
+        ..EndpointLimits::default()
+    };
+    let scfg = ServerConfig::from_der(std::slice::from_ref(&der), &key, prof, limits)?
+        .with_transport_tuning(tuning)?;
+    let ccfg = ClientConfig::from_der_roots(std::slice::from_ref(&der), prof, limits)?
+        .with_transport_tuning(tuning)?;
+    let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let allow = MemberAllowlist::new(&[member.public_key()])?;
+    let base_cfg = base(PacketLayer::Ip);
+
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let addr = server.local_addr()?;
+    let srv_task = tokio::spawn(async move { server.accept(&allow, base_cfg).await });
+    let client = ClientEndpoint::bind("127.0.0.1:0".parse()?, &ccfg)?;
+    let c_conn = client.connect(addr, "quic.test", &member, base_cfg).await?;
+    let s_conn = srv_task.await.map_err(io::Error::other)??;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let c_carrier = common::Carrier::new(c_conn, prof, base_cfg, deadline)?;
+    let s_carrier = common::Carrier::new(s_conn, prof, base_cfg, deadline)?;
+    for snap in [c_carrier.buffer_snapshot(), s_carrier.buffer_snapshot()] {
+        assert_eq!(snap.outgoing_send_buffer_capacity, 256 * 1024);
+        assert_eq!(snap.incoming_receive_buffer_capacity, 4 * 1024 * 1024);
+        assert!(snap.available_payload_bytes <= snap.outgoing_send_buffer_capacity);
+        assert!(snap.available_payload_bytes > prof.datagram_send_queue_bytes()?);
+    }
+    Ok(())
+}

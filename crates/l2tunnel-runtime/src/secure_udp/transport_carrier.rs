@@ -655,17 +655,44 @@ impl<R: RawBacking> IoOwner<R> {
         output: &mut [u8],
         observed_udp: &mut bool,
     ) -> io::Result<(usize, Option<Instant>, Option<InputFraming>)> {
-        if *observed_udp
-            && let Self::Udp(socket) = self
-            && socket.obfs.is_none()
-        {
-            let socket = socket2::SockRef::from(&**socket);
-            match std::io::Read::read(&mut &*socket, output) {
-                Ok(length) => return Ok((length, None, None)),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => *observed_udp = false,
-                Err(error) => {
-                    *observed_udp = false;
-                    return Err(error);
+        if *observed_udp && let Self::Udp(socket) = self {
+            if let Some(obfs) = socket.obfs.as_ref() {
+                let need = output
+                    .len()
+                    .saturating_add(security::udp_obfs::OBFS_SALT_BYTES);
+                if socket.obfs_buf.len() < need {
+                    socket.obfs_buf.resize(need, 0);
+                }
+                let raw = socket2::SockRef::from(&socket.socket);
+                loop {
+                    match std::io::Read::read(&mut &*raw, &mut socket.obfs_buf[..need]) {
+                        Ok(length) => {
+                            if let Ok(plain_len) = obfs.open(&socket.obfs_buf[..length], output) {
+                                return Ok((plain_len, None, None));
+                            }
+                            // Discard truncated/unauthenticated datagrams without replying.
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            *observed_udp = false;
+                            break;
+                        }
+                        Err(error) => {
+                            *observed_udp = false;
+                            return Err(error);
+                        }
+                    }
+                }
+            } else {
+                let raw = socket2::SockRef::from(&**socket);
+                match std::io::Read::read(&mut &*raw, output) {
+                    Ok(length) => return Ok((length, None, None)),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        *observed_udp = false;
+                    }
+                    Err(error) => {
+                        *observed_udp = false;
+                        return Err(error);
+                    }
                 }
             }
         }
