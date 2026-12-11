@@ -514,13 +514,15 @@ impl Handle {
                 };
                 match target {
                     Err(code) => self.reply(false, code),
-                    Ok(RateBackend::Hub(hub)) => match hub.set_rate_budget(send_rate).await {
-                        Ok(_) => OperationReply {
-                            status: Some(self.service_status()),
-                            ..self.reply(true, "ok")
-                        },
-                        Err(code) => self.reply(false, code),
-                    },
+                    Ok(RateBackend::Hub(hub)) => {
+                        match hub.set_rate_budget(send_rate, receive_rate).await {
+                            Ok(_) => OperationReply {
+                                status: Some(self.service_status()),
+                                ..self.reply(true, "ok")
+                            },
+                            Err(code) => self.reply(false, code),
+                        }
+                    }
                     Ok(RateBackend::Common(switcher)) => {
                         match switcher.set_rate_budget(send_rate, receive_rate).await {
                             Ok(_) => OperationReply {

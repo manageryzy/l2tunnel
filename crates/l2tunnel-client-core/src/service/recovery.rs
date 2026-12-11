@@ -77,6 +77,19 @@ pub(super) fn classify_stop_reason(
             StopReason::Io(_) => "io_error",
         };
     }
+    if let Some(Observation::HubClient(frame)) = observation
+        && let Some(term) = &frame.termination
+    {
+        use l2tunnel_runtime::hub::HubSessionExitReason;
+        return match term.reason {
+            HubSessionExitReason::IdleTimeout { .. } => "peer_timeout",
+            HubSessionExitReason::DeviceClosed => "device_closed",
+            HubSessionExitReason::PeerClosed => "peer_closed",
+            HubSessionExitReason::Cancelled => "cancelled",
+            HubSessionExitReason::Shutdown => "closed",
+            HubSessionExitReason::Io { .. } => "io_error",
+        };
+    }
     match terminal {
         Terminal::Aborted => "cancelled",
         Terminal::Closed => "closed",

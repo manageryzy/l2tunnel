@@ -188,6 +188,23 @@ impl PacketDevice for VirtualPort {
 }
 
 impl FabricPortHandle {
+    /// Combine an uplink lane's outbound sender with a downlink lane's inbound receiver into one
+    /// logical peer [`FabricPortHandle`] for opt-in paired two-connection Hub clients.
+    pub fn combine_paired(uplink: Self, downlink: Self) -> io::Result<Self> {
+        if uplink.layer != downlink.layer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "paired uplink and downlink virtual ports have mismatched packet layers",
+            ));
+        }
+        Ok(Self {
+            layer: uplink.layer,
+            to_client: uplink.to_client,
+            from_client: downlink.from_client,
+            counters: uplink.counters,
+        })
+    }
+
     /// Layer of packets carried on this port.
     pub const fn layer(&self) -> PacketLayer {
         self.layer

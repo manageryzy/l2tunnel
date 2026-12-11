@@ -7,9 +7,10 @@ use l2tunnel_cover::Appearance;
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::{LocalSecret, PeerKey, Profile as NoiseProfile};
 use l2tunnel_hub::{
-    ActiveCarrier, AssignedDebugInfo, HubClientOffer, HubCompression, HubDataPlaneMode, HubPeerId,
-    HubProtectionSuite, HubServerTransportPolicy, IpPrefix, NoiseKey, PeerL2Policy, PeerL3Policy,
-    PeerQuotas, PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode, TcpRawCapsuleMode,
+    ActiveCarrier, AssignedDebugInfo, HubClientOffer, HubCompression, HubDataPlaneMode,
+    HubLaneBinding, HubMuxMapping, HubPeerId, HubProtectionSuite, HubServerTransportPolicy,
+    IpPrefix, MAX_HUB_MUX_CHANNELS, NoiseKey, PeerL2Policy, PeerL3Policy, PeerQuotas, PeerRecord,
+    PeerRegistry, PeerVxlanPlacement, StpPortMode, TcpRawCapsuleMode,
 };
 use l2tunnel_identity::MemberPublicKey;
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
@@ -20,12 +21,13 @@ use l2tunnel_quic::{
     ServerConfig as QuicServerConfig,
 };
 use l2tunnel_router::ClientToClientMode;
-use l2tunnel_runtime::hub::{
-    DEFAULT_HUB_RAW_MARK, HubClientCarrier, HubClientConfig, HubFabric, HubFabricMode,
-    HubServerConfig, HubSnapshot, hub_quic_limits, hub_quic_profile, hub_quic_transport_tuning,
-};
 #[cfg(target_os = "linux")]
-use l2tunnel_runtime::hub::{HubClient, HubServer};
+use l2tunnel_runtime::hub::HubServer;
+use l2tunnel_runtime::hub::{
+    DEFAULT_HUB_RAW_MARK, HubClient, HubClientCarrier, HubClientConfig, HubFabric, HubFabricMode,
+    HubServerConfig, HubSessionExitReason, HubSessionTermination, HubSnapshot, hub_quic_limits,
+    hub_quic_profile, hub_quic_transport_tuning,
+};
 use l2tunnel_switch::{SwitchDomainConfig, SwitchStpPolicy};
 use l2tunnel_vxlan::Vni;
 use l2tunnel_vxlan::vtep::{
@@ -149,6 +151,14 @@ fn default_tcp_raw_capsule() -> String {
 
 fn default_udp_replay_window_secs() -> u64 {
     120
+}
+
+fn default_mux_channels() -> u8 {
+    1
+}
+
+fn default_mux_mapping() -> String {
+    "crc32".to_owned()
 }
 
 /// External remote VTEP entry attached to a server L2/VXLAN domain.
@@ -421,6 +431,12 @@ pub struct HubServerFileConfig {
     /// Allow optional LZ4 payload compression for v2 clients (default `true`).
     #[serde(default = "default_true")]
     pub allow_lz4: bool,
+    /// Allow opt-in paired two-connection directional lanes per peer (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_paired_lanes: bool,
+    /// Allow live cataloged record-family transitions (`Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, `Packed`, default `true`).
+    #[serde(default = "default_true")]
+    pub allow_record_catalog: bool,
     /// Maximum inner device MTU negotiated with clients (`1280..=9000`, default `9000`).
     #[serde(default = "default_max_device_mtu")]
     pub max_device_mtu: u16,
@@ -561,6 +577,21 @@ pub struct HubClientFileConfig {
     /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
     #[serde(default = "default_tcp_raw_capsule")]
     pub tcp_raw_capsule: String,
+    /// Client->hub logical MUX channel count (`1..=16`, distinct from outer connections, default `1`).
+    #[serde(default = "default_mux_channels")]
+    pub tx_mux_channels: u8,
+    /// Hub->client logical MUX channel count (`1..=16`, distinct from outer connections, default `1`).
+    #[serde(default = "default_mux_channels")]
+    pub rx_mux_channels: u8,
+    /// Logical MUX flow-to-channel mapping (`"crc32"` default or `"round-robin"`).
+    #[serde(default = "default_mux_mapping")]
+    pub mux_mapping: String,
+    /// Optional carrier for a paired second outer downlink connection (opt-in two-connection mode).
+    #[serde(default)]
+    pub paired_downlink_carrier: Option<String>,
+    /// Optional remote address for the paired second outer downlink connection (defaults to `remote`).
+    #[serde(default)]
+    pub paired_downlink_remote: Option<SocketAddr>,
 }
 
 /// Encode raw bytes as lowercase hexadecimal.
@@ -1336,6 +1367,8 @@ impl HubServerFileConfig {
             allow_swift: self.allow_swift,
             allow_outer_aead_only: self.allow_outer_aead_only,
             allow_lz4: self.allow_lz4,
+            allow_paired_lanes: self.allow_paired_lanes,
+            allow_record_catalog: self.allow_record_catalog,
             max_device_mtu: self.max_device_mtu,
             max_path_mtu: self.max_path_mtu,
             default_rate_budget_bps: self.default_rate_budget_bps,
@@ -1507,14 +1540,51 @@ impl HubClientFileConfig {
         if self.handshake_timeout_secs == 0 || self.handshake_timeout_secs > 120 {
             return Err(invalid("handshake_timeout_secs must be 1..=120"));
         }
+        let engine_lc = self.engine.trim().to_ascii_lowercase();
+        if matches!(
+            engine_lc.as_str(),
+            "proxy" | "tcp-proxy" | "measured-proxy" | "new_proxy"
+        ) {
+            return Err(invalid(
+                "Common TCP-proxy record profiles are intentionally out of scope for Multi-Client Hub; use swift-fec|swift-arq|direct|aligned|packed|legacy",
+            ));
+        }
         if !matches!(
-            self.engine.trim().to_ascii_lowercase().as_str(),
-            "" | "swift-fec" | "swift-arq" | "direct" | "legacy"
+            engine_lc.as_str(),
+            "" | "swift-fec" | "swift-arq" | "direct" | "aligned" | "packed" | "legacy"
         ) {
             return Err(invalid(format!(
-                "invalid engine '{}' (expected swift-fec|swift-arq|direct|legacy)",
+                "invalid engine '{}' (expected swift-fec|swift-arq|direct|aligned|packed|legacy)",
                 self.engine
             )));
+        }
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.tx_mux_channels) {
+            return Err(invalid(format!(
+                "tx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.rx_mux_channels) {
+            return Err(invalid(format!(
+                "rx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        let _ = parse_hub_mux_mapping(&self.mux_mapping)?;
+        if self.is_paired() {
+            if engine_lc == "legacy" {
+                return Err(invalid(
+                    "paired two-connection mode requires a Hub v2 engine (not legacy)",
+                ));
+            }
+            if let Some(dn_carrier) = &self.paired_downlink_carrier {
+                let _ = parse_hub_carrier(dn_carrier)?;
+                if matches!(dn_carrier.as_str(), "tcp" | "https" | "quic" | "raw-packet")
+                    && self.tls_ca_der.is_none()
+                {
+                    return Err(invalid(
+                        "paired_downlink_carrier tcp/https/quic/raw-packet requires tls_ca_der",
+                    ));
+                }
+            }
         }
         if let Some(fec) = &self.fec {
             let _ = parse_fec_ratio(fec)?;
@@ -1574,6 +1644,12 @@ impl HubClientFileConfig {
                 offer.fec_numerator = 0;
                 offer.fec_denominator = 8;
             }
+            "aligned" => {
+                offer.preferred_mode = HubDataPlaneMode::Aligned;
+            }
+            "packed" => {
+                offer.preferred_mode = HubDataPlaneMode::Packed;
+            }
             other => {
                 return Err(invalid(format!("invalid engine '{other}'")));
             }
@@ -1597,6 +1673,9 @@ impl HubClientFileConfig {
         offer.rate_budget_bps = self.rate_budget_bps;
         offer.keepalive_secs = self.keepalive_secs;
         offer.idle_timeout_secs = self.idle_timeout_secs;
+        offer.tx_mux_channels = self.tx_mux_channels;
+        offer.rx_mux_channels = self.rx_mux_channels;
+        offer.mux_mapping = parse_hub_mux_mapping(&self.mux_mapping)?;
         if matches!(active_carrier, ActiveCarrier::Quic) && !self.quic_datagram {
             offer.capabilities &= !l2tunnel_hub::capabilities::QUIC_DATAGRAM;
         }
@@ -1606,6 +1685,35 @@ impl HubClientFileConfig {
             offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
         }
         Ok(Some(offer))
+    }
+
+    /// Whether opt-in paired two-connection directional mode is configured.
+    pub const fn is_paired(&self) -> bool {
+        self.paired_downlink_carrier.is_some() || self.paired_downlink_remote.is_some()
+    }
+
+    /// Build paired `(uplink, downlink)` [`HubClientConfig`]s ready for [`HubClient::connect_pair`].
+    pub fn build_paired_client_configs(
+        &self,
+        base_dir: &Path,
+    ) -> io::Result<(HubClientConfig, HubClientConfig)> {
+        if !self.is_paired() {
+            return Err(invalid(
+                "paired client configs require paired_downlink_carrier or paired_downlink_remote",
+            ));
+        }
+        let uplink = self.build_client_config(base_dir)?;
+        let mut dn_file = self.clone();
+        if let Some(dn_carrier) = &self.paired_downlink_carrier {
+            dn_file.carrier = dn_carrier.clone();
+        }
+        if let Some(dn_remote) = self.paired_downlink_remote {
+            dn_file.remote = dn_remote;
+        }
+        dn_file.paired_downlink_carrier = None;
+        dn_file.paired_downlink_remote = None;
+        let downlink = dn_file.build_client_config(base_dir)?;
+        Ok((uplink, downlink))
     }
 
     /// Build a live [`HubClientConfig`] ready for [`HubClient::connect`].
@@ -1779,6 +1887,16 @@ impl HubClientFileConfig {
     }
 }
 
+fn parse_hub_mux_mapping(raw: &str) -> io::Result<HubMuxMapping> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "crc32" => Ok(HubMuxMapping::Crc32),
+        "round-robin" | "connection-round-robin" | "rr" => Ok(HubMuxMapping::ConnectionRoundRobin),
+        other => Err(invalid(format!(
+            "invalid mux_mapping '{other}' (expected crc32|round-robin|connection-round-robin)"
+        ))),
+    }
+}
+
 /// Format read-only server-assigned debug info as structured JSON for client CLI/GUI visibility.
 pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
     let negotiated = info.negotiated.map(|n| {
@@ -1791,9 +1909,17 @@ pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
             "device_mtu": n.device_mtu,
             "path_mtu": n.path_mtu,
             "rate_budget_bps": n.rate_budget_bps,
+            "receive_rate_budget_bps": n.receive_rate_budget_bps,
             "use_quic_datagram": n.use_quic_datagram,
             "keepalive_secs": n.keepalive_secs,
             "idle_timeout_secs": n.idle_timeout_secs,
+            "lane_role": n.lane_role.as_str(),
+            "tx_mux_channels": n.tx_mux_channels,
+            "rx_mux_channels": n.rx_mux_channels,
+            "mux_mapping": match n.mux_mapping {
+                HubMuxMapping::Crc32 => "crc32",
+                HubMuxMapping::ConnectionRoundRobin => "connection-round-robin",
+            },
         })
     });
     serde_json::json!({
@@ -1812,6 +1938,92 @@ pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
     })
 }
 
+fn lane_binding_json(binding: Option<HubLaneBinding>) -> serde_json::Value {
+    match binding {
+        Some(b) => serde_json::json!({
+            "lane_id": b.lane_id.0,
+            "role": b.role.as_str(),
+            "state": b.state.as_str(),
+            "carrier": format!("{:?}", b.carrier),
+            "channel": b.channel.as_str(),
+            "remote_addr": b.remote_addr.to_string(),
+            "generation": b.generation,
+            "cid": format!("{:016x}", b.cid.0),
+            "ssrc": format!("{:08x}", b.ssrc.0),
+            "last_authenticated_micros": b.last_authenticated_micros,
+        }),
+        None => serde_json::json!({
+            "state": "unbound",
+        }),
+    }
+}
+
+/// Format a typed [`HubSessionTermination`] as one structured JSON event (`"hub_disconnected"`).
+pub fn hub_termination_json(term: &HubSessionTermination) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "event": "hub_disconnected",
+        "reason": term.reason.code(),
+        "intentional": term.reason.is_intentional(),
+        "since_last_authenticated_rx_micros": term.since_last_authenticated_rx_micros,
+        "session_uptime_micros": term.session_uptime_micros,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        match term.reason {
+            HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs,
+                since_last_authenticated_rx_micros,
+            } => {
+                map.insert(
+                    "idle_timeout_secs".to_owned(),
+                    serde_json::json!(idle_timeout_secs),
+                );
+                map.insert(
+                    "since_last_authenticated_rx_micros".to_owned(),
+                    serde_json::json!(since_last_authenticated_rx_micros),
+                );
+            }
+            HubSessionExitReason::Io { kind, detail } => {
+                map.insert("io_kind".to_owned(), serde_json::json!(format!("{kind:?}")));
+                map.insert("detail".to_owned(), serde_json::json!(detail));
+            }
+            _ => {}
+        }
+    }
+    obj
+}
+
+/// Map a typed [`HubSessionTermination`] to an `io::Result<()>` (`Ok(())` only on intentional shutdown).
+pub fn hub_termination_to_io_result(term: &HubSessionTermination) -> io::Result<()> {
+    match term.reason {
+        HubSessionExitReason::Shutdown => Ok(()),
+        HubSessionExitReason::IdleTimeout {
+            idle_timeout_secs,
+            since_last_authenticated_rx_micros,
+        } => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "hub session idle timeout expired after {idle_timeout_secs}s (since_last_authenticated_rx_micros={since_last_authenticated_rx_micros})"
+            ),
+        )),
+        HubSessionExitReason::DeviceClosed => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "hub local device closed",
+        )),
+        HubSessionExitReason::PeerClosed => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "hub peer closed session",
+        )),
+        HubSessionExitReason::Cancelled => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "hub session cancelled",
+        )),
+        HubSessionExitReason::Io { kind, detail } => Err(io::Error::new(
+            kind,
+            format!("hub session I/O error: {detail}"),
+        )),
+    }
+}
+
 /// Serialize a live [`HubSnapshot`] to structured JSON for the hub control API.
 pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
     let sessions: Vec<serde_json::Value> = snap
@@ -1820,14 +2032,35 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
         .map(|s| {
             serde_json::json!({
                 "peer_id": s.peer_id.0,
+                "lane_id": s.lane_id.0,
+                "lane_role": s.lane_role.as_str(),
                 "generation": s.generation,
                 "carrier": format!("{:?}", s.carrier),
+                "channel": s.channel.as_str(),
                 "remote_addr": s.remote_addr.to_string(),
                 "cid": format!("{:016x}", s.cid.0),
                 "ssrc": format!("{:08x}", s.ssrc.0),
                 "activated_micros": s.activated_micros,
                 "last_authenticated_micros": s.last_authenticated_micros,
             })
+        })
+        .collect();
+    let peer_bindings: serde_json::Map<String, serde_json::Value> = snap
+        .peer_bindings
+        .iter()
+        .map(|(pid, b)| {
+            (
+                pid.0.to_string(),
+                serde_json::json!({
+                    "peer_id": b.peer_id.0,
+                    "paired": b.paired,
+                    "active_outer_connections": b.active_outer_connections,
+                    "control_shares_data_channel": b.control_shares_data_channel,
+                    "control_lane": lane_binding_json(b.control_lane),
+                    "uplink_data_lane": lane_binding_json(b.uplink_data_lane),
+                    "downlink_data_lane": lane_binding_json(b.downlink_data_lane),
+                }),
+            )
         })
         .collect();
     let fdb: Vec<serde_json::Value> = snap
@@ -1928,6 +2161,11 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                     "device_mtu": m.device_mtu,
                     "path_mtu": m.path_mtu,
                     "rate_budget_bps": m.rate_budget_bps,
+                    "receive_rate_budget_bps": m.receive_rate_budget_bps,
+                    "tx_mux_channels": m.tx_mux_channels,
+                    "rx_mux_channels": m.rx_mux_channels,
+                    "record_epoch": m.record_epoch,
+                    "mux_admitted_packets": m.mux_admitted_packets,
                 }),
             )
         })
@@ -1943,6 +2181,7 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
         "raw_addr": snap.raw_addr.map(|a| a.to_string()),
         "configured_peers": snap.configured_peers,
         "active_sessions": sessions,
+        "peer_bindings": peer_bindings,
         "peer_metrics": peer_metrics,
         "routing_control_packets": snap.fabric.routing_control_packets,
         "udp": udp,
@@ -2131,6 +2370,7 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
                                     serde_json::json!({
                                         "ok": true,
                                         "active_sessions": full["active_sessions"],
+                                        "peer_bindings": full["peer_bindings"],
                                         "peer_metrics": full["peer_metrics"],
                                     })
                                 }
@@ -2292,11 +2532,106 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
     Ok(())
 }
 
+/// Drive a connected [`HubClient`] session with an optional local packet channel and
+/// explicit shutdown watch, returning the exact typed [`HubSessionTermination`], its
+/// single structured JSON disconnect event, and the mapped `io::Result<()>` (`Ok(())`
+/// only for intentional shutdown).
+pub async fn drive_hub_client_session(
+    mut client: HubClient,
+    mut device_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    device_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> (HubSessionTermination, serde_json::Value, io::Result<()>) {
+    let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut local_dev_closed = false;
+    let mut intentional_shutdown = false;
+
+    loop {
+        if *shutdown.borrow() {
+            intentional_shutdown = true;
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    intentional_shutdown = true;
+                    break;
+                }
+            }
+            n = client.recv_many_packets(&mut pkt_batch, 64) => {
+                if n == 0 {
+                    break;
+                }
+                if let Some(tx) = &device_tx {
+                    for pkt in pkt_batch.drain(..) {
+                        let _ = tx.try_send(pkt);
+                    }
+                } else {
+                    pkt_batch.clear();
+                }
+            }
+            maybe_pkt = async {
+                if let Some(rx) = &mut device_rx {
+                    rx.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                match maybe_pkt {
+                    Some(pkt) => {
+                        let _ = client.send_packet(pkt);
+                    }
+                    None => {
+                        local_dev_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let term = if intentional_shutdown {
+        let mut closed = client.close_with_reason().await;
+        closed.reason = HubSessionExitReason::Shutdown;
+        closed
+    } else if local_dev_closed {
+        let mut closed = client.close_with_reason().await;
+        closed.reason = HubSessionExitReason::DeviceClosed;
+        closed
+    } else if let Some(existing) = client.termination() {
+        let _ = client.close_with_reason().await;
+        existing
+    } else {
+        client.wait_for_termination().await
+    };
+    let event = hub_termination_json(&term);
+    let outcome = hub_termination_to_io_result(&term);
+    (term, event, outcome)
+}
+
 /// Run a live multi-client hub client from `config_path`, attaching the local Linux TAP/TUN
 /// or driverless VXLAN device BEFORE printing the read-only server-assigned debug info
 /// (`forced_vni`, `domain_id`, `vrf_id`, `assigned_ipv4/v6`, `isolated`, `negotiated`).
+///
+/// Emits exactly one structured `"hub_disconnected"` JSON event on every terminal session
+/// exit and returns a non-zero `Err` for idle expiry, local device closure, peer closure,
+/// or I/O errors when `auto_reconnect == false`.
 #[cfg(target_os = "linux")]
 pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
+    let (_sig_tx, sig_rx) = tokio::sync::watch::channel(false);
+    run_hub_connect_with_shutdown(config_path, sig_rx).await
+}
+
+/// Run a live multi-client hub client from `config_path` with an explicit shutdown watch.
+///
+/// Emits exactly one structured `"hub_disconnected"` JSON event on every terminal session
+/// exit and returns `Ok(())` only on intentional shutdown (returning a non-zero `Err` for
+/// idle expiry, local device closure, peer closure, or I/O errors when `auto_reconnect == false`).
+#[cfg(target_os = "linux")]
+pub async fn run_hub_connect_with_shutdown(
+    config_path: &Path,
+    mut sig_rx: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<()> {
     use l2tunnel_device::PacketDevice;
 
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
@@ -2340,12 +2675,17 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
     let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
 
     loop {
-        let client_cfg = file_cfg.build_client_config(base_dir)?;
+        if *sig_rx.borrow() {
+            return Ok(());
+        }
         let connecting = serde_json::json!({
             "event": "hub_connecting",
             "layer": file_cfg.layer,
             "carrier": file_cfg.carrier,
             "remote": file_cfg.remote.to_string(),
+            "paired": file_cfg.is_paired(),
+            "tx_mux_channels": file_cfg.tx_mux_channels,
+            "rx_mux_channels": file_cfg.rx_mux_channels,
             "noise_profile": file_cfg.noise_profile,
             "engine": file_cfg.engine,
             "handshake_timeout_secs": file_cfg.handshake_timeout_secs,
@@ -2353,7 +2693,14 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
         });
         eprintln!("{connecting}");
         let _ = io::stderr().flush();
-        let mut client = match HubClient::connect(client_cfg).await {
+        let connect_res = if file_cfg.is_paired() {
+            let (up_cfg, dn_cfg) = file_cfg.build_paired_client_configs(base_dir)?;
+            HubClient::connect_pair(up_cfg, dn_cfg).await
+        } else {
+            let client_cfg = file_cfg.build_client_config(base_dir)?;
+            HubClient::connect(client_cfg).await
+        };
+        let mut client = match connect_res {
             Ok(c) => {
                 backoff = Duration::from_secs(1);
                 c
@@ -2370,7 +2717,14 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
                 if !file_cfg.auto_reconnect {
                     return Err(e);
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = sig_rx.changed() => {
+                        if *sig_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
                 backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
                 continue;
             }
@@ -2380,65 +2734,83 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
         println!("{banner}");
         let _ = io::stdout().flush();
 
+        let mut dev_eof = false;
+        let mut intentional_shutdown = false;
         match &mut local_dev {
-            LocalHubDevice::None => {
-                std::future::pending::<()>().await;
-                client.close().await;
-                return Ok(());
-            }
-            LocalHubDevice::TunTap(dev_async) => {
-                let mut dev_eof = false;
-                loop {
-                    tokio::select! {
-                        n = client.recv_many_packets(&mut pkt_batch, 64) => {
-                            if n == 0 {
-                                break;
-                            }
-                            let dev_mut = dev_async.get_mut();
-                            for pkt in pkt_batch.drain(..) {
-                                let _ = dev_mut.transmit(&pkt);
-                            }
+            LocalHubDevice::None => loop {
+                tokio::select! {
+                    _ = sig_rx.changed() => {
+                        if *sig_rx.borrow() {
+                            intentional_shutdown = true;
+                            break;
                         }
-                        ready = dev_async.readable_mut() => {
-                            let Ok(mut guard) = ready else {
-                                dev_eof = true;
-                                break;
-                            };
-                            for _ in 0..256 {
-                                match guard.get_inner_mut().receive(&mut rx_buf) {
-                                    Ok(Some(n)) => {
-                                        let _ = client.send_packet(rx_buf[..n].to_vec());
-                                    }
-                                    Ok(None) => {
-                                        guard.clear_ready();
-                                        break;
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                                        dev_eof = true;
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        guard.clear_ready();
-                                        break;
-                                    }
+                    }
+                    n = client.recv_many_packets(&mut pkt_batch, 64) => {
+                        if n == 0 {
+                            break;
+                        }
+                        pkt_batch.clear();
+                    }
+                }
+            },
+            LocalHubDevice::TunTap(dev_async) => loop {
+                tokio::select! {
+                    _ = sig_rx.changed() => {
+                        if *sig_rx.borrow() {
+                            intentional_shutdown = true;
+                            break;
+                        }
+                    }
+                    n = client.recv_many_packets(&mut pkt_batch, 64) => {
+                        if n == 0 {
+                            break;
+                        }
+                        let dev_mut = dev_async.get_mut();
+                        for pkt in pkt_batch.drain(..) {
+                            let _ = dev_mut.transmit(&pkt);
+                        }
+                    }
+                    ready = dev_async.readable_mut() => {
+                        let Ok(mut guard) = ready else {
+                            dev_eof = true;
+                            break;
+                        };
+                        for _ in 0..256 {
+                            match guard.get_inner_mut().receive(&mut rx_buf) {
+                                Ok(Some(n)) => {
+                                    let _ = client.send_packet(rx_buf[..n].to_vec());
+                                }
+                                Ok(None) => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                    dev_eof = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    guard.clear_ready();
+                                    break;
                                 }
                             }
-                            if dev_eof {
-                                break;
-                            }
+                        }
+                        if dev_eof {
+                            break;
                         }
                     }
                 }
-                client.close().await;
-                if dev_eof || !file_cfg.auto_reconnect {
-                    return Ok(());
-                }
-            }
+            },
             LocalHubDevice::Vxlan(vxlan) => {
                 let mut poll = tokio::time::interval(Duration::from_micros(250));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
+                        _ = sig_rx.changed() => {
+                            if *sig_rx.borrow() {
+                                intentional_shutdown = true;
+                                break;
+                            }
+                        }
                         n = client.recv_many_packets(&mut pkt_batch, 64) => {
                             if n == 0 {
                                 break;
@@ -2454,19 +2826,55 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
                                         let _ = client.send_packet(rx_buf[..n].to_vec());
                                     }
                                     Ok(None) => break,
+                                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                        dev_eof = true;
+                                        break;
+                                    }
                                     Err(_) => break,
                                 }
+                            }
+                            if dev_eof {
+                                break;
                             }
                         }
                     }
                 }
-                client.close().await;
-                if !file_cfg.auto_reconnect {
+            }
+        }
+
+        let term = if intentional_shutdown {
+            let mut closed = client.close_with_reason().await;
+            closed.reason = HubSessionExitReason::Shutdown;
+            closed
+        } else if dev_eof {
+            let mut closed = client.close_with_reason().await;
+            closed.reason = HubSessionExitReason::DeviceClosed;
+            closed
+        } else if let Some(existing) = client.termination() {
+            let _ = client.close_with_reason().await;
+            existing
+        } else {
+            client.wait_for_termination().await
+        };
+
+        let disconnected = hub_termination_json(&term);
+        eprintln!("{disconnected}");
+        let _ = io::stderr().flush();
+
+        if intentional_shutdown {
+            return Ok(());
+        }
+        if dev_eof || !file_cfg.auto_reconnect {
+            return hub_termination_to_io_result(&term);
+        }
+        tokio::select! {
+            _ = sig_rx.changed() => {
+                if *sig_rx.borrow() {
                     return Ok(());
                 }
             }
+            _ = tokio::time::sleep(backoff) => {}
         }
-        tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
     }
 }
@@ -2592,6 +3000,8 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
         allow_swift: true,
         allow_outer_aead_only: true,
         allow_lz4: true,
+        allow_paired_lanes: true,
+        allow_record_catalog: true,
         max_device_mtu: default_max_device_mtu(),
         max_path_mtu: default_max_path_mtu(),
         default_rate_budget_bps: 0,
@@ -2788,6 +3198,11 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
         },
         quic_prefer_low_sport: false,
         tcp_raw_capsule: server_cfg.tcp_raw_capsule.clone(),
+        tx_mux_channels: 1,
+        rx_mux_channels: 1,
+        mux_mapping: default_mux_mapping(),
+        paired_downlink_carrier: None,
+        paired_downlink_remote: None,
     };
     client_cfg.validate()?;
 
@@ -2879,6 +3294,11 @@ const HUB_CONNECT_PROFILE_OPTIONS: &[&str] = &[
     "--quic-wire-defense",
     "--quic-prefer-low-sport",
     "--tcp-raw-capsule",
+    "--tx-mux-channels",
+    "--rx-mux-channels",
+    "--mux-mapping",
+    "--paired-downlink-carrier",
+    "--paired-downlink-remote",
 ];
 
 const HUB_SERVE_PROFILE_OPTIONS: &[&str] = &["--config", "--mode", "--hub-control-socket"];
@@ -3013,6 +3433,28 @@ pub fn prepare_hub_profile_with_attachment(
             }
             if let Some(cap) = options.get("--tcp-raw-capsule") {
                 cfg.tcp_raw_capsule = cap.clone();
+            }
+            if let Some(tx) = options.get("--tx-mux-channels") {
+                cfg.tx_mux_channels = tx
+                    .parse()
+                    .map_err(|_| invalid("invalid --tx-mux-channels"))?;
+            }
+            if let Some(rx) = options.get("--rx-mux-channels") {
+                cfg.rx_mux_channels = rx
+                    .parse()
+                    .map_err(|_| invalid("invalid --rx-mux-channels"))?;
+            }
+            if let Some(map) = options.get("--mux-mapping") {
+                cfg.mux_mapping = map.clone();
+            }
+            if let Some(dn_c) = options.get("--paired-downlink-carrier") {
+                cfg.paired_downlink_carrier = Some(dn_c.clone());
+            }
+            if let Some(dn_r) = options.get("--paired-downlink-remote") {
+                cfg.paired_downlink_remote = Some(
+                    dn_r.parse()
+                        .map_err(|_| invalid("invalid --paired-downlink-remote IP:PORT"))?,
+                );
             }
             let (layer, _) = cfg.validate()?;
             let attachment = custom_attachment.unwrap_or_else(|| {
@@ -3530,6 +3972,375 @@ mod tests {
         let _ = srv_handle.disconnect(skey);
         cli_task.abort();
         srv_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings()
+    -> io::Result<()> {
+        use crate::local::{
+            OPERATIONS_VERSION, OperationAction, OperationRequest, PROFILE_VERSION,
+            ProfileDocument, ProfileRole,
+        };
+        use crate::service;
+
+        let dir = temp_dir("daemon-v5-parity")?;
+        let init = init_hub_bundle(&HubInitRequest {
+            output_dir: dir.clone(),
+            mode: "l3-shared-tun".to_owned(),
+            client_to_client: "hairpin".to_owned(),
+            noise_profile: "ik".to_owned(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            quic_bind: None,
+            raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
+            vxlan_bind: None,
+            domains: Vec::new(),
+            host_tuns: Vec::new(),
+        })?;
+        let alice = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "alice".to_owned(),
+            carrier: "quic-like".to_owned(),
+            remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+            device: None,
+            l2: None,
+            l3: Some(HubPeerL3Config {
+                allowed_ips: vec!["10.232.9.10/32".to_owned()],
+                assigned_ipv4: Some(Ipv4Addr::new(10, 232, 9, 10)),
+                assigned_ipv6: None,
+                vrf_id: 0,
+                routing_link_local_allow: false,
+            }),
+            per_peer_device: None,
+            sni: None,
+        })?;
+
+        // 1. Start HubServer inside a unified daemon `service::channel()`.
+        let mut srv_opts = BTreeMap::new();
+        srv_opts.insert(
+            "--config".to_owned(),
+            init.server_config.to_string_lossy().into_owned(),
+        );
+        let srv_plan = prepare_hub_profile(&ProfileDocument {
+            version: PROFILE_VERSION,
+            role: ProfileRole::HubServe,
+            options: srv_opts,
+        })?;
+        let (srv_handle, srv_run) = service::channel();
+        let srv_task = tokio::spawn(srv_run);
+        let srv_key = srv_handle
+            .next_key()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let srv_acc = srv_handle
+            .connect(srv_plan, srv_key)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let _ = srv_handle.wait(srv_acc.operation).await;
+        let srv_status = srv_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::Status {},
+            })
+            .await;
+        assert!(srv_status.ok);
+        let listen_addr = srv_status
+            .status
+            .as_ref()
+            .and_then(|s| s.listening.clone())
+            .ok_or_else(|| io::Error::other("hub-serve missing listening addr"))?;
+
+        // 2. Connect paired two-connection HubClient with asymmetric logical MUX channels (4 tx / 2 rx).
+        let mut cli_opts = BTreeMap::new();
+        cli_opts.insert(
+            "--config".to_owned(),
+            alice.client_config.to_string_lossy().into_owned(),
+        );
+        cli_opts.insert("--remote".to_owned(), listen_addr.clone());
+        cli_opts.insert(
+            "--paired-downlink-carrier".to_owned(),
+            "quic-like".to_owned(),
+        );
+        cli_opts.insert("--paired-downlink-remote".to_owned(), listen_addr);
+        cli_opts.insert("--tx-mux-channels".to_owned(), "4".to_owned());
+        cli_opts.insert("--rx-mux-channels".to_owned(), "2".to_owned());
+        cli_opts.insert("--mux-mapping".to_owned(), "round-robin".to_owned());
+        let cli_plan = prepare_hub_profile(&ProfileDocument {
+            version: PROFILE_VERSION,
+            role: ProfileRole::HubConnect,
+            options: cli_opts,
+        })?;
+        let (cli_handle, cli_run) = service::channel();
+        let cli_task = tokio::spawn(cli_run);
+        let cli_key = cli_handle
+            .next_key()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let cli_acc = cli_handle
+            .connect(cli_plan, cli_key)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let _ = cli_handle.wait(cli_acc.operation).await;
+
+        // Verify explicit outer connections (2), lane states (active), and logical MUX counts (4/2).
+        let st = cli_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::Status {},
+            })
+            .await;
+        assert!(st.ok);
+        let hub_obs = st
+            .status
+            .as_ref()
+            .and_then(|s| s.observation.as_ref())
+            .and_then(|o| o.hub.as_ref())
+            .ok_or_else(|| io::Error::other("missing hub client observation"))?;
+        assert_eq!(hub_obs.outer_connections, Some(2));
+        assert_eq!(hub_obs.tx_mux_channels, Some(4));
+        assert_eq!(hub_obs.rx_mux_channels, Some(2));
+        assert_eq!(
+            hub_obs.mux_mapping.as_deref(),
+            Some("connection-round-robin")
+        );
+        assert_eq!(hub_obs.control_lane_state.as_deref(), Some("active"));
+        assert_eq!(hub_obs.uplink_lane_state.as_deref(), Some("active"));
+        assert_eq!(hub_obs.downlink_lane_state.as_deref(), Some("active"));
+
+        // Verify independent live send/receive RateBudgetSet (20 Mbps send / 80 Mbps receive).
+        let rb = cli_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::RateBudgetSet {
+                    send_rate: 2_500_000,
+                    receive_rate: 10_000_000,
+                },
+            })
+            .await;
+        assert!(rb.ok, "asymmetric rate budget failed: {rb:?}");
+
+        let metrics_rep = cli_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::Metrics {},
+            })
+            .await;
+        assert!(metrics_rep.ok);
+        let metrics = metrics_rep
+            .metrics
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing metrics"))?;
+        assert_eq!(metrics.selected_send_rate, Some(2_500_000));
+        assert_eq!(metrics.selected_receive_rate, Some(10_000_000));
+        // Logical MUX channels (4/2) are distinct from outer connections (lanes.len() == 2).
+        assert_eq!(metrics.send_channels, Some(4));
+        assert_eq!(metrics.receive_channels, Some(2));
+        assert_eq!(metrics.lanes.len(), 2);
+
+        let st_after = cli_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::Status {},
+            })
+            .await;
+        let hub_after = st_after
+            .status
+            .as_ref()
+            .and_then(|s| s.observation.as_ref())
+            .and_then(|o| o.hub.as_ref())
+            .ok_or_else(|| io::Error::other("missing hub status after budget"))?;
+        assert_eq!(hub_after.rate_budget_bps, 20_000_000);
+        assert_eq!(hub_after.receive_rate_budget_bps, 80_000_000);
+
+        // Server sees 1 distinct logical peer with 2 active outer lane sessions once its snapshot ticks.
+        let srv_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let srv_hub = loop {
+            let srv_st = srv_handle
+                .operations_request(OperationRequest {
+                    version: OPERATIONS_VERSION,
+                    action: OperationAction::Status {},
+                })
+                .await;
+            let hub = srv_st
+                .status
+                .as_ref()
+                .and_then(|s| s.observation.as_ref())
+                .and_then(|o| o.hub.as_ref())
+                .cloned()
+                .ok_or_else(|| io::Error::other("missing hub server status"))?;
+            if hub.active_peers == 1 && hub.outer_connections == Some(2) {
+                break hub;
+            }
+            if tokio::time::Instant::now() >= srv_deadline {
+                break hub;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(srv_hub.active_peers, 1);
+        assert_eq!(srv_hub.outer_connections, Some(2));
+
+        let srv_sessions = srv_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::SessionList {},
+            })
+            .await;
+        assert!(srv_sessions.ok);
+        assert_eq!(
+            srv_sessions.sessions.as_ref().map(Vec::len),
+            Some(2),
+            "server sessions list should expose both paired outer lanes"
+        );
+
+        let dkey = cli_handle
+            .next_key()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let _ = cli_handle.disconnect(dkey);
+        let skey = srv_handle
+            .next_key()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let _ = srv_handle.disconnect(skey);
+        cli_task.abort();
+        srv_task.abort();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> io::Result<()> {
+        let dir = temp_dir("exit-reasons")?;
+        let init = init_hub_bundle(&HubInitRequest {
+            output_dir: dir.clone(),
+            mode: "l3-shared-tun".to_owned(),
+            client_to_client: "hairpin".to_owned(),
+            noise_profile: "ik".to_owned(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: None,
+            quic_bind: None,
+            raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
+            vxlan_bind: None,
+            domains: Vec::new(),
+            host_tuns: Vec::new(),
+        })?;
+        let alice = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.clone(),
+            name: "alice".to_owned(),
+            carrier: "quic-like".to_owned(),
+            remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+            device: None,
+            l2: None,
+            l3: Some(HubPeerL3Config {
+                allowed_ips: vec!["10.233.9.10/32".to_owned()],
+                assigned_ipv4: Some(Ipv4Addr::new(10, 233, 9, 10)),
+                assigned_ipv6: None,
+                vrf_id: 0,
+                routing_link_local_allow: false,
+            }),
+            per_peer_device: None,
+            sni: None,
+        })?;
+
+        // 1. Validate TCP-proxy record-profile scope rejection and catalog engine acceptance.
+        let base_cli = HubClientFileConfig::load(&alice.client_config)?;
+        for rejected in ["proxy", "tcp-proxy", "measured-proxy", "new_proxy"] {
+            let mut bad = base_cli.clone();
+            bad.engine = rejected.to_owned();
+            let err = match bad.validate() {
+                Err(err) => err,
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "TCP-proxy engine must be explicitly rejected in Hub config",
+                    ));
+                }
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        for accepted in ["aligned", "packed", "swift-fec", "swift-arq", "direct"] {
+            let mut good = base_cli.clone();
+            good.engine = accepted.to_owned();
+            good.tx_mux_channels = 4;
+            good.rx_mux_channels = 2;
+            good.validate()?;
+        }
+
+        // 2. Start HubServer with fast idle timeout for deterministic exit-reason verification.
+        let srv_file = HubServerFileConfig::load(&init.server_config)?;
+        let (mut srv_cfg, fabric) = srv_file.build_runtime(&dir)?;
+        srv_cfg.transport_policy.default_keepalive_secs = 0;
+        srv_cfg.transport_policy.default_idle_timeout_secs = 1;
+        let server = HubServer::start(srv_cfg, fabric).await?;
+        let udp_addr = server
+            .udp_addr()
+            .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+
+        let make_client = |keepalive: u16, idle: u16| -> io::Result<HubClientConfig> {
+            let mut f = base_cli.clone();
+            f.remote = udp_addr;
+            let mut cfg = f.build_client_config(&dir)?;
+            if let Some(offer) = cfg.transport_offer.as_mut() {
+                offer.keepalive_secs = keepalive;
+                offer.idle_timeout_secs = idle;
+            }
+            Ok(cfg)
+        };
+
+        // Case A: Idle expiry -> single hub_disconnected event + non-zero TimedOut Err.
+        let cli_idle = HubClient::connect(make_client(0, 1)?).await?;
+        let (_sd_tx_a, sd_rx_a) = tokio::sync::watch::channel(false);
+        let (term_a, ev_a, res_a) = tokio::time::timeout(
+            Duration::from_secs(4),
+            drive_hub_client_session(cli_idle, None, None, sd_rx_a),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle driver timeout"))?;
+        assert_eq!(term_a.reason.code(), "idle_timeout");
+        assert!(term_a.since_last_authenticated_rx_micros >= 1_000_000);
+        assert_eq!(ev_a["event"], "hub_disconnected");
+        assert_eq!(ev_a["reason"], "idle_timeout");
+        let err_a = match res_a {
+            Err(err) => err,
+            Ok(()) => return Err(io::Error::other("idle expiry must return Err")),
+        };
+        assert_eq!(err_a.kind(), io::ErrorKind::TimedOut);
+
+        // Case B: Local device closure -> single hub_disconnected event + non-zero BrokenPipe Err.
+        let cli_dev = HubClient::connect(make_client(5, 30)?).await?;
+        let (dev_in_tx, dev_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (_sd_tx_b, sd_rx_b) = tokio::sync::watch::channel(false);
+        drop(dev_in_tx);
+        let (term_b, ev_b, res_b) = tokio::time::timeout(
+            Duration::from_secs(3),
+            drive_hub_client_session(cli_dev, Some(dev_in_rx), None, sd_rx_b),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "device-closed driver timeout"))?;
+        assert_eq!(term_b.reason, HubSessionExitReason::DeviceClosed);
+        assert_eq!(ev_b["event"], "hub_disconnected");
+        assert_eq!(ev_b["reason"], "device_closed");
+        let err_b = match res_b {
+            Err(err) => err,
+            Ok(()) => return Err(io::Error::other("device closure must return Err")),
+        };
+        assert_eq!(err_b.kind(), io::ErrorKind::BrokenPipe);
+
+        // Case C: Intentional shutdown -> single hub_disconnected event + Ok(()).
+        let cli_sd = HubClient::connect(make_client(5, 30)?).await?;
+        let (sd_tx_c, sd_rx_c) = tokio::sync::watch::channel(false);
+        let driver = tokio::spawn(drive_hub_client_session(cli_sd, None, None, sd_rx_c));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = sd_tx_c.send(true);
+        let (term_c, ev_c, res_c) = tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown driver timeout"))?
+            .map_err(|e| io::Error::other(format!("driver panicked: {e}")))?;
+        assert_eq!(term_c.reason, HubSessionExitReason::Shutdown);
+        assert_eq!(ev_c["event"], "hub_disconnected");
+        assert_eq!(ev_c["reason"], "shutdown");
+        assert!(res_c.is_ok(), "intentional shutdown must return Ok(())");
+
+        server.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

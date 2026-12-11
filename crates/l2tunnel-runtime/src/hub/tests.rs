@@ -1,7 +1,9 @@
 use super::*;
 use l2tunnel_auth::{ClientSni, ServerIdentity};
 use l2tunnel_device::PacketDevice;
-use l2tunnel_hub::{IpPrefix, PeerL2Policy, PeerL3Policy, PeerQuotas};
+use l2tunnel_hub::{
+    HubDataPlaneMode, HubMuxMapping, IpPrefix, PeerL2Policy, PeerL3Policy, PeerQuotas,
+};
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
 use l2tunnel_router::ClientToClientMode;
 use l2tunnel_switch::{SwitchDomainConfig, SwitchStpPolicy};
@@ -2534,5 +2536,1190 @@ fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> 
         wscale.is_some_and(|shift| shift >= 5),
         "expected RFC 7323 wscale >= 5 on SYN, got {wscale:?}"
     );
+    Ok(())
+}
+
+struct ParityFixture {
+    server_tls: ServerTls,
+    client_tls: ClientTls,
+    server_quic: QuicServerConfig,
+    client_quic: QuicClientConfig,
+    server_noise_secret: Zeroizing<[u8; 32]>,
+    server_noise_pub: PeerKey,
+    alice_noise: Zeroizing<[u8; 32]>,
+    alice_member: Zeroizing<Vec<u8>>,
+    bob_noise: Zeroizing<[u8; 32]>,
+    bob_member: Zeroizing<Vec<u8>>,
+    ip_a: Ipv4Addr,
+    ip_b: Ipv4Addr,
+    host_ip: Ipv4Addr,
+}
+
+impl ParityFixture {
+    fn new() -> io::Result<Self> {
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
+            .map_err(io::Error::other)?;
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = cert.signing_key.serialize_der();
+        let mut pin_bytes = [0u8; 32];
+        pin_bytes.copy_from_slice(digest(&SHA256, &cert_der).as_ref());
+
+        let server_tls = ServerTls::from_der(std::slice::from_ref(&cert_der), &key_der)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let client_tls = ClientTls::from_der_roots_with_policy(
+            std::slice::from_ref(&cert_der),
+            ClientSni::named("hub.l2tunnel.internal")
+                .map_err(|e| io::Error::other(format!("{e:?}")))?,
+            Some(ServerIdentity(pin_bytes)),
+        )
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let q_profile = hub_quic_profile();
+        let q_limits = hub_quic_limits(16, Duration::from_secs(5));
+        let server_quic = QuicServerConfig::from_der(
+            std::slice::from_ref(&cert_der),
+            &key_der,
+            q_profile,
+            q_limits,
+        )
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+        let client_quic = QuicClientConfig::from_der_roots_with_pin(
+            std::slice::from_ref(&cert_der),
+            Some(ServerIdentity(pin_bytes)),
+            q_profile,
+            q_limits,
+        )
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+
+        let server_noise_secret = Zeroizing::new([0x51u8; 32]);
+        let server_noise_pub = LocalSecret::new(server_noise_secret.clone()).public_key();
+        let alice_noise = Zeroizing::new([0x61u8; 32]);
+        let bob_noise = Zeroizing::new([0x62u8; 32]);
+        let alice_member = Zeroizing::new(
+            MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+        );
+        let bob_member = Zeroizing::new(
+            MemberKey::generate_pkcs8().map_err(|e| io::Error::other(format!("{e:?}")))?,
+        );
+
+        Ok(Self {
+            server_tls,
+            client_tls,
+            server_quic,
+            client_quic,
+            server_noise_secret,
+            server_noise_pub,
+            alice_noise,
+            alice_member,
+            bob_noise,
+            bob_member,
+            ip_a: Ipv4Addr::new(10, 240, 0, 10),
+            ip_b: Ipv4Addr::new(10, 240, 0, 11),
+            host_ip: Ipv4Addr::new(10, 240, 0, 1),
+        })
+    }
+
+    fn registry(&self, max_bps: u64) -> io::Result<PeerRegistry> {
+        let mut reg = PeerRegistry::new(16).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        for (id, name, noise, mem, ip) in [
+            (
+                1u32,
+                "alice",
+                &self.alice_noise,
+                &self.alice_member,
+                self.ip_a,
+            ),
+            (2u32, "bob", &self.bob_noise, &self.bob_member, self.ip_b),
+        ] {
+            let npub = LocalSecret::new(noise.clone()).public_key();
+            let mpub = MemberKey::from_pkcs8(mem)
+                .map_err(|e| io::Error::other(format!("{e:?}")))?
+                .public_key();
+            let quotas = PeerQuotas {
+                max_bps,
+                ..PeerQuotas::default()
+            };
+            reg.insert(PeerRecord {
+                id: HubPeerId(id),
+                name: name.to_owned(),
+                noise_key: NoiseKey(npub.0),
+                member_key: mpub,
+                l2: None,
+                l3: Some(PeerL3Policy {
+                    allowed_ips: vec![
+                        IpPrefix::v4(ip, 32).map_err(|e| io::Error::other(format!("{e:?}")))?,
+                    ],
+                    assigned_ipv4: Some(ip),
+                    assigned_ipv6: None,
+                    vrf_id: 0,
+                    routing_link_local_allow: false,
+                }),
+                quotas,
+            })
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        }
+        Ok(reg)
+    }
+
+    async fn start_l3_server(
+        &self,
+        policy: HubServerTransportPolicy,
+        max_bps: u64,
+    ) -> io::Result<(HubServer, SharedPacketQueue, SharedPacketQueue)> {
+        let (host_dev, host_in, host_out) = MockDevice::new(PacketLayer::Ip);
+        let mut fabric = HubFabric::new(HubFabricMode::L3SharedTun(
+            ClientToClientMode::UserspaceHairpin,
+        ))?;
+        fabric.attach_host_tun(0, Box::new(host_dev))?;
+        let server = HubServer::start(
+            HubServerConfig {
+                mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
+                server_noise_secret: self.server_noise_secret.clone(),
+                noise_profile: NoiseProfile::Ik,
+                registry: self.registry(max_bps)?,
+                peer_psks: BTreeMap::new(),
+                udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+                tcp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+                server_tls: Some(self.server_tls.clone()),
+                quic_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+                quic_server_config: Some(self.server_quic.clone()),
+                max_sessions: 16,
+                handshake_timeout: Duration::from_secs(5),
+                raw_bind: None,
+                raw_mark: DEFAULT_HUB_RAW_MARK,
+                raw_tls_like_cover: false,
+                udp_obfs_bind: None,
+                udp_obfs_key: None,
+                https_bind: None,
+                https_server_tls: None,
+                https_authority: String::new(),
+                https_path: String::new(),
+                transport_policy: policy,
+            },
+            fabric,
+        )
+        .await?;
+        Ok((server, host_in, host_out))
+    }
+
+    fn alice_udp_cfg(&self, remote: SocketAddr, offer: Option<HubClientOffer>) -> HubClientConfig {
+        HubClientConfig {
+            layer: PacketLayer::Ip,
+            carrier: HubClientCarrier::Udp {
+                remote,
+                appearance: Appearance::QuicLike,
+            },
+            noise_profile: NoiseProfile::Ik,
+            client_noise_secret: self.alice_noise.clone(),
+            server_noise_public: self.server_noise_pub,
+            psk: None,
+            member_pkcs8: self.alice_member.clone(),
+            handshake_timeout: Duration::from_secs(5),
+            transport_offer: offer,
+        }
+    }
+
+    fn alice_tcp_cfg(&self, remote: SocketAddr, offer: Option<HubClientOffer>) -> HubClientConfig {
+        HubClientConfig {
+            layer: PacketLayer::Ip,
+            carrier: HubClientCarrier::TcpTls {
+                remote,
+                tls: self.client_tls.clone(),
+                server_name: "hub.l2tunnel.internal".to_owned(),
+            },
+            noise_profile: NoiseProfile::Ik,
+            client_noise_secret: self.alice_noise.clone(),
+            server_noise_public: self.server_noise_pub,
+            psk: None,
+            member_pkcs8: self.alice_member.clone(),
+            handshake_timeout: Duration::from_secs(5),
+            transport_offer: offer,
+        }
+    }
+
+    fn alice_quic_cfg(&self, remote: SocketAddr, offer: Option<HubClientOffer>) -> HubClientConfig {
+        HubClientConfig {
+            layer: PacketLayer::Ip,
+            carrier: HubClientCarrier::Quic {
+                remote,
+                config: self.client_quic.clone(),
+                server_name: "hub.l2tunnel.internal".to_owned(),
+            },
+            noise_profile: NoiseProfile::Ik,
+            client_noise_secret: self.alice_noise.clone(),
+            server_noise_public: self.server_noise_pub,
+            psk: None,
+            member_pkcs8: self.alice_member.clone(),
+            handshake_timeout: Duration::from_secs(5),
+            transport_offer: offer,
+        }
+    }
+
+    fn bob_udp_cfg(&self, remote: SocketAddr, offer: Option<HubClientOffer>) -> HubClientConfig {
+        HubClientConfig {
+            layer: PacketLayer::Ip,
+            carrier: HubClientCarrier::Udp {
+                remote,
+                appearance: Appearance::QuicLike,
+            },
+            noise_profile: NoiseProfile::Ik,
+            client_noise_secret: self.bob_noise.clone(),
+            server_noise_public: self.server_noise_pub,
+            psk: None,
+            member_pkcs8: self.bob_member.clone(),
+            handshake_timeout: Duration::from_secs(5),
+            transport_offer: offer,
+        }
+    }
+}
+
+async fn recv_mock_packet(queue: &SharedPacketQueue, timeout: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(pkt) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
+            return Ok(pkt);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for host MockDevice packet",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn hub_paired_two_connections_directional_data_and_single_reconnect_preservation()
+-> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, host_in, host_out) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+    let tcp_addr = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing tcp_addr"))?;
+
+    // 1. Establish opt-in paired two-connection directional session (UDP uplink+control, TCP/TLS downlink).
+    let mut alice = HubClient::connect_pair(
+        fx.alice_udp_cfg(
+            udp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        fx.alice_tcp_cfg(
+            tcp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+        ),
+    )
+    .await?;
+    assert_eq!(alice.assigned_debug_info().peer_id, HubPeerId(1));
+    assert_eq!(alice.assigned_debug_info().assigned_ipv4, Some(fx.ip_a));
+    assert_eq!(alice.lane_binding().active_outer_connections, 2);
+    assert!(alice.lane_binding().paired);
+
+    let snap = server.snapshot().await?;
+    assert_eq!(
+        snap.peer_bindings.len(),
+        1,
+        "paired lanes must represent exactly one logical peer"
+    );
+    assert_eq!(
+        snap.active_sessions.len(),
+        2,
+        "paired peer must hold two simultaneous authenticated outer connections"
+    );
+    let srv_binding = snap
+        .peer_bindings
+        .get(&HubPeerId(1))
+        .ok_or_else(|| io::Error::other("missing server peer binding"))?;
+    assert!(srv_binding.paired);
+    assert_eq!(srv_binding.active_outer_connections, 2);
+
+    // 2. Verify bidirectional payload delivery in each configured direction.
+    let up_pkt = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 5101);
+    assert!(alice.send_packet(up_pkt.clone()));
+    let got_host = recv_mock_packet(&host_out, Duration::from_secs(3)).await?;
+    assert_eq!(got_host, up_pkt);
+
+    let dn_pkt = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 5102);
+    host_in
+        .lock()
+        .map_err(|_| io::Error::other("host_in poisoned"))?
+        .push_back(dn_pkt.clone());
+    let got_cli = tokio::time::timeout(Duration::from_secs(3), alice.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "paired downlink packet timeout"))?
+        .ok_or_else(|| io::Error::other("paired client recv closed"))?;
+    assert_eq!(got_cli, dn_pkt);
+
+    // 3. Ordinary single-connection reconnect must atomically replace both paired lanes.
+    let mut alice_single = HubClient::connect(fx.alice_udp_cfg(
+        udp_addr,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    ))
+    .await?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let s = server.snapshot().await?;
+        if s.active_sessions.len() == 1
+            && s.peer_bindings
+                .get(&HubPeerId(1))
+                .is_some_and(|b| !b.paired && b.active_outer_connections == 1)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("single reconnect did not replace paired lanes: {s:?}"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let up_pkt2 = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 5201);
+    assert!(alice_single.send_packet(up_pkt2.clone()));
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        up_pkt2
+    );
+    let dn_pkt2 = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 5202);
+    host_in
+        .lock()
+        .map_err(|_| io::Error::other("host_in poisoned"))?
+        .push_back(dn_pkt2.clone());
+    let got_single = tokio::time::timeout(Duration::from_secs(3), alice_single.recv_packet())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "single replacement downlink timeout",
+            )
+        })?
+        .ok_or_else(|| io::Error::other("single client recv closed"))?;
+    assert_eq!(got_single, dn_pkt2);
+
+    alice.close().await;
+    alice_single.close().await;
+
+    // 3b. Verify paired QUIC+QUIC two-connection directional session too.
+    let quic_addr = server
+        .quic_addr()
+        .ok_or_else(|| io::Error::other("missing quic_addr"))?;
+    let mut alice_quic_pair = HubClient::connect_pair(
+        fx.alice_quic_cfg(
+            quic_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+        ),
+        fx.alice_quic_cfg(
+            quic_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+        ),
+    )
+    .await?;
+    assert_eq!(alice_quic_pair.lane_binding().active_outer_connections, 2);
+    let q_up = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 5211);
+    assert!(alice_quic_pair.send_packet(q_up.clone()));
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        q_up
+    );
+    let q_dn = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 5212);
+    host_in
+        .lock()
+        .map_err(|_| io::Error::other("host_in poisoned"))?
+        .push_back(q_dn.clone());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), alice_quic_pair.recv_packet())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "quic pair downlink timeout"))?
+            .ok_or_else(|| io::Error::other("quic pair closed"))?,
+        q_dn
+    );
+    alice_quic_pair.close().await;
+    server.shutdown().await;
+
+    // 4. Server with allow_paired_lanes=false fails closed for paired offers while allowing single.
+    let no_pair_policy = HubServerTransportPolicy {
+        allow_paired_lanes: false,
+        ..HubServerTransportPolicy::default()
+    };
+    let (srv2, _, _) = fx.start_l3_server(no_pair_policy, 200_000_000).await?;
+    let udp2 = srv2
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp2"))?;
+    let tcp2 = srv2
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing tcp2"))?;
+    let mut short_up = fx.alice_udp_cfg(
+        udp2,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    );
+    short_up.handshake_timeout = Duration::from_millis(600);
+    let mut short_dn = fx.alice_tcp_cfg(
+        tcp2,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+    );
+    short_dn.handshake_timeout = Duration::from_millis(600);
+    assert!(
+        HubClient::connect_pair(short_up, short_dn).await.is_err(),
+        "paired connect must fail closed when server disables allow_paired_lanes"
+    );
+    let single_ok = HubClient::connect(fx.alice_udp_cfg(
+        udp2,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    ))
+    .await?;
+    single_ok.close().await;
+    srv2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_lane_bindings_inspection_and_control_survives_downlink_interruption() -> io::Result<()>
+{
+    let fx = ParityFixture::new()?;
+    let (server, _host_in, host_out) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+    let tcp_addr = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing tcp_addr"))?;
+
+    let alice = HubClient::connect_pair(
+        fx.alice_udp_cfg(
+            udp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        fx.alice_tcp_cfg(
+            tcp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+        ),
+    )
+    .await?;
+
+    // Inspect explicit lane bindings on both client and server while both lanes are active.
+    let cli_bind = alice.lane_binding();
+    assert!(cli_bind.paired);
+    assert_eq!(cli_bind.active_outer_connections, 2);
+    let c_ctrl = cli_bind
+        .control_lane
+        .ok_or_else(|| io::Error::other("missing client control_lane"))?;
+    let c_up = cli_bind
+        .uplink_data_lane
+        .ok_or_else(|| io::Error::other("missing client uplink_data_lane"))?;
+    let c_dn = cli_bind
+        .downlink_data_lane
+        .ok_or_else(|| io::Error::other("missing client downlink_data_lane"))?;
+    assert_eq!(c_ctrl.role, HubLaneRole::PairedUplink);
+    assert_eq!(c_ctrl.state, HubLaneState::Active);
+    assert_eq!(c_ctrl.carrier, ActiveCarrier::QuicLike);
+    assert_eq!(c_ctrl.channel, HubLaneTransportChannel::UdpDatagram);
+    assert_eq!(c_up.lane_id, c_ctrl.lane_id);
+    assert_eq!(c_dn.role, HubLaneRole::PairedDownlink);
+    assert_eq!(c_dn.state, HubLaneState::Active);
+    assert_eq!(c_dn.carrier, ActiveCarrier::TcpTls);
+    assert_eq!(c_dn.channel, HubLaneTransportChannel::TcpTlsStream);
+
+    let srv_bind = server
+        .snapshot()
+        .await?
+        .peer_bindings
+        .get(&HubPeerId(1))
+        .copied()
+        .ok_or_else(|| io::Error::other("missing server binding"))?;
+    assert!(srv_bind.paired);
+    assert_eq!(srv_bind.active_outer_connections, 2);
+    assert_eq!(
+        srv_bind.control_lane.map(|b| (b.state, b.carrier)),
+        Some((HubLaneState::Active, ActiveCarrier::QuicLike))
+    );
+    assert_eq!(
+        srv_bind.downlink_data_lane.map(|b| (b.state, b.carrier)),
+        Some((HubLaneState::Active, ActiveCarrier::TcpTls))
+    );
+
+    // Interrupt ONLY the downlink outer lane.
+    alice.interrupt_downlink()?;
+
+    // Poll until both client and server reflect Downlink=Interrupted, Control/Uplink=Active.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let cb = alice.lane_binding();
+        let sb = server
+            .snapshot()
+            .await?
+            .peer_bindings
+            .get(&HubPeerId(1))
+            .copied();
+        let cli_ready = cb.active_outer_connections == 1
+            && cb
+                .control_lane
+                .is_some_and(|l| l.state == HubLaneState::Active)
+            && cb
+                .uplink_data_lane
+                .is_some_and(|l| l.state == HubLaneState::Active)
+            && cb
+                .downlink_data_lane
+                .is_some_and(|l| l.state == HubLaneState::Interrupted);
+        let srv_ready = sb.is_some_and(|b| {
+            b.paired
+                && b.active_outer_connections == 1
+                && b.control_lane
+                    .is_some_and(|l| l.state == HubLaneState::Active)
+                && b.uplink_data_lane
+                    .is_some_and(|l| l.state == HubLaneState::Active)
+                && b.downlink_data_lane
+                    .is_some_and(|l| l.state == HubLaneState::Interrupted)
+        });
+        if cli_ready && srv_ready {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("downlink interruption state did not converge: cli={cb:?}, srv={sb:?}"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(alice.termination().is_none());
+    assert!(alice.downlink_termination().is_some());
+
+    // Authenticated control AND uplink user data must survive downlink interruption cleanly.
+    let remote_meters = alice.request_remote_meters(Duration::from_secs(3)).await?;
+    assert!(remote_meters.record_epoch >= 1);
+    let ping = alice.tunnel_ping(2, Duration::from_secs(3)).await?;
+    assert_eq!(ping.received, 2);
+    let tuned = alice
+        .live_tune(
+            1,
+            8,
+            HubCompression::None,
+            1500,
+            1350,
+            50_000_000,
+            Duration::from_secs(3),
+        )
+        .await?;
+    assert_eq!(tuned.fec_numerator, 1);
+    assert_eq!(tuned.fec_denominator, 8);
+
+    let up_pkt = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 5301);
+    assert!(alice.send_packet(up_pkt.clone()));
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        up_pkt
+    );
+
+    alice.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_directional_logical_mux_and_live_record_profile_transitions() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, host_in, host_out) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+
+    let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+    offer.tx_mux_channels = 4;
+    offer.rx_mux_channels = 2;
+    offer.mux_mapping = HubMuxMapping::ConnectionRoundRobin;
+    let mut alice = HubClient::connect(fx.alice_udp_cfg(udp_addr, Some(offer))).await?;
+
+    // Single outer connection is distinct from per-direction logical MUX channels (4 tx / 2 rx).
+    assert_eq!(alice.lane_binding().active_outer_connections, 1);
+    assert!(!alice.lane_binding().paired);
+    let initial_neg = alice
+        .negotiated_profile()
+        .ok_or_else(|| io::Error::other("missing negotiated profile"))?;
+    assert_eq!(initial_neg.mode, HubDataPlaneMode::SwiftFec);
+    assert_eq!(initial_neg.tx_mux_channels, 4);
+    assert_eq!(initial_neg.rx_mux_channels, 2);
+    assert_eq!(initial_neg.mux_mapping, HubMuxMapping::ConnectionRoundRobin);
+    let initial_gen = server
+        .snapshot()
+        .await?
+        .active_sessions
+        .first()
+        .map(|s| s.generation)
+        .ok_or_else(|| io::Error::other("missing initial server session"))?;
+
+    // Verify multi-flow traffic across Epoch 1 before switching.
+    for port in 6001u16..=6004 {
+        let up = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, port);
+        assert!(alice.send_packet(up.clone()));
+        assert_eq!(
+            recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+            up
+        );
+    }
+    let dn0 = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 6010);
+    host_in
+        .lock()
+        .map_err(|_| io::Error::other("host_in poisoned"))?
+        .push_back(dn0.clone());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), alice.recv_packet())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "epoch 1 downlink timeout"))?
+            .ok_or_else(|| io::Error::other("client closed"))?,
+        dn0
+    );
+
+    // Live-switch through every cataloged record family in the SAME established session.
+    let transitions = [
+        (
+            2u32,
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Aligned,
+                tx_mux_channels: 3,
+                rx_mux_channels: 5,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+        ),
+        (
+            3u32,
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Packed,
+                tx_mux_channels: 6,
+                rx_mux_channels: 2,
+                mux_mapping: HubMuxMapping::ConnectionRoundRobin,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+        ),
+        (
+            4u32,
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Direct,
+                tx_mux_channels: 2,
+                rx_mux_channels: 4,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: HubCompression::None,
+            },
+        ),
+        (
+            5u32,
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::SwiftArq,
+                tx_mux_channels: 5,
+                rx_mux_channels: 3,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: HubCompression::None,
+            },
+        ),
+        (
+            6u32,
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::SwiftFec,
+                tx_mux_channels: 4,
+                rx_mux_channels: 4,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 1,
+                fec_denominator: 8,
+                compression: HubCompression::Lz4,
+            },
+        ),
+    ];
+
+    for (expected_epoch, spec) in transitions {
+        let (epoch, applied) = alice
+            .switch_record_profile(spec, Duration::from_secs(4))
+            .await?;
+        assert_eq!(epoch, expected_epoch);
+        assert_eq!(applied.mode, spec.mode);
+        assert_eq!(applied.tx_mux_channels, spec.tx_mux_channels);
+        assert_eq!(applied.rx_mux_channels, spec.rx_mux_channels);
+        assert_eq!(applied.mux_mapping, spec.mux_mapping);
+
+        // Verify bidirectional payload delivery after every transition.
+        let up = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 6100 + expected_epoch as u16);
+        assert!(alice.send_packet(up.clone()));
+        assert_eq!(
+            recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+            up,
+            "uplink failed after switching to {:?}",
+            spec.mode
+        );
+
+        let dn = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 6200 + expected_epoch as u16);
+        host_in
+            .lock()
+            .map_err(|_| io::Error::other("host_in poisoned"))?
+            .push_back(dn.clone());
+        let got_dn = tokio::time::timeout(Duration::from_secs(3), alice.recv_packet())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("downlink failed after switching to {:?}", spec.mode),
+                )
+            })?
+            .ok_or_else(|| io::Error::other("client closed"))?;
+        assert_eq!(got_dn, dn);
+    }
+
+    // Confirm zero reconnects occurred (still single outer session with original generation).
+    let final_snap = server.snapshot().await?;
+    assert_eq!(final_snap.active_sessions.len(), 1);
+    assert_eq!(final_snap.active_sessions[0].generation, initial_gen);
+    let metrics_deadline = Instant::now() + Duration::from_secs(1);
+    let m = loop {
+        let cur = alice.metrics();
+        if cur.record_epoch == 6 && cur.mux_admitted_packets >= 9 {
+            break cur;
+        }
+        if Instant::now() >= metrics_deadline {
+            break cur;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(m.record_epoch, 6);
+    assert!(m.mux_admitted_packets >= 9);
+
+    alice.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_asymmetric_rate_budget_and_legacy_peer_refusal() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+
+    // 1. Capable peer sets independent send (20 Mbps) and receive (80 Mbps) budgets.
+    let alice = HubClient::connect(fx.alice_udp_cfg(
+        udp_addr,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    ))
+    .await?;
+    let (applied_send, applied_recv) = alice
+        .set_rate_budget(20_000_000, 80_000_000, Duration::from_secs(3))
+        .await?;
+    assert_eq!((applied_send, applied_recv), (20_000_000, 80_000_000));
+
+    let cli_metrics = alice.metrics();
+    assert_eq!(cli_metrics.rate_budget_bps, 20_000_000);
+    assert_eq!(cli_metrics.receive_rate_budget_bps, 80_000_000);
+
+    // Server's outbound send budget must be client's receive budget (80 Mbps),
+    // and server's receive budget must be client's send budget (20 Mbps).
+    let remote_metrics = alice.request_remote_meters(Duration::from_secs(3)).await?;
+    assert_eq!(remote_metrics.rate_budget_bps, 80_000_000);
+    assert_eq!(remote_metrics.receive_rate_budget_bps, 20_000_000);
+
+    // Server quota clamping applies independently per direction.
+    let (clamped_send, clamped_recv) = alice
+        .set_rate_budget(350_000_000, 50_000_000, Duration::from_secs(3))
+        .await?;
+    assert_eq!((clamped_send, clamped_recv), (200_000_000, 50_000_000));
+
+    // 2. Legacy peer without ASYMMETRIC_RATE_BUDGET must fail closed for unequal budgets.
+    let mut legacy_offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+    legacy_offer.capabilities &= !l2tunnel_hub::capabilities::ASYMMETRIC_RATE_BUDGET;
+    let bob = HubClient::connect(fx.bob_udp_cfg(udp_addr, Some(legacy_offer))).await?;
+
+    let err = match bob
+        .set_rate_budget(20_000_000, 80_000_000, Duration::from_secs(3))
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => {
+            return Err(io::Error::other(
+                "unequal rate budget against legacy peer must fail closed",
+            ));
+        }
+    };
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    // Equal send/receive values against the legacy peer remain supported.
+    let eq_applied = bob
+        .set_rate_budget(40_000_000, 40_000_000, Duration::from_secs(3))
+        .await?;
+    assert_eq!(eq_applied, (40_000_000, 40_000_000));
+
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_udp_same_flow_recovery_after_transient_send_error() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, host_in, host_out) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+
+    // Part A: Transient errors retain exact immutable wire datagram without repolling/resealing,
+    // ignore forged/corrupted inbound packets, and resume on fresh authenticated inbound proof.
+    #[derive(Default)]
+    struct HookState {
+        armed: bool,
+        hold_open: bool,
+        fail_count: usize,
+        captured: Vec<Vec<u8>>,
+        client_local_addr: Option<SocketAddr>,
+    }
+    let hook = Arc::new(Mutex::new(HookState::default()));
+    let hook_cb = Arc::clone(&hook);
+    let mut alice = HubClient::connect_udp_with_sender(
+        fx.alice_udp_cfg(
+            udp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        move |sock, buf, dst| {
+            let mut st = hook_cb
+                .lock()
+                .map_err(|_| io::Error::other("hook poisoned"))?;
+            if st.client_local_addr.is_none() {
+                st.client_local_addr = sock.local_addr().ok();
+            }
+            if st.armed {
+                st.captured.push(buf.to_vec());
+                if !st.hold_open {
+                    st.fail_count += 1;
+                    let kind = if st.fail_count == 1 {
+                        io::ErrorKind::ConnectionRefused
+                    } else {
+                        io::ErrorKind::HostUnreachable
+                    };
+                    return Err(io::Error::new(kind, "injected transient udp send error"));
+                }
+            }
+            sock.try_send_to(buf, dst)
+        },
+        HubUdpFlowRecoveryConfig {
+            retry_interval_micros: 25_000,
+            retain_deadline_micros: 3_000_000,
+        },
+    )
+    .await?;
+
+    // Warm up baseline path before injecting fault.
+    let baseline = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 7001);
+    assert!(alice.send_packet(baseline.clone()));
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        baseline
+    );
+
+    // Arm transient fault and send a packet.
+    hook.lock()
+        .map_err(|_| io::Error::other("hook poisoned"))?
+        .armed = true;
+    let pkt_recover = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 7002);
+    assert!(alice.send_packet(pkt_recover.clone()));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let len = hook
+            .lock()
+            .map_err(|_| io::Error::other("hook poisoned"))?
+            .captured
+            .len();
+        if len >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "did not observe retained UDP retry attempts",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snap_during = alice.flow_recovery();
+    assert!(snap_during.path_unavailable);
+    assert!(snap_during.has_retained_datagram);
+    assert!(snap_during.send_failures >= 2);
+    assert!(snap_during.retry_attempts >= 1);
+    assert_eq!(snap_during.authenticated_resumptions, 0);
+
+    let (first_wire, second_wire, client_addr) = {
+        let st = hook.lock().map_err(|_| io::Error::other("hook poisoned"))?;
+        (
+            st.captured[0].clone(),
+            st.captured[1].clone(),
+            st.client_local_addr
+                .ok_or_else(|| io::Error::other("missing client local addr"))?,
+        )
+    };
+    assert_eq!(
+        first_wire, second_wire,
+        "retained retry must retransmit the exact immutable sealed+cover wire datagram"
+    );
+
+    // Unauthenticated / corrupted inbound datagrams must NOT restore path availability.
+    let spoofer = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut forged = first_wire.clone();
+    if let Some(last) = forged.last_mut() {
+        *last ^= 0xff;
+    }
+    let _ = spoofer.send_to(&forged, client_addr).await;
+    let _ = spoofer
+        .send_to(b"forged-garbage-datagram", client_addr)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let still_unavail = alice.flow_recovery();
+    assert!(
+        still_unavail.path_unavailable,
+        "forged/corrupted packet must never clear path_unavailable"
+    );
+    assert_eq!(still_unavail.authenticated_resumptions, 0);
+
+    // Release transient fault: exact same immutable datagram transmits and reaches HubServer.
+    let before_release = {
+        let mut st = hook.lock().map_err(|_| io::Error::other("hook poisoned"))?;
+        st.hold_open = true;
+        st.captured.len()
+    };
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        pkt_recover
+    );
+    {
+        let st = hook.lock().map_err(|_| io::Error::other("hook poisoned"))?;
+        assert!(st.captured.len() > before_release);
+        assert_eq!(
+            st.captured[before_release], first_wire,
+            "successful retry must still be byte-identical to first failed attempt"
+        );
+    }
+
+    // Deliver fresh authenticated reply from server -> clears path_unavailable & resumes admission.
+    let reply_pkt = ipv4_pkt(fx.host_ip, fx.ip_a, 17, 64, 7003);
+    host_in
+        .lock()
+        .map_err(|_| io::Error::other("host_in poisoned"))?
+        .push_back(reply_pkt.clone());
+    let got_reply = tokio::time::timeout(Duration::from_secs(3), alice.recv_packet())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "missing authenticated reply"))?
+        .ok_or_else(|| io::Error::other("client closed"))?;
+    assert_eq!(got_reply, reply_pkt);
+
+    let deadline_resume = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rec = alice.flow_recovery();
+        if !rec.path_unavailable && !rec.has_retained_datagram && rec.authenticated_resumptions >= 1
+        {
+            break;
+        }
+        if Instant::now() >= deadline_resume {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("flow recovery did not clear after authenticated rx: {rec:?}"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // New admission works normally after authenticated resumption on the exact same session.
+    hook.lock()
+        .map_err(|_| io::Error::other("hook poisoned"))?
+        .armed = false;
+    let pkt_after = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 7004);
+    assert!(alice.send_packet(pkt_after.clone()));
+    assert_eq!(
+        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
+        pkt_after
+    );
+    alice.close().await;
+
+    // Part B: Permanent send error (PermissionDenied) terminates immediately without retry.
+    let perm_attempts = Arc::new(AtomicU64::new(0));
+    let perm_attempts_cb = Arc::clone(&perm_attempts);
+    let bob_perm = HubClient::connect_udp_with_sender(
+        fx.bob_udp_cfg(
+            udp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        move |_sock, _buf, _dst| {
+            perm_attempts_cb.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permanent send error",
+            ))
+        },
+        HubUdpFlowRecoveryConfig {
+            retry_interval_micros: 20_000,
+            retain_deadline_micros: 500_000,
+        },
+    )
+    .await?;
+    assert!(bob_perm.send_packet(ipv4_pkt(fx.ip_b, fx.host_ip, 17, 64, 7101)));
+    let perm_term = tokio::time::timeout(Duration::from_secs(2), bob_perm.wait_for_termination())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "permanent error did not exit"))?;
+    assert!(
+        matches!(
+            perm_term.reason,
+            HubSessionExitReason::Io {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ),
+        "expected PermissionDenied terminal Io reason, got {:?}",
+        perm_term.reason
+    );
+    assert_eq!(perm_attempts.load(Ordering::Relaxed), 1);
+
+    // Part C: Sustained transient error past original deadline terminates cleanly.
+    let exp_captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let exp_captured_cb = Arc::clone(&exp_captured);
+    let bob_exp = HubClient::connect_udp_with_sender(
+        fx.bob_udp_cfg(
+            udp_addr,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        move |_sock, buf, _dst| {
+            if let Ok(mut guard) = exp_captured_cb.lock() {
+                guard.push(buf.to_vec());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "sustained transient error",
+            ))
+        },
+        HubUdpFlowRecoveryConfig {
+            retry_interval_micros: 20_000,
+            retain_deadline_micros: 120_000,
+        },
+    )
+    .await?;
+    assert!(bob_exp.send_packet(ipv4_pkt(fx.ip_b, fx.host_ip, 17, 64, 7102)));
+    let exp_term = tokio::time::timeout(Duration::from_secs(2), bob_exp.wait_for_termination())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "deadline expiry did not exit"))?;
+    assert!(
+        matches!(
+            exp_term.reason,
+            HubSessionExitReason::Io {
+                kind: io::ErrorKind::ConnectionRefused,
+                ..
+            }
+        ),
+        "expected ConnectionRefused deadline expiry, got {:?}",
+        exp_term.reason
+    );
+    {
+        let captured = exp_captured
+            .lock()
+            .map_err(|_| io::Error::other("exp_captured poisoned"))?;
+        assert!(
+            captured.len() >= 2,
+            "expected bounded retries before expiry"
+        );
+        assert!(
+            captured.iter().all(|b| b == &captured[0]),
+            "all retries before deadline expiry must be byte-identical"
+        );
+    }
+
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_client_observable_exit_reasons_idle_peer_and_shutdown() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let fast_idle_policy = HubServerTransportPolicy {
+        default_keepalive_secs: 0,
+        default_idle_timeout_secs: 1,
+        ..HubServerTransportPolicy::default()
+    };
+    let (server, _, _) = fx.start_l3_server(fast_idle_policy, 200_000_000).await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+    let tcp_addr = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing tcp_addr"))?;
+
+    // 1. Idle timeout expiry produces typed IdleTimeout with non-zero elapsed since_last_authenticated_rx.
+    let mut idle_offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+    idle_offer.keepalive_secs = 0;
+    idle_offer.idle_timeout_secs = 1;
+    let alice_idle = HubClient::connect(fx.alice_udp_cfg(udp_addr, Some(idle_offer))).await?;
+    let idle_term = tokio::time::timeout(Duration::from_secs(4), alice_idle.wait_for_termination())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle expiry did not trigger"))?;
+    assert!(
+        matches!(
+            idle_term.reason,
+            HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: 1,
+                since_last_authenticated_rx_micros
+            } if since_last_authenticated_rx_micros >= 1_000_000
+        ),
+        "expected IdleTimeout(1s), got {idle_term:?}"
+    );
+    assert!(!idle_term.reason.is_intentional());
+    assert_eq!(
+        idle_term.reason.to_io_error().map(|e| e.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+
+    // 2. Remote peer / server kick produces typed PeerClosed on stream carrier.
+    let alice_tcp = HubClient::connect(fx.alice_tcp_cfg(
+        tcp_addr,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+    ))
+    .await?;
+    assert!(server.kick_peer(HubPeerId(1)).await?);
+    let kicked_term =
+        tokio::time::timeout(Duration::from_secs(3), alice_tcp.wait_for_termination())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "kicked peer did not exit"))?;
+    assert_eq!(kicked_term.reason, HubSessionExitReason::PeerClosed);
+    assert_eq!(
+        kicked_term.reason.to_io_error().map(|e| e.kind()),
+        Some(io::ErrorKind::UnexpectedEof)
+    );
+
+    // 3. Intentional caller shutdown produces Shutdown with no I/O error.
+    let alice_sd = HubClient::connect(fx.alice_udp_cfg(
+        udp_addr,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    ))
+    .await?;
+    let sd_term = alice_sd.close_with_reason().await;
+    assert_eq!(sd_term.reason, HubSessionExitReason::Shutdown);
+    assert!(sd_term.reason.is_intentional());
+    assert!(sd_term.reason.to_io_error().is_none());
+
+    server.shutdown().await;
     Ok(())
 }

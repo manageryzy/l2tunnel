@@ -10,9 +10,10 @@ pub use transport_profile::{
     HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_MAGIC, HUB_CLIENT_OFFER_V2_BYTES,
     HUB_CLIENT_OFFER_VERSION, HUB_CLIENT_OFFER_VERSION_V2, HUB_NEGOTIATED_PROFILE_BYTES,
     HUB_NEGOTIATED_PROFILE_MAGIC, HUB_NEGOTIATED_PROFILE_VERSION, HubClientOffer, HubCompression,
-    HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite, HubServerTransportPolicy,
-    MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS,
-    MIN_HUB_MTU, TcpRawCapsuleMode, capabilities,
+    HubDataPlaneMode, HubLaneRole, HubMuxMapping, HubNegotiatedProfile, HubProtectionSuite,
+    HubServerTransportPolicy, MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_LANES_PER_PEER,
+    MAX_HUB_MUX_CHANNELS, MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU,
+    TcpRawCapsuleMode, capabilities,
 };
 
 use l2tunnel_identity::MemberPublicKey;
@@ -40,6 +41,19 @@ pub const ASSIGNED_DEBUG_VERSION: u8 = 1;
 /// Unique server-assigned logical peer identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct HubPeerId(pub u32);
+
+/// Authenticated outer-connection lane index within one logical Hub peer (`0` or `1`).
+///
+/// Distinct from logical inner MUX channels (`1..=16` per direction).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HubLaneId(pub u8);
+
+impl HubLaneId {
+    /// Primary outer lane (`0`: FullDuplex, or PairedUplink + Control).
+    pub const PRIMARY: Self = Self(0);
+    /// Secondary outer lane (`1`: PairedDownlink).
+    pub const SECONDARY: Self = Self(1);
+}
 
 /// Server-assigned 64-bit UDP connection identifier for O(1) established demux.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -631,11 +645,167 @@ pub enum ActiveCarrier {
     HttpsH2,
 }
 
+/// Transport channel used on one outer Hub lane for post-handshake control/data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HubLaneTransportChannel {
+    /// Bare UDP socket with appearance cover (`quic-like`, `media-like`, `tls-like`, `stun-like`).
+    UdpDatagram,
+    /// OpenVPN-like UDP outer encapsulation (`P_DATA_V2`).
+    OpenVpnDatagram,
+    /// Full-packet ChaCha20-XOR obfuscated UDP.
+    UdpObfsDatagram,
+    /// RFC 9221 QUIC `DATAGRAM` frames (in-band control and payload share datagrams).
+    QuicDatagram,
+    /// Reliable QUIC bidirectional stream (legacy/fallback mode).
+    QuicStream,
+    /// Maintained kernel TCP / TLS 1.3 stream.
+    TcpTlsStream,
+    /// Single-connection BPF-silenced raw TCP capsule with TLS 1.3 Application Data cover.
+    TcpRawCapsule,
+    /// Genuine HTTPS / HTTP/2 streaming (`h2` DATA frames).
+    HttpsH2Stream,
+    /// Fake TCP (`raw-packet`) userspace TCP-to-raw packet phase.
+    RawPacket,
+}
+
+impl HubLaneTransportChannel {
+    /// Canonical string label for JSON/API inspection.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpDatagram => "udp-datagram",
+            Self::OpenVpnDatagram => "openvpn-datagram",
+            Self::UdpObfsDatagram => "udp-obfs-datagram",
+            Self::QuicDatagram => "quic-datagram",
+            Self::QuicStream => "quic-stream",
+            Self::TcpTlsStream => "tcp-tls-stream",
+            Self::TcpRawCapsule => "tcp-raw-capsule",
+            Self::HttpsH2Stream => "https-h2-stream",
+            Self::RawPacket => "raw-packet",
+        }
+    }
+
+    /// Default transport channel for `carrier` when no upgraded negotiation flags override it.
+    pub const fn default_for_carrier(carrier: ActiveCarrier) -> Self {
+        match carrier {
+            ActiveCarrier::QuicLike
+            | ActiveCarrier::MediaLike
+            | ActiveCarrier::TlsLike
+            | ActiveCarrier::StunLike => Self::UdpDatagram,
+            ActiveCarrier::OpenVpnLike => Self::OpenVpnDatagram,
+            ActiveCarrier::UdpObfs => Self::UdpObfsDatagram,
+            ActiveCarrier::Quic => Self::QuicStream,
+            ActiveCarrier::TcpTls => Self::TcpTlsStream,
+            ActiveCarrier::HttpsH2 => Self::HttpsH2Stream,
+            ActiveCarrier::RawPacket => Self::RawPacket,
+        }
+    }
+
+    /// Resolve effective transport channel from `carrier` and optional [`HubNegotiatedProfile`].
+    pub const fn for_negotiated(
+        carrier: ActiveCarrier,
+        negotiated: Option<&HubNegotiatedProfile>,
+    ) -> Self {
+        match carrier {
+            ActiveCarrier::Quic => {
+                if let Some(n) = negotiated
+                    && n.use_quic_datagram
+                {
+                    Self::QuicDatagram
+                } else {
+                    Self::QuicStream
+                }
+            }
+            ActiveCarrier::TcpTls => {
+                if let Some(n) = negotiated
+                    && (n.capabilities & capabilities::TCP_RAW_CAPSULE) != 0
+                {
+                    Self::TcpRawCapsule
+                } else {
+                    Self::TcpTlsStream
+                }
+            }
+            other => Self::default_for_carrier(other),
+        }
+    }
+}
+
+/// Observable operational state of one bound control or data lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HubLaneState {
+    /// Lane is authenticated and actively serving traffic.
+    Active,
+    /// Lane was previously bound for this paired peer but has disconnected or been interrupted.
+    Interrupted,
+    /// No outer connection is currently bound to this directional role.
+    Unbound,
+}
+
+impl HubLaneState {
+    /// Canonical string label for JSON/API inspection.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Interrupted => "interrupted",
+            Self::Unbound => "unbound",
+        }
+    }
+}
+
+/// Explicit observable binding for one authenticated control or data lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubLaneBinding {
+    /// Outer lane identifier (`0` primary, `1` secondary downlink).
+    pub lane_id: HubLaneId,
+    /// Negotiated outer lane role.
+    pub role: HubLaneRole,
+    /// Outer carrier kind.
+    pub carrier: ActiveCarrier,
+    /// Post-handshake transport channel used by this lane.
+    pub channel: HubLaneTransportChannel,
+    /// Current operational state of this lane.
+    pub state: HubLaneState,
+    /// Monotonic server generation assigned to this outer connection.
+    pub generation: u64,
+    /// Last authenticated remote outer endpoint.
+    pub remote_addr: SocketAddr,
+    /// Server-assigned 64-bit UDP demux CID.
+    pub cid: SessionCid,
+    /// Server-assigned 32-bit media SSRC.
+    pub ssrc: SessionSsrc,
+    /// Last authenticated packet timestamp in monotonic microseconds.
+    pub last_authenticated_micros: u64,
+}
+
+/// Complete observable control and data lane binding snapshot for one logical Hub peer.
+///
+/// Explicitly separates the peer's outer control/data bindings from inner logical MUX channels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubPeerBindingSnapshot {
+    /// Logical peer identifier.
+    pub peer_id: HubPeerId,
+    /// True when the peer uses opt-in paired directional outer connections; false for single-connection full-duplex.
+    pub paired: bool,
+    /// Number of currently active authenticated outer connections for this peer (`0`, `1`, or `2`).
+    pub active_outer_connections: u8,
+    /// Explicit primary control lane binding (shared with data in single-connection mode, or lane 0 in paired mode).
+    pub control_lane: Option<HubLaneBinding>,
+    /// Explicit client->hub uplink data lane binding.
+    pub uplink_data_lane: Option<HubLaneBinding>,
+    /// Explicit hub->client downlink data lane binding.
+    pub downlink_data_lane: Option<HubLaneBinding>,
+    /// Whether post-handshake in-band control shares the same transport channel as data on the control lane.
+    pub control_shares_data_channel: bool,
+}
+
 /// Active session entry inside [`SessionTable`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActiveSession {
     /// Peer owning this session.
     pub peer_id: HubPeerId,
+    /// Outer lane identifier (`0` for FullDuplex / PairedUplink, `1` for PairedDownlink).
+    pub lane_id: HubLaneId,
+    /// Negotiated outer lane role.
+    pub lane_role: HubLaneRole,
     /// Unique monotonic session generation assigned by the server.
     pub generation: u64,
     /// Server-assigned 64-bit UDP demux CID.
@@ -644,6 +814,8 @@ pub struct ActiveSession {
     pub ssrc: SessionSsrc,
     /// Carrier used by this session.
     pub carrier: ActiveCarrier,
+    /// Post-handshake transport channel used on this outer connection.
+    pub channel: HubLaneTransportChannel,
     /// Last authenticated remote endpoint address (updated only after AEAD open).
     pub remote_addr: SocketAddr,
     /// Activation timestamp in monotonic microseconds.
@@ -652,20 +824,42 @@ pub struct ActiveSession {
     pub last_authenticated_micros: u64,
 }
 
+impl ActiveSession {
+    /// Convert this session entry into an explicit [`HubLaneBinding`] with `state`.
+    pub const fn to_lane_binding(self, state: HubLaneState) -> HubLaneBinding {
+        HubLaneBinding {
+            lane_id: self.lane_id,
+            role: self.lane_role,
+            carrier: self.carrier,
+            channel: self.channel,
+            state,
+            generation: self.generation,
+            remote_addr: self.remote_addr,
+            cid: self.cid,
+            ssrc: self.ssrc,
+            last_authenticated_micros: self.last_authenticated_micros,
+        }
+    }
+}
+
 /// Bounded multi-client session demultiplexer supporting O(1) CID/SSRC lookup,
-/// atomic single-session-per-peer replacement, and authenticated NAT roaming.
+/// atomic single-session-per-peer replacement, opt-in two-lane directional pairing,
+/// explicit lane-binding inspection, and authenticated NAT roaming.
 #[derive(Debug)]
 pub struct SessionTable {
     max_sessions: usize,
     next_generation: u64,
-    by_peer: BTreeMap<HubPeerId, ActiveSession>,
-    by_cid: BTreeMap<SessionCid, HubPeerId>,
-    by_ssrc: BTreeMap<SessionSsrc, HubPeerId>,
-    by_addr: BTreeMap<SocketAddr, HubPeerId>,
+    by_peer_lane: BTreeMap<(HubPeerId, HubLaneId), ActiveSession>,
+    /// Last known lane snapshot retained for a paired peer while its companion lane stays active,
+    /// so peer inspection explicitly shows the interrupted lane instead of silently hiding it.
+    interrupted_paired_lanes: BTreeMap<(HubPeerId, HubLaneId), ActiveSession>,
+    by_cid: BTreeMap<SessionCid, (HubPeerId, HubLaneId)>,
+    by_ssrc: BTreeMap<SessionSsrc, (HubPeerId, HubLaneId)>,
+    by_addr: BTreeMap<SocketAddr, (HubPeerId, HubLaneId)>,
 }
 
 impl SessionTable {
-    /// Create a bounded session table (`1..=MAX_ACTIVE_SESSIONS`).
+    /// Create a bounded session table (`1..=MAX_ACTIVE_SESSIONS` logical peers).
     pub fn new(max_sessions: usize) -> Result<Self, HubError> {
         if max_sessions == 0 || max_sessions > MAX_ACTIVE_SESSIONS {
             return Err(HubError::InvalidConfig);
@@ -673,17 +867,39 @@ impl SessionTable {
         Ok(Self {
             max_sessions,
             next_generation: 1,
-            by_peer: BTreeMap::new(),
+            by_peer_lane: BTreeMap::new(),
+            interrupted_paired_lanes: BTreeMap::new(),
             by_cid: BTreeMap::new(),
             by_ssrc: BTreeMap::new(),
             by_addr: BTreeMap::new(),
         })
     }
 
-    /// Activate an authenticated session for `peer_id`.
+    /// Number of distinct logical peers currently connected.
+    pub fn peer_count(&self) -> usize {
+        let mut last: Option<HubPeerId> = None;
+        let mut count = 0usize;
+        for &(pid, _) in self.by_peer_lane.keys() {
+            if last != Some(pid) {
+                count += 1;
+                last = Some(pid);
+            }
+        }
+        count
+    }
+
+    fn has_peer(&self, peer_id: HubPeerId) -> bool {
+        self.by_peer_lane
+            .contains_key(&(peer_id, HubLaneId::PRIMARY))
+            || self
+                .by_peer_lane
+                .contains_key(&(peer_id, HubLaneId::SECONDARY))
+    }
+
+    /// Activate a standard single-connection (`FullDuplex`) authenticated session for `peer_id`.
     ///
-    /// If `peer_id` already has an active session, it is atomically replaced and returned
-    /// so the supervisor can drain/close the displaced session cleanly.
+    /// If `peer_id` already has any active session(s), they are atomically replaced and the
+    /// primary displaced session is returned so the supervisor can drain/close cleanly.
     pub fn activate(
         &mut self,
         peer_id: HubPeerId,
@@ -693,43 +909,169 @@ impl SessionTable {
         remote_addr: SocketAddr,
         now_micros: u64,
     ) -> Result<(ActiveSession, Option<ActiveSession>), HubError> {
-        let replacing = self.by_peer.contains_key(&peer_id);
-        if !replacing && self.by_peer.len() >= self.max_sessions {
+        let (session, displaced) = self.activate_lane(
+            peer_id,
+            HubLaneRole::FullDuplex,
+            cid,
+            ssrc,
+            carrier,
+            HubLaneTransportChannel::default_for_carrier(carrier),
+            remote_addr,
+            now_micros,
+        )?;
+        Ok((session, displaced.into_iter().next()))
+    }
+
+    /// Activate an authenticated outer connection for `peer_id` with explicit [`HubLaneRole`]
+    /// and [`HubLaneTransportChannel`].
+    ///
+    /// - [`HubLaneRole::FullDuplex`] replaces all existing lanes for `peer_id` (preserving ordinary
+    ///   single-connection reconnect/replacement).
+    /// - [`HubLaneRole::PairedUplink`] (lane 0) and [`HubLaneRole::PairedDownlink`] (lane 1)
+    ///   coexist simultaneously for one logical peer while replacing only a conflicting same-lane
+    ///   or prior `FullDuplex` session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_lane(
+        &mut self,
+        peer_id: HubPeerId,
+        lane_role: HubLaneRole,
+        cid: SessionCid,
+        ssrc: SessionSsrc,
+        carrier: ActiveCarrier,
+        channel: HubLaneTransportChannel,
+        remote_addr: SocketAddr,
+        now_micros: u64,
+    ) -> Result<(ActiveSession, Vec<ActiveSession>), HubError> {
+        let lane_id = lane_role.lane_id();
+        let peer_exists = self.has_peer(peer_id);
+        if !peer_exists && self.peer_count() >= self.max_sessions {
             return Err(HubError::Capacity);
         }
-        if self.by_cid.get(&cid).is_some_and(|&owner| owner != peer_id)
-            || self
-                .by_ssrc
-                .get(&ssrc)
-                .is_some_and(|&owner| owner != peer_id)
-        {
-            return Err(HubError::Conflict);
+        if let Some(&(owner_peer, owner_lane)) = self.by_cid.get(&cid) {
+            let will_displace = owner_peer == peer_id
+                && (!lane_role.is_paired()
+                    || owner_lane == lane_id
+                    || self
+                        .by_peer_lane
+                        .get(&(owner_peer, owner_lane))
+                        .is_some_and(|s| !s.lane_role.is_paired()));
+            if !will_displace {
+                return Err(HubError::Conflict);
+            }
         }
-        let displaced = self.remove_peer(peer_id);
+        if let Some(&(owner_peer, owner_lane)) = self.by_ssrc.get(&ssrc) {
+            let will_displace = owner_peer == peer_id
+                && (!lane_role.is_paired()
+                    || owner_lane == lane_id
+                    || self
+                        .by_peer_lane
+                        .get(&(owner_peer, owner_lane))
+                        .is_some_and(|s| !s.lane_role.is_paired()));
+            if !will_displace {
+                return Err(HubError::Conflict);
+            }
+        }
+
+        let mut displaced = Vec::new();
+        if !lane_role.is_paired() {
+            // Single-connection FullDuplex atomically replaces all prior lanes for this peer.
+            displaced = self.remove_all_peer_lanes(peer_id);
+        } else {
+            // Paired lane replaces any existing FullDuplex session AND any prior session on the same lane,
+            // while preserving the complementary paired lane.
+            if self
+                .by_peer_lane
+                .get(&(peer_id, HubLaneId::PRIMARY))
+                .is_some_and(|s| !s.lane_role.is_paired())
+            {
+                displaced.extend(self.remove_all_peer_lanes(peer_id));
+            } else if let Some(old) = self.remove_lane_entry(peer_id, lane_id) {
+                displaced.push(old);
+            }
+            self.interrupted_paired_lanes.remove(&(peer_id, lane_id));
+        }
+
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
         let session = ActiveSession {
             peer_id,
+            lane_id,
+            lane_role,
             generation,
             cid,
             ssrc,
             carrier,
+            channel,
             remote_addr,
             activated_micros: now_micros,
             last_authenticated_micros: now_micros,
         };
-        self.by_peer.insert(peer_id, session);
-        self.by_cid.insert(cid, peer_id);
-        self.by_ssrc.insert(ssrc, peer_id);
-        self.by_addr.insert(remote_addr, peer_id);
+        let key = (peer_id, lane_id);
+        self.by_peer_lane.insert(key, session);
+        self.by_cid.insert(cid, key);
+        self.by_ssrc.insert(ssrc, key);
+        self.by_addr.insert(remote_addr, key);
         Ok((session, displaced))
     }
 
-    /// O(1) demux lookup by 64-bit `ConnectionId` (`quic-like`, `tls-like`, `openvpn-like`).
+    fn remove_lane_entry(
+        &mut self,
+        peer_id: HubPeerId,
+        lane_id: HubLaneId,
+    ) -> Option<ActiveSession> {
+        let key = (peer_id, lane_id);
+        let removed = self.by_peer_lane.remove(&key)?;
+        if self.by_cid.get(&removed.cid) == Some(&key) {
+            self.by_cid.remove(&removed.cid);
+        }
+        if self.by_ssrc.get(&removed.ssrc) == Some(&key) {
+            self.by_ssrc.remove(&removed.ssrc);
+        }
+        if self.by_addr.get(&removed.remote_addr) == Some(&key) {
+            self.by_addr.remove(&removed.remote_addr);
+        }
+        Some(removed)
+    }
+
+    /// Remove a specific outer lane if its `generation` matches.
+    ///
+    /// Returns `(removed_session, peer_has_remaining_active_lanes)`. When a paired peer loses
+    /// one lane while its companion lane remains active, the removed lane is retained in
+    /// `interrupted_paired_lanes` so [`Self::peer_binding`] reports `HubLaneState::Interrupted`.
+    pub fn remove_lane(
+        &mut self,
+        peer_id: HubPeerId,
+        lane_id: HubLaneId,
+        generation: u64,
+    ) -> (Option<ActiveSession>, bool) {
+        let key = (peer_id, lane_id);
+        if self
+            .by_peer_lane
+            .get(&key)
+            .is_none_or(|s| s.generation != generation)
+        {
+            return (None, self.has_peer(peer_id));
+        }
+        let removed = self.remove_lane_entry(peer_id, lane_id);
+        let remaining = self.has_peer(peer_id);
+        if let Some(sess) = removed {
+            if remaining && sess.lane_role.is_paired() {
+                self.interrupted_paired_lanes.insert(key, sess);
+            } else {
+                self.interrupted_paired_lanes
+                    .remove(&(peer_id, HubLaneId::PRIMARY));
+                self.interrupted_paired_lanes
+                    .remove(&(peer_id, HubLaneId::SECONDARY));
+            }
+        }
+        (removed, remaining)
+    }
+
+    /// O(1) demux lookup by 64-bit `ConnectionId` (`quic-like`, `tls-like`, `stun-like`, `openvpn-like`).
     pub fn lookup_by_cid(&self, cid: SessionCid) -> Option<ActiveSession> {
         self.by_cid
             .get(&cid)
-            .and_then(|id| self.by_peer.get(id))
+            .and_then(|key| self.by_peer_lane.get(key))
             .copied()
     }
 
@@ -737,7 +1079,7 @@ impl SessionTable {
     pub fn lookup_by_ssrc(&self, ssrc: SessionSsrc) -> Option<ActiveSession> {
         self.by_ssrc
             .get(&ssrc)
-            .and_then(|id| self.by_peer.get(id))
+            .and_then(|key| self.by_peer_lane.get(key))
             .copied()
     }
 
@@ -745,25 +1087,115 @@ impl SessionTable {
     pub fn lookup_by_addr(&self, addr: SocketAddr) -> Option<ActiveSession> {
         self.by_addr
             .get(&addr)
-            .and_then(|id| self.by_peer.get(id))
+            .and_then(|key| self.by_peer_lane.get(key))
             .copied()
     }
 
-    /// Lookup active session for a peer.
+    /// Lookup primary (or sole) active session for a peer.
     pub fn get_peer(&self, peer_id: HubPeerId) -> Option<ActiveSession> {
-        self.by_peer.get(&peer_id).copied()
+        self.by_peer_lane
+            .get(&(peer_id, HubLaneId::PRIMARY))
+            .or_else(|| self.by_peer_lane.get(&(peer_id, HubLaneId::SECONDARY)))
+            .copied()
     }
 
-    /// Record an authenticated packet arrival and atomically update the peer's NAT endpoint
-    /// (authenticated NAT roaming — must only be called AFTER AEAD decryption succeeds).
-    pub fn record_authenticated_roam(
+    /// Lookup a specific outer lane for `peer_id`.
+    pub fn get_peer_lane(&self, peer_id: HubPeerId, lane_id: HubLaneId) -> Option<ActiveSession> {
+        self.by_peer_lane.get(&(peer_id, lane_id)).copied()
+    }
+
+    /// Return all active outer sessions for `peer_id` in deterministic lane order (`0`, `1`).
+    pub fn peer_lanes(&self, peer_id: HubPeerId) -> Vec<ActiveSession> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(s) = self.by_peer_lane.get(&(peer_id, HubLaneId::PRIMARY)) {
+            out.push(*s);
+        }
+        if let Some(s) = self.by_peer_lane.get(&(peer_id, HubLaneId::SECONDARY)) {
+            out.push(*s);
+        }
+        out
+    }
+
+    /// Build the explicit control and data lane binding snapshot for `peer_id`.
+    pub fn peer_binding(&self, peer_id: HubPeerId) -> Option<HubPeerBindingSnapshot> {
+        let primary = self
+            .by_peer_lane
+            .get(&(peer_id, HubLaneId::PRIMARY))
+            .copied();
+        let secondary = self
+            .by_peer_lane
+            .get(&(peer_id, HubLaneId::SECONDARY))
+            .copied();
+        if primary.is_none() && secondary.is_none() {
+            return None;
+        }
+        let interrupted_primary = self
+            .interrupted_paired_lanes
+            .get(&(peer_id, HubLaneId::PRIMARY))
+            .copied();
+        let interrupted_secondary = self
+            .interrupted_paired_lanes
+            .get(&(peer_id, HubLaneId::SECONDARY))
+            .copied();
+        let active_outer_connections = u8::from(primary.is_some()) + u8::from(secondary.is_some());
+        if let Some(p) = primary
+            && !p.lane_role.is_paired()
+        {
+            let binding = p.to_lane_binding(HubLaneState::Active);
+            return Some(HubPeerBindingSnapshot {
+                peer_id,
+                paired: false,
+                active_outer_connections,
+                control_lane: Some(binding),
+                uplink_data_lane: Some(binding),
+                downlink_data_lane: Some(binding),
+                control_shares_data_channel: true,
+            });
+        }
+        let primary_binding = primary
+            .map(|s| s.to_lane_binding(HubLaneState::Active))
+            .or_else(|| interrupted_primary.map(|s| s.to_lane_binding(HubLaneState::Interrupted)));
+        let secondary_binding = secondary
+            .map(|s| s.to_lane_binding(HubLaneState::Active))
+            .or_else(|| {
+                interrupted_secondary.map(|s| s.to_lane_binding(HubLaneState::Interrupted))
+            });
+        Some(HubPeerBindingSnapshot {
+            peer_id,
+            paired: true,
+            active_outer_connections,
+            control_lane: primary_binding,
+            uplink_data_lane: primary_binding,
+            downlink_data_lane: secondary_binding,
+            control_shares_data_channel: true,
+        })
+    }
+
+    /// Snapshot explicit lane bindings for every currently active logical peer.
+    pub fn all_peer_bindings(&self) -> BTreeMap<HubPeerId, HubPeerBindingSnapshot> {
+        let mut out = BTreeMap::new();
+        for &(pid, _) in self.by_peer_lane.keys() {
+            if !out.contains_key(&pid)
+                && let Some(binding) = self.peer_binding(pid)
+            {
+                out.insert(pid, binding);
+            }
+        }
+        out
+    }
+
+    /// Record an authenticated packet arrival on a specific outer lane and atomically update its
+    /// NAT endpoint (authenticated NAT roaming — must only be called AFTER AEAD decryption succeeds).
+    pub fn record_authenticated_roam_lane(
         &mut self,
         peer_id: HubPeerId,
+        lane_id: HubLaneId,
         generation: u64,
         new_addr: SocketAddr,
         now_micros: u64,
     ) -> Result<bool, HubError> {
-        let entry = self.by_peer.get_mut(&peer_id).ok_or(HubError::NotFound)?;
+        let key = (peer_id, lane_id);
+        let entry = self.by_peer_lane.get_mut(&key).ok_or(HubError::NotFound)?;
         if entry.generation != generation {
             return Err(HubError::NotFound);
         }
@@ -773,37 +1205,67 @@ impl SessionTable {
         }
         let old_addr = entry.remote_addr;
         entry.remote_addr = new_addr;
-        if self.by_addr.get(&old_addr) == Some(&peer_id) {
+        if self.by_addr.get(&old_addr) == Some(&key) {
             self.by_addr.remove(&old_addr);
         }
-        self.by_addr.insert(new_addr, peer_id);
+        self.by_addr.insert(new_addr, key);
         Ok(true)
     }
 
-    /// Remove a peer's active session.
-    pub fn remove_peer(&mut self, peer_id: HubPeerId) -> Option<ActiveSession> {
-        let removed = self.by_peer.remove(&peer_id)?;
-        self.by_cid.remove(&removed.cid);
-        self.by_ssrc.remove(&removed.ssrc);
-        if self.by_addr.get(&removed.remote_addr) == Some(&peer_id) {
-            self.by_addr.remove(&removed.remote_addr);
-        }
-        Some(removed)
+    /// Record an authenticated packet arrival and atomically update the peer's NAT endpoint
+    /// (locates whichever outer lane matches `(peer_id, generation)`).
+    pub fn record_authenticated_roam(
+        &mut self,
+        peer_id: HubPeerId,
+        generation: u64,
+        new_addr: SocketAddr,
+        now_micros: u64,
+    ) -> Result<bool, HubError> {
+        let lane_id = [HubLaneId::PRIMARY, HubLaneId::SECONDARY]
+            .into_iter()
+            .find(|&lid| {
+                self.by_peer_lane
+                    .get(&(peer_id, lid))
+                    .is_some_and(|s| s.generation == generation)
+            })
+            .ok_or(HubError::NotFound)?;
+        self.record_authenticated_roam_lane(peer_id, lane_id, generation, new_addr, now_micros)
     }
 
-    /// Number of active sessions.
+    /// Remove all active lanes for `peer_id`, returning them in lane order.
+    pub fn remove_all_peer_lanes(&mut self, peer_id: HubPeerId) -> Vec<ActiveSession> {
+        let mut removed = Vec::with_capacity(2);
+        if let Some(s) = self.remove_lane_entry(peer_id, HubLaneId::PRIMARY) {
+            removed.push(s);
+        }
+        if let Some(s) = self.remove_lane_entry(peer_id, HubLaneId::SECONDARY) {
+            removed.push(s);
+        }
+        self.interrupted_paired_lanes
+            .remove(&(peer_id, HubLaneId::PRIMARY));
+        self.interrupted_paired_lanes
+            .remove(&(peer_id, HubLaneId::SECONDARY));
+        removed
+    }
+
+    /// Remove a peer's active session(s) and return the primary removed session, if any.
+    pub fn remove_peer(&mut self, peer_id: HubPeerId) -> Option<ActiveSession> {
+        self.remove_all_peer_lanes(peer_id).into_iter().next()
+    }
+
+    /// Number of active outer sessions across all peers.
     pub fn len(&self) -> usize {
-        self.by_peer.len()
+        self.by_peer_lane.len()
     }
 
     /// Whether there are zero active sessions.
     pub fn is_empty(&self) -> bool {
-        self.by_peer.is_empty()
+        self.by_peer_lane.is_empty()
     }
 
-    /// Snapshot of all active sessions.
+    /// Snapshot of all active outer sessions in deterministic `(peer_id, lane_id)` order.
     pub fn iter(&self) -> impl Iterator<Item = ActiveSession> + '_ {
-        self.by_peer.values().copied()
+        self.by_peer_lane.values().copied()
     }
 }
 
@@ -1077,6 +1539,147 @@ mod tests {
         assert_eq!(https_neg.mode, HubDataPlaneMode::Direct);
         assert_eq!(https_neg.protection, HubProtectionSuite::OuterTransportOnly);
         assert_eq!(https_neg.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn session_table_supports_opt_in_paired_lanes_and_preserves_full_duplex_replacement()
+    -> Result<(), HubError> {
+        let mut table = SessionTable::new(1)?;
+        let addr_up: SocketAddr = "198.51.100.10:50001"
+            .parse()
+            .map_err(|_| HubError::InvalidConfig)?;
+        let addr_dn: SocketAddr = "198.51.100.10:50002"
+            .parse()
+            .map_err(|_| HubError::InvalidConfig)?;
+        let addr_full: SocketAddr = "198.51.100.10:50003"
+            .parse()
+            .map_err(|_| HubError::InvalidConfig)?;
+
+        // Opt-in paired lanes share ONE logical peer capacity slot.
+        let (up, disp_up) = table.activate_lane(
+            HubPeerId(1),
+            HubLaneRole::PairedUplink,
+            SessionCid(0x1001),
+            SessionSsrc(0x2001),
+            ActiveCarrier::Quic,
+            HubLaneTransportChannel::QuicDatagram,
+            addr_up,
+            100,
+        )?;
+        assert!(disp_up.is_empty());
+        let (dn, disp_dn) = table.activate_lane(
+            HubPeerId(1),
+            HubLaneRole::PairedDownlink,
+            SessionCid(0x1002),
+            SessionSsrc(0x2002),
+            ActiveCarrier::Quic,
+            HubLaneTransportChannel::QuicDatagram,
+            addr_dn,
+            120,
+        )?;
+        assert!(disp_dn.is_empty());
+        assert_eq!(table.peer_count(), 1);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.peer_lanes(HubPeerId(1)).len(), 2);
+        assert_eq!(table.lookup_by_cid(up.cid), Some(up));
+        assert_eq!(table.lookup_by_cid(dn.cid), Some(dn));
+
+        let binding = table.peer_binding(HubPeerId(1)).ok_or(HubError::NotFound)?;
+        assert!(binding.paired);
+        assert_eq!(binding.active_outer_connections, 2);
+        assert_eq!(
+            binding.control_lane.map(|l| (l.lane_id, l.state)),
+            Some((HubLaneId::PRIMARY, HubLaneState::Active))
+        );
+        assert_eq!(
+            binding.downlink_data_lane.map(|l| (l.lane_id, l.state)),
+            Some((HubLaneId::SECONDARY, HubLaneState::Active))
+        );
+
+        // Removing only the downlink lane leaves primary control + uplink active and marks downlink Interrupted.
+        let (removed, remaining) =
+            table.remove_lane(HubPeerId(1), HubLaneId::SECONDARY, dn.generation);
+        assert_eq!(removed, Some(dn));
+        assert!(remaining);
+        let degraded = table.peer_binding(HubPeerId(1)).ok_or(HubError::NotFound)?;
+        assert!(degraded.paired);
+        assert_eq!(degraded.active_outer_connections, 1);
+        assert_eq!(
+            degraded.control_lane.map(|l| l.state),
+            Some(HubLaneState::Active)
+        );
+        assert_eq!(
+            degraded.downlink_data_lane.map(|l| l.state),
+            Some(HubLaneState::Interrupted)
+        );
+
+        // Re-activating FullDuplex atomically replaces all paired lanes for that peer.
+        let (full, disp_full) = table.activate_lane(
+            HubPeerId(1),
+            HubLaneRole::FullDuplex,
+            SessionCid(0x1003),
+            SessionSsrc(0x2003),
+            ActiveCarrier::QuicLike,
+            HubLaneTransportChannel::UdpDatagram,
+            addr_full,
+            200,
+        )?;
+        assert_eq!(disp_full, vec![up]);
+        assert_eq!(table.len(), 1);
+        let single_binding = table.peer_binding(HubPeerId(1)).ok_or(HubError::NotFound)?;
+        assert!(!single_binding.paired);
+        assert_eq!(single_binding.active_outer_connections, 1);
+        assert_eq!(
+            single_binding.control_lane.map(|l| l.generation),
+            Some(full.generation)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offer_and_negotiated_profile_encode_paired_lanes_and_directional_mux() -> Result<(), HubError>
+    {
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+        offer.preferred_mode = HubDataPlaneMode::Packed;
+        offer.lane_role = HubLaneRole::PairedUplink;
+        offer.tx_mux_channels = 6;
+        offer.rx_mux_channels = 3;
+        offer.mux_mapping = HubMuxMapping::ConnectionRoundRobin;
+
+        let encoded = offer.encode()?;
+        assert_eq!(HubClientOffer::decode(&encoded)?, offer);
+
+        let policy = HubServerTransportPolicy::default();
+        let neg = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &policy,
+            0,
+            ActiveCarrier::QuicLike,
+            None,
+        )
+        .ok_or(HubError::InvalidConfig)?;
+        assert_eq!(neg.mode, HubDataPlaneMode::Packed);
+        assert_eq!(neg.lane_role, HubLaneRole::PairedUplink);
+        assert_eq!(neg.tx_mux_channels, 6);
+        assert_eq!(neg.rx_mux_channels, 3);
+        assert_eq!(neg.mux_mapping, HubMuxMapping::ConnectionRoundRobin);
+        let raw_neg = neg.encode()?;
+        assert_eq!(HubNegotiatedProfile::decode(&raw_neg)?, neg);
+
+        // Disabling paired lanes on server policy fails closed (`None`).
+        let mut no_pair_policy = policy;
+        no_pair_policy.allow_paired_lanes = false;
+        assert!(
+            HubNegotiatedProfile::negotiate(
+                Some(&offer),
+                &no_pair_policy,
+                0,
+                ActiveCarrier::QuicLike,
+                None,
+            )
+            .is_none()
+        );
         Ok(())
     }
 }

@@ -307,17 +307,17 @@ async fn handle_raw_client(
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     use crate::hub::{
-        HUB_PORT_QUEUE_CAPACITY, clear_peer_cancel_if_gen, clear_peer_telemetry_if_gen,
-        make_assigned_debug_info, policy_digest_from_metadata, random_bytes, read_framed,
-        register_peer_cancel, register_peer_telemetry, write_framed,
+        HUB_PORT_QUEUE_CAPACITY, finish_server_lane_cleanup, make_assigned_debug_info,
+        policy_digest_from_metadata, random_bytes, read_framed, register_peer_cancel_lane,
+        register_peer_telemetry_lane, write_framed,
     };
     use l2tunnel_auth::{SessionConfig, server_accept_io};
     use l2tunnel_core::ConfigDigest;
     use l2tunnel_handshake::hub::{HubBinding, HubConfig, HubResponder, PeerAdmission};
     use l2tunnel_handshake::{LocalSecret, MAX_INITIATION_BYTES, Psk, SessionId, Time};
     use l2tunnel_hub::{
-        ActiveCarrier, HUB_CLIENT_OFFER_BYTES, HubNegotiatedProfile, HubPeerId, HubProtectionSuite,
-        NoiseKey, SessionCid, SessionSsrc,
+        ActiveCarrier, HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_V2_BYTES, HubLaneTransportChannel,
+        HubNegotiatedProfile, HubPeerId, HubProtectionSuite, NoiseKey, SessionCid, SessionSsrc,
     };
     use ring::rand::SystemRandom;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -444,7 +444,9 @@ async fn handle_raw_client(
         .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
             let offer = if init_payload.is_empty() {
                 None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES {
+            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
+                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
+            {
                 Some(HubClientOffer::decode(init_payload).ok()?)
             } else {
                 return None;
@@ -461,13 +463,17 @@ async fn handle_raw_client(
             } else {
                 None
             };
-            let neg = HubNegotiatedProfile::negotiate(
-                offer.as_ref(),
-                &effective_policy,
-                record.quotas.max_bps,
-                ActiveCarrier::RawPacket,
-                None,
-            );
+            let neg = if let Some(ref cli_offer) = offer {
+                Some(HubNegotiatedProfile::negotiate(
+                    Some(cli_offer),
+                    &effective_policy,
+                    record.quotas.max_bps,
+                    ActiveCarrier::RawPacket,
+                    None,
+                )?)
+            } else {
+                None
+            };
             let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
             let meta = debug_info.encode().ok()?;
             let policy_digest = policy_digest_from_metadata(&meta);
@@ -503,14 +509,21 @@ async fn handle_raw_client(
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut root = est.root;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(mode.packet_layer(), negotiated, 0)?;
-
     let record = registry
         .read()
         .ok()
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
+    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
+    let pipeline = HubSessionPipeline::new_with_role(
+        mode.packet_layer(),
+        negotiated,
+        0,
+        false,
+        record.quotas.max_bps,
+    )?;
+    let lane_role = pipeline.lane_role();
+    let lane_id = lane_role.lane_id();
     let port_cap = record
         .quotas
         .max_port_queue_packets
@@ -519,32 +532,51 @@ async fn handle_raw_client(
     let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
     let port_sender = handle.sender_clone();
 
-    let active_sess = sessions
-        .lock()
-        .map_err(|_| io::Error::other("session lock poisoned"))?
-        .activate(
-            peer_id,
-            cid,
-            ssrc,
-            ActiveCarrier::RawPacket,
-            SocketAddr::V4(client_v4),
-            now_micros,
-        )
-        .map_err(|e| io::Error::other(format!("{e:?}")))?
-        .0;
-    let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, active_sess.generation);
+    let (active_sess, displaced, keep_companion) = {
+        let mut guard = sessions
+            .lock()
+            .map_err(|_| io::Error::other("session lock poisoned"))?;
+        let (sess, disp) = guard
+            .activate_lane(
+                peer_id,
+                lane_role,
+                cid,
+                ssrc,
+                ActiveCarrier::RawPacket,
+                HubLaneTransportChannel::for_negotiated(
+                    ActiveCarrier::RawPacket,
+                    negotiated.as_ref(),
+                ),
+                SocketAddr::V4(client_v4),
+                now_micros,
+            )
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let companion = guard.peer_lanes(peer_id).len() > 1;
+        (sess, disp, companion)
+    };
+    let cancel_rx = register_peer_cancel_lane(
+        &peer_cancels,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+        &displaced,
+    );
     let telemetry = SharedPeerTelemetry::new(negotiated);
-    register_peer_telemetry(
+    register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
+        lane_id,
         active_sess.generation,
         telemetry.clone(),
+        &displaced,
     );
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let _ = fabric_tx
-        .send(FabricCommand::AttachClient {
+        .send(FabricCommand::AttachClientLane {
             record: Box::new(record),
-            port_sender,
+            lane_role,
+            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
+            keep_companion,
             ready: ready_tx,
         })
         .await;
@@ -597,24 +629,16 @@ async fn handle_raw_client(
     .await;
 
     forwarder.abort();
-    clear_peer_cancel_if_gen(&peer_cancels, peer_id, active_sess.generation);
-    clear_peer_telemetry_if_gen(&peer_telemetry, peer_id, active_sess.generation);
-    let should_detach = sessions.lock().is_ok_and(|mut guard| {
-        if guard
-            .get_peer(peer_id)
-            .is_some_and(|s| s.generation == active_sess.generation)
-        {
-            guard.remove_peer(peer_id);
-            true
-        } else {
-            false
-        }
-    });
-    if should_detach {
-        let _ = fabric_tx
-            .send(FabricCommand::DetachClient { peer_id })
-            .await;
-    }
+    finish_server_lane_cleanup(
+        &sessions,
+        &peer_cancels,
+        &peer_telemetry,
+        &fabric_tx,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+    )
+    .await;
     Ok(())
 }
 
@@ -861,7 +885,7 @@ pub async fn connect_hub_raw_packet(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     // Allow the userspace TCP engine to flush its ACK of S_CONF, then emit one
     // redundant RFC 793 bare ACK on entry to packet phase so lossy links still
@@ -912,6 +936,8 @@ pub async fn connect_hub_raw_packet(
     Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        l2tunnel_hub::ActiveCarrier::RawPacket,
+        remote,
         telemetry,
         cmd_tx,
         false,

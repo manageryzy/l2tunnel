@@ -48,12 +48,21 @@ and the v1 handshake unchanged.
      optional `tls-like` cover, automatic Linux route-MTU clamping, and reactive
      `EMSGSIZE` `path_mtu` clamping).
    - **Hub v2 Transport Negotiation & Unified P2P Data/Control Plane (`l2tunnel-hub::transport_profile`, `l2tunnel-runtime::hub::session_pipeline`):**
-     - Backward-compatible M1 `HubClientOffer` (`L2HC`, 36 B) and M2
-       `HubNegotiatedProfile` (`L2HP`, 40 B under `AssignedDebugInfo` flag
-       `0x20`) negotiate per-peer data-plane mode (`SwiftFec`, `SwiftArq`,
-       `Direct`, or legacy v0.3.0 passthrough when `engine = "legacy"` /
-       `negotiated = None`), protection suite (`OuterTransportOnly` single-AEAD
-       on TLS/QUIC, `ChaCha20Poly1305`, or Compact v3 `Aes128Ccm4` /
+     - Backward-compatible M1 `HubClientOffer` (`L2HC`, 36 B v1 / 52 B v2 with
+       replay timestamp + salt + directional lane role + logical MUX config)
+       and M2 `HubNegotiatedProfile` (`L2HP`, 40 B under `AssignedDebugInfo`
+       flag `0x20`) negotiate per-peer data-plane mode (`SwiftFec`, `SwiftArq`,
+       `Direct`, `Aligned`, `Packed`, or legacy v0.3.0 passthrough when
+       `engine = "legacy"` / `negotiated = None`), opt-in two-connection
+       directional pairing (`PAIRED_LANES = 1 << 12`: Lane 0 `PairedUplink`
+       for authoritative control + client->hub data, Lane 1 `PairedDownlink`
+       for hub->client data), independent live send/receive rate budgets
+       (`ASYMMETRIC_RATE_BUDGET = 1 << 13`), per-direction logical MUX
+       channels (`LOGICAL_MUX_CATALOG = 1 << 14`, `1..=16` per direction with
+       `crc32` or `connection-round-robin` mapping, distinct from outer
+       connections), authenticated epoch/digest/drain-barrier live record
+       family switches, protection suite (`OuterTransportOnly` single-AEAD on
+       TLS/QUIC, `ChaCha20Poly1305`, or Compact v3 `Aes128Ccm4` /
        `ChaCha20Crc32c` / `HmacSha256` with strong `Purpose::Management`
        control/feedback), LZ4 compression, inner MTU fragmentation up to
        `9000 B` jumbo frames, proportional + loss-driven adaptive Swift GF(2^8)
@@ -61,8 +70,11 @@ and the v1 handshake unchanged.
        with optional explicit cap), keepalive/RTT/dead-peer expiry, live
        in-band tuning (`fec`, `compression`, `device_mtu`, `path_mtu`,
        `rate_budget_bps`), live UDP cover switching (`quic-like` / `media-like`
-       / `tls-like` / `stun-like`), remote CSR meters, in-band tunnel ping/speed tests, and
-       live `add_peer` / `revoke_peer` without restarting the hub.
+       / `tls-like` / `stun-like`), remote CSR meters, in-band tunnel
+       ping/speed tests, bare-UDP bounded same-flow transient send-error
+       recovery, typed exit reasons (`HubSessionExitReason` / single
+       `hub_disconnected` JSON event), and live `add_peer` / `revoke_peer`
+       without restarting the hub.
      - Unified into `l2tunneld daemon` (`ProfileRole::{HubConnect, HubServe}`),
        Local API v5 (`HubStatusSnapshot`, `metrics`, local+remote `meters`,
        `carrier_switch`, `tuning_get/switch`, `rate_budget_set`,
@@ -279,4 +291,31 @@ the verified read-only server assignment JSON (including `forced_vni`,
   - `hub-tcp-google` & `hub-raw-packet-google`: classified as `tls(sni=google.com); fet(yes=False); trojan(yes=False)`, survive **7/7 (100%)** active rulesets including `allow-only-google-sni` and `gfw-composite`.
   - `hub-quic-google`: classified as genuine `quic(sni=google.com)`, survives `allow-only-google-sni` and `gfw-composite` (6/7).
   - `hub-tcp-blocked` & `hub-quic-blocked`: cleanly blocked on SNI blocklist/allowlist/composite rulesets.
+
+## Common-to-Hub Capability Matrix & Scope Decisions
+
+The table below tracks parity between 1-to-1 Common sessions and Multi-Client
+Hub v2 sessions, separating implemented capabilities from intentionally
+out-of-scope or deferred design decisions:
+
+| Capability | 1-to-1 Common | Multi-Client Hub v2 | Scope / Notes |
+| --- | --- | --- | --- |
+| **Outer connections per peer** | Single full-duplex or paired half-duplex (2 directional lanes) | Single full-duplex (default, atomic reconnect/replacement) OR opt-in 2-connection directional pairing (`PAIRED_LANES`, `HubClient::connect_pair`, `--paired-downlink-carrier` / `--paired-downlink-remote`) | Arbitrary multi-connection fan-out (`> 2`), same-direction packet striping across outer flows, and automatic multi-path failover are separate future design decisions and remain out of scope here. |
+| **Control & data lane bindings** | Explicit control/data lane reporting | Explicit `HubPeerBindingSnapshot` (`control_lane`, `uplink_data_lane`, `downlink_data_lane`, each with `active`/`interrupted`/`unbound`, carrier, transport channel, remote endpoint) in `HubSnapshot`, `HubClient::lane_binding()`, `hub peers --json`, and `HubStatusSnapshot` | Authoritative control shares Lane 0 (`PairedUplink`) and survives Lane 1 (`PairedDownlink`) interruption. |
+| **Per-direction logical MUX** | Independent `send_channels`/`receive_channels` distinct from outer connections | Independent `tx_mux_channels` / `rx_mux_channels` (`1..=16` per direction) with `crc32` or `connection-round-robin` flow mapping (`LOGICAL_MUX_CATALOG`) | Always reported separately from outer connections (`outer_connections` / `lanes.len()` vs `tx_mux_channels` / `rx_mux_channels`). |
+| **Live cataloged record-profile switches** | Authenticated `L2SC` epoch/digest/drain-barrier hot switches | Authenticated `RecordSwitchPrepare`/`Ready`/`Commit`/`CommitAck` (`HubClient::switch_record_profile`) across `Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, and `Packed` with monotonic `record_epoch`, SHA-256 config digest, and draining old-epoch receiver | Runs in-session without reconnecting or displacing peer state. |
+| **Independent live send/receive rate budgets** | Local API v5 `RateBudgetSet { send_rate, receive_rate }` | Local API v5 `RateBudgetSet` forwards both `send_rate` and `receive_rate` (`ASYMMETRIC_RATE_BUDGET`), applying independent wire pacers on both client and server | Fails closed (`io::ErrorKind::Unsupported`) for unequal values against legacy peers lacking `ASYMMETRIC_RATE_BUDGET`; equal values remain supported. |
+| **Bare-UDP transient send-error recovery** | Bounded same-flow retained-datagram retry, authenticated-rx resumption (`common-flow-recovery.md`) | Bounded same-flow retained-datagram retry on `ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `NetworkDown` in `run_udp_client_session_with_sender` | Retains exact immutable sealed+cover datagram and original deadline without repolling/resealing/recharging; pauses admission until a fresh authenticated same-session datagram arrives. |
+| **Observable client exit reason** | Structured terminal reason in service API & CLI | Typed `HubSessionExitReason` / `HubSessionTermination` (`shutdown`, `cancelled`, `idle_timeout`, `device_closed`, `peer_closed`, `io_error`) + `since_last_authenticated_rx_micros`, emitted in one `hub_disconnected` JSON event and mapped to daemon `recovery.rs` & non-zero `Err` when `auto_reconnect = false` | Only intentional `Shutdown` returns `Ok(())`; idle expiry, device closure, peer closure, and I/O failures return typed errors. |
+| **TCP-proxy record profiles (`new_proxy*`, fixed & measured TCP proxy)** | Supported via explicit `--profile proxy` (owns split TCP receive-window legs + SOCKS5) | **Intentionally out of scope (not planned)** | Multi-Client Hub is a multi-tenant L2 switch / VXLAN / L3 router preserving end-to-end endpoint TCP congestion and window ownership (TAP and transparent-TUN domains). `HubClientFileConfig::validate()` explicitly rejects `proxy` / `tcp-proxy` / `measured-proxy` / `new_proxy` with an explanatory `InvalidInput` error. Use 1-to-1 Common `--profile proxy` when tunnel-owned split-TCP legs are required. |
+
+## Common-to-Hub Parity Checklist
+
+- [x] [HUB-PAR-01] Support opt-in two-connection directional pairing (`PairedUplink` + `PairedDownlink`) for one logical Hub peer while preserving single-connection atomic reconnect/replacement and fail-closed refusal when disabled. Evidence: [Hub protocol tests](../../crates/l2tunnel-hub/src/lib.rs), [paired two-connection loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_paired_two_connections_directional_data_and_single_reconnect_preservation`).
+- [x] [HUB-PAR-02] Expose explicit control, uplink-data, and downlink-data lane bindings (`active`/`interrupted`/`unbound`, carrier, transport channel, remote endpoint) in peer inspection and prove control survival when downlink is interrupted. Evidence: [lane binding & control-survival loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_lane_bindings_inspection_and_control_survives_downlink_interruption`), [Local API v5 daemon test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings`).
+- [x] [HUB-PAR-03] Support per-direction logical MUX channels (`1..=16`, distinct from outer connections in config and status) and live authenticated epoch/digest/drain-barrier record-profile switches across `Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, and `Packed` with payload delivery verified after every transition. Evidence: [pipeline transition unit test](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs) (`asymmetric_rate_budget_and_record_family_transitions_with_directional_mux`), [live record-switch loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_directional_logical_mux_and_live_record_profile_transitions`).
+- [x] [HUB-PAR-04] Forward independent `send_rate` and `receive_rate` budgets in Local API v5 `RateBudgetSet` for Hub, enforce independent wire pacers on both peers when `ASYMMETRIC_RATE_BUDGET` is negotiated, and fail closed (`Unsupported`) for unequal budgets against legacy peers. Evidence: [asymmetric budget loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_asymmetric_rate_budget_and_legacy_peer_refusal`), [Local API v5 asymmetric budget test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings`).
+- [x] [HUB-PAR-05] Implement bounded same-flow bare-UDP transient send-error recovery retaining the exact immutable sealed+cover datagram and original deadline without repolling/resealing/recharging, pausing admission until fresh authenticated inbound traffic arrives. Evidence: [transient UDP send-error recovery test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_udp_same_flow_recovery_after_transient_send_error`).
+- [x] [HUB-PAR-06] Propagate typed `HubSessionExitReason` / `HubSessionTermination` from all Hub runners into daemon status/recovery and `hub-connect`, emitting one terminal `hub_disconnected` JSON event and returning non-zero errors for non-intentional exits when `auto_reconnect = false`. Evidence: [runtime exit-reason test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_client_observable_exit_reasons_idle_peer_and_shutdown`), [CLI/driver exit-reason test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`drive_hub_client_session_exit_reasons_and_proxy_scope_validation`).
+- [x] [HUB-PAR-07] Document the Common-to-Hub capability matrix, explicitly recording that Common fixed/measured TCP-proxy record profiles (`new_proxy*`) are intentionally out of scope for Multi-Client Hub and rejected explicitly in Hub config validation. Evidence: [Common-to-Hub capability matrix](multi-client-hub.md#common-to-hub-capability-matrix--scope-decisions), [config scope rejection test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`drive_hub_client_session_exit_reasons_and_proxy_scope_validation`).
 

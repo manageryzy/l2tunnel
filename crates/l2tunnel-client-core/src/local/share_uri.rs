@@ -1644,6 +1644,11 @@ impl HubShareProfile {
                 .tcp_raw_capsule
                 .clone()
                 .unwrap_or_else(|| "off".to_owned()),
+            tx_mux_channels: 1,
+            rx_mux_channels: 1,
+            mux_mapping: "crc32".to_owned(),
+            paired_downlink_carrier: None,
+            paired_downlink_remote: None,
         };
         client_cfg.validate().map_err(|e| err(e.to_string()))?;
 

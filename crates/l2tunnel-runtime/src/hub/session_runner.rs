@@ -3,8 +3,8 @@
 //! framing), and Hub UDP (sharded workers + live cover switching).
 
 use crate::hub::session_pipeline::{
-    HubControlMsg, HubDataCrypto, HubPeerMetrics, HubPipelineEvent, HubSessionPipeline,
-    tune_udp_socket_buffers,
+    HubControlMsg, HubDataCrypto, HubPeerMetrics, HubPipelineEvent, HubRecordProfileSpec,
+    HubSessionPipeline, tune_udp_socket_buffers,
 };
 use crate::hub::virtual_port::VirtualPort;
 use l2tunnel_cover::{
@@ -26,6 +26,147 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// Maximum single hub wire frame/datagram size in bytes.
 pub const MAX_HUB_FRAME_BYTES: usize = 65_507;
+
+/// Typed, structured termination reason propagated by every Hub session runner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HubSessionExitReason {
+    /// Intentional caller-requested shutdown (`shutdown` watch channel).
+    Shutdown,
+    /// Session explicitly cancelled or displaced by server supervisor (`cancel` watch channel).
+    Cancelled,
+    /// Negotiated dead-peer idle timeout expired with no fresh authenticated receive.
+    IdleTimeout {
+        /// Configured idle timeout in seconds.
+        idle_timeout_secs: u16,
+        /// Elapsed monotonic microseconds since the last authenticated inbound packet.
+        since_last_authenticated_rx_micros: u64,
+    },
+    /// Local virtual port or attached native TUN/TAP/VXLAN device closed.
+    DeviceClosed,
+    /// Remote peer closed the outer transport stream or control channel cleanly (EOF).
+    PeerClosed,
+    /// Terminal transport or socket I/O failure.
+    Io {
+        /// Standard I/O error category.
+        kind: io::ErrorKind,
+        /// Bounded static diagnostic label (never contains secrets).
+        detail: &'static str,
+    },
+}
+
+impl HubSessionExitReason {
+    /// Stable snake_case diagnostic reason code for logs, JSON events, and Local API v5.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Cancelled => "cancelled",
+            Self::IdleTimeout { .. } => "idle_timeout",
+            Self::DeviceClosed => "device_closed",
+            Self::PeerClosed => "peer_closed",
+            Self::Io { .. } => "io_error",
+        }
+    }
+
+    /// True only when the caller intentionally shut the session down.
+    pub const fn is_intentional(&self) -> bool {
+        matches!(self, Self::Shutdown)
+    }
+
+    /// Convert a non-intentional exit reason into a typed [`io::Error`].
+    pub fn to_io_error(&self) -> Option<io::Error> {
+        match self {
+            Self::Shutdown => None,
+            Self::Cancelled => Some(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "hub session cancelled",
+            )),
+            Self::IdleTimeout {
+                idle_timeout_secs,
+                since_last_authenticated_rx_micros,
+            } => Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "hub session idle timeout expired ({idle_timeout_secs}s; {}ms since last authenticated rx)",
+                    since_last_authenticated_rx_micros / 1_000
+                ),
+            )),
+            Self::DeviceClosed => Some(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "local hub tunnel device closed",
+            )),
+            Self::PeerClosed => Some(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "remote hub peer closed connection",
+            )),
+            Self::Io { kind, detail } => Some(io::Error::new(*kind, *detail)),
+        }
+    }
+}
+
+/// Complete terminal diagnostic report emitted once when a Hub session runner exits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HubSessionTermination {
+    /// Typed exit reason distinguishing shutdown, idle expiry, device closure, peer EOF, and I/O errors.
+    pub reason: HubSessionExitReason,
+    /// Elapsed monotonic microseconds since the last authenticated receive at termination.
+    pub since_last_authenticated_rx_micros: u64,
+    /// Total session uptime in microseconds at termination.
+    pub session_uptime_micros: u64,
+}
+
+/// Bounded retry settings for bare-UDP Hub client same-flow transient send-error recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubUdpFlowRecoveryConfig {
+    /// Interval between bounded retries of a retained sealed datagram (default 50 ms).
+    pub retry_interval_micros: u64,
+    /// Original retention cap after a transient send error before terminating (default 5 s).
+    pub retain_deadline_micros: u64,
+}
+
+impl Default for HubUdpFlowRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            retry_interval_micros: 50_000,
+            retain_deadline_micros: 5_000_000,
+        }
+    }
+}
+
+/// Observable bounded state for bare-UDP Hub client same-flow transient send-error recovery.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HubUdpFlowRecoverySnapshot {
+    /// True while bare-UDP send is in transient pre-accept recovery awaiting authenticated inbound proof.
+    pub path_unavailable: bool,
+    /// Total pre-accept transient UDP send failures observed.
+    pub send_failures: u64,
+    /// Total bounded retry attempts executed for retained sealed datagrams.
+    pub retry_attempts: u64,
+    /// Total times fresh authenticated same-session input restored path availability.
+    pub authenticated_resumptions: u64,
+    /// Whether an immutable sealed wire datagram is currently retained pending retry.
+    pub has_retained_datagram: bool,
+    /// Last transient send error category, if any.
+    pub last_error: Option<io::ErrorKind>,
+}
+
+/// Selected pre-accept bare-UDP send errors eligible for bounded same-flow recovery
+/// (aligned with `docs/modules/common-flow-recovery.md`).
+pub(crate) fn is_transient_udp_send_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+struct RetainedUdpSend {
+    wire_bytes: Vec<u8>,
+    deadline_us: u64,
+    next_retry_us: u64,
+    error_kind: io::ErrorKind,
+}
 
 /// Result of an in-band Hub tunnel ping test (`HubClient::tunnel_ping`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -109,6 +250,44 @@ pub enum HubClientCommand {
         /// Reply with throughput summary.
         reply: oneshot::Sender<io::Result<HubTunnelSpeedResult>>,
     },
+    /// Set independent client->hub (`send_rate_bps`) and hub->client (`receive_rate_bps`) wire budgets.
+    SetRateBudget {
+        /// Client->hub outbound wire budget in bits/s (`0` = uncapped).
+        send_rate_bps: u64,
+        /// Hub->client outbound / client download wire budget in bits/s (`0` = uncapped).
+        receive_rate_bps: u64,
+        /// Reply with effective `(send_rate_bps, receive_rate_bps)`.
+        reply: oneshot::Sender<io::Result<(u64, u64)>>,
+    },
+    /// Execute an authenticated live record-profile / directional-MUX epoch transition.
+    SwitchRecordProfile {
+        /// Target cataloged record-profile specification.
+        spec: HubRecordProfileSpec,
+        /// Reply with `(active_epoch, updated_profile)`.
+        reply: oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>,
+    },
+    /// Synchronize paired downlink lane rate budgets from the primary control lane.
+    SyncPairedRates {
+        /// Effective client->hub wire budget in bits/s.
+        send_rate_bps: u64,
+        /// Effective hub->client wire budget in bits/s.
+        receive_rate_bps: u64,
+    },
+    /// Synchronize paired downlink lane live tuning from the primary control lane.
+    SyncPairedTuning {
+        /// Effective FEC numerator.
+        fec_num: u16,
+        /// Effective FEC denominator.
+        fec_den: u16,
+        /// Effective compression.
+        compression: HubCompression,
+        /// Effective device MTU.
+        device_mtu: u16,
+        /// Effective path MTU.
+        path_mtu: u16,
+        /// Effective wire rate budget in bits/s.
+        rate_budget_bps: u64,
+    },
 }
 
 /// Shared live per-peer telemetry handle updated periodically by every session runner.
@@ -121,6 +300,8 @@ pub struct SharedPeerTelemetry {
 struct PeerTelemetryState {
     metrics: HubPeerMetrics,
     negotiated: Option<HubNegotiatedProfile>,
+    flow_recovery: HubUdpFlowRecoverySnapshot,
+    termination: Option<HubSessionTermination>,
 }
 
 impl SharedPeerTelemetry {
@@ -130,6 +311,8 @@ impl SharedPeerTelemetry {
             inner: Arc::new(Mutex::new(PeerTelemetryState {
                 metrics: HubPeerMetrics::default(),
                 negotiated,
+                flow_recovery: HubUdpFlowRecoverySnapshot::default(),
+                termination: None,
             })),
         }
     }
@@ -142,6 +325,22 @@ impl SharedPeerTelemetry {
         }
     }
 
+    /// Update bare-UDP same-flow recovery observation snapshot.
+    pub fn update_flow_recovery(&self, snapshot: HubUdpFlowRecoverySnapshot) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.flow_recovery = snapshot;
+        }
+    }
+
+    /// Record the final typed termination report once when the runner exits.
+    pub fn set_termination(&self, term: HubSessionTermination) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.termination.is_none()
+        {
+            guard.termination = Some(term);
+        }
+    }
+
     /// Read latest metrics snapshot.
     pub fn metrics(&self) -> HubPeerMetrics {
         self.inner.lock().map(|g| g.metrics).unwrap_or_default()
@@ -151,6 +350,19 @@ impl SharedPeerTelemetry {
     pub fn negotiated(&self) -> Option<HubNegotiatedProfile> {
         self.inner.lock().ok().and_then(|g| g.negotiated)
     }
+
+    /// Read latest bare-UDP same-flow transient recovery snapshot.
+    pub fn flow_recovery(&self) -> HubUdpFlowRecoverySnapshot {
+        self.inner
+            .lock()
+            .map(|g| g.flow_recovery)
+            .unwrap_or_default()
+    }
+
+    /// Read recorded terminal exit report, if the runner has stopped.
+    pub fn termination(&self) -> Option<HubSessionTermination> {
+        self.inner.lock().ok().and_then(|g| g.termination.clone())
+    }
 }
 
 /// Per-session state tracking active in-band ping / speed tests and pending control RPCs.
@@ -159,6 +371,8 @@ pub(crate) struct ControlRpcState {
     next_req_id: u32,
     pending_meters: BTreeMap<u32, oneshot::Sender<io::Result<HubPeerMetrics>>>,
     pending_tune: BTreeMap<u32, oneshot::Sender<io::Result<HubNegotiatedProfile>>>,
+    pending_rate_budget: BTreeMap<u32, oneshot::Sender<io::Result<(u64, u64)>>>,
+    pending_record_switch: BTreeMap<u32, oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>>,
     pending_cover: BTreeMap<u32, (Appearance, oneshot::Sender<io::Result<()>>)>,
     active_ping: Option<ActivePingTest>,
     active_speed: Option<ActiveSpeedTest>,
@@ -216,6 +430,47 @@ impl ControlRpcState {
                     && let Some(tx) = self.pending_tune.remove(&k)
                 {
                     let _ = tx.send(Ok(prof));
+                }
+                // Also resolve legacy symmetric rate-budget request if it fell back to LiveTune.
+                if let Some((&k, _)) = self.pending_rate_budget.iter().next()
+                    && let Some(tx) = self.pending_rate_budget.remove(&k)
+                {
+                    let _ = tx.send(Ok((prof.rate_budget_bps, prof.receive_rate_budget_bps)));
+                }
+            }
+            HubPipelineEvent::RateBudgetUpdated {
+                req_id,
+                accepted,
+                send_rate_bps,
+                receive_rate_bps,
+                ..
+            } => {
+                if let Some(tx) = self.pending_rate_budget.remove(&req_id) {
+                    if accepted {
+                        let _ = tx.send(Ok((send_rate_bps, receive_rate_bps)));
+                    } else {
+                        let _ = tx.send(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "peer rejected rate budget update",
+                        )));
+                    }
+                }
+            }
+            HubPipelineEvent::RecordSwitched {
+                req_id,
+                accepted,
+                epoch,
+                profile,
+            } => {
+                if let Some(tx) = self.pending_record_switch.remove(&req_id) {
+                    if accepted {
+                        let _ = tx.send(Ok((epoch, profile)));
+                    } else {
+                        let _ = tx.send(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "peer rejected record-profile switch",
+                        )));
+                    }
                 }
             }
             HubPipelineEvent::RemoteMeters { req_id, metrics } => {
@@ -539,8 +794,74 @@ impl ControlRpcState {
                     reply,
                 });
             }
+            HubClientCommand::SetRateBudget {
+                send_rate_bps,
+                receive_rate_bps,
+                reply,
+            } => {
+                let req_id = self.next_id();
+                match pipeline.apply_rate_budget(now_us, req_id, send_rate_bps, receive_rate_bps) {
+                    Ok(()) => {
+                        self.pending_rate_budget.insert(req_id, reply);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            HubClientCommand::SwitchRecordProfile { spec, reply } => {
+                let req_id = self.next_id();
+                match pipeline.begin_record_switch(now_us, req_id, spec) {
+                    Ok(()) => {
+                        self.pending_record_switch.insert(req_id, reply);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            HubClientCommand::SyncPairedRates {
+                send_rate_bps,
+                receive_rate_bps,
+            } => {
+                pipeline.apply_paired_lane_rates(now_us, send_rate_bps, receive_rate_bps);
+            }
+            HubClientCommand::SyncPairedTuning {
+                fec_num,
+                fec_den,
+                compression,
+                device_mtu,
+                path_mtu,
+                rate_budget_bps,
+            } => {
+                pipeline.apply_paired_lane_tuning(
+                    now_us,
+                    fec_num,
+                    fec_den,
+                    compression,
+                    device_mtu,
+                    path_mtu,
+                    rate_budget_bps,
+                );
+            }
         }
     }
+}
+
+fn finalize_termination(
+    telemetry: &SharedPeerTelemetry,
+    pipeline: &HubSessionPipeline,
+    now_us: u64,
+    reason: HubSessionExitReason,
+) -> HubSessionTermination {
+    let term = HubSessionTermination {
+        since_last_authenticated_rx_micros: pipeline.since_last_authenticated_rx_micros(now_us),
+        session_uptime_micros: now_us,
+        reason,
+    };
+    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    telemetry.set_termination(term.clone());
+    term
 }
 
 /// Convert `Appearance` to compact wire byte.
@@ -644,6 +965,8 @@ pub async fn run_quic_datagram_session<F>(
     let mut rpc = ControlRpcState::default();
     let mut ctrl_eof_buf = [0u8; 16];
     let mut last_telemetry_us = 0u64;
+    let exit_reason;
+    let write_err: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
 
     // Dedicated QUIC DATAGRAM reader task so we can drain up to 64 datagrams per batch
     // without allocating a new sleep timer per datagram!
@@ -664,6 +987,7 @@ pub async fn run_quic_datagram_session<F>(
     let (dg_out_tx, mut dg_out_rx) = mpsc::channel::<Bytes>(64);
     let quic_rtt_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let quic_rtt_writer = Arc::clone(&quic_rtt_us);
+    let write_err_writer = Arc::clone(&write_err);
     let dg_write_task = tokio::spawn(async move {
         let mut count = 0u64;
         while let Some(dg) = dg_out_rx.recv().await {
@@ -672,6 +996,9 @@ pub async fn run_quic_datagram_session<F>(
                 continue;
             }
             if dg_tx.send_raw_wait(dg).await.is_err() {
+                if let Ok(mut guard) = write_err_writer.lock() {
+                    *guard = Some(io::ErrorKind::BrokenPipe);
+                }
                 break;
             }
             count = count.wrapping_add(1);
@@ -685,6 +1012,11 @@ pub async fn run_quic_datagram_session<F>(
     loop {
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -727,6 +1059,13 @@ pub async fn run_quic_datagram_session<F>(
             permit.send(wire_bytes);
         }
         if tx_closed {
+            exit_reason = write_err.lock().ok().and_then(|g| *g).map_or(
+                HubSessionExitReason::PeerClosed,
+                |kind| HubSessionExitReason::Io {
+                    kind,
+                    detail: "quic datagram send closed",
+                },
+            );
             break;
         }
 
@@ -806,6 +1145,7 @@ pub async fn run_quic_datagram_session<F>(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -817,12 +1157,23 @@ pub async fn run_quic_datagram_session<F>(
                 }
             } => {
                 if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
             eof = ctrl_r.read(&mut ctrl_eof_buf) => {
                 match eof {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        exit_reason = HubSessionExitReason::PeerClosed;
+                        break;
+                    }
+                    Err(err) => {
+                        exit_reason = HubSessionExitReason::Io {
+                            kind: err.kind(),
+                            detail: "quic control stream read failed",
+                        };
+                        break;
+                    }
                     Ok(_) => {}
                 }
             }
@@ -841,11 +1192,13 @@ pub async fn run_quic_datagram_session<F>(
             }
             res = dg_out_tx.reserve(), if tx_backpressured => {
                 if res.is_err() {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if !tx_backpressured => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if !tx_backpressured && pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -855,6 +1208,7 @@ pub async fn run_quic_datagram_session<F>(
             }
             n = dg_in_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
                 let now = now_us();
@@ -878,9 +1232,13 @@ pub async fn run_quic_datagram_session<F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut reject_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut reject_cover);
+                }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
                 }
             }
             _ = &mut sleep_fut => {}
@@ -888,7 +1246,7 @@ pub async fn run_quic_datagram_session<F>(
     }
     dg_read_task.abort();
     dg_write_task.abort();
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }
 
 /// High-speed coalesced stream session runner for Hub TCP/TLS 1.3 (and legacy QUIC stream).
@@ -916,12 +1274,27 @@ pub async fn run_stream_session<R, W, F>(
 {
     // Decouple stream reads into a dedicated reader task so slow/blocked writes never stall
     // inbound reads and `select!` remains cancel-safe (`read_exact` is NOT cancel-safe!).
+    let read_err: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
+    let write_err: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
+    let read_err_slot = Arc::clone(&read_err);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(512);
     let read_task = tokio::spawn(async move {
         let mut scratch = vec![0u8; 4096];
-        while let Ok(len) = read_framed_into(&mut reader, &mut scratch, MAX_HUB_FRAME_BYTES).await {
-            if in_tx.send(scratch[..len].to_vec()).await.is_err() {
-                break;
+        loop {
+            match read_framed_into(&mut reader, &mut scratch, MAX_HUB_FRAME_BYTES).await {
+                Ok(len) => {
+                    if in_tx.send(scratch[..len].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::UnexpectedEof
+                        && let Ok(mut guard) = read_err_slot.lock()
+                    {
+                        *guard = Some(err.kind());
+                    }
+                    break;
+                }
             }
         }
     });
@@ -935,9 +1308,13 @@ pub async fn run_stream_session<R, W, F>(
     for _ in 0..STREAM_WRITE_SLOTS {
         let _ = pool_tx.try_send(Vec::with_capacity(64 * 1024));
     }
+    let write_err_slot = Arc::clone(&write_err);
     let write_task = tokio::spawn(async move {
         while let Some(mut batch) = out_rx.recv().await {
-            if flush_stream_batch(&mut writer, &mut batch).await.is_err() {
+            if let Err(err) = flush_stream_batch(&mut writer, &mut batch).await {
+                if let Ok(mut guard) = write_err_slot.lock() {
+                    *guard = Some(err.kind());
+                }
                 break;
             }
             if batch.capacity() > 512 * 1024 {
@@ -957,13 +1334,26 @@ pub async fn run_stream_session<R, W, F>(
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
     let mut last_telemetry_us = 0u64;
+    let exit_reason;
 
     loop {
         if out_tx.is_closed() {
+            exit_reason = write_err.lock().ok().and_then(|g| *g).map_or(
+                HubSessionExitReason::PeerClosed,
+                |kind| HubSessionExitReason::Io {
+                    kind,
+                    detail: "stream writer closed",
+                },
+            );
             break;
         }
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1007,6 +1397,13 @@ pub async fn run_stream_session<R, W, F>(
                 }
             }
             if !write_batch_buf.is_empty() && out_tx.try_send(write_batch_buf).is_err() {
+                exit_reason = write_err.lock().ok().and_then(|g| *g).map_or(
+                    HubSessionExitReason::PeerClosed,
+                    |kind| HubSessionExitReason::Io {
+                        kind,
+                        detail: "stream writer closed",
+                    },
+                );
                 break;
             }
         }
@@ -1022,8 +1419,9 @@ pub async fn run_stream_session<R, W, F>(
             tokio::task::yield_now().await;
             continue;
         }
-        let can_admit_fabric =
-            out_tx.capacity() > 0 && pipeline.direct_out_len() < STREAM_DIRECT_QUEUE_CAP;
+        let can_admit_fabric = pipeline.allows_outbound_user_data()
+            && out_tx.capacity() > 0
+            && pipeline.direct_out_len() < STREAM_DIRECT_QUEUE_CAP;
         let fabric_batch_cap = if out_tx.capacity() == STREAM_WRITE_SLOTS {
             64
         } else {
@@ -1044,6 +1442,7 @@ pub async fn run_stream_session<R, W, F>(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -1055,6 +1454,7 @@ pub async fn run_stream_session<R, W, F>(
                 }
             } => {
                 if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
@@ -1073,11 +1473,22 @@ pub async fn run_stream_session<R, W, F>(
             }
             reserve_res = out_tx.reserve(), if out_tx.capacity() == 0 => {
                 if reserve_res.is_err() {
+                    exit_reason = write_err
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map_or(HubSessionExitReason::PeerClosed, |kind| {
+                            HubSessionExitReason::Io {
+                                kind,
+                                detail: "stream writer closed",
+                            }
+                        });
                     break;
                 }
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, fabric_batch_cap), if can_admit_fabric => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -1087,6 +1498,16 @@ pub async fn run_stream_session<R, W, F>(
             }
             n = in_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = read_err
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map_or(HubSessionExitReason::PeerClosed, |kind| {
+                            HubSessionExitReason::Io {
+                                kind,
+                                detail: "stream reader failed",
+                            }
+                        });
                     break;
                 }
                 let now = now_us();
@@ -1110,9 +1531,13 @@ pub async fn run_stream_session<R, W, F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut reject_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut reject_cover);
+                }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
                 }
             }
             _ = &mut sleep_fut => {}
@@ -1120,7 +1545,7 @@ pub async fn run_stream_session<R, W, F>(
     }
     read_task.abort();
     write_task.abort();
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }
 
 /// High-speed sharded server UDP peer worker with Swift FEC/ARQ, LZ4, jumbo MTU,
@@ -1168,10 +1593,16 @@ where
     let mut cover_decode_errs = 0u64;
     let mut aead_open_errs = 0u64;
     let mut prev_cover: Option<CoverConfig> = None;
+    let exit_reason;
 
     loop {
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1231,16 +1662,19 @@ where
             biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
             _ = cancel.changed() => {
                 if *cancel.borrow() {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
                 let now = now_us();
@@ -1267,8 +1701,9 @@ where
                     if remote_addr != src_addr {
                         remote_addr = src_addr;
                         if let Ok(mut guard) = sessions.lock() {
-                            let _ = guard.record_authenticated_roam(
+                            let _ = guard.record_authenticated_roam_lane(
                                 peer_id,
+                                pipeline.lane_role().lane_id(),
                                 generation,
                                 src_addr,
                                 now,
@@ -1280,6 +1715,7 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut switch_cb = |new_app: Appearance| -> bool {
                     if let Some(new_cover) = rebuild_cover(new_app, cid.0, client_cid, ssrc.0) {
                         prev_cover = Some(cover);
@@ -1292,9 +1728,13 @@ where
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut switch_cb);
                 }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+                }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -1305,15 +1745,65 @@ where
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
     (cover_decode_errs, aead_open_errs)
 }
 
 /// High-speed Hub UDP client session runner with batch `try_recv_from`, Swift FEC/ARQ,
-/// LZ4, jumbo MTU, live UDP cover switch, NAT roaming, live tuning, remote meters,
-/// and in-band ping/speed test!
+/// Aligned/Packed record switching, LZ4, jumbo MTU, live UDP cover switch, NAT roaming,
+/// live tuning, remote meters, in-band ping/speed test, and bounded same-flow transient
+/// bare-UDP send-error recovery.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_udp_client_session<C, P>(
+    active_sock: UdpSocket,
+    remote: SocketAddr,
+    cover: CoverConfig,
+    client_cid: u64,
+    server_cid: u64,
+    server_ssrc: u32,
+    pipeline: HubSessionPipeline,
+    crypto: HubDataCrypto,
+    vport: VirtualPort,
+    rebuild_cover: C,
+    protect_socket: P,
+    telemetry: SharedPeerTelemetry,
+    cmd_rx: mpsc::Receiver<HubClientCommand>,
+    shutdown: watch::Receiver<bool>,
+) where
+    C: FnMut(Appearance, u64, u64, u32) -> Option<CoverConfig>,
+    P: FnMut(&UdpSocket) -> io::Result<()>,
+{
+    let _ = run_udp_client_session_with_sender(
+        active_sock,
+        remote,
+        cover,
+        client_cid,
+        server_cid,
+        server_ssrc,
+        pipeline,
+        crypto,
+        vport,
+        rebuild_cover,
+        protect_socket,
+        |sock, buf, dst| sock.try_send_to(buf, dst),
+        HubUdpFlowRecoveryConfig::default(),
+        telemetry,
+        cmd_rx,
+        shutdown,
+    )
+    .await;
+}
+
+/// Testable bare-UDP Hub client runner with injectable send seam and bounded same-flow
+/// transient send-error recovery (`ConnectionRefused`, `HostUnreachable`,
+/// `NetworkUnreachable`, `NetworkDown`).
+///
+/// Retains the exact immutable sealed+cover-encoded datagram and its original deadline
+/// without repolling, resealing, advancing AEAD packet numbers, or recharging pacing.
+/// Restores `path_unavailable = false` only after a fresh authenticated same-session
+/// datagram passes cover decode and `crypto.open(...)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_udp_client_session_with_sender<C, P, S>(
     mut active_sock: UdpSocket,
     remote: SocketAddr,
     mut cover: CoverConfig,
@@ -1325,12 +1815,16 @@ pub async fn run_udp_client_session<C, P>(
     mut vport: VirtualPort,
     mut rebuild_cover: C,
     mut protect_socket: P,
+    mut send_wire: S,
+    recovery_cfg: HubUdpFlowRecoveryConfig,
     telemetry: SharedPeerTelemetry,
     mut cmd_rx: mpsc::Receiver<HubClientCommand>,
     mut shutdown: watch::Receiver<bool>,
-) where
+) -> HubSessionTermination
+where
     C: FnMut(Appearance, u64, u64, u32) -> Option<CoverConfig>,
     P: FnMut(&UdpSocket) -> io::Result<()>,
+    S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize>,
 {
     let origin = Instant::now();
     let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1347,6 +1841,11 @@ pub async fn run_udp_client_session<C, P>(
     let mut pending_roam_bind: Option<SocketAddr> = None;
     let mut prev_cover: Option<CoverConfig> = None;
     let mut pending_rx_cover: Option<CoverConfig> = None;
+    let mut retained: Option<RetainedUdpSend> = None;
+    let mut recovery = HubUdpFlowRecoverySnapshot::default();
+    let mut exit_reason = HubSessionExitReason::Shutdown;
+    let retry_interval_us = recovery_cfg.retry_interval_micros.max(1_000);
+    let retain_deadline_us = recovery_cfg.retain_deadline_micros.max(retry_interval_us);
 
     loop {
         if let Some(new_bind) = pending_roam_bind.take()
@@ -1364,50 +1863,148 @@ pub async fn run_udp_client_session<C, P>(
 
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
+        if !recovery.path_unavailable {
+            rpc.drive_speed_generators(now, &mut pipeline);
+        }
 
-        // Drain outbound batch.
-        let mut sent = 0usize;
-        while sent < 128 {
-            let Some(frame) = pipeline.poll_outbound(now) else {
-                break;
-            };
-            sent += 1;
-            let need = frame.bytes.len() + 128;
-            if seal_buf.len() < need {
-                seal_buf.resize(need, 0);
-            }
-            if wire_buf.len() < need + 64 {
-                wire_buf.resize(need + 64, 0);
-            }
-            if let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf) {
-                pkt_num = pkt_num.wrapping_add(1);
-                let meta = PacketMeta {
-                    phase: CoverPhase::Established,
-                    packet_number: CoverPacketNumber(pkt_num),
-                    media_timestamp: MediaTimestamp(pkt_num.wrapping_mul(160)),
-                };
-                if let Ok(wlen) = cover.encode(meta, &seal_buf[..slen], &mut wire_buf)
-                    && active_sock.try_send_to(&wire_buf[..wlen], remote).is_err()
-                {
-                    let _ = active_sock.send_to(&wire_buf[..wlen], remote).await;
+        // 1. Service any retained immutable sealed wire datagram first (never repoll/reseal/extend deadline!).
+        let mut terminal_io: Option<HubSessionExitReason> = None;
+        if let Some(held) = retained.as_mut() {
+            if now >= held.deadline_us {
+                terminal_io = Some(HubSessionExitReason::Io {
+                    kind: held.error_kind,
+                    detail: "udp retained send deadline expired",
+                });
+            } else if now >= held.next_retry_us {
+                recovery.retry_attempts = recovery.retry_attempts.saturating_add(1);
+                match send_wire(&active_sock, &held.wire_bytes, remote) {
+                    Ok(_) => {
+                        retained = None;
+                        recovery.has_retained_datagram = false;
+                        telemetry.update_flow_recovery(recovery);
+                    }
+                    Err(err) if is_transient_udp_send_error(err.kind()) => {
+                        recovery.send_failures = recovery.send_failures.saturating_add(1);
+                        recovery.last_error = Some(err.kind());
+                        held.error_kind = err.kind();
+                        // Keep original `held.deadline_us` untouched; advance only bounded retry cadence.
+                        held.next_retry_us = now.saturating_add(retry_interval_us);
+                        telemetry.update_flow_recovery(recovery);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        held.next_retry_us = now.saturating_add(1_000);
+                    }
+                    Err(err) => {
+                        terminal_io = Some(HubSessionExitReason::Io {
+                            kind: err.kind(),
+                            detail: "udp retained send failed",
+                        });
+                    }
                 }
             }
+        }
+        if let Some(reason) = terminal_io {
+            exit_reason = reason;
+            break;
+        }
+
+        // 2. Drain outbound batch only when no sealed datagram is currently held for retry.
+        let mut sent = 0usize;
+        if retained.is_none() {
+            while sent < 128 {
+                let Some(frame) = pipeline.poll_outbound(now) else {
+                    break;
+                };
+                sent += 1;
+                let need = frame.bytes.len() + 128;
+                if seal_buf.len() < need {
+                    seal_buf.resize(need, 0);
+                }
+                if wire_buf.len() < need + 64 {
+                    wire_buf.resize(need + 64, 0);
+                }
+                if let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf) {
+                    pkt_num = pkt_num.wrapping_add(1);
+                    let meta = PacketMeta {
+                        phase: CoverPhase::Established,
+                        packet_number: CoverPacketNumber(pkt_num),
+                        media_timestamp: MediaTimestamp(pkt_num.wrapping_mul(160)),
+                    };
+                    if let Ok(wlen) = cover.encode(meta, &seal_buf[..slen], &mut wire_buf) {
+                        let send_res = match send_wire(&active_sock, &wire_buf[..wlen], remote) {
+                            Ok(n) => Ok(n),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                active_sock.send_to(&wire_buf[..wlen], remote).await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        match send_res {
+                            Ok(_) => {}
+                            Err(err) if is_transient_udp_send_error(err.kind()) => {
+                                // Retain exact sealed bytes with original deadline; never repoll or reseal!
+                                let deadline_us = now.saturating_add(retain_deadline_us);
+                                retained = Some(RetainedUdpSend {
+                                    wire_bytes: wire_buf[..wlen].to_vec(),
+                                    deadline_us,
+                                    next_retry_us: now.saturating_add(retry_interval_us),
+                                    error_kind: err.kind(),
+                                });
+                                recovery.path_unavailable = true;
+                                recovery.send_failures = recovery.send_failures.saturating_add(1);
+                                recovery.has_retained_datagram = true;
+                                recovery.last_error = Some(err.kind());
+                                telemetry.update_flow_recovery(recovery);
+                                break;
+                            }
+                            Err(err) => {
+                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                if matches!(err.raw_os_error(), Some(90 | 105)) {
+                                    // Non-fatal EMSGSIZE / ENOBUFS: clamp MTU on EMSGSIZE and continue.
+                                    if err.raw_os_error() == Some(90) {
+                                        let fallback =
+                                            u16::try_from(wlen.saturating_sub(1)).unwrap_or(1200);
+                                        pipeline.clamp_path_mtu_on_emsgsize(fallback, 96);
+                                    }
+                                    continue;
+                                }
+                                exit_reason = HubSessionExitReason::Io {
+                                    kind: err.kind(),
+                                    detail: "udp send failed",
+                                };
+                                terminal_io = Some(exit_reason.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if terminal_io.is_some() {
+            break;
         }
 
         if now.saturating_sub(last_telemetry_us) >= 50_000 {
             last_telemetry_us = now;
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.update_flow_recovery(recovery);
         }
 
-        if sent == 128 && pipeline.has_immediate_outbound(now) {
+        if retained.is_none() && sent == 128 && pipeline.has_immediate_outbound(now) {
             tokio::task::yield_now().await;
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
+        let mut wait_dur = if let Some(held) = &retained {
+            let target = held.next_retry_us.min(held.deadline_us);
+            Duration::from_micros(target.saturating_sub(now).max(500))
+        } else if rpc.has_active_generator() {
             Duration::from_micros(500)
         } else {
             pipeline
@@ -1415,12 +2012,19 @@ pub async fn run_udp_client_session<C, P>(
                 .unwrap_or(Duration::from_millis(250))
                 .min(Duration::from_millis(250))
         };
+        if pipeline.idle_timeout_secs() > 0 {
+            wait_dur = wait_dur.min(Duration::from_millis(100));
+        }
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
+        let admit_native = pipeline.allows_outbound_user_data()
+            && !recovery.path_unavailable
+            && retained.is_none();
 
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -1438,8 +2042,9 @@ pub async fn run_udp_client_session<C, P>(
                     rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if admit_native => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -1481,6 +2086,13 @@ pub async fn run_udp_client_session<C, P>(
                             plain_buf.resize(dec.protected.len() + 64, 0);
                         }
                         if let Ok((plen, strong)) = crypto.open(dec.protected, &mut plain_buf) {
+                            // Fresh authenticated same-session input restores path availability!
+                            if recovery.path_unavailable {
+                                recovery.path_unavailable = false;
+                                recovery.authenticated_resumptions =
+                                    recovery.authenticated_resumptions.saturating_add(1);
+                                telemetry.update_flow_recovery(recovery);
+                            }
                             pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
                         }
                     }
@@ -1488,6 +2100,7 @@ pub async fn run_udp_client_session<C, P>(
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut switch_cb = |new_app: Appearance| -> bool {
                     if let Some(new_cover) = rebuild_cover(new_app, client_cid, server_cid, server_ssrc) {
                         prev_cover = Some(cover);
@@ -1501,11 +2114,15 @@ pub async fn run_udp_client_session<C, P>(
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut switch_cb);
                 }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+                }
             }
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    telemetry.update_flow_recovery(recovery);
+    finalize_termination(&telemetry, &pipeline, now_us(), exit_reason)
 }
 
 /// High-speed server OpenVPN-like (`P_DATA_V2`) peer worker running full [`HubSessionPipeline`]
@@ -1548,10 +2165,16 @@ where
     let mut last_telemetry_us = 0u64;
     let mut cover_decode_errs = 0u64;
     let mut aead_open_errs = 0u64;
+    let exit_reason;
 
     loop {
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1604,16 +2227,19 @@ where
             biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
             _ = cancel.changed() => {
                 if *cancel.borrow() {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
                 let now = now_us();
@@ -1634,8 +2260,9 @@ where
                     if remote_addr != src_addr {
                         remote_addr = src_addr;
                         if let Ok(mut guard) = sessions.lock() {
-                            let _ = guard.record_authenticated_roam(
+                            let _ = guard.record_authenticated_roam_lane(
                                 peer_id,
+                                pipeline.lane_role().lane_id(),
                                 generation,
                                 src_addr,
                                 now,
@@ -1647,13 +2274,18 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
                 }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+                }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -1664,7 +2296,7 @@ where
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
     (cover_decode_errs, aead_open_errs)
 }
 
@@ -1698,6 +2330,7 @@ pub async fn run_openvpn_client_session<P>(
     let mut rpc = ControlRpcState::default();
     let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
+    let exit_reason;
 
     loop {
         if let Some(new_bind) = pending_roam_bind.take()
@@ -1715,6 +2348,11 @@ pub async fn run_openvpn_client_session<P>(
 
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1765,6 +2403,7 @@ pub async fn run_openvpn_client_session<P>(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -1778,8 +2417,9 @@ pub async fn run_openvpn_client_session<P>(
                     rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -1814,15 +2454,19 @@ pub async fn run_openvpn_client_session<P>(
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
+                }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
                 }
             }
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }
 
 /// High-speed Fake TCP (`raw-packet`) packet-phase session runner shared by both
@@ -1872,10 +2516,16 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     let mut last_sent_ack = ack;
     let mut last_ack_tx_us = 0u64;
     let mut saw_valid_rx_since_ack = false;
+    let exit_reason;
 
     loop {
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1978,6 +2628,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -1989,6 +2640,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 }
             } => {
                 if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
@@ -2005,8 +2657,9 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut no_roam);
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -2016,6 +2669,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
                 let now = now_us();
@@ -2049,15 +2703,19 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
+                }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
                 }
             }
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }
 
 /// High-speed Hub obfuscated UDP (`udp-obfs`) per-peer server session runner.
@@ -2104,10 +2762,16 @@ where
     let mut rpc = ControlRpcState::default();
     let mut last_telemetry_us = 0u64;
     let mut aead_open_errs = 0u64;
+    let exit_reason;
 
     loop {
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2157,16 +2821,19 @@ where
             biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
             _ = cancel.changed() => {
                 if *cancel.borrow() {
+                    exit_reason = HubSessionExitReason::Cancelled;
                     break;
                 }
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::PeerClosed;
                     break;
                 }
                 let now = now_us();
@@ -2183,8 +2850,9 @@ where
                     if remote_addr != src_addr {
                         remote_addr = src_addr;
                         if let Ok(mut guard) = sessions.lock() {
-                            let _ = guard.record_authenticated_roam(
+                            let _ = guard.record_authenticated_roam_lane(
                                 peer_id,
+                                pipeline.lane_role().lane_id(),
                                 generation,
                                 src_addr,
                                 now,
@@ -2196,13 +2864,18 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
                 }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+                }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -2213,7 +2886,7 @@ where
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
     aead_open_errs
 }
 
@@ -2250,6 +2923,7 @@ pub async fn run_udp_obfs_client_session<P>(
     let mut rpc = ControlRpcState::default();
     let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
+    let exit_reason;
 
     loop {
         if let Some(new_bind) = pending_roam_bind.take()
@@ -2267,6 +2941,11 @@ pub async fn run_udp_obfs_client_session<P>(
 
         let now = now_us();
         if pipeline.is_idle_expired(now) {
+            exit_reason = HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            };
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2319,6 +2998,7 @@ pub async fn run_udp_obfs_client_session<P>(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    exit_reason = HubSessionExitReason::Shutdown;
                     break;
                 }
             }
@@ -2332,8 +3012,9 @@ pub async fn run_udp_obfs_client_session<P>(
                     rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
                 }
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64) => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
+                    exit_reason = HubSessionExitReason::DeviceClosed;
                     break;
                 }
                 let now = now_us();
@@ -2371,13 +3052,17 @@ pub async fn run_udp_obfs_client_session<P>(
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
+                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
                 for ev in events.drain(..) {
                     rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
+                }
+                if had_events {
+                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
                 }
             }
             _ = &mut sleep_fut => {}
         }
     }
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }

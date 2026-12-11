@@ -7,7 +7,7 @@
 
 use crate::hub::virtual_port::FabricPortSender;
 use l2tunnel_device::{PacketDevice, PacketLayer};
-use l2tunnel_hub::{HubPeerId, PeerRecord, PeerVxlanPlacement};
+use l2tunnel_hub::{HubLaneRole, HubPeerId, PeerRecord, PeerVxlanPlacement};
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
 use l2tunnel_qos::routing::classify_ip_routing_control;
 use l2tunnel_router::{
@@ -18,7 +18,7 @@ use l2tunnel_switch::{
 };
 use l2tunnel_vxlan::Vni;
 use l2tunnel_vxlan::vtep::{DomainId, PeerId as VtepPeerId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -69,6 +69,7 @@ pub struct HubFabric {
     mode: HubFabricMode,
     clock_origin: Instant,
     clients: BTreeMap<HubPeerId, FabricPortSender>,
+    attached_peers: BTreeSet<HubPeerId>,
     l2_switch: Option<L2HubSwitch>,
     vxlan_host: Option<MultiVniVtepHost>,
     l3_router: Option<Router>,
@@ -109,6 +110,7 @@ impl HubFabric {
             mode,
             clock_origin: Instant::now(),
             clients: BTreeMap::new(),
+            attached_peers: BTreeSet::new(),
             l2_switch,
             vxlan_host: None,
             l3_router,
@@ -260,7 +262,39 @@ impl HubFabric {
         record: &PeerRecord,
         sender: FabricPortSender,
     ) -> io::Result<()> {
-        self.detach_client(record.id);
+        self.attach_client_lane(record, HubLaneRole::FullDuplex, Some(sender), false)
+    }
+
+    /// Attach one outer lane for an authenticated peer without disrupting a live companion lane.
+    ///
+    /// - `FullDuplex` (or any lane with `keep_companion == false`) performs full atomic replacement.
+    /// - `PairedUplink` with `keep_companion == true` preserves the companion downlink's egress sender
+    ///   and learned L2/L3 policy/FDB state.
+    /// - `PairedDownlink` with `keep_companion == true` preserves the companion uplink's learned
+    ///   L2/L3 policy/FDB state while installing/updating the peer's downlink egress sender.
+    pub fn attach_client_lane(
+        &mut self,
+        record: &PeerRecord,
+        lane_role: HubLaneRole,
+        sender: Option<FabricPortSender>,
+        keep_companion: bool,
+    ) -> io::Result<()> {
+        if lane_role == HubLaneRole::FullDuplex || !keep_companion {
+            self.detach_client(record.id);
+        }
+        if !self.attached_peers.contains(&record.id) {
+            self.install_peer_policy(record)?;
+            self.attached_peers.insert(record.id);
+        }
+        if lane_role.carries_downlink_data()
+            && let Some(tx) = sender
+        {
+            self.clients.insert(record.id, tx);
+        }
+        Ok(())
+    }
+
+    fn install_peer_policy(&mut self, record: &PeerRecord) -> io::Result<()> {
         match self.mode {
             HubFabricMode::L2Switch | HubFabricMode::L2Vxlan => {
                 let l2 = record.l2.as_ref().ok_or_else(|| {
@@ -342,13 +376,19 @@ impl HubFabric {
                 self.peer_link_local.insert(record.id, allow_ll);
             }
         }
-        self.clients.insert(record.id, sender);
         Ok(())
+    }
+
+    /// Drop only the downlink egress sender when a paired downlink lane disconnects while
+    /// the companion uplink/control lane remains active.
+    pub fn detach_client_downlink(&mut self, peer_id: HubPeerId) {
+        self.clients.remove(&peer_id);
     }
 
     /// Detach a client session and purge its FDB / route entries.
     pub fn detach_client(&mut self, peer_id: HubPeerId) {
         self.clients.remove(&peer_id);
+        self.attached_peers.remove(&peer_id);
         self.peer_link_local.remove(&peer_id);
         if let Some(sw) = self.l2_switch.as_mut() {
             let _ = sw.detach_client(peer_id.0);

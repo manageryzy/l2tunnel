@@ -10,9 +10,14 @@ use crate::local::{
 };
 use l2tunnel::live_tuning::{Repair, Setting};
 use l2tunnel_cover::Appearance;
-use l2tunnel_hub::{HubCompression, HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite};
+use l2tunnel_hub::{
+    HubCompression, HubDataPlaneMode, HubLaneState, HubMuxMapping, HubNegotiatedProfile,
+    HubProtectionSuite,
+};
 use l2tunnel_meters::{Limits as MeterLimits, Table as MeterTable};
-use l2tunnel_runtime::hub::{HubClientControl, HubPeerMetrics, HubServer, HubSnapshot};
+use l2tunnel_runtime::hub::{
+    HubClientControl, HubPeerMetrics, HubServer, HubSessionTermination, HubSnapshot,
+};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -60,6 +65,8 @@ pub struct HubClientFrame {
     pub elapsed_micros: u64,
     /// Service terminal marker.
     pub service_terminal: Option<super::Terminal>,
+    /// Typed Hub session termination (idle timeout, device closure, peer close, I/O error, shutdown).
+    pub termination: Option<HubSessionTermination>,
 }
 
 /// Immutable observation snapshot for a running or terminated Hub server session.
@@ -116,6 +123,11 @@ pub fn build_hub_meter_table(
     let _ = table.put_str("hub.rx.packets", m.rx_packets);
     let _ = table.put_str("hub.rx.bytes", m.rx_bytes);
     let _ = table.put_str("hub.rate_budget.bps", m.rate_budget_bps);
+    let _ = table.put_str("hub.receive_rate_budget.bps", m.receive_rate_budget_bps);
+    let _ = table.put_str("hub.mux.tx_channels", u64::from(m.tx_mux_channels.max(1)));
+    let _ = table.put_str("hub.mux.rx_channels", u64::from(m.rx_mux_channels.max(1)));
+    let _ = table.put_str("hub.mux.admitted_packets", m.mux_admitted_packets);
+    let _ = table.put_str("hub.record.epoch", u64::from(m.record_epoch.max(1)));
     let _ = table.put_str("hub.mtu.device", u64::from(m.device_mtu));
     let _ = table.put_str("hub.mtu.path", u64::from(m.path_mtu));
     let _ = table.seal();
@@ -135,6 +147,15 @@ fn format_engine(mode: HubDataPlaneMode) -> &'static str {
         HubDataPlaneMode::Direct => "direct",
         HubDataPlaneMode::SwiftArq => "swift-arq",
         HubDataPlaneMode::SwiftFec => "swift-fec",
+        HubDataPlaneMode::Aligned => "aligned",
+        HubDataPlaneMode::Packed => "packed",
+    }
+}
+
+fn format_mux_mapping(mapping: HubMuxMapping) -> &'static str {
+    match mapping {
+        HubMuxMapping::Crc32 => "crc32",
+        HubMuxMapping::ConnectionRoundRobin => "connection-round-robin",
     }
 }
 
@@ -164,6 +185,7 @@ pub(crate) struct HubClientBackend {
     test_state: Mutex<Option<TestState>>,
     test_abort: Mutex<Option<tokio::task::AbortHandle>>,
     next_test_id: AtomicU64,
+    recorded_termination: Mutex<Option<HubSessionTermination>>,
 }
 
 impl HubClientBackend {
@@ -191,7 +213,23 @@ impl HubClientBackend {
             test_state: Mutex::new(None),
             test_abort: Mutex::new(None),
             next_test_id: AtomicU64::new(1),
+            recorded_termination: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn record_termination(&self, term: HubSessionTermination) {
+        *self
+            .recorded_termination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(term);
+    }
+
+    pub(crate) fn termination(&self) -> Option<HubSessionTermination> {
+        self.recorded_termination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.control.termination())
     }
 
     pub(crate) fn record_device_read(&self, count: u64) {
@@ -217,6 +255,14 @@ impl HubClientBackend {
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
         let info = self.control.assigned_debug_info();
         let neg = self.control.negotiated_profile();
+        let m = self.control.metrics();
+        let binding = self.control.lane_binding();
+        let term = self.termination();
+        let lane_state_str = |b: Option<l2tunnel_hub::HubLaneBinding>| {
+            b.map_or(HubLaneState::Unbound, |l| l.state)
+                .as_str()
+                .to_owned()
+        };
         HubStatusSnapshot {
             role: "hub-client".to_owned(),
             carrier: self.current_carrier(),
@@ -241,6 +287,16 @@ impl HubClientBackend {
             device_mtu: neg.map_or(1500, |n| n.device_mtu),
             path_mtu: neg.map_or(1400, |n| n.path_mtu),
             rate_budget_bps: neg.map_or(0, |n| n.rate_budget_bps),
+            receive_rate_budget_bps: neg.map_or(0, |n| n.receive_rate_budget_bps),
+            outer_connections: Some(binding.active_outer_connections),
+            tx_mux_channels: Some(neg.map_or(1, |n| n.tx_mux_channels)),
+            rx_mux_channels: Some(neg.map_or(1, |n| n.rx_mux_channels)),
+            mux_mapping: neg.map(|n| format_mux_mapping(n.mux_mapping).to_owned()),
+            record_epoch: Some(m.record_epoch.max(1)),
+            control_lane_state: Some(lane_state_str(binding.control_lane)),
+            uplink_lane_state: Some(lane_state_str(binding.uplink_data_lane)),
+            downlink_lane_state: Some(lane_state_str(binding.downlink_data_lane)),
+            exit_reason: term.map(|t| t.reason.code().to_owned()),
             active_peers: 0,
             configured_peers: 0,
             carrier_warnings: self.carrier_warnings.clone(),
@@ -258,6 +314,7 @@ impl HubClientBackend {
             generation: self.generation,
             elapsed_micros,
             service_terminal: None,
+            termination: self.termination(),
         }
     }
 
@@ -302,26 +359,45 @@ impl HubClientBackend {
             pending_packets: 0,
             pending_bytes: 0,
         };
-        let selected_rate_bytes = (m.rate_budget_bps > 0).then_some(m.rate_budget_bps / 8);
+        let selected_send_bytes = (m.rate_budget_bps > 0).then_some(m.rate_budget_bps / 8);
+        let selected_recv_bytes =
+            (m.receive_rate_budget_bps > 0).then_some(m.receive_rate_budget_bps / 8);
+        let binding = self.control.lane_binding();
+        let mut lanes = vec![LaneMetrics {
+            lane: 0,
+            carrier: binding
+                .uplink_data_lane
+                .map_or_else(|| carrier.clone(), |b| b.channel.as_str().to_owned()),
+            local: self.local_label.clone(),
+            remote: binding
+                .uplink_data_lane
+                .map_or_else(|| self.remote.to_string(), |b| b.remote_addr.to_string()),
+            wire: Some(wire),
+        }];
+        if binding.paired
+            && let Some(dn) = binding.downlink_data_lane
+        {
+            lanes.push(LaneMetrics {
+                lane: u16::from(dn.lane_id.0),
+                carrier: dn.channel.as_str().to_owned(),
+                local: self.local_label.clone(),
+                remote: dn.remote_addr.to_string(),
+                wire: None,
+            });
+        }
         Metrics {
             generation: self.generation,
             sampled_ms,
-            carrier: carrier.clone(),
+            carrier,
             runtime_micros: Some(elapsed_us),
             wire: Some(wire),
             device: Some(device),
-            selected_send_rate: selected_rate_bytes,
-            selected_receive_rate: selected_rate_bytes,
-            send_channels: Some(1),
-            receive_channels: Some(1),
+            selected_send_rate: selected_send_bytes,
+            selected_receive_rate: selected_recv_bytes,
+            send_channels: Some(u16::from(m.tx_mux_channels.max(1))),
+            receive_channels: Some(u16::from(m.rx_mux_channels.max(1))),
             rtt_micros: (m.rtt_micros > 0).then_some(m.rtt_micros),
-            lanes: vec![LaneMetrics {
-                lane: 0,
-                carrier,
-                local: self.local_label.clone(),
-                remote: self.remote.to_string(),
-                wire: Some(wire),
-            }],
+            lanes,
             channels: Vec::new(),
             flows: Vec::new(),
             unreported: Vec::new(),
@@ -509,23 +585,26 @@ impl HubClientBackend {
     pub(crate) async fn set_rate_budget(
         &self,
         send_rate_bytes_per_sec: u64,
-    ) -> Result<HubNegotiatedProfile, &'static str> {
-        let Some(cur) = self.control.negotiated_profile() else {
+        receive_rate_bytes_per_sec: u64,
+    ) -> Result<(u64, u64), &'static str> {
+        if self.control.negotiated_profile().is_none() {
             return Err("unsupported");
-        };
-        let bps = send_rate_bytes_per_sec.saturating_mul(8);
+        }
+        const MIN_BYTES_PER_SEC: u64 = 125_000; // 1 Mbps
+        const MAX_BYTES_PER_SEC: u64 = 1_250_000_000; // 10 Gbps
+        if !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&send_rate_bytes_per_sec)
+            || !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&receive_rate_bytes_per_sec)
+        {
+            return Err("invalid_rate");
+        }
+        let send_bps = send_rate_bytes_per_sec.saturating_mul(8);
+        let recv_bps = receive_rate_bytes_per_sec.saturating_mul(8);
         self.control
-            .live_tune(
-                cur.fec_numerator,
-                cur.fec_denominator,
-                cur.compression,
-                cur.device_mtu,
-                cur.path_mtu,
-                bps,
-                Duration::from_secs(5),
-            )
+            .set_rate_budget(send_bps, recv_bps, Duration::from_secs(5))
             .await
             .map_err(|e| match e.kind() {
+                io::ErrorKind::Unsupported => "unsupported",
+                io::ErrorKind::InvalidInput => "invalid_rate",
                 io::ErrorKind::TimedOut => "peer_timeout",
                 _ => "peer_refused",
             })
@@ -832,13 +911,13 @@ impl HubServerBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snap);
     }
 
-    fn aggregate_metrics(&self) -> (HubPeerMetrics, usize) {
+    fn aggregate_metrics(&self) -> (HubPeerMetrics, usize, usize) {
         let guard = self
             .cached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(snap) = guard.as_ref() else {
-            return (HubPeerMetrics::default(), 0);
+            return (HubPeerMetrics::default(), 0, 0);
         };
         let mut agg = HubPeerMetrics::default();
         for m in snap.peer_metrics.values() {
@@ -858,11 +937,16 @@ impl HubServerBackend {
             agg.swift_recovered = agg.swift_recovered.saturating_add(m.swift_recovered);
             agg.swift_duplicates = agg.swift_duplicates.saturating_add(m.swift_duplicates);
         }
-        (agg, snap.active_sessions.len())
+        let logical_peers = snap
+            .peer_bindings
+            .values()
+            .filter(|b| b.active_outer_connections > 0)
+            .count();
+        (agg, logical_peers, snap.active_sessions.len())
     }
 
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
-        let (_, active_peers) = self.aggregate_metrics();
+        let (_, active_peers, outer_flows) = self.aggregate_metrics();
         HubStatusSnapshot {
             role: "hub-server".to_owned(),
             carrier: self.listeners.clone(),
@@ -884,6 +968,16 @@ impl HubServerBackend {
             device_mtu: 9000,
             path_mtu: 1500,
             rate_budget_bps: 0,
+            receive_rate_budget_bps: 0,
+            outer_connections: u8::try_from(outer_flows).ok(),
+            tx_mux_channels: None,
+            rx_mux_channels: None,
+            mux_mapping: None,
+            record_epoch: None,
+            control_lane_state: None,
+            uplink_lane_state: None,
+            downlink_lane_state: None,
+            exit_reason: None,
             active_peers,
             configured_peers: self.configured_peers,
             carrier_warnings: Vec::new(),
@@ -901,14 +995,14 @@ impl HubServerBackend {
     }
 
     pub(crate) fn meters(&self) -> (Instant, Arc<MeterTable>) {
-        let (agg, _) = self.aggregate_metrics();
+        let (agg, _, _) = self.aggregate_metrics();
         let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let table = build_hub_meter_table(&agg, agg.rx_packets, agg.tx_packets, elapsed_us);
         (Instant::now(), Arc::new(table))
     }
 
     pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Metrics {
-        let (agg, _) = self.aggregate_metrics();
+        let (agg, _, _) = self.aggregate_metrics();
         let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let wire = WireCounters {
             sent_packets: agg.wire_tx_packets,
@@ -961,7 +1055,12 @@ impl HubServerBackend {
                 let pm = snap.peer_metrics.get(&s.peer_id);
                 SessionState {
                     generation: s.generation,
-                    peer: Some(format!("{} ({:?})", s.remote_addr, s.carrier)),
+                    peer: Some(format!(
+                        "{} ({:?}/{})",
+                        s.remote_addr,
+                        s.carrier,
+                        s.lane_role.as_str()
+                    )),
                     connected_ms: Some(
                         s.last_authenticated_micros
                             .saturating_sub(s.activated_micros)

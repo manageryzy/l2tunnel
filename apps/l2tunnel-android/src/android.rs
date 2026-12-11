@@ -1241,6 +1241,42 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
             .filter(|s| !s.is_empty())
             .unwrap_or("auto")
             .to_owned(),
+        tx_mux_channels: val
+            .get("tx_mux_channels")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(1),
+        rx_mux_channels: val
+            .get("rx_mux_channels")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(1),
+        mux_mapping: val
+            .get("mux_mapping")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("crc32")
+            .to_owned(),
+        paired_downlink_carrier: val
+            .get("paired_downlink_carrier")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        paired_downlink_remote: val
+            .get("paired_downlink_remote")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.parse::<SocketAddr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid paired_downlink_remote '{s}'"),
+                    )
+                })
+            })
+            .transpose()?,
     };
     cfg.validate()?;
     Ok((cfg, tap_mac))

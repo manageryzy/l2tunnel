@@ -124,6 +124,10 @@ pub struct Snapshot {
     pub hub: Option<Box<HubStatusSnapshot>>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Multi-client Hub v2 live status projection shared by CLI, Desktop GUI, and Android.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +166,7 @@ pub struct HubStatusSnapshot {
     /// Whether PVLAN client isolation is active (client role).
     #[serde(default)]
     pub isolated: bool,
-    /// Negotiated Hub v2 data-plane engine (`swift-fec`, `swift-arq`, `direct`, `legacy`).
+    /// Negotiated Hub v2 data-plane engine (`swift-fec`, `swift-arq`, `direct`, `aligned`, `packed`, `legacy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// Negotiated protection suite (`outer-only`, `chacha20-poly1305`, etc.).
@@ -180,10 +184,40 @@ pub struct HubStatusSnapshot {
     /// Effective outer path MTU.
     #[serde(default)]
     pub path_mtu: u16,
-    /// Effective wire rate budget in bits/sec (`0` = uncapped).
+    /// Effective wire send rate budget in bits/sec (`0` = uncapped).
     #[serde(default)]
     pub rate_budget_bps: u64,
-    /// Active authenticated client sessions (server role).
+    /// Effective wire receive rate budget in bits/sec (`0` = uncapped).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub receive_rate_budget_bps: u64,
+    /// Active authenticated outer connections (`1` full-duplex, `2` paired directional, or total server flows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_connections: Option<u8>,
+    /// Negotiated client->hub logical MUX channel count (`1..=16`, distinct from outer connections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_mux_channels: Option<u8>,
+    /// Negotiated hub->client logical MUX channel count (`1..=16`, distinct from outer connections).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_mux_channels: Option<u8>,
+    /// Negotiated logical MUX mapping (`crc32` or `connection-round-robin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_mapping: Option<String>,
+    /// Active authenticated record-profile epoch (starts at `1`, increments on live switches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_epoch: Option<u32>,
+    /// Operational state of the primary control lane (`active`, `interrupted`, `unbound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_lane_state: Option<String>,
+    /// Operational state of the client->hub uplink data lane (`active`, `interrupted`, `unbound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_lane_state: Option<String>,
+    /// Operational state of the hub->client downlink data lane (`active`, `interrupted`, `unbound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downlink_lane_state: Option<String>,
+    /// Last recorded typed exit reason (`idle_timeout`, `device_closed`, `peer_closed`, `io_error`, `cancelled`, `shutdown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
+    /// Active authenticated logical client peers (server role).
     #[serde(default)]
     pub active_peers: usize,
     /// Configured authorized peers (server role).

@@ -27,10 +27,13 @@ pub use raw_carrier::DEFAULT_HUB_RAW_MARK;
 pub use session_pipeline::{
     HUB_CLIENT_UDP_RCVBUF, HUB_CLIENT_UDP_SNDBUF, HUB_SERVER_UDP_RCVBUF, HUB_SERVER_UDP_SNDBUF,
     HUB_TCP_NOTSENT_LOWAT, HubControlMsg, HubDataCrypto, HubPeerMetrics, HubPipelineEvent,
-    HubSessionPipeline, OutboundWireFrame, tune_tcp_stream, tune_udp_socket_buffers,
+    HubRecordProfileSpec, HubSessionPipeline, OutboundWireFrame, tune_tcp_stream,
+    tune_udp_socket_buffers,
 };
 pub use session_runner::{
-    HubClientCommand, HubTunnelPingResult, HubTunnelSpeedResult, SharedPeerTelemetry,
+    HubClientCommand, HubSessionExitReason, HubSessionTermination, HubTunnelPingResult,
+    HubTunnelSpeedResult, HubUdpFlowRecoveryConfig, HubUdpFlowRecoverySnapshot,
+    SharedPeerTelemetry, run_udp_client_session_with_sender,
 };
 pub use virtual_port::{
     FabricPortHandle, FabricPortSender, VirtualPort, VirtualPortCounters, VirtualPortStats,
@@ -55,9 +58,10 @@ use l2tunnel_handshake::{
 };
 use l2tunnel_hub::{
     ActiveCarrier, ActiveSession, AssignedDebugInfo, HUB_CLIENT_OFFER_BYTES,
-    HUB_CLIENT_OFFER_V2_BYTES, HubClientOffer, HubCompression, HubNegotiatedProfile, HubPeerId,
-    HubProtectionSuite, HubServerTransportPolicy, NoiseKey, PeerRecord, PeerRegistry, SessionCid,
-    SessionSsrc, SessionTable, TcpRawCapsuleMode,
+    HUB_CLIENT_OFFER_V2_BYTES, HubClientOffer, HubCompression, HubLaneBinding, HubLaneId,
+    HubLaneRole, HubLaneState, HubLaneTransportChannel, HubNegotiatedProfile,
+    HubPeerBindingSnapshot, HubPeerId, HubProtectionSuite, HubServerTransportPolicy, NoiseKey,
+    PeerRecord, PeerRegistry, SessionCid, SessionSsrc, SessionTable, TcpRawCapsuleMode,
 };
 use l2tunnel_identity::{IdentityKey, MemberPublicKey, verify_signature};
 use l2tunnel_quic::{
@@ -178,34 +182,47 @@ fn decode_udp_offer(init_payload: &[u8]) -> Option<Option<HubClientOffer>> {
     }
 }
 
-pub(crate) type PeerCancelMap = Arc<Mutex<BTreeMap<HubPeerId, (u64, watch::Sender<bool>)>>>;
-pub(crate) type PeerTelemetryMap = Arc<Mutex<BTreeMap<HubPeerId, (u64, SharedPeerTelemetry)>>>;
+pub(crate) type PeerCancelMap =
+    Arc<Mutex<BTreeMap<(HubPeerId, HubLaneId), (u64, watch::Sender<bool>)>>>;
+pub(crate) type PeerTelemetryMap =
+    Arc<Mutex<BTreeMap<(HubPeerId, HubLaneId), (u64, SharedPeerTelemetry)>>>;
 pub(crate) type SharedRegistry = Arc<RwLock<PeerRegistry>>;
 pub(crate) type SharedPeerPsks = Arc<RwLock<BTreeMap<HubPeerId, Zeroizing<[u8; 32]>>>>;
 pub(crate) type SharedAllowlist = Arc<RwLock<Arc<MemberAllowlist>>>;
 
-pub(crate) fn register_peer_telemetry(
+pub(crate) fn register_peer_telemetry_lane(
     map: &PeerTelemetryMap,
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     generation: u64,
     telemetry: SharedPeerTelemetry,
+    displaced: &[ActiveSession],
 ) {
     if let Ok(mut guard) = map.lock() {
-        guard.insert(peer_id, (generation, telemetry));
+        for old in displaced {
+            if guard
+                .get(&(old.peer_id, old.lane_id))
+                .is_some_and(|(g, _)| *g == old.generation)
+            {
+                guard.remove(&(old.peer_id, old.lane_id));
+            }
+        }
+        guard.insert((peer_id, lane_id), (generation, telemetry));
     }
 }
 
 pub(crate) fn clear_peer_telemetry_if_gen(
     map: &PeerTelemetryMap,
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     generation: u64,
 ) {
     if let Ok(mut guard) = map.lock()
         && guard
-            .get(&peer_id)
+            .get(&(peer_id, lane_id))
             .is_some_and(|(gen_id, _)| *gen_id == generation)
     {
-        guard.remove(&peer_id);
+        guard.remove(&(peer_id, lane_id));
     }
 }
 
@@ -223,39 +240,137 @@ fn rebuild_allowlist(registry: &PeerRegistry) -> io::Result<Arc<MemberAllowlist>
     })?))
 }
 
-pub(crate) fn register_peer_cancel(
+pub(crate) fn register_peer_cancel_lane(
     cancels: &PeerCancelMap,
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     generation: u64,
+    displaced: &[ActiveSession],
 ) -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
-    if let Ok(mut guard) = cancels.lock()
-        && let Some((_, old_tx)) = guard.insert(peer_id, (generation, tx))
-    {
-        let _ = old_tx.send(true);
+    if let Ok(mut guard) = cancels.lock() {
+        for old in displaced {
+            if let Some((gen_id, old_tx)) = guard.get(&(old.peer_id, old.lane_id))
+                && *gen_id == old.generation
+            {
+                let _ = old_tx.send(true);
+                guard.remove(&(old.peer_id, old.lane_id));
+            }
+        }
+        if let Some((_, old_tx)) = guard.insert((peer_id, lane_id), (generation, tx)) {
+            let _ = old_tx.send(true);
+        }
     }
     rx
 }
 
 fn cancel_peer(cancels: &PeerCancelMap, peer_id: HubPeerId) {
-    if let Ok(mut guard) = cancels.lock()
-        && let Some((_, tx)) = guard.remove(&peer_id)
-    {
-        let _ = tx.send(true);
+    if let Ok(mut guard) = cancels.lock() {
+        for lane_id in [HubLaneId::PRIMARY, HubLaneId::SECONDARY] {
+            if let Some((_, tx)) = guard.remove(&(peer_id, lane_id)) {
+                let _ = tx.send(true);
+            }
+        }
     }
 }
 
 pub(crate) fn clear_peer_cancel_if_gen(
     cancels: &PeerCancelMap,
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     generation: u64,
 ) {
     if let Ok(mut guard) = cancels.lock()
         && guard
-            .get(&peer_id)
+            .get(&(peer_id, lane_id))
             .is_some_and(|(gen_id, _)| *gen_id == generation)
     {
-        guard.remove(&peer_id);
+        guard.remove(&(peer_id, lane_id));
+    }
+}
+
+pub(crate) async fn finish_server_lane_cleanup(
+    sessions: &Arc<Mutex<SessionTable>>,
+    peer_cancels: &PeerCancelMap,
+    peer_telemetry: &PeerTelemetryMap,
+    fabric_tx: &mpsc::Sender<FabricCommand>,
+    peer_id: HubPeerId,
+    lane_id: HubLaneId,
+    generation: u64,
+) {
+    clear_peer_cancel_if_gen(peer_cancels, peer_id, lane_id, generation);
+    clear_peer_telemetry_if_gen(peer_telemetry, peer_id, lane_id, generation);
+    let cleanup = sessions
+        .lock()
+        .ok()
+        .map(|mut guard| guard.remove_lane(peer_id, lane_id, generation));
+    if let Some((Some(_removed), remaining)) = cleanup {
+        if !remaining {
+            let _ = fabric_tx
+                .send(FabricCommand::DetachClient { peer_id })
+                .await;
+        } else if lane_id == HubLaneId::SECONDARY {
+            let _ = fabric_tx
+                .send(FabricCommand::DetachClientDownlink { peer_id })
+                .await;
+        }
+    }
+}
+
+fn merge_lane_metrics(primary: HubPeerMetrics, secondary: HubPeerMetrics) -> HubPeerMetrics {
+    HubPeerMetrics {
+        tx_packets: primary.tx_packets.saturating_add(secondary.tx_packets),
+        tx_bytes: primary.tx_bytes.saturating_add(secondary.tx_bytes),
+        rx_packets: primary.rx_packets.saturating_add(secondary.rx_packets),
+        rx_bytes: primary.rx_bytes.saturating_add(secondary.rx_bytes),
+        wire_tx_packets: primary
+            .wire_tx_packets
+            .saturating_add(secondary.wire_tx_packets),
+        wire_tx_bytes: primary
+            .wire_tx_bytes
+            .saturating_add(secondary.wire_tx_bytes),
+        wire_rx_packets: primary
+            .wire_rx_packets
+            .saturating_add(secondary.wire_rx_packets),
+        wire_rx_bytes: primary
+            .wire_rx_bytes
+            .saturating_add(secondary.wire_rx_bytes),
+        tx_drops: primary.tx_drops.saturating_add(secondary.tx_drops),
+        rx_drops: primary.rx_drops.saturating_add(secondary.rx_drops),
+        rtt_micros: if primary.rtt_micros > 0 {
+            primary.rtt_micros
+        } else {
+            secondary.rtt_micros
+        },
+        swift_sources: primary
+            .swift_sources
+            .saturating_add(secondary.swift_sources),
+        swift_repairs: primary
+            .swift_repairs
+            .saturating_add(secondary.swift_repairs),
+        swift_retransmits: primary
+            .swift_retransmits
+            .saturating_add(secondary.swift_retransmits),
+        swift_recovered: primary
+            .swift_recovered
+            .saturating_add(secondary.swift_recovered),
+        swift_duplicates: primary
+            .swift_duplicates
+            .saturating_add(secondary.swift_duplicates),
+        fec_numerator: primary.fec_numerator,
+        fec_denominator: primary.fec_denominator,
+        device_mtu: primary.device_mtu.max(secondary.device_mtu),
+        path_mtu: primary.path_mtu.max(secondary.path_mtu),
+        rate_budget_bps: primary.rate_budget_bps.max(secondary.rate_budget_bps),
+        receive_rate_budget_bps: primary
+            .receive_rate_budget_bps
+            .max(secondary.receive_rate_budget_bps),
+        tx_mux_channels: primary.tx_mux_channels.max(secondary.tx_mux_channels),
+        rx_mux_channels: primary.rx_mux_channels.max(secondary.rx_mux_channels),
+        record_epoch: primary.record_epoch.max(secondary.record_epoch),
+        mux_admitted_packets: primary
+            .mux_admitted_packets
+            .saturating_add(secondary.mux_admitted_packets),
     }
 }
 
@@ -523,6 +638,8 @@ pub struct HubSnapshot {
     pub udp: HubUdpStatsSnapshot,
     /// Per-peer live CSR throughput, RTT, drop, and Swift FEC/ARQ telemetry.
     pub peer_metrics: BTreeMap<HubPeerId, HubPeerMetrics>,
+    /// Per-peer explicit control/uplink/downlink lane bindings and live states (`active`/`interrupted`/`unbound`).
+    pub peer_bindings: BTreeMap<HubPeerId, HubPeerBindingSnapshot>,
 }
 
 /// Server configuration for [`HubServer`].
@@ -576,6 +693,7 @@ pub struct HubServerConfig {
 #[derive(Clone)]
 struct UdpPeerHandle {
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     cid: SessionCid,
     ssrc: SessionSsrc,
     ovpn_pid: u32,
@@ -619,16 +737,22 @@ struct CompletedUdpConfirmation {
     c_conf_digest: [u8; 32],
     s_conf_wire: Vec<u8>,
     peer_id: HubPeerId,
+    lane_id: HubLaneId,
     generation: u64,
     remote_addr: SocketAddr,
     created: Instant,
 }
 
 pub(crate) enum FabricCommand {
-    AttachClient {
+    AttachClientLane {
         record: Box<PeerRecord>,
-        port_sender: FabricPortSender,
+        lane_role: HubLaneRole,
+        port_sender: Option<FabricPortSender>,
+        keep_companion: bool,
         ready: tokio::sync::oneshot::Sender<()>,
+    },
+    DetachClientDownlink {
+        peer_id: HubPeerId,
     },
     DetachClient {
         peer_id: HubPeerId,
@@ -753,9 +877,23 @@ impl HubServer {
                         }
                         for cmd in cmd_batch.drain(..) {
                             match cmd {
-                                FabricCommand::AttachClient { record, port_sender, ready } => {
-                                    let _ = fabric.attach_client(&record, port_sender);
+                                FabricCommand::AttachClientLane {
+                                    record,
+                                    lane_role,
+                                    port_sender,
+                                    keep_companion,
+                                    ready,
+                                } => {
+                                    let _ = fabric.attach_client_lane(
+                                        &record,
+                                        lane_role,
+                                        port_sender,
+                                        keep_companion,
+                                    );
                                     let _ = ready.send(());
+                                }
+                                FabricCommand::DetachClientDownlink { peer_id } => {
+                                    fabric.detach_client_downlink(peer_id);
                                 }
                                 FabricCommand::DetachClient { peer_id } => {
                                     fabric.detach_client(peer_id);
@@ -1317,12 +1455,12 @@ impl HubServer {
     /// Administratively disconnect/kick an active peer from both the session table and fabric,
     /// immediately cancelling its carrier session task.
     pub async fn kick_peer(&self, peer_id: HubPeerId) -> io::Result<bool> {
-        let removed = self
+        let removed = !self
             .sessions
             .lock()
             .map_err(|_| io::Error::other("session lock poisoned"))?
-            .remove_peer(peer_id)
-            .is_some();
+            .remove_all_peer_lanes(peer_id)
+            .is_empty();
         cancel_peer(&self.peer_cancels, peer_id);
         let _ = self
             .fabric_tx
@@ -1360,20 +1498,25 @@ impl HubServer {
         let fabric = rx
             .await
             .map_err(|_| io::Error::other("hub fabric snapshot dropped"))?;
-        let active_sessions = self
+        let (active_sessions, peer_bindings) = self
             .sessions
             .lock()
-            .map(|guard| guard.iter().collect())
+            .map(|guard| (guard.iter().collect(), guard.all_peer_bindings()))
             .unwrap_or_default();
         let configured_peers = self.registry.read().map(|r| r.len()).unwrap_or(0);
         let peer_metrics = self
             .peer_telemetry
             .lock()
             .map(|guard| {
-                guard
-                    .iter()
-                    .map(|(&pid, (_, telem))| (pid, telem.metrics()))
-                    .collect()
+                let mut merged: BTreeMap<HubPeerId, HubPeerMetrics> = BTreeMap::new();
+                for (&(pid, _lane_id), (_, telem)) in guard.iter() {
+                    let m = telem.metrics();
+                    merged
+                        .entry(pid)
+                        .and_modify(|cur| *cur = merge_lane_metrics(*cur, m))
+                        .or_insert(m);
+                }
+                merged
             })
             .unwrap_or_default();
         Ok(HubSnapshot {
@@ -1389,6 +1532,7 @@ impl HubServer {
             fabric,
             udp: self.udp_stats.snapshot(),
             peer_metrics,
+            peer_bindings,
         })
     }
 
@@ -1524,6 +1668,7 @@ fn spawn_udp_peer_worker(
     cancel: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
+        let lane_id = pipeline.lane_role().lane_id();
         let deliver_fabric_tx = fabric_tx.clone();
         let deliver_stats = Arc::clone(&udp_stats);
         let tx_stats = Arc::clone(&udp_stats);
@@ -1572,24 +1717,16 @@ fn spawn_udp_peer_worker(
                 .rx_aead_open_errors
                 .fetch_add(aead_errs, Ordering::Relaxed);
         }
-        clear_peer_cancel_if_gen(&peer_cancels, peer_id, generation);
-        clear_peer_telemetry_if_gen(&peer_telemetry, peer_id, generation);
-        let should_detach = sessions.lock().ok().is_some_and(|mut guard| {
-            if guard
-                .get_peer(peer_id)
-                .is_some_and(|s| s.generation == generation)
-            {
-                guard.remove_peer(peer_id);
-                true
-            } else {
-                false
-            }
-        });
-        if should_detach {
-            let _ = fabric_tx
-                .send(FabricCommand::DetachClient { peer_id })
-                .await;
-        }
+        finish_server_lane_cleanup(
+            &sessions,
+            &peer_cancels,
+            &peer_telemetry,
+            &fabric_tx,
+            peer_id,
+            lane_id,
+            generation,
+        )
+        .await;
     });
 }
 
@@ -1621,7 +1758,7 @@ async fn run_udp_demux_loop(
     let mut seen_m1 = SeenM1Cache::default();
     let mut ovpn_wire_buf = Vec::with_capacity(2048);
     // Lock-free local demux tables owned exclusively by the demux loop (zero SessionTable lock per packet!).
-    let mut active_by_peer: BTreeMap<HubPeerId, UdpPeerHandle> = BTreeMap::new();
+    let mut active_by_peer: BTreeMap<(HubPeerId, HubLaneId), UdpPeerHandle> = BTreeMap::new();
     let mut active_by_cid: HashMap<u64, UdpPeerHandle> = HashMap::new();
     let mut active_by_ssrc: HashMap<u32, UdpPeerHandle> = HashMap::new();
     let mut active_by_ovpn_pid: HashMap<u32, UdpPeerHandle> = HashMap::new();
@@ -1718,10 +1855,11 @@ async fn run_udp_demux_loop(
                                             let ssrc_rm = handle.ssrc.0;
                                             let opid_rm = handle.ovpn_pid;
                                             let pid_rm = handle.peer_id;
+                                            let lane_rm = handle.lane_id;
                                             active_by_cid.remove(&cid_rm);
                                             active_by_ssrc.remove(&ssrc_rm);
                                             active_by_ovpn_pid.remove(&opid_rm);
-                                            active_by_peer.remove(&pid_rm);
+                                            active_by_peer.remove(&(pid_rm, lane_rm));
                                         }
                                     } else {
                                         udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
@@ -1846,13 +1984,17 @@ async fn run_udp_demux_loop(
                                                 } else {
                                                     None
                                                 };
-                                                let neg = HubNegotiatedProfile::negotiate(
-                                                    offer.as_ref(),
-                                                    &transport_policy,
-                                                    record.quotas.max_bps,
-                                                    ActiveCarrier::OpenVpnLike,
-                                                    None,
-                                                );
+                                                let neg = if let Some(ref cli_offer) = offer {
+                                                    Some(HubNegotiatedProfile::negotiate(
+                                                        Some(cli_offer),
+                                                        &transport_policy,
+                                                        record.quotas.max_bps,
+                                                        ActiveCarrier::OpenVpnLike,
+                                                        None,
+                                                    )?)
+                                                } else {
+                                                    None
+                                                };
                                                 let debug_info = make_assigned_debug_info(
                                                     record,
                                                     assigned_cid,
@@ -1976,13 +2118,6 @@ async fn run_udp_demux_loop(
                                         let Ok(crypto) = HubDataCrypto::from_root(&mut root, suite) else {
                                             continue;
                                         };
-                                        let Ok(pipeline) = HubSessionPipeline::new(
-                                            mode.packet_layer(),
-                                            pend.negotiated,
-                                            now_micros,
-                                        ) else {
-                                            continue;
-                                        };
                                         let Some(record) = registry
                                             .read()
                                             .ok()
@@ -1990,6 +2125,17 @@ async fn run_udp_demux_loop(
                                         else {
                                             continue;
                                         };
+                                        let Ok(pipeline) = HubSessionPipeline::new_with_role(
+                                            mode.packet_layer(),
+                                            pend.negotiated,
+                                            now_micros,
+                                            false,
+                                            record.quotas.max_bps,
+                                        ) else {
+                                            continue;
+                                        };
+                                        let lane_role = pipeline.lane_role();
+                                        let lane_id = lane_role.lane_id();
                                         let port_cap = record
                                             .quotas
                                             .max_port_queue_packets
@@ -1999,46 +2145,79 @@ async fn run_udp_demux_loop(
                                             continue;
                                         };
                                         let port_sender = handle.sender_clone();
-                                        let active_sess = match sessions.lock() {
-                                            Ok(mut guard) => match guard.activate(
+                                        let (active_sess, displaced, keep_companion) = match sessions.lock() {
+                                            Ok(mut guard) => match guard.activate_lane(
                                                 pend.peer_id,
+                                                lane_role,
                                                 pend.cid,
                                                 pend.ssrc,
                                                 ActiveCarrier::OpenVpnLike,
+                                                HubLaneTransportChannel::for_negotiated(
+                                                    ActiveCarrier::OpenVpnLike,
+                                                    pend.negotiated.as_ref(),
+                                                ),
                                                 src_addr,
                                                 now_micros,
                                             ) {
-                                                Ok((s, _)) => s,
+                                                Ok((s, disp)) => {
+                                                    let companion = guard.peer_lanes(pend.peer_id).len() > 1;
+                                                    (s, disp, companion)
+                                                }
                                                 Err(_) => continue,
                                             },
                                             Err(_) => continue,
                                         };
                                         let peer_id = pend.peer_id;
                                         let generation = active_sess.generation;
-                                        let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, generation);
+                                        let cancel_rx = register_peer_cancel_lane(
+                                            &peer_cancels,
+                                            peer_id,
+                                            lane_id,
+                                            generation,
+                                            &displaced,
+                                        );
                                         let telemetry = SharedPeerTelemetry::new(pend.negotiated);
-                                        register_peer_telemetry(&peer_telemetry, peer_id, generation, telemetry.clone());
+                                        register_peer_telemetry_lane(
+                                            &peer_telemetry,
+                                            peer_id,
+                                            lane_id,
+                                            generation,
+                                            telemetry.clone(),
+                                            &displaced,
+                                        );
                                         let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(port_cap);
-                                        if let Some(old) = active_by_peer.remove(&peer_id) {
+                                        for old_sess in &displaced {
+                                            if let Some(old) = active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id)) {
+                                                active_by_cid.remove(&old.cid.0);
+                                                active_by_ssrc.remove(&old.ssrc.0);
+                                                active_by_ovpn_pid.remove(&old.ovpn_pid);
+                                            }
+                                        }
+                                        if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
                                             active_by_cid.remove(&old.cid.0);
                                             active_by_ssrc.remove(&old.ssrc.0);
                                             active_by_ovpn_pid.remove(&old.ovpn_pid);
                                         }
                                         let peer_handle = UdpPeerHandle {
                                             peer_id,
+                                            lane_id,
                                             cid: pend.cid,
                                             ssrc: pend.ssrc,
                                             ovpn_pid: pend.ovpn_pid,
                                             ingress_tx,
                                         };
                                         active_by_ovpn_pid.insert(pend.ovpn_pid, peer_handle.clone());
-                                        active_by_peer.insert(peer_id, peer_handle);
+                                        active_by_peer.insert((peer_id, lane_id), peer_handle);
 
                                         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
                                         let _ = fabric_tx
-                                            .send(FabricCommand::AttachClient {
+                                            .send(FabricCommand::AttachClientLane {
                                                 record: Box::new(record),
-                                                port_sender,
+                                                lane_role,
+                                                port_sender: lane_role
+                                                    .carries_downlink_data()
+                                                    .then_some(port_sender),
+                                                keep_companion,
                                                 ready: ready_tx,
                                             })
                                             .await;
@@ -2092,19 +2271,16 @@ async fn run_udp_demux_loop(
                                             if aerr > 0 {
                                                 s_stats.rx_aead_open_errors.fetch_add(aerr, Ordering::Relaxed);
                                             }
-                                            clear_peer_cancel_if_gen(&s_cancels, peer_id, generation);
-                                            clear_peer_telemetry_if_gen(&s_telem, peer_id, generation);
-                                            let detach = s_sess.lock().ok().is_some_and(|mut g| {
-                                                if g.get_peer(peer_id).is_some_and(|s| s.generation == generation) {
-                                                    g.remove_peer(peer_id);
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            });
-                                            if detach {
-                                                let _ = s_ftx.send(FabricCommand::DetachClient { peer_id }).await;
-                                            }
+                                            finish_server_lane_cleanup(
+                                                &s_sess,
+                                                &s_cancels,
+                                                &s_telem,
+                                                &s_ftx,
+                                                peer_id,
+                                                lane_id,
+                                                generation,
+                                            )
+                                            .await;
                                         });
 
                                         let mut conf_body = Vec::with_capacity(21 + fs.bytes);
@@ -2129,6 +2305,7 @@ async fn run_udp_demux_loop(
                                                     c_conf_digest,
                                                     s_conf_wire: s_conf_wire.clone(),
                                                     peer_id,
+                                                    lane_id,
                                                     generation,
                                                     remote_addr: src_addr,
                                                     created: Instant::now(),
@@ -2163,9 +2340,10 @@ async fn run_udp_demux_loop(
                                 let cid_rm = handle.cid.0;
                                 let ssrc_rm = handle.ssrc.0;
                                 let pid_rm = handle.peer_id;
+                                let lane_rm = handle.lane_id;
                                 active_by_cid.remove(&cid_rm);
                                 active_by_ssrc.remove(&ssrc_rm);
-                                active_by_peer.remove(&pid_rm);
+                                active_by_peer.remove(&(pid_rm, lane_rm));
                             }
                         } else {
                             udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
@@ -2330,13 +2508,17 @@ async fn run_udp_demux_loop(
                                         .min(mtu)
                                         .max(l2tunnel_hub::MIN_HUB_MTU);
                                 }
-                                let neg = HubNegotiatedProfile::negotiate(
-                                    offer.as_ref(),
-                                    &effective_policy,
-                                    record.quotas.max_bps,
-                                    carrier_kind,
-                                    None,
-                                );
+                                let neg = if let Some(ref cli_offer) = offer {
+                                    Some(HubNegotiatedProfile::negotiate(
+                                        Some(cli_offer),
+                                        &effective_policy,
+                                        record.quotas.max_bps,
+                                        carrier_kind,
+                                        None,
+                                    )?)
+                                } else {
+                                    None
+                                };
                                 let debug_info =
                                     make_assigned_debug_info(record, assigned_cid, assigned_ssrc, neg);
                                 let meta = debug_info.encode().ok()?;
@@ -2434,7 +2616,7 @@ async fn run_udp_demux_loop(
                         if let Some(done) = completed.get(&sess_bytes) {
                             let still_active = sessions.lock().ok().is_some_and(|guard| {
                                 guard
-                                    .get_peer(done.peer_id)
+                                    .get_peer_lane(done.peer_id, done.lane_id)
                                     .is_some_and(|s| s.generation == done.generation)
                             });
                             if done.c_conf_digest == c_conf_digest
@@ -2491,14 +2673,6 @@ async fn run_udp_demux_loop(
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let Ok(pipeline) = HubSessionPipeline::new(
-                            mode.packet_layer(),
-                            pend.negotiated,
-                            now_micros,
-                        ) else {
-                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        };
                         let Some(record) = registry
                             .read()
                             .ok()
@@ -2507,6 +2681,18 @@ async fn run_udp_demux_loop(
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
+                        let Ok(pipeline) = HubSessionPipeline::new_with_role(
+                            mode.packet_layer(),
+                            pend.negotiated,
+                            now_micros,
+                            false,
+                            record.quotas.max_bps,
+                        ) else {
+                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let lane_role = pipeline.lane_role();
+                        let lane_id = lane_role.lane_id();
                         let port_cap = record
                             .quotas
                             .max_port_queue_packets
@@ -2519,16 +2705,25 @@ async fn run_udp_demux_loop(
                             continue;
                         };
                         let port_sender = handle.sender_clone();
-                        let active_sess = match sessions.lock() {
-                            Ok(mut guard) => match guard.activate(
+                        let carrier = active_carrier_for_appearance(pend.appearance);
+                        let (active_sess, displaced, keep_companion) = match sessions.lock() {
+                            Ok(mut guard) => match guard.activate_lane(
                                 pend.peer_id,
+                                lane_role,
                                 pend.cid,
                                 pend.ssrc,
-                                active_carrier_for_appearance(pend.appearance),
+                                carrier,
+                                HubLaneTransportChannel::for_negotiated(
+                                    carrier,
+                                    pend.negotiated.as_ref(),
+                                ),
                                 src_addr,
                                 now_micros,
                             ) {
-                                Ok((s, _displaced)) => s,
+                                Ok((s, disp)) => {
+                                    let companion = guard.peer_lanes(pend.peer_id).len() > 1;
+                                    (s, disp, companion)
+                                }
                                 Err(_) => {
                                     udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                                     continue;
@@ -2551,18 +2746,41 @@ async fn run_udp_demux_loop(
                         };
                         let peer_id = pend.peer_id;
                         let generation = active_sess.generation;
-                        let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, generation);
+                        let cancel_rx = register_peer_cancel_lane(
+                            &peer_cancels,
+                            peer_id,
+                            lane_id,
+                            generation,
+                            &displaced,
+                        );
                         let telemetry = SharedPeerTelemetry::new(pend.negotiated);
-                        register_peer_telemetry(&peer_telemetry, peer_id, generation, telemetry.clone());
+                        register_peer_telemetry_lane(
+                            &peer_telemetry,
+                            peer_id,
+                            lane_id,
+                            generation,
+                            telemetry.clone(),
+                            &displaced,
+                        );
                         let (ingress_tx, ingress_rx) =
                             mpsc::channel::<(SocketAddr, Vec<u8>)>(port_cap);
-                        if let Some(old) = active_by_peer.remove(&peer_id) {
+                        for old_sess in &displaced {
+                            if let Some(old) =
+                                active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id))
+                            {
+                                active_by_cid.remove(&old.cid.0);
+                                active_by_ssrc.remove(&old.ssrc.0);
+                                active_by_ovpn_pid.remove(&old.ovpn_pid);
+                            }
+                        }
+                        if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
                             active_by_cid.remove(&old.cid.0);
                             active_by_ssrc.remove(&old.ssrc.0);
                             active_by_ovpn_pid.remove(&old.ovpn_pid);
                         }
                         let peer_handle = UdpPeerHandle {
                             peer_id,
+                            lane_id,
                             cid: pend.cid,
                             ssrc: pend.ssrc,
                             ovpn_pid: openvpn_carrier::ovpn_peer_id24(pend.ssrc.0),
@@ -2570,13 +2788,17 @@ async fn run_udp_demux_loop(
                         };
                         active_by_cid.insert(pend.cid.0, peer_handle.clone());
                         active_by_ssrc.insert(pend.ssrc.0, peer_handle.clone());
-                        active_by_peer.insert(peer_id, peer_handle);
+                        active_by_peer.insert((peer_id, lane_id), peer_handle);
 
                         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
                         let _ = fabric_tx
-                            .send(FabricCommand::AttachClient {
+                            .send(FabricCommand::AttachClientLane {
                                 record: Box::new(record),
-                                port_sender,
+                                lane_role,
+                                port_sender: lane_role
+                                    .carries_downlink_data()
+                                    .then_some(port_sender),
+                                keep_companion,
                                 ready: ready_tx,
                             })
                             .await;
@@ -2616,7 +2838,7 @@ async fn run_udp_demux_loop(
                         };
                         if let Ok(n) = sess_cover.encode(meta, &conf_body, &mut wire_buf) {
                             let s_conf_wire = wire_buf[..n].to_vec();
-                            completed.retain(|_, c| c.peer_id != peer_id);
+                            completed.retain(|_, c| !(c.peer_id == peer_id && c.lane_id == lane_id));
                             if completed.len() >= MAX_PENDING_HANDSHAKES_TOTAL
                                 && let Some(oldest_key) = completed
                                     .iter()
@@ -2631,6 +2853,7 @@ async fn run_udp_demux_loop(
                                     c_conf_digest,
                                     s_conf_wire: s_conf_wire.clone(),
                                     peer_id,
+                                    lane_id,
                                     generation,
                                     remote_addr: src_addr,
                                     created: Instant::now(),
@@ -2769,7 +2992,9 @@ async fn handle_tcp_client(
         .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
             let offer = if init_payload.is_empty() {
                 None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES {
+            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
+                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
+            {
                 Some(HubClientOffer::decode(init_payload).ok()?)
             } else {
                 return None;
@@ -2786,13 +3011,17 @@ async fn handle_tcp_client(
             } else {
                 None
             };
-            let neg = HubNegotiatedProfile::negotiate(
-                offer.as_ref(),
-                &effective_tcp_policy,
-                record.quotas.max_bps,
-                ActiveCarrier::TcpTls,
-                None,
-            );
+            let neg = if let Some(ref cli_offer) = offer {
+                Some(HubNegotiatedProfile::negotiate(
+                    Some(cli_offer),
+                    &effective_tcp_policy,
+                    record.quotas.max_bps,
+                    ActiveCarrier::TcpTls,
+                    None,
+                )?)
+            } else {
+                None
+            };
             let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
             let meta = debug_info.encode().ok()?;
             let policy_digest = policy_digest_from_metadata(&meta);
@@ -2830,14 +3059,21 @@ async fn handle_tcp_client(
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let use_raw_capsule = negotiated
         .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(mode.packet_layer(), negotiated, 0)?;
-
     let record = registry
         .read()
         .ok()
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
+    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
+    let pipeline = HubSessionPipeline::new_with_role(
+        mode.packet_layer(),
+        negotiated,
+        0,
+        false,
+        record.quotas.max_bps,
+    )?;
+    let lane_role = pipeline.lane_role();
+    let lane_id = lane_role.lane_id();
     let port_cap = record
         .quotas
         .max_port_queue_packets
@@ -2846,32 +3082,48 @@ async fn handle_tcp_client(
     let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
     let port_sender = handle.sender_clone();
 
-    let active_sess = sessions
-        .lock()
-        .map_err(|_| io::Error::other("session lock poisoned"))?
-        .activate(
-            peer_id,
-            cid,
-            ssrc,
-            ActiveCarrier::TcpTls,
-            remote_addr,
-            now_micros,
-        )
-        .map_err(|e| io::Error::other(format!("{e:?}")))?
-        .0;
-    let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, active_sess.generation);
+    let (active_sess, displaced, keep_companion) = {
+        let mut guard = sessions
+            .lock()
+            .map_err(|_| io::Error::other("session lock poisoned"))?;
+        let (sess, disp) = guard
+            .activate_lane(
+                peer_id,
+                lane_role,
+                cid,
+                ssrc,
+                ActiveCarrier::TcpTls,
+                HubLaneTransportChannel::for_negotiated(ActiveCarrier::TcpTls, negotiated.as_ref()),
+                remote_addr,
+                now_micros,
+            )
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let companion = guard.peer_lanes(peer_id).len() > 1;
+        (sess, disp, companion)
+    };
+    let cancel_rx = register_peer_cancel_lane(
+        &peer_cancels,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+        &displaced,
+    );
     let telemetry = SharedPeerTelemetry::new(negotiated);
-    register_peer_telemetry(
+    register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
+        lane_id,
         active_sess.generation,
         telemetry.clone(),
+        &displaced,
     );
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let _ = fabric_tx
-        .send(FabricCommand::AttachClient {
+        .send(FabricCommand::AttachClientLane {
             record: Box::new(record),
-            port_sender,
+            lane_role,
+            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
+            keep_companion,
             ready: ready_tx,
         })
         .await;
@@ -2965,25 +3217,16 @@ async fn handle_tcp_client(
         .await;
     }
 
-    clear_peer_cancel_if_gen(&peer_cancels, peer_id, active_sess.generation);
-    clear_peer_telemetry_if_gen(&peer_telemetry, peer_id, active_sess.generation);
-
-    let should_detach = sessions.lock().ok().is_some_and(|mut guard| {
-        if guard
-            .get_peer(peer_id)
-            .is_some_and(|s| s.generation == active_sess.generation)
-        {
-            guard.remove_peer(peer_id);
-            true
-        } else {
-            false
-        }
-    });
-    if should_detach {
-        let _ = fabric_tx
-            .send(FabricCommand::DetachClient { peer_id })
-            .await;
-    }
+    finish_server_lane_cleanup(
+        &sessions,
+        &peer_cancels,
+        &peer_telemetry,
+        &fabric_tx,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+    )
+    .await;
     let _ = server_pub;
     Ok(())
 }
@@ -3043,7 +3286,9 @@ async fn handle_quic_client(
         .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
             let offer = if init_payload.is_empty() {
                 None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES {
+            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
+                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
+            {
                 Some(HubClientOffer::decode(init_payload).ok()?)
             } else {
                 return None;
@@ -3060,13 +3305,17 @@ async fn handle_quic_client(
             } else {
                 None
             };
-            let neg = HubNegotiatedProfile::negotiate(
-                offer.as_ref(),
-                &transport_policy,
-                record.quotas.max_bps,
-                ActiveCarrier::Quic,
-                quic_max_dg,
-            );
+            let neg = if let Some(ref cli_offer) = offer {
+                Some(HubNegotiatedProfile::negotiate(
+                    Some(cli_offer),
+                    &transport_policy,
+                    record.quotas.max_bps,
+                    ActiveCarrier::Quic,
+                    quic_max_dg,
+                )?)
+            } else {
+                None
+            };
             let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
             let meta = debug_info.encode().ok()?;
             let policy_digest = policy_digest_from_metadata(&meta);
@@ -3102,14 +3351,21 @@ async fn handle_quic_client(
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut root = est.root;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(mode.packet_layer(), negotiated, 0)?;
-
     let record = registry
         .read()
         .ok()
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
+    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
+    let pipeline = HubSessionPipeline::new_with_role(
+        mode.packet_layer(),
+        negotiated,
+        0,
+        false,
+        record.quotas.max_bps,
+    )?;
+    let lane_role = pipeline.lane_role();
+    let lane_id = lane_role.lane_id();
     let port_cap = record
         .quotas
         .max_port_queue_packets
@@ -3118,32 +3374,48 @@ async fn handle_quic_client(
     let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
     let port_sender = handle.sender_clone();
 
-    let active_sess = sessions
-        .lock()
-        .map_err(|_| io::Error::other("session lock poisoned"))?
-        .activate(
-            peer_id,
-            cid,
-            ssrc,
-            ActiveCarrier::Quic,
-            remote_addr,
-            now_micros,
-        )
-        .map_err(|e| io::Error::other(format!("{e:?}")))?
-        .0;
-    let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, active_sess.generation);
+    let (active_sess, displaced, keep_companion) = {
+        let mut guard = sessions
+            .lock()
+            .map_err(|_| io::Error::other("session lock poisoned"))?;
+        let (sess, disp) = guard
+            .activate_lane(
+                peer_id,
+                lane_role,
+                cid,
+                ssrc,
+                ActiveCarrier::Quic,
+                HubLaneTransportChannel::for_negotiated(ActiveCarrier::Quic, negotiated.as_ref()),
+                remote_addr,
+                now_micros,
+            )
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let companion = guard.peer_lanes(peer_id).len() > 1;
+        (sess, disp, companion)
+    };
+    let cancel_rx = register_peer_cancel_lane(
+        &peer_cancels,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+        &displaced,
+    );
     let telemetry = SharedPeerTelemetry::new(negotiated);
-    register_peer_telemetry(
+    register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
+        lane_id,
         active_sess.generation,
         telemetry.clone(),
+        &displaced,
     );
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let _ = fabric_tx
-        .send(FabricCommand::AttachClient {
+        .send(FabricCommand::AttachClientLane {
             record: Box::new(record),
-            port_sender,
+            lane_role,
+            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
+            keep_companion,
             ready: ready_tx,
         })
         .await;
@@ -3188,25 +3460,16 @@ async fn handle_quic_client(
         .await;
     }
 
-    clear_peer_cancel_if_gen(&peer_cancels, peer_id, active_sess.generation);
-    clear_peer_telemetry_if_gen(&peer_telemetry, peer_id, active_sess.generation);
-
-    let should_detach = sessions.lock().is_ok_and(|mut guard| {
-        if guard
-            .get_peer(peer_id)
-            .is_some_and(|s| s.generation == active_sess.generation)
-        {
-            guard.remove_peer(peer_id);
-            true
-        } else {
-            false
-        }
-    });
-    if should_detach {
-        let _ = fabric_tx
-            .send(FabricCommand::DetachClient { peer_id })
-            .await;
-    }
+    finish_server_lane_cleanup(
+        &sessions,
+        &peer_cancels,
+        &peer_telemetry,
+        &fabric_tx,
+        peer_id,
+        lane_id,
+        active_sess.generation,
+    )
+    .await;
     Ok(())
 }
 
@@ -3278,6 +3541,39 @@ pub enum HubClientCarrier {
     },
 }
 
+impl HubClientCarrier {
+    /// Wire [`ActiveCarrier`] corresponding to this client carrier selection.
+    pub const fn active_carrier(&self) -> ActiveCarrier {
+        match self {
+            Self::Udp { appearance, .. } => match appearance {
+                Appearance::QuicLike => ActiveCarrier::QuicLike,
+                Appearance::MediaLike => ActiveCarrier::MediaLike,
+                Appearance::TlsLike => ActiveCarrier::TlsLike,
+                Appearance::StunLike => ActiveCarrier::StunLike,
+            },
+            Self::TcpTls { .. } => ActiveCarrier::TcpTls,
+            Self::Quic { .. } => ActiveCarrier::Quic,
+            Self::OpenVpnLike { .. } => ActiveCarrier::OpenVpnLike,
+            Self::UdpObfs { .. } => ActiveCarrier::UdpObfs,
+            Self::HttpsH2 { .. } => ActiveCarrier::HttpsH2,
+            Self::RawPacket { .. } => ActiveCarrier::RawPacket,
+        }
+    }
+
+    /// Configured remote server socket address for this carrier.
+    pub const fn remote_addr(&self) -> SocketAddr {
+        match self {
+            Self::Udp { remote, .. }
+            | Self::TcpTls { remote, .. }
+            | Self::Quic { remote, .. }
+            | Self::OpenVpnLike { remote }
+            | Self::UdpObfs { remote, .. }
+            | Self::HttpsH2 { remote, .. }
+            | Self::RawPacket { remote, .. } => *remote,
+        }
+    }
+}
+
 /// Client configuration for connecting to a multi-client [`HubServer`].
 pub struct HubClientConfig {
     /// Selected inner layer (`Ethernet` for L2/VXLAN, `Ip` for L3).
@@ -3300,16 +3596,85 @@ pub struct HubClientConfig {
     pub transport_offer: Option<HubClientOffer>,
 }
 
-/// Cloneable live telemetry and in-band control handle for a connected [`HubClient`].
-/// Allows daemon/service/Android API handlers to query CSR metrics, live-tune FEC/MTU/rate-budget,
-/// switch UDP cover, or run in-band tunnel ping/speed tests concurrently with the packet loop.
 #[derive(Clone)]
-pub struct HubClientControl {
-    assigned: Arc<AssignedDebugInfo>,
+struct HubClientLaneMeta {
+    carrier: ActiveCarrier,
+    remote: SocketAddr,
+    cid: SessionCid,
+    ssrc: SessionSsrc,
     telemetry: SharedPeerTelemetry,
     cmd_tx: mpsc::Sender<HubClientCommand>,
     is_udp: bool,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl HubClientLaneMeta {
+    fn to_lane_binding(&self, lane_id: HubLaneId, default_role: HubLaneRole) -> HubLaneBinding {
+        let negotiated = self.telemetry.negotiated();
+        let role = negotiated.map_or(default_role, |n| n.lane_role);
+        let state = if self.telemetry.termination().is_some() {
+            HubLaneState::Interrupted
+        } else {
+            HubLaneState::Active
+        };
+        HubLaneBinding {
+            lane_id,
+            role,
+            state,
+            carrier: self.carrier,
+            channel: HubLaneTransportChannel::for_negotiated(self.carrier, negotiated.as_ref()),
+            remote_addr: self.remote,
+            generation: 1,
+            cid: self.cid,
+            ssrc: self.ssrc,
+            last_authenticated_micros: 0,
+        }
+    }
+}
+
+fn build_client_binding_snapshot(
+    peer_id: HubPeerId,
+    primary: &HubClientLaneMeta,
+    secondary: Option<&HubClientLaneMeta>,
+) -> HubPeerBindingSnapshot {
+    if let Some(sec) = secondary {
+        let uplink = primary.to_lane_binding(HubLaneId::PRIMARY, HubLaneRole::PairedUplink);
+        let downlink = sec.to_lane_binding(HubLaneId::SECONDARY, HubLaneRole::PairedDownlink);
+        let active_outer_connections = u8::from(uplink.state == HubLaneState::Active)
+            + u8::from(downlink.state == HubLaneState::Active);
+        HubPeerBindingSnapshot {
+            peer_id,
+            paired: true,
+            active_outer_connections,
+            control_lane: Some(uplink),
+            uplink_data_lane: Some(uplink),
+            downlink_data_lane: Some(downlink),
+            control_shares_data_channel: true,
+        }
+    } else {
+        let lane = primary.to_lane_binding(HubLaneId::PRIMARY, HubLaneRole::FullDuplex);
+        let active_outer_connections = u8::from(lane.state == HubLaneState::Active);
+        HubPeerBindingSnapshot {
+            peer_id,
+            paired: false,
+            active_outer_connections,
+            control_lane: Some(lane),
+            uplink_data_lane: Some(lane),
+            downlink_data_lane: Some(lane),
+            control_shares_data_channel: true,
+        }
+    }
+}
+
+/// Cloneable live telemetry and in-band control handle for a connected [`HubClient`].
+/// Allows daemon/service/Android API handlers to query CSR metrics, live-tune FEC/MTU/rate-budget,
+/// switch record profiles, inspect lane bindings/exit reasons, switch UDP cover, or run in-band
+/// tunnel ping/speed tests concurrently with the packet loop.
+#[derive(Clone)]
+pub struct HubClientControl {
+    assigned: Arc<AssignedDebugInfo>,
+    primary: HubClientLaneMeta,
+    secondary: Option<HubClientLaneMeta>,
 }
 
 impl HubClientControl {
@@ -3318,31 +3683,73 @@ impl HubClientControl {
         &self.assigned
     }
 
-    /// Live local peer CSR telemetry snapshot.
+    /// Live local peer CSR telemetry snapshot (merged across paired outer lanes when paired).
     pub fn metrics(&self) -> HubPeerMetrics {
-        self.telemetry.metrics()
+        match &self.secondary {
+            Some(sec) => {
+                merge_lane_metrics(self.primary.telemetry.metrics(), sec.telemetry.metrics())
+            }
+            None => self.primary.telemetry.metrics(),
+        }
     }
 
     /// Current live negotiated transport profile.
     pub fn negotiated_profile(&self) -> Option<HubNegotiatedProfile> {
-        self.telemetry.negotiated()
+        self.primary.telemetry.negotiated()
     }
 
-    /// Whether this session uses a UDP datagram carrier supporting cover/roam control.
+    /// Live explicit control/uplink/downlink lane bindings and states (`active`/`interrupted`/`unbound`).
+    pub fn lane_binding(&self) -> HubPeerBindingSnapshot {
+        build_client_binding_snapshot(
+            self.assigned.peer_id,
+            &self.primary,
+            self.secondary.as_ref(),
+        )
+    }
+
+    /// Number of currently active outer connections (`0`, `1`, or `2`).
+    pub fn active_outer_connections(&self) -> usize {
+        usize::from(self.lane_binding().active_outer_connections)
+    }
+
+    /// Whether this client is running opt-in paired two-connection directional mode.
+    pub const fn is_paired(&self) -> bool {
+        self.secondary.is_some()
+    }
+
+    /// Recorded typed termination of the primary (control/uplink or full-duplex) session, if exited.
+    pub fn termination(&self) -> Option<HubSessionTermination> {
+        self.primary.telemetry.termination()
+    }
+
+    /// Recorded typed termination of the paired downlink lane, if paired and exited.
+    pub fn downlink_termination(&self) -> Option<HubSessionTermination> {
+        self.secondary
+            .as_ref()
+            .and_then(|s| s.telemetry.termination())
+    }
+
+    /// Live bare-UDP same-flow transient send-error recovery snapshot.
+    pub fn flow_recovery(&self) -> HubUdpFlowRecoverySnapshot {
+        self.primary.telemetry.flow_recovery()
+    }
+
+    /// Whether the primary session uses a UDP datagram carrier supporting cover/roam control.
     pub const fn is_udp(&self) -> bool {
-        self.is_udp
+        self.primary.is_udp
     }
 
     /// Trigger a live UDP source-port rebind (NAT roam).
     pub async fn roam_udp_socket(&self, new_bind: SocketAddr) -> io::Result<()> {
-        if !self.is_udp {
+        if !self.primary.is_udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "roaming is only supported for UDP hub clients",
             ));
         }
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::RoamUdp { new_bind, reply })
             .await
             .map_err(|_| io::Error::other("hub client task stopped"))?;
@@ -3363,7 +3770,8 @@ impl HubClientControl {
         timeout: Duration,
     ) -> io::Result<HubNegotiatedProfile> {
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::LiveTune {
                 fec_num,
                 fec_den,
@@ -3375,16 +3783,120 @@ impl HubClientControl {
             })
             .await
             .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
+        let applied = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub live tuning timed out"))?
-            .map_err(|_| io::Error::other("hub live tuning reply dropped"))?
+            .map_err(|_| io::Error::other("hub live tuning reply dropped"))??;
+        if let Some(sec) = &self.secondary
+            && sec.telemetry.termination().is_none()
+        {
+            let (sreply, srx) = oneshot::channel();
+            if sec
+                .cmd_tx
+                .send(HubClientCommand::LiveTune {
+                    fec_num: applied.fec_numerator,
+                    fec_den: applied.fec_denominator,
+                    compression: applied.compression,
+                    device_mtu: applied.device_mtu,
+                    path_mtu: applied.path_mtu,
+                    rate_budget_bps: applied.rate_budget_bps,
+                    reply: sreply,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Request independent live send and receive wire rate budgets (in bits/s).
+    ///
+    /// Fails closed with `io::ErrorKind::Unsupported` if `send_rate_bps != receive_rate_bps`
+    /// and the negotiated peer lacks `capabilities::ASYMMETRIC_RATE_BUDGET`.
+    pub async fn set_rate_budget(
+        &self,
+        send_rate_bps: u64,
+        receive_rate_bps: u64,
+        timeout: Duration,
+    ) -> io::Result<(u64, u64)> {
+        let (reply, rx) = oneshot::channel();
+        self.primary
+            .cmd_tx
+            .send(HubClientCommand::SetRateBudget {
+                send_rate_bps,
+                receive_rate_bps,
+                reply,
+            })
+            .await
+            .map_err(|_| io::Error::other("hub client task stopped"))?;
+        let applied = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub rate budget timed out"))?
+            .map_err(|_| io::Error::other("hub rate budget reply dropped"))??;
+        if let Some(sec) = &self.secondary
+            && sec.telemetry.termination().is_none()
+        {
+            let (sreply, srx) = oneshot::channel();
+            if sec
+                .cmd_tx
+                .send(HubClientCommand::SetRateBudget {
+                    send_rate_bps: applied.0,
+                    receive_rate_bps: applied.1,
+                    reply: sreply,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Live-switch the active cataloged record family (`Direct`, `SwiftArq`, `SwiftFec`,
+    /// `Aligned`, `Packed`) and per-direction logical MUX layout using authenticated epochs,
+    /// digests, and drain barriers without reconnecting.
+    pub async fn switch_record_profile(
+        &self,
+        spec: HubRecordProfileSpec,
+        timeout: Duration,
+    ) -> io::Result<(u32, HubNegotiatedProfile)> {
+        let (reply, rx) = oneshot::channel();
+        self.primary
+            .cmd_tx
+            .send(HubClientCommand::SwitchRecordProfile { spec, reply })
+            .await
+            .map_err(|_| io::Error::other("hub client task stopped"))?;
+        let applied = tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub record switch timed out"))?
+            .map_err(|_| io::Error::other("hub record switch reply dropped"))??;
+        if let Some(sec) = &self.secondary
+            && sec.telemetry.termination().is_none()
+        {
+            let (sreply, srx) = oneshot::channel();
+            if sec
+                .cmd_tx
+                .send(HubClientCommand::SwitchRecordProfile {
+                    spec,
+                    reply: sreply,
+                })
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
+            }
+        }
+        Ok(applied)
     }
 
     /// Query remote Hub server CSR metrics for this peer.
     pub async fn request_remote_meters(&self, timeout: Duration) -> io::Result<HubPeerMetrics> {
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::RemoteMeters { reply })
             .await
             .map_err(|_| io::Error::other("hub client task stopped"))?;
@@ -3400,14 +3912,15 @@ impl HubClientControl {
         appearance: Appearance,
         timeout: Duration,
     ) -> io::Result<()> {
-        if !self.is_udp {
+        if !self.primary.is_udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "live UDP cover switching is only supported for UDP hub clients",
             ));
         }
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::SwitchUdpCover { appearance, reply })
             .await
             .map_err(|_| io::Error::other("hub client task stopped"))?;
@@ -3424,7 +3937,8 @@ impl HubClientControl {
         timeout: Duration,
     ) -> io::Result<HubTunnelPingResult> {
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::TunnelPing { count, reply })
             .await
             .map_err(|_| io::Error::other("hub client task stopped"))?;
@@ -3445,7 +3959,8 @@ impl HubClientControl {
             .unwrap_or(2000)
             .clamp(100, 10_000);
         let (reply, rx) = oneshot::channel();
-        self.cmd_tx
+        self.primary
+            .cmd_tx
             .send(HubClientCommand::TunnelSpeedTest {
                 upload,
                 duration_ms,
@@ -3461,9 +3976,25 @@ impl HubClientControl {
             .map_err(|_| io::Error::other("hub tunnel speed test reply dropped"))?
     }
 
-    /// Request graceful shutdown of the underlying Hub client session.
+    /// Explicitly interrupt only the paired downlink outer lane while keeping the primary
+    /// control + uplink outer lane alive.
+    pub fn interrupt_downlink(&self) -> io::Result<()> {
+        let Some(sec) = &self.secondary else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "downlink lane interruption requires a paired two-connection hub client",
+            ));
+        };
+        let _ = sec.shutdown_tx.send(true);
+        Ok(())
+    }
+
+    /// Request graceful shutdown of the underlying Hub client session (all lanes).
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.primary.shutdown_tx.send(true);
+        if let Some(sec) = &self.secondary {
+            let _ = sec.shutdown_tx.send(true);
+        }
     }
 }
 
@@ -3472,11 +4003,10 @@ impl HubClientControl {
 pub struct HubClient {
     assigned: AssignedDebugInfo,
     port_handle: FabricPortHandle,
-    telemetry: SharedPeerTelemetry,
-    cmd_tx: mpsc::Sender<HubClientCommand>,
-    is_udp: bool,
-    shutdown_tx: watch::Sender<bool>,
+    primary: HubClientLaneMeta,
+    secondary: Option<HubClientLaneMeta>,
     task: tokio::task::JoinHandle<()>,
+    secondary_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Optional Unix socket protector callback invoked before sending or connecting
@@ -3500,24 +4030,35 @@ fn apply_protector<T: std::os::fd::AsFd>(protector: &MaybeProtector, socket: &T)
 
 impl HubClient {
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub(crate) fn from_parts(
         assigned: AssignedDebugInfo,
         port_handle: FabricPortHandle,
+        carrier: ActiveCarrier,
+        remote: SocketAddr,
         telemetry: SharedPeerTelemetry,
         cmd_tx: mpsc::Sender<HubClientCommand>,
         is_udp: bool,
         shutdown_tx: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
     ) -> Self {
+        let cid = assigned.assigned_cid;
+        let ssrc = assigned.assigned_ssrc;
         Self {
             assigned,
             port_handle,
-            telemetry,
-            cmd_tx,
-            is_udp,
-            shutdown_tx,
+            primary: HubClientLaneMeta {
+                carrier,
+                remote,
+                cid,
+                ssrc,
+                telemetry,
+                cmd_tx,
+                is_udp,
+                shutdown_tx,
+            },
+            secondary: None,
             task,
+            secondary_task: None,
         }
     }
 
@@ -3543,6 +4084,167 @@ impl HubClient {
         protector: Option<HubSocketProtector>,
     ) -> io::Result<Self> {
         Self::connect_inner(config, protector).await
+    }
+
+    /// Connect an opt-in paired two-connection Hub session for one logical peer:
+    /// - `uplink` establishes Lane 0 (`PairedUplink`: authoritative control + client->hub user data).
+    /// - `downlink` establishes Lane 1 (`PairedDownlink`: hub->client user data).
+    ///
+    /// Both outer connections authenticate as the same peer and receive the exact same
+    /// server-assigned peer ID, IP, VRF, domain, and forced VNI placement, failing closed if
+    /// the server disables paired lanes (`allow_paired_lanes == false`) or returns mismatched
+    /// assignments.
+    pub async fn connect_pair(
+        uplink: HubClientConfig,
+        downlink: HubClientConfig,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::connect_pair_inner(uplink, downlink, None).await
+        }
+        #[cfg(not(unix))]
+        {
+            Self::connect_pair_inner(uplink, downlink, ()).await
+        }
+    }
+
+    /// Connect an opt-in paired two-connection Hub session with socket protection (`VpnService.protect()`).
+    #[cfg(unix)]
+    pub async fn connect_pair_with_socket_protector(
+        uplink: HubClientConfig,
+        downlink: HubClientConfig,
+        protector: Option<HubSocketProtector>,
+    ) -> io::Result<Self> {
+        Self::connect_pair_inner(uplink, downlink, protector).await
+    }
+
+    async fn connect_pair_inner(
+        mut uplink: HubClientConfig,
+        mut downlink: HubClientConfig,
+        protector: MaybeProtector,
+    ) -> io::Result<Self> {
+        if uplink.layer != downlink.layer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "paired hub uplink and downlink must share the same packet layer",
+            ));
+        }
+        let mut up_offer = uplink
+            .transport_offer
+            .unwrap_or_else(|| HubClientOffer::for_carrier(uplink.carrier.active_carrier()));
+        up_offer.lane_role = HubLaneRole::PairedUplink;
+        up_offer.capabilities |= l2tunnel_hub::capabilities::PAIRED_LANES;
+        uplink.transport_offer = Some(up_offer);
+
+        let mut dn_offer = downlink
+            .transport_offer
+            .unwrap_or_else(|| HubClientOffer::for_carrier(downlink.carrier.active_carrier()));
+        dn_offer.lane_role = HubLaneRole::PairedDownlink;
+        dn_offer.capabilities |= l2tunnel_hub::capabilities::PAIRED_LANES;
+        downlink.transport_offer = Some(dn_offer);
+
+        #[cfg(unix)]
+        let up_protector = protector.clone();
+        #[cfg(not(unix))]
+        let up_protector = ();
+
+        let up_client = Self::connect_inner(uplink, up_protector).await?;
+        let dn_client = match Self::connect_inner(downlink, protector).await {
+            Ok(c) => c,
+            Err(err) => {
+                up_client.close().await;
+                return Err(err);
+            }
+        };
+
+        let up_role = up_client
+            .assigned
+            .negotiated
+            .map_or(HubLaneRole::FullDuplex, |n| n.lane_role);
+        let dn_role = dn_client
+            .assigned
+            .negotiated
+            .map_or(HubLaneRole::FullDuplex, |n| n.lane_role);
+        if up_role != HubLaneRole::PairedUplink || dn_role != HubLaneRole::PairedDownlink {
+            up_client.close().await;
+            dn_client.close().await;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hub server did not negotiate paired directional lanes",
+            ));
+        }
+        let consistent = up_client.assigned.peer_id == dn_client.assigned.peer_id
+            && up_client.assigned.forced_vni == dn_client.assigned.forced_vni
+            && up_client.assigned.domain_id == dn_client.assigned.domain_id
+            && up_client.assigned.vrf_id == dn_client.assigned.vrf_id
+            && up_client.assigned.assigned_ipv4 == dn_client.assigned.assigned_ipv4
+            && up_client.assigned.assigned_ipv6 == dn_client.assigned.assigned_ipv6
+            && up_client.assigned.isolated == dn_client.assigned.isolated;
+        if !consistent {
+            up_client.close().await;
+            dn_client.close().await;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "paired hub lanes returned inconsistent peer assignments",
+            ));
+        }
+        let port_handle =
+            match FabricPortHandle::combine_paired(up_client.port_handle, dn_client.port_handle) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = up_client.primary.shutdown_tx.send(true);
+                    let _ = dn_client.primary.shutdown_tx.send(true);
+                    let _ = up_client.task.await;
+                    let _ = dn_client.task.await;
+                    return Err(err);
+                }
+            };
+        Ok(Self {
+            assigned: up_client.assigned,
+            port_handle,
+            primary: up_client.primary,
+            secondary: Some(dn_client.primary),
+            task: up_client.task,
+            secondary_task: Some(dn_client.task),
+        })
+    }
+
+    /// Connect a bare-UDP Hub client with an injectable post-handshake send seam and
+    /// explicit [`HubUdpFlowRecoveryConfig`] (for deterministic transient send-error tests).
+    pub async fn connect_udp_with_sender<S>(
+        config: HubClientConfig,
+        send_wire: S,
+        recovery_cfg: HubUdpFlowRecoveryConfig,
+    ) -> io::Result<Self>
+    where
+        S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
+    {
+        let HubClientCarrier::Udp { remote, appearance } = config.carrier else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connect_udp_with_sender requires HubClientCarrier::Udp",
+            ));
+        };
+        #[cfg(unix)]
+        let protector: MaybeProtector = None;
+        #[cfg(not(unix))]
+        let protector: MaybeProtector = ();
+        connect_hub_udp_inner(
+            config.layer,
+            remote,
+            appearance,
+            config.noise_profile,
+            config.client_noise_secret,
+            config.server_noise_public,
+            config.psk,
+            config.member_pkcs8,
+            config.handshake_timeout,
+            config.transport_offer,
+            protector,
+            send_wire,
+            recovery_cfg,
+        )
+        .await
     }
 
     async fn connect_inner(config: HubClientConfig, protector: MaybeProtector) -> io::Result<Self> {
@@ -3695,14 +4397,45 @@ impl HubClient {
         &self.assigned
     }
 
-    /// Live local peer CSR telemetry snapshot (throughput, RTT, drops, Swift FEC/ARQ counters).
+    /// Live local peer CSR telemetry snapshot (merged across paired outer lanes when paired).
     pub fn metrics(&self) -> HubPeerMetrics {
-        self.telemetry.metrics()
+        match &self.secondary {
+            Some(sec) => {
+                merge_lane_metrics(self.primary.telemetry.metrics(), sec.telemetry.metrics())
+            }
+            None => self.primary.telemetry.metrics(),
+        }
     }
 
-    /// Current live negotiated transport profile (updated dynamically on live tuning).
+    /// Current live negotiated transport profile (updated dynamically on live tuning / record switch).
     pub fn negotiated_profile(&self) -> Option<HubNegotiatedProfile> {
-        self.telemetry.negotiated()
+        self.primary.telemetry.negotiated()
+    }
+
+    /// Explicit control/uplink/downlink lane bindings and live states (`active`/`interrupted`/`unbound`).
+    pub fn lane_binding(&self) -> HubPeerBindingSnapshot {
+        build_client_binding_snapshot(
+            self.assigned.peer_id,
+            &self.primary,
+            self.secondary.as_ref(),
+        )
+    }
+
+    /// Recorded typed termination of the primary session, if exited.
+    pub fn termination(&self) -> Option<HubSessionTermination> {
+        self.primary.telemetry.termination()
+    }
+
+    /// Recorded typed termination of the paired downlink lane, if paired and exited.
+    pub fn downlink_termination(&self) -> Option<HubSessionTermination> {
+        self.secondary
+            .as_ref()
+            .and_then(|s| s.telemetry.termination())
+    }
+
+    /// Live bare-UDP same-flow transient send-error recovery snapshot.
+    pub fn flow_recovery(&self) -> HubUdpFlowRecoverySnapshot {
+        self.primary.telemetry.flow_recovery()
     }
 
     /// Send an Ethernet or IP packet through the authenticated hub session.
@@ -3722,19 +4455,7 @@ impl HubClient {
 
     /// Trigger a live UDP source-port rebind (simulating client NAT roaming) for UDP clients.
     pub async fn roam_udp_socket(&self, new_bind: SocketAddr) -> io::Result<()> {
-        if !self.is_udp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "roaming is only supported for UDP hub clients",
-            ));
-        }
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::RoamUdp { new_bind, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        rx.await
-            .map_err(|_| io::Error::other("hub client roam reply dropped"))?
+        self.control().roam_udp_socket(new_bind).await
     }
 
     /// Live-tune FEC ratio, LZ4 compression, internal/path MTU, and wire rate budget
@@ -3750,36 +4471,44 @@ impl HubClient {
         rate_budget_bps: u64,
         timeout: Duration,
     ) -> io::Result<HubNegotiatedProfile> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::LiveTune {
+        self.control()
+            .live_tune(
                 fec_num,
                 fec_den,
                 compression,
                 device_mtu,
                 path_mtu,
                 rate_budget_bps,
-                reply,
-            })
+                timeout,
+            )
             .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
+    }
+
+    /// Request independent live send and receive wire rate budgets (in bits/s).
+    pub async fn set_rate_budget(
+        &self,
+        send_rate_bps: u64,
+        receive_rate_bps: u64,
+        timeout: Duration,
+    ) -> io::Result<(u64, u64)> {
+        self.control()
+            .set_rate_budget(send_rate_bps, receive_rate_bps, timeout)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub live tuning timed out"))?
-            .map_err(|_| io::Error::other("hub live tuning reply dropped"))?
+    }
+
+    /// Live-switch the active cataloged record family (`Direct`, `SwiftArq`, `SwiftFec`,
+    /// `Aligned`, `Packed`) and per-direction logical MUX layout within this established session.
+    pub async fn switch_record_profile(
+        &self,
+        spec: HubRecordProfileSpec,
+        timeout: Duration,
+    ) -> io::Result<(u32, HubNegotiatedProfile)> {
+        self.control().switch_record_profile(spec, timeout).await
     }
 
     /// Query remote Hub server CSR metrics for this peer over the authenticated in-band control channel.
     pub async fn request_remote_meters(&self, timeout: Duration) -> io::Result<HubPeerMetrics> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::RemoteMeters { reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub remote meters timed out"))?
-            .map_err(|_| io::Error::other("hub remote meters reply dropped"))?
+        self.control().request_remote_meters(timeout).await
     }
 
     /// Switch active UDP cover appearance (`quic-like` <-> `media-like` <-> `tls-like`) live without reconnecting.
@@ -3788,21 +4517,7 @@ impl HubClient {
         appearance: Appearance,
         timeout: Duration,
     ) -> io::Result<()> {
-        if !self.is_udp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "live UDP cover switching is only supported for UDP hub clients",
-            ));
-        }
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::SwitchUdpCover { appearance, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub cover switch timed out"))?
-            .map_err(|_| io::Error::other("hub cover switch reply dropped"))?
+        self.control().switch_udp_cover(appearance, timeout).await
     }
 
     /// Execute an in-band tunnel ping test (`count` probes) without touching TUN/TAP.
@@ -3811,15 +4526,7 @@ impl HubClient {
         count: u32,
         timeout: Duration,
     ) -> io::Result<HubTunnelPingResult> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::TunnelPing { count, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub tunnel ping timed out"))?
-            .map_err(|_| io::Error::other("hub tunnel ping reply dropped"))?
+        self.control().tunnel_ping(count, timeout).await
     }
 
     /// Execute an in-band tunnel speed test (`upload = true` or `download = false`) without touching TUN/TAP.
@@ -3829,41 +4536,68 @@ impl HubClient {
         duration: Duration,
         timeout: Duration,
     ) -> io::Result<HubTunnelSpeedResult> {
-        let duration_ms = u64::try_from(duration.as_millis())
-            .unwrap_or(2000)
-            .clamp(100, 10_000);
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubClientCommand::TunnelSpeedTest {
-                upload,
-                duration_ms,
-                reply,
-            })
+        self.control()
+            .tunnel_speed_test(upload, duration, timeout)
             .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "hub tunnel speed test timed out")
-            })?
-            .map_err(|_| io::Error::other("hub tunnel speed test reply dropped"))?
+    }
+
+    /// Explicitly interrupt only the paired downlink lane while keeping control + uplink alive.
+    pub fn interrupt_downlink(&self) -> io::Result<()> {
+        self.control().interrupt_downlink()
     }
 
     /// Return a cloneable live control & telemetry handle for concurrent API/UI operations.
     pub fn control(&self) -> HubClientControl {
         HubClientControl {
             assigned: Arc::new(self.assigned.clone()),
-            telemetry: self.telemetry.clone(),
-            cmd_tx: self.cmd_tx.clone(),
-            is_udp: self.is_udp,
-            shutdown_tx: self.shutdown_tx.clone(),
+            primary: self.primary.clone(),
+            secondary: self.secondary.clone(),
         }
+    }
+
+    /// Await natural termination of the primary session task without forcing shutdown first,
+    /// cleaning up any paired secondary lane and returning the typed [`HubSessionTermination`].
+    pub async fn wait_for_termination(self) -> HubSessionTermination {
+        let _ = self.task.await;
+        if let Some(sec) = &self.secondary {
+            let _ = sec.shutdown_tx.send(true);
+        }
+        if let Some(sec_task) = self.secondary_task {
+            let _ = sec_task.await;
+        }
+        self.primary
+            .telemetry
+            .termination()
+            .unwrap_or(HubSessionTermination {
+                reason: HubSessionExitReason::PeerClosed,
+                since_last_authenticated_rx_micros: 0,
+                session_uptime_micros: 0,
+            })
+    }
+
+    /// Close this client session cleanly and return its recorded [`HubSessionTermination`].
+    pub async fn close_with_reason(self) -> HubSessionTermination {
+        let _ = self.primary.shutdown_tx.send(true);
+        if let Some(sec) = &self.secondary {
+            let _ = sec.shutdown_tx.send(true);
+        }
+        let _ = self.task.await;
+        if let Some(sec_task) = self.secondary_task {
+            let _ = sec_task.await;
+        }
+        self.primary
+            .telemetry
+            .termination()
+            .unwrap_or(HubSessionTermination {
+                reason: HubSessionExitReason::Shutdown,
+                since_last_authenticated_rx_micros: 0,
+                session_uptime_micros: 0,
+            })
     }
 
     /// Close this client session cleanly.
     pub async fn close(self) {
-        let _ = self.shutdown_tx.send(true);
-        let _ = self.task.await;
+        let _ = self.close_with_reason().await;
     }
 }
 
@@ -3881,6 +4615,43 @@ async fn connect_hub_udp(
     transport_offer: Option<HubClientOffer>,
     protector: MaybeProtector,
 ) -> io::Result<HubClient> {
+    connect_hub_udp_inner(
+        layer,
+        remote,
+        appearance,
+        noise_profile,
+        client_noise_secret,
+        server_noise_public,
+        psk,
+        member_pkcs8,
+        handshake_timeout,
+        transport_offer,
+        protector,
+        |sock, buf, dst| sock.try_send_to(buf, dst),
+        HubUdpFlowRecoveryConfig::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_hub_udp_inner<S>(
+    layer: PacketLayer,
+    remote: SocketAddr,
+    appearance: Appearance,
+    noise_profile: NoiseProfile,
+    client_noise_secret: Zeroizing<[u8; 32]>,
+    server_noise_public: PeerKey,
+    psk: Option<Zeroizing<[u8; 32]>>,
+    member_pkcs8: Zeroizing<Vec<u8>>,
+    handshake_timeout: Duration,
+    transport_offer: Option<HubClientOffer>,
+    protector: MaybeProtector,
+    send_wire: S,
+    recovery_cfg: HubUdpFlowRecoveryConfig,
+) -> io::Result<HubClient>
+where
+    S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
+{
     let bind_addr: SocketAddr = if remote.is_ipv6() {
         "[::]:0".parse().map_err(io::Error::other)?
     } else {
@@ -4208,7 +4979,7 @@ async fn connect_hub_udp(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4219,7 +4990,7 @@ async fn connect_hub_udp(
     let server_ssrc = assigned.assigned_ssrc.0;
 
     let task = tokio::spawn(async move {
-        session_runner::run_udp_client_session(
+        let _ = session_runner::run_udp_client_session_with_sender(
             socket,
             remote,
             sess_cover,
@@ -4241,6 +5012,8 @@ async fn connect_hub_udp(
                     Ok(())
                 }
             },
+            send_wire,
+            recovery_cfg,
             task_telemetry,
             cmd_rx,
             shutdown_rx,
@@ -4248,15 +5021,17 @@ async fn connect_hub_udp(
         .await;
     });
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        active_carrier_for_appearance(appearance),
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: true,
+        true,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4325,6 +5100,7 @@ async fn connect_hub_tcp(
     if tls.fragment_hello() {
         return connect_hub_tcp_fragmented(
             tcp,
+            remote,
             layer,
             tls,
             server_name,
@@ -4441,7 +5217,7 @@ async fn connect_hub_tcp(
     let use_raw_capsule = negotiated
         .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let mut pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let to_fabric = vport.to_fabric_sender();
@@ -4535,15 +5311,17 @@ async fn connect_hub_tcp(
         })
     };
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::TcpTls,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: false,
+        false,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4649,7 +5427,7 @@ async fn connect_hub_quic(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let to_fabric = vport.to_fabric_sender();
@@ -4697,15 +5475,17 @@ async fn connect_hub_quic(
         }
     });
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::Quic,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: false,
+        false,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5027,7 +5807,7 @@ async fn connect_hub_openvpn(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5062,15 +5842,17 @@ async fn connect_hub_openvpn(
         .await;
     });
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::OpenVpnLike,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: true,
+        true,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5111,7 +5893,7 @@ async fn run_udp_obfs_demux_loop(
     let mut completed: HashMap<[u8; 16], CompletedUdpConfirmation> = HashMap::new();
     let mut seen_m1 = SeenM1Cache::default();
     let mut active_by_cid: HashMap<u64, UdpPeerHandle> = HashMap::new();
-    let mut active_by_peer: HashMap<HubPeerId, UdpPeerHandle> = HashMap::new();
+    let mut active_by_peer: HashMap<(HubPeerId, HubLaneId), UdpPeerHandle> = HashMap::new();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -5244,13 +6026,17 @@ async fn run_udp_obfs_demux_loop(
                                     } else {
                                         None
                                     };
-                                    let neg = HubNegotiatedProfile::negotiate(
-                                        offer.as_ref(),
-                                        &transport_policy,
-                                        record.quotas.max_bps,
-                                        ActiveCarrier::UdpObfs,
-                                        None,
-                                    );
+                                    let neg = if let Some(ref cli_offer) = offer {
+                                        Some(HubNegotiatedProfile::negotiate(
+                                            Some(cli_offer),
+                                            &transport_policy,
+                                            record.quotas.max_bps,
+                                            ActiveCarrier::UdpObfs,
+                                            None,
+                                        )?)
+                                    } else {
+                                        None
+                                    };
                                     let debug_info = make_assigned_debug_info(
                                         record,
                                         assigned_cid,
@@ -5355,13 +6141,6 @@ async fn run_udp_obfs_demux_loop(
                             let Ok(crypto) = HubDataCrypto::from_root(&mut root, suite) else {
                                 continue;
                             };
-                            let Ok(pipeline) = HubSessionPipeline::new(
-                                mode.packet_layer(),
-                                pend.negotiated,
-                                now_micros,
-                            ) else {
-                                continue;
-                            };
                             let Some(record) = registry
                                 .read()
                                 .ok()
@@ -5369,6 +6148,17 @@ async fn run_udp_obfs_demux_loop(
                             else {
                                 continue;
                             };
+                            let Ok(pipeline) = HubSessionPipeline::new_with_role(
+                                mode.packet_layer(),
+                                pend.negotiated,
+                                now_micros,
+                                false,
+                                record.quotas.max_bps,
+                            ) else {
+                                continue;
+                            };
+                            let lane_role = pipeline.lane_role();
+                            let lane_id = lane_role.lane_id();
                             let port_cap = record
                                 .quotas
                                 .max_port_queue_packets
@@ -5378,44 +6168,77 @@ async fn run_udp_obfs_demux_loop(
                                 continue;
                             };
                             let port_sender = handle.sender_clone();
-                            let active_sess = match sessions.lock() {
-                                Ok(mut guard) => match guard.activate(
+                            let (active_sess, displaced, keep_companion) = match sessions.lock() {
+                                Ok(mut guard) => match guard.activate_lane(
                                     pend.peer_id,
+                                    lane_role,
                                     pend.cid,
                                     pend.ssrc,
                                     ActiveCarrier::UdpObfs,
+                                    HubLaneTransportChannel::for_negotiated(
+                                        ActiveCarrier::UdpObfs,
+                                        pend.negotiated.as_ref(),
+                                    ),
                                     src_addr,
                                     now_micros,
                                 ) {
-                                    Ok((s, _)) => s,
+                                    Ok((s, disp)) => {
+                                        let companion = guard.peer_lanes(pend.peer_id).len() > 1;
+                                        (s, disp, companion)
+                                    }
                                     Err(_) => continue,
                                 },
                                 Err(_) => continue,
                             };
                             let peer_id = pend.peer_id;
                             let generation = active_sess.generation;
-                            let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, generation);
+                            let cancel_rx = register_peer_cancel_lane(
+                                &peer_cancels,
+                                peer_id,
+                                lane_id,
+                                generation,
+                                &displaced,
+                            );
                             let telemetry = SharedPeerTelemetry::new(pend.negotiated);
-                            register_peer_telemetry(&peer_telemetry, peer_id, generation, telemetry.clone());
+                            register_peer_telemetry_lane(
+                                &peer_telemetry,
+                                peer_id,
+                                lane_id,
+                                generation,
+                                telemetry.clone(),
+                                &displaced,
+                            );
                             let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(port_cap);
-                            if let Some(old) = active_by_peer.remove(&peer_id) {
+                            for old_sess in &displaced {
+                                if let Some(old) =
+                                    active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id))
+                                {
+                                    active_by_cid.remove(&old.cid.0);
+                                }
+                            }
+                            if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
                                 active_by_cid.remove(&old.cid.0);
                             }
                             let peer_handle = UdpPeerHandle {
                                 peer_id,
+                                lane_id,
                                 cid: pend.cid,
                                 ssrc: pend.ssrc,
                                 ovpn_pid: 0,
                                 ingress_tx,
                             };
                             active_by_cid.insert(pend.cid.0, peer_handle.clone());
-                            active_by_peer.insert(peer_id, peer_handle);
+                            active_by_peer.insert((peer_id, lane_id), peer_handle);
 
                             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
                             let _ = fabric_tx
-                                .send(FabricCommand::AttachClient {
+                                .send(FabricCommand::AttachClientLane {
                                     record: Box::new(record),
-                                    port_sender,
+                                    lane_role,
+                                    port_sender: lane_role
+                                        .carries_downlink_data()
+                                        .then_some(port_sender),
+                                    keep_companion,
                                     ready: ready_tx,
                                 })
                                 .await;
@@ -5469,21 +6292,16 @@ async fn run_udp_obfs_demux_loop(
                                 if aerr > 0 {
                                     s_stats.rx_aead_open_errors.fetch_add(aerr, Ordering::Relaxed);
                                 }
-                                clear_peer_cancel_if_gen(&s_cancels, peer_id, generation);
-                                clear_peer_telemetry_if_gen(&s_telem, peer_id, generation);
-                                let detach = s_sess.lock().ok().is_some_and(|mut g| {
-                                    if g.get_peer(peer_id)
-                                        .is_some_and(|s| s.generation == generation)
-                                    {
-                                        g.remove_peer(peer_id);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                                if detach {
-                                    let _ = s_ftx.send(FabricCommand::DetachClient { peer_id }).await;
-                                }
+                                finish_server_lane_cleanup(
+                                    &s_sess,
+                                    &s_cancels,
+                                    &s_telem,
+                                    &s_ftx,
+                                    peer_id,
+                                    lane_id,
+                                    generation,
+                                )
+                                .await;
                             });
 
                             let mut sconf_body = Vec::with_capacity(21 + fs.bytes);
@@ -5501,6 +6319,7 @@ async fn run_udp_obfs_demux_loop(
                                         c_conf_digest,
                                         s_conf_wire,
                                         peer_id,
+                                        lane_id,
                                         generation,
                                         remote_addr: src_addr,
                                         created: Instant::now(),
@@ -5746,7 +6565,7 @@ async fn connect_hub_udp_obfs(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5782,15 +6601,17 @@ async fn connect_hub_udp_obfs(
         .await;
     });
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::UdpObfs,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: true,
+        true,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 fn build_hub_https_config(
@@ -5816,6 +6637,7 @@ fn build_hub_https_config(
 #[allow(clippy::too_many_arguments)]
 async fn connect_hub_tcp_fragmented(
     tcp: TcpStream,
+    remote: SocketAddr,
     layer: PacketLayer,
     tls: ClientTls,
     server_name: &str,
@@ -5909,7 +6731,7 @@ async fn connect_hub_tcp_fragmented(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let to_fabric = vport.to_fabric_sender();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5934,15 +6756,17 @@ async fn connect_hub_tcp_fragmented(
         )
         .await;
     });
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::TcpTls,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: false,
+        false,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6024,13 +6848,17 @@ async fn handle_https_client(
             } else {
                 None
             };
-            let neg = HubNegotiatedProfile::negotiate(
-                offer.as_ref(),
-                &transport_policy,
-                record.quotas.max_bps,
-                ActiveCarrier::HttpsH2,
-                None,
-            );
+            let neg = if let Some(ref cli_offer) = offer {
+                Some(HubNegotiatedProfile::negotiate(
+                    Some(cli_offer),
+                    &transport_policy,
+                    record.quotas.max_bps,
+                    ActiveCarrier::HttpsH2,
+                    None,
+                )?)
+            } else {
+                None
+            };
             let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
             let meta = debug_info.encode().ok()?;
             let policy_digest = policy_digest_from_metadata(&meta);
@@ -6065,14 +6893,21 @@ async fn handle_https_client(
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut root = est.root;
     let suite = negotiated.map_or(HubProtectionSuite::OuterTransportOnly, |n| n.protection);
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(mode.packet_layer(), negotiated, 0)?;
-
     let record = registry
         .read()
         .ok()
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
+    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
+    let pipeline = HubSessionPipeline::new_with_role(
+        mode.packet_layer(),
+        negotiated,
+        0,
+        false,
+        record.quotas.max_bps,
+    )?;
+    let lane_role = pipeline.lane_role();
+    let lane_id = lane_role.lane_id();
     let port_cap = record
         .quotas
         .max_port_queue_packets
@@ -6081,28 +6916,47 @@ async fn handle_https_client(
     let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
     let port_sender = handle.sender_clone();
 
-    let active_sess = sessions
-        .lock()
-        .map_err(|_| io::Error::other("session lock poisoned"))?
-        .activate(
-            peer_id,
-            cid,
-            ssrc,
-            ActiveCarrier::HttpsH2,
-            remote_addr,
-            now_micros,
-        )
-        .map_err(|e| io::Error::other(format!("{e:?}")))?
-        .0;
+    let (active_sess, displaced, keep_companion) = {
+        let mut guard = sessions
+            .lock()
+            .map_err(|_| io::Error::other("session lock poisoned"))?;
+        let (sess, disp) = guard
+            .activate_lane(
+                peer_id,
+                lane_role,
+                cid,
+                ssrc,
+                ActiveCarrier::HttpsH2,
+                HubLaneTransportChannel::for_negotiated(
+                    ActiveCarrier::HttpsH2,
+                    negotiated.as_ref(),
+                ),
+                remote_addr,
+                now_micros,
+            )
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let companion = guard.peer_lanes(peer_id).len() > 1;
+        (sess, disp, companion)
+    };
     let generation = active_sess.generation;
-    let cancel_rx = register_peer_cancel(&peer_cancels, peer_id, generation);
+    let cancel_rx =
+        register_peer_cancel_lane(&peer_cancels, peer_id, lane_id, generation, &displaced);
     let telemetry = SharedPeerTelemetry::new(negotiated);
-    register_peer_telemetry(&peer_telemetry, peer_id, generation, telemetry.clone());
+    register_peer_telemetry_lane(
+        &peer_telemetry,
+        peer_id,
+        lane_id,
+        generation,
+        telemetry.clone(),
+        &displaced,
+    );
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let _ = fabric_tx
-        .send(FabricCommand::AttachClient {
+        .send(FabricCommand::AttachClientLane {
             record: Box::new(record),
-            port_sender,
+            lane_role,
+            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
+            keep_companion,
             ready: ready_tx,
         })
         .await;
@@ -6128,23 +6982,16 @@ async fn handle_https_client(
     )
     .await;
 
-    clear_peer_cancel_if_gen(&peer_cancels, peer_id, generation);
-    clear_peer_telemetry_if_gen(&peer_telemetry, peer_id, generation);
-    let detach = sessions.lock().ok().is_some_and(|mut g| {
-        if g.get_peer(peer_id)
-            .is_some_and(|s| s.generation == generation)
-        {
-            g.remove_peer(peer_id);
-            true
-        } else {
-            false
-        }
-    });
-    if detach {
-        let _ = fabric_tx
-            .send(FabricCommand::DetachClient { peer_id })
-            .await;
-    }
+    finish_server_lane_cleanup(
+        &sessions,
+        &peer_cancels,
+        &peer_telemetry,
+        &fabric_tx,
+        peer_id,
+        lane_id,
+        generation,
+    )
+    .await;
     Ok(())
 }
 
@@ -6281,7 +7128,7 @@ async fn connect_hub_https(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::OuterTransportOnly, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new(layer, negotiated, 0)?;
+    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let to_fabric = vport.to_fabric_sender();
@@ -6308,15 +7155,17 @@ async fn connect_hub_https(
         .await;
     });
 
-    Ok(HubClient {
+    Ok(HubClient::from_parts(
         assigned,
         port_handle,
+        ActiveCarrier::HttpsH2,
+        remote,
         telemetry,
         cmd_tx,
-        is_udp: false,
+        false,
         shutdown_tx,
         task,
-    })
+    ))
 }
 
 #[cfg(test)]

@@ -39,6 +39,10 @@ pub const MAX_HUB_PATH_MTU: u16 = 9000;
 pub const MAX_HUB_FEC_DENOMINATOR: u16 = 256;
 /// Maximum allowed rate budget in bits/s (`10 Gbit/s`).
 pub const MAX_HUB_RATE_BUDGET_BPS: u64 = 10_000_000_000;
+/// Maximum per-direction logical MUX channels in a Hub session (distinct from outer connections).
+pub const MAX_HUB_MUX_CHANNELS: u8 = 16;
+/// Maximum simultaneous authenticated outer connections (lanes) for one paired logical Hub peer.
+pub const MAX_HUB_LANES_PER_PEER: u8 = 2;
 
 /// Bitmask constants for Hub v2 negotiated transport capabilities.
 pub mod capabilities {
@@ -68,6 +72,12 @@ pub mod capabilities {
     pub const TCP_RAW_CAPSULE: u32 = 1 << 10;
     /// Support authenticated UTC timestamp replay protection inside Noise M1 (`L2HC` v2).
     pub const REPLAY_TIMESTAMP: u32 = 1 << 11;
+    /// Support opt-in paired half-duplex outer connections (2 authenticated outer flows for 1 peer).
+    pub const PAIRED_LANES: u32 = 1 << 12;
+    /// Support independent live send and receive wire rate budgets (`RateBudgetRequest`/`Ack`).
+    pub const ASYMMETRIC_RATE_BUDGET: u32 = 1 << 13;
+    /// Support per-direction logical MUX channel layouts and live cataloged record-family switching.
+    pub const LOGICAL_MUX_CATALOG: u32 = 1 << 14;
 
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
@@ -81,7 +91,126 @@ pub mod capabilities {
         | COALESCED_STREAM
         | COMPACT_SUITES
         | TCP_RAW_CAPSULE
-        | REPLAY_TIMESTAMP;
+        | REPLAY_TIMESTAMP
+        | PAIRED_LANES
+        | ASYMMETRIC_RATE_BUDGET
+        | LOGICAL_MUX_CATALOG;
+}
+
+/// Authenticated outer-connection lane role for one Hub peer.
+///
+/// Ordinary single-connection peers use [`Self::FullDuplex`] (lane 0), preserving atomic
+/// reconnect/replacement. Opt-in paired peers bind two authenticated outer connections to
+/// one logical peer identity: [`Self::PairedUplink`] (lane 0: primary control + client->hub
+/// data) and [`Self::PairedDownlink`] (lane 1: hub->client data).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum HubLaneRole {
+    /// Single outer connection carrying bidirectional data and in-band control (default).
+    #[default]
+    FullDuplex = 0,
+    /// Opt-in paired primary outer connection carrying in-band control and client->hub data (lane 0).
+    PairedUplink = 1,
+    /// Opt-in paired secondary outer connection carrying hub->client data (lane 1).
+    PairedDownlink = 2,
+}
+
+impl HubLaneRole {
+    /// Decode wire tag byte.
+    pub fn from_wire(byte: u8) -> Result<Self, HubError> {
+        match byte {
+            0 => Ok(Self::FullDuplex),
+            1 => Ok(Self::PairedUplink),
+            2 => Ok(Self::PairedDownlink),
+            _ => Err(HubError::MalformedMetadata),
+        }
+    }
+
+    /// Canonical CLI/API string label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDuplex => "full-duplex",
+            Self::PairedUplink => "paired-uplink",
+            Self::PairedDownlink => "paired-downlink",
+        }
+    }
+
+    /// Parse canonical CLI/API string label.
+    pub fn parse_str(s: &str) -> Result<Self, HubError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full-duplex" | "full" | "single" => Ok(Self::FullDuplex),
+            "paired-uplink" | "uplink" | "primary" => Ok(Self::PairedUplink),
+            "paired-downlink" | "downlink" | "secondary" => Ok(Self::PairedDownlink),
+            _ => Err(HubError::InvalidConfig),
+        }
+    }
+
+    /// Numeric lane slot owned by this role (`0` for primary/full-duplex, `1` for paired downlink).
+    pub const fn lane_id(self) -> crate::HubLaneId {
+        match self {
+            Self::FullDuplex | Self::PairedUplink => crate::HubLaneId::PRIMARY,
+            Self::PairedDownlink => crate::HubLaneId::SECONDARY,
+        }
+    }
+
+    /// Whether this role participates in opt-in two-connection peer pairing.
+    pub const fn is_paired(self) -> bool {
+        matches!(self, Self::PairedUplink | Self::PairedDownlink)
+    }
+
+    /// Whether this outer connection is the peer's primary in-band control lane.
+    pub const fn carries_control(self) -> bool {
+        matches!(self, Self::FullDuplex | Self::PairedUplink)
+    }
+
+    /// Whether this outer connection carries client->hub payload data.
+    pub const fn carries_uplink_data(self) -> bool {
+        matches!(self, Self::FullDuplex | Self::PairedUplink)
+    }
+
+    /// Whether this outer connection carries hub->client payload data.
+    pub const fn carries_downlink_data(self) -> bool {
+        matches!(self, Self::FullDuplex | Self::PairedDownlink)
+    }
+}
+
+/// Flow-to-logical-MUX-channel mapping policy (distinct from outer carrier lanes).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum HubMuxMapping {
+    /// Deterministic CRC32 normalized-tuple hash into `0..channels`.
+    #[default]
+    Crc32 = 0,
+    /// Connection round-robin assignment across logical MUX channels.
+    ConnectionRoundRobin = 1,
+}
+
+impl HubMuxMapping {
+    /// Decode wire tag byte.
+    pub fn from_wire(byte: u8) -> Result<Self, HubError> {
+        match byte {
+            0 => Ok(Self::Crc32),
+            1 => Ok(Self::ConnectionRoundRobin),
+            _ => Err(HubError::MalformedMetadata),
+        }
+    }
+
+    /// Canonical CLI/API string label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crc32 => "crc32",
+            Self::ConnectionRoundRobin => "connection-rr",
+        }
+    }
+
+    /// Parse canonical CLI/API string label.
+    pub fn parse_str(s: &str) -> Result<Self, HubError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "crc32" | "hash" => Ok(Self::Crc32),
+            "connection-rr" | "connection_round_robin" | "rr" => Ok(Self::ConnectionRoundRobin),
+            _ => Err(HubError::InvalidConfig),
+        }
+    }
 }
 
 /// Policy controlling single-connection raw TCP capsule takeover on `--carrier tcp`.
@@ -132,6 +261,10 @@ pub enum HubDataPlaneMode {
     /// `l2tunnel-swift` packed-stream ARQ + SIMD GF(2^8) Reed-Solomon FEC (default for lossy/high-BDP datagrams).
     #[default]
     SwiftFec = 2,
+    /// Common-style aligned-record endpoint (`l2tunnel-aligned::Endpoint`) with per-direction logical MUX + Cauchy FEC/ARQ.
+    Aligned = 3,
+    /// Common-style packed-record endpoint (`l2tunnel-aligned::packed::Endpoint`) with unit aggregation + per-direction logical MUX + Cauchy FEC/ARQ.
+    Packed = 4,
 }
 
 impl HubDataPlaneMode {
@@ -141,6 +274,8 @@ impl HubDataPlaneMode {
             0 => Ok(Self::Direct),
             1 => Ok(Self::SwiftArq),
             2 => Ok(Self::SwiftFec),
+            3 => Ok(Self::Aligned),
+            4 => Ok(Self::Packed),
             _ => Err(HubError::MalformedMetadata),
         }
     }
@@ -151,6 +286,8 @@ impl HubDataPlaneMode {
             Self::Direct => "direct",
             Self::SwiftArq => "swift-arq",
             Self::SwiftFec => "swift-fec",
+            Self::Aligned => "aligned",
+            Self::Packed => "packed",
         }
     }
 
@@ -160,6 +297,8 @@ impl HubDataPlaneMode {
             "direct" => Ok(Self::Direct),
             "swift-arq" | "arq" => Ok(Self::SwiftArq),
             "swift-fec" | "swift" | "fec" => Ok(Self::SwiftFec),
+            "aligned" | "aligned-fec" => Ok(Self::Aligned),
+            "packed" | "packed-fec" => Ok(Self::Packed),
             _ => Err(HubError::InvalidConfig),
         }
     }
@@ -289,6 +428,14 @@ pub struct HubClientOffer {
     pub timestamp_secs: u64,
     /// Optional 64-bit random client handshake salt paired with `timestamp_secs` (`L2HC` v2).
     pub handshake_salt: [u8; 8],
+    /// Requested outer-connection lane role (`FullDuplex` default, or opt-in `PairedUplink`/`PairedDownlink`).
+    pub lane_role: HubLaneRole,
+    /// Requested client->hub logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub tx_mux_channels: u8,
+    /// Requested hub->client logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub rx_mux_channels: u8,
+    /// Requested logical MUX flow-to-channel mapping policy.
+    pub mux_mapping: HubMuxMapping,
 }
 
 impl Default for HubClientOffer {
@@ -308,6 +455,10 @@ impl Default for HubClientOffer {
             idle_timeout_secs: 90,
             timestamp_secs: 0,
             handshake_salt: [0; 8],
+            lane_role: HubLaneRole::FullDuplex,
+            tx_mux_channels: 1,
+            rx_mux_channels: 1,
+            mux_mapping: HubMuxMapping::Crc32,
         }
     }
 }
@@ -371,6 +522,10 @@ impl HubClientOffer {
             || self.rate_budget_bps > MAX_HUB_RATE_BUDGET_BPS
             || self.keepalive_secs > 300
             || self.idle_timeout_secs > 3600
+            || self.tx_mux_channels == 0
+            || self.tx_mux_channels > MAX_HUB_MUX_CHANNELS
+            || self.rx_mux_channels == 0
+            || self.rx_mux_channels > MAX_HUB_MUX_CHANNELS
         {
             return Err(HubError::InvalidConfig);
         }
@@ -390,12 +545,21 @@ impl HubClientOffer {
         out[12..14].copy_from_slice(&self.fec_numerator.to_be_bytes());
         out[14..16].copy_from_slice(&self.fec_denominator.to_be_bytes());
         out[16] = self.swift_window;
-        out[17] = 0; // reserved
+        out[17] = (self.lane_role as u8) | ((self.mux_mapping as u8) << 4);
         out[18..20].copy_from_slice(&self.device_mtu.to_be_bytes());
         out[20..22].copy_from_slice(&self.path_mtu.to_be_bytes());
         out[22..24].copy_from_slice(&self.keepalive_secs.to_be_bytes());
         out[24..26].copy_from_slice(&self.idle_timeout_secs.to_be_bytes());
-        out[26..28].copy_from_slice(&0u16.to_be_bytes()); // reserved
+        out[26] = if self.tx_mux_channels <= 1 {
+            0
+        } else {
+            self.tx_mux_channels
+        };
+        out[27] = if self.rx_mux_channels <= 1 {
+            0
+        } else {
+            self.rx_mux_channels
+        };
         out[28..36].copy_from_slice(&self.rate_budget_bps.to_be_bytes());
         Ok(out)
     }
@@ -445,6 +609,10 @@ impl HubClientOffer {
             }
             _ => return Err(HubError::MalformedMetadata),
         };
+        let lane_role = HubLaneRole::from_wire(input[17] & 0x0f)?;
+        let mux_mapping = HubMuxMapping::from_wire(input[17] >> 4)?;
+        let tx_mux_channels = if input[26] == 0 { 1 } else { input[26] };
+        let rx_mux_channels = if input[27] == 0 { 1 } else { input[27] };
         let offer = Self {
             preferred_mode: HubDataPlaneMode::from_wire(input[5])?,
             preferred_protection: HubProtectionSuite::from_wire(input[6])?,
@@ -463,6 +631,10 @@ impl HubClientOffer {
             ]),
             timestamp_secs,
             handshake_salt,
+            lane_role,
+            tx_mux_channels,
+            rx_mux_channels,
+            mux_mapping,
         };
         offer.validate().map_err(|_| HubError::MalformedMetadata)?;
         Ok(offer)
@@ -496,8 +668,12 @@ pub struct HubServerTransportPolicy {
     pub udp_replay_window_secs: u64,
     /// Reject UDP `M1` handshakes lacking a valid `L2HC` v2 timestamp (default `false` for v0.3.0/v1 compatibility).
     pub require_m1_timestamp: bool,
-    /// Controls single-connection raw TCP capsule takeover on `--carrier tcp` (default `Auto`).
+    /// Controls single-connection raw TCP capsule takeover on `--carrier tcp` (default `Off`).
     pub tcp_raw_capsule: TcpRawCapsuleMode,
+    /// Allow clients to opt into two paired directional outer connections for one logical peer.
+    pub allow_paired_lanes: bool,
+    /// Allow clients to negotiate per-direction logical MUX channel counts and switch cataloged record families (`Aligned`/`Packed`).
+    pub allow_record_catalog: bool,
 }
 
 impl Default for HubServerTransportPolicy {
@@ -516,6 +692,8 @@ impl Default for HubServerTransportPolicy {
             udp_replay_window_secs: 120,
             require_m1_timestamp: false,
             tcp_raw_capsule: TcpRawCapsuleMode::Off,
+            allow_paired_lanes: true,
+            allow_record_catalog: true,
         }
     }
 }
@@ -546,12 +724,22 @@ pub struct HubNegotiatedProfile {
     pub path_mtu: u16,
     /// Effective max payload bytes per outer datagram (`512..=9000`).
     pub max_datagram_payload: u16,
-    /// Effective wire rate budget in bits/s (`0` = uncapped).
+    /// Effective client->hub (uplink) wire rate budget in bits/s (`0` = uncapped).
     pub rate_budget_bps: u64,
+    /// Effective hub->client (downlink) wire rate budget in bits/s (`0` = uncapped).
+    pub receive_rate_budget_bps: u64,
     /// Effective keepalive interval in seconds (`0` = disabled).
     pub keepalive_secs: u16,
     /// Effective dead-peer idle timeout in seconds (`0` = disabled).
     pub idle_timeout_secs: u16,
+    /// Effective outer-connection lane role (`FullDuplex`, `PairedUplink`, or `PairedDownlink`).
+    pub lane_role: HubLaneRole,
+    /// Effective client->hub logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub tx_mux_channels: u8,
+    /// Effective hub->client logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub rx_mux_channels: u8,
+    /// Effective logical MUX flow-to-channel mapping policy.
+    pub mux_mapping: HubMuxMapping,
 }
 
 impl HubNegotiatedProfile {
@@ -591,6 +779,18 @@ impl HubNegotiatedProfile {
         if policy.tcp_raw_capsule == TcpRawCapsuleMode::Off {
             caps &= !capabilities::TCP_RAW_CAPSULE;
         }
+        if !policy.allow_paired_lanes {
+            caps &= !capabilities::PAIRED_LANES;
+        }
+        if !policy.allow_record_catalog {
+            caps &= !capabilities::LOGICAL_MUX_CATALOG;
+        }
+        // Fail closed when a client explicitly requests a paired directional lane
+        // and either side has not enabled `PAIRED_LANES`.
+        if offer.lane_role.is_paired() && (caps & capabilities::PAIRED_LANES) == 0 {
+            return None;
+        }
+        let lane_role = offer.lane_role;
 
         let use_quic_datagram =
             carrier == ActiveCarrier::Quic && (caps & capabilities::QUIC_DATAGRAM) != 0;
@@ -598,7 +798,10 @@ impl HubNegotiatedProfile {
         let use_tcp_raw_capsule = carrier == ActiveCarrier::TcpTls
             && (caps & capabilities::TCP_RAW_CAPSULE) != 0
             && (caps & capabilities::SWIFT_ENGINE) != 0
-            && offer.preferred_mode != HubDataPlaneMode::Direct;
+            && !matches!(
+                offer.preferred_mode,
+                HubDataPlaneMode::Direct | HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed
+            );
         if !use_tcp_raw_capsule {
             caps &= !capabilities::TCP_RAW_CAPSULE;
         } else {
@@ -639,11 +842,30 @@ impl HubNegotiatedProfile {
             | ActiveCarrier::RawPacket => true,
         };
 
-        let mode = if supports_swift_carrier && (caps & capabilities::SWIFT_ENGINE) != 0 {
-            offer.preferred_mode
-        } else {
-            HubDataPlaneMode::Direct
+        let mode = match offer.preferred_mode {
+            HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed
+                if (caps & capabilities::LOGICAL_MUX_CATALOG) != 0 =>
+            {
+                offer.preferred_mode
+            }
+            HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
+                if supports_swift_carrier && (caps & capabilities::SWIFT_ENGINE) != 0 =>
+            {
+                offer.preferred_mode
+            }
+            _ => HubDataPlaneMode::Direct,
         };
+
+        let (tx_mux_channels, rx_mux_channels, mux_mapping) =
+            if (caps & capabilities::LOGICAL_MUX_CATALOG) != 0 {
+                (
+                    offer.tx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS),
+                    offer.rx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS),
+                    offer.mux_mapping,
+                )
+            } else {
+                (1, 1, HubMuxMapping::Crc32)
+            };
 
         let compression = if (caps & capabilities::LZ4_COMPRESSION) != 0 {
             offer.preferred_compression
@@ -652,7 +874,9 @@ impl HubNegotiatedProfile {
         };
 
         let (fec_numerator, fec_denominator) = match mode {
-            HubDataPlaneMode::SwiftFec => (offer.fec_numerator, offer.fec_denominator.max(1)),
+            HubDataPlaneMode::SwiftFec | HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed => {
+                (offer.fec_numerator, offer.fec_denominator.max(1))
+            }
             HubDataPlaneMode::SwiftArq | HubDataPlaneMode::Direct => (0, 8),
         };
 
@@ -747,8 +971,13 @@ impl HubNegotiatedProfile {
             path_mtu,
             max_datagram_payload,
             rate_budget_bps,
+            receive_rate_budget_bps: rate_budget_bps,
             keepalive_secs,
             idle_timeout_secs,
+            lane_role,
+            tx_mux_channels,
+            rx_mux_channels,
+            mux_mapping,
         })
     }
 
@@ -762,8 +991,13 @@ impl HubNegotiatedProfile {
             || !(MIN_HUB_MTU..=MAX_HUB_PATH_MTU).contains(&self.path_mtu)
             || !(512..=MAX_HUB_PATH_MTU).contains(&self.max_datagram_payload)
             || self.rate_budget_bps > MAX_HUB_RATE_BUDGET_BPS
+            || self.receive_rate_budget_bps > MAX_HUB_RATE_BUDGET_BPS
             || self.keepalive_secs > 300
             || self.idle_timeout_secs > 3600
+            || self.tx_mux_channels == 0
+            || self.tx_mux_channels > MAX_HUB_MUX_CHANNELS
+            || self.rx_mux_channels == 0
+            || self.rx_mux_channels > MAX_HUB_MUX_CHANNELS
         {
             return Err(HubError::MalformedMetadata);
         }
@@ -790,7 +1024,18 @@ impl HubNegotiatedProfile {
         out[24..26].copy_from_slice(&self.keepalive_secs.to_be_bytes());
         out[26..28].copy_from_slice(&self.idle_timeout_secs.to_be_bytes());
         out[28..36].copy_from_slice(&self.rate_budget_bps.to_be_bytes());
-        // bytes 36..40 reserved zero
+        out[36] = self.lane_role as u8;
+        out[37] = if self.tx_mux_channels <= 1 {
+            0
+        } else {
+            self.tx_mux_channels
+        };
+        out[38] = if self.rx_mux_channels <= 1 {
+            0
+        } else {
+            self.rx_mux_channels
+        };
+        out[39] = self.mux_mapping as u8;
         Ok(out)
     }
 
@@ -803,6 +1048,13 @@ impl HubNegotiatedProfile {
         {
             return Err(HubError::MalformedMetadata);
         }
+        let rate_budget_bps = u64::from_be_bytes([
+            input[28], input[29], input[30], input[31], input[32], input[33], input[34], input[35],
+        ]);
+        let lane_role = HubLaneRole::from_wire(input[36])?;
+        let tx_mux_channels = if input[37] == 0 { 1 } else { input[37] };
+        let rx_mux_channels = if input[38] == 0 { 1 } else { input[38] };
+        let mux_mapping = HubMuxMapping::from_wire(input[39])?;
         let prof = Self {
             mode: HubDataPlaneMode::from_wire(input[5])?,
             protection: HubProtectionSuite::from_wire(input[6])?,
@@ -817,10 +1069,12 @@ impl HubNegotiatedProfile {
             max_datagram_payload: u16::from_be_bytes([input[22], input[23]]),
             keepalive_secs: u16::from_be_bytes([input[24], input[25]]),
             idle_timeout_secs: u16::from_be_bytes([input[26], input[27]]),
-            rate_budget_bps: u64::from_be_bytes([
-                input[28], input[29], input[30], input[31], input[32], input[33], input[34],
-                input[35],
-            ]),
+            rate_budget_bps,
+            receive_rate_budget_bps: rate_budget_bps,
+            lane_role,
+            tx_mux_channels,
+            rx_mux_channels,
+            mux_mapping,
         };
         prof.validate()?;
         Ok(prof)

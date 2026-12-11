@@ -7,7 +7,7 @@ use crate::service::hub_backend::{
 };
 use l2tunnel_device::PacketDevice;
 use l2tunnel_platform_vxlan::{VxlanConfig, VxlanDevice};
-use l2tunnel_runtime::hub::{HubClient, HubServer};
+use l2tunnel_runtime::hub::{HubClient, HubServer, HubSessionExitReason};
 use l2tunnel_vxlan::Vni;
 use std::io;
 use std::sync::Arc;
@@ -31,7 +31,20 @@ pub(super) async fn establish_client(
 ) -> io::Result<Active> {
     setup::stage(shared, accepted.operation, SetupStage::Configuration);
     let (_layer, _) = hub_plan.config.validate()?;
-    let client_cfg = hub_plan.config.build_client_config(&hub_plan.base_dir)?;
+    let paired_configs = if hub_plan.config.is_paired() {
+        Some(
+            hub_plan
+                .config
+                .build_paired_client_configs(&hub_plan.base_dir)?,
+        )
+    } else {
+        None
+    };
+    let single_cfg = if paired_configs.is_none() {
+        Some(hub_plan.config.build_client_config(&hub_plan.base_dir)?)
+    } else {
+        None
+    };
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::Attachment);
@@ -91,9 +104,18 @@ pub(super) async fn establish_client(
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-    let client = HubClient::connect(client_cfg).await.inspect_err(|_| {
-        setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-    })?;
+    let client = if let Some((uplink_cfg, downlink_cfg)) = paired_configs {
+        HubClient::connect_pair(uplink_cfg, downlink_cfg)
+            .await
+            .inspect_err(|_| {
+                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+            })?
+    } else {
+        let cfg = single_cfg.ok_or_else(|| io::Error::other("missing hub client config"))?;
+        HubClient::connect(cfg).await.inspect_err(|_| {
+            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+        })?
+    };
     check(deadline)?;
 
     let control = client.control();
@@ -142,6 +164,7 @@ async fn run_hub_client_loop(
     let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut local_dev_closed = false;
 
     match &mut local_dev {
         DaemonHubDevice::None => loop {
@@ -177,6 +200,7 @@ async fn run_hub_client_loop(
                 }
                 ready = dev_async.readable_mut() => {
                     let Ok(mut guard) = ready else {
+                        local_dev_closed = true;
                         break;
                     };
                     let mut eof = false;
@@ -205,6 +229,7 @@ async fn run_hub_client_loop(
                         backend.record_device_read(read_cnt);
                     }
                     if eof {
+                        local_dev_closed = true;
                         break;
                     }
                 }
@@ -242,11 +267,18 @@ async fn run_hub_client_loop(
                                     let _ = client.send_packet(rx_buf[..n].to_vec());
                                 }
                                 Ok(None) => break,
+                                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                    local_dev_closed = true;
+                                    break;
+                                }
                                 Err(_) => break,
                             }
                         }
                         if read_cnt > 0 {
                             backend.record_device_read(read_cnt);
+                        }
+                        if local_dev_closed {
+                            break;
                         }
                     }
                     _ = ui_tick.tick() => {
@@ -298,8 +330,19 @@ async fn run_hub_client_loop(
         }
     }
 
-    client.close().await;
-    Ok(())
+    let term = if local_dev_closed {
+        let mut closed = client.close_with_reason().await;
+        closed.reason = HubSessionExitReason::DeviceClosed;
+        closed
+    } else if let Some(existing) = client.termination() {
+        let _ = client.close_with_reason().await;
+        existing
+    } else {
+        client.close_with_reason().await
+    };
+    backend.record_termination(term.clone());
+    shared.changed();
+    crate::hub_config::hub_termination_to_io_result(&term)
 }
 
 pub(super) async fn establish_server(

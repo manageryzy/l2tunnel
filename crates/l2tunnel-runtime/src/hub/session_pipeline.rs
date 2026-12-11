@@ -15,12 +15,28 @@
 //! - Cross-platform socket buffer (`SO_RCVBUFFORCE`/`SO_SNDBUFFORCE`), `TCP_NODELAY`,
 //!   and `TCP_NOTSENT_LOWAT` tuning helpers.
 
-use l2tunnel_codec::{CodecConfig, Compression, FrameCodec, FrameLayer, RecordCodec};
-use l2tunnel_device::PacketLayer;
-use l2tunnel_hub::{
-    HubCompression, HubDataPlaneMode, HubNegotiatedProfile, HubProtectionSuite, MAX_HUB_DEVICE_MTU,
-    MAX_HUB_FEC_DENOMINATOR, MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU, capabilities,
+use l2tunnel::mux::Mux as LogicalMux;
+use l2tunnel_aligned::{
+    ChannelId as AlignedChannelId, Config as AlignedConfig, Endpoint as AlignedEndpoint,
+    NativePolicy as AlignedNativePolicy, Prepared as AlignedPrepared, packed as aligned_packed,
 };
+use l2tunnel_codec::{
+    CodecConfig, Compression, FrameCodec, FrameLayer, RecordCodec, aligned_body, aligned_envelope,
+    aligned_receiver,
+};
+use l2tunnel_device::PacketLayer;
+use l2tunnel_fec::{BlockConfig as FecBlockConfig, DecoderConfig as FecDecoderConfig};
+use l2tunnel_hub::{
+    HubCompression, HubDataPlaneMode, HubLaneRole, HubMuxMapping, HubNegotiatedProfile,
+    HubProtectionSuite, MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_MUX_CHANNELS,
+    MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU, capabilities,
+};
+use l2tunnel_packet::{
+    FlowTable, FlowTableConfig, Mapping as PacketMuxMapping, PacketLayer as FlowPacketLayer,
+    ParseLimits, classify as classify_packet,
+};
+use l2tunnel_recovery::{ArqConfig, EndpointRole, RecoveryContext};
+use l2tunnel_reliable::{OutboundBudget, ReliableConfig};
 use l2tunnel_security::compact::{
     Protection as CompactProtection, Receiver as CompactReceiver, Selection as CompactSelection,
     Sender as CompactSender,
@@ -31,6 +47,7 @@ use l2tunnel_security::{
     Receiver as LegacyReceiver, Sender as LegacySender, SessionRoot,
 };
 use l2tunnel_swift::{Config as SwiftConfig, Receiver as SwiftReceiver, Sender as SwiftSender};
+use ring::digest::{SHA256, digest};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::time::Duration;
@@ -47,6 +64,10 @@ pub const TAG_SWIFT_DATA: u8 = 0x04;
 pub const TAG_SWIFT_FEEDBACK: u8 = 0x05;
 /// Authenticated in-band Hub control message (`HubControlMsg`).
 pub const TAG_CONTROL: u8 = 0x06;
+/// Epoch-tagged Common-family record data (`epoch[4] || aligned_or_packed_body`).
+pub const TAG_RECORD_EPOCH_DATA: u8 = 0x07;
+/// Epoch-tagged Common-family record feedback (`epoch[4] || feedback_body`, strongly authenticated).
+pub const TAG_RECORD_EPOCH_FEEDBACK: u8 = 0x08;
 
 const FRAG_HEADER_BYTES: usize = 8;
 const MAX_FRAGMENTS_PER_PACKET: usize = 32;
@@ -167,14 +188,27 @@ pub struct HubPeerMetrics {
     pub device_mtu: u16,
     /// Current effective outer path MTU.
     pub path_mtu: u16,
-    /// Current effective wire rate budget in bits/s (`0` = uncapped).
+    /// Current effective wire send rate budget in bits/s (`0` = uncapped).
     pub rate_budget_bps: u64,
+    /// Current effective peer-send / local-receive wire rate budget in bits/s (`0` = uncapped).
+    pub receive_rate_budget_bps: u64,
+    /// Active client->hub logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub tx_mux_channels: u8,
+    /// Active hub->client logical MUX channel count (`1..=16`, distinct from outer connections).
+    pub rx_mux_channels: u8,
+    /// Current authenticated record-profile epoch (starts at `1`, increments on live switches).
+    pub record_epoch: u32,
+    /// Total inner packets admitted through the logical multi-channel MUX scheduler.
+    pub mux_admitted_packets: u64,
 }
 
+const METRICS_V1_BYTES: usize = 17 * 8 + 8;
+const METRICS_V2_BYTES: usize = METRICS_V1_BYTES + 22;
+
 impl HubPeerMetrics {
-    /// Encode into an exact compact 136-byte big-endian payload for in-band `MetersResponse`.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(136);
+    /// Encode into the compact 144-byte legacy v1 format (for peers without v2 capability bits).
+    pub fn encode_legacy(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(METRICS_V1_BYTES);
         for v in [
             self.tx_packets,
             self.tx_bytes,
@@ -203,13 +237,24 @@ impl HubPeerMetrics {
         out
     }
 
-    /// Decode a 144-byte `HubPeerMetrics` payload.
+    /// Encode into the extended 166-byte v2 big-endian payload for in-band `MetersResponse`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.encode_legacy();
+        out.reserve(22);
+        out.extend_from_slice(&self.receive_rate_budget_bps.to_be_bytes());
+        out.extend_from_slice(&self.mux_admitted_packets.to_be_bytes());
+        out.extend_from_slice(&self.record_epoch.to_be_bytes());
+        out.push(self.tx_mux_channels);
+        out.push(self.rx_mux_channels);
+        out
+    }
+
+    /// Decode either a 144-byte v1 or 166-byte v2 `HubPeerMetrics` payload.
     pub fn decode(input: &[u8]) -> Option<Self> {
-        if input.len() != 17 * 8 + 8 {
+        if input.len() != METRICS_V1_BYTES && input.len() != METRICS_V2_BYTES {
             return None;
         }
-        let u64_at = |i: usize| -> u64 {
-            let off = i * 8;
+        let u64_at = |off: usize| -> u64 {
             u64::from_be_bytes([
                 input[off],
                 input[off + 1],
@@ -222,29 +267,188 @@ impl HubPeerMetrics {
             ])
         };
         let tail = 17 * 8;
+        let rate_budget_bps = u64_at(16 * 8);
+        let (receive_rate_budget_bps, mux_admitted_packets, record_epoch, tx_mux, rx_mux) =
+            if input.len() == METRICS_V2_BYTES {
+                let v2 = METRICS_V1_BYTES;
+                (
+                    u64_at(v2),
+                    u64_at(v2 + 8),
+                    u32::from_be_bytes([
+                        input[v2 + 16],
+                        input[v2 + 17],
+                        input[v2 + 18],
+                        input[v2 + 19],
+                    ]),
+                    input[v2 + 20].max(1),
+                    input[v2 + 21].max(1),
+                )
+            } else {
+                (rate_budget_bps, 0, 1, 1, 1)
+            };
         Some(Self {
             tx_packets: u64_at(0),
-            tx_bytes: u64_at(1),
-            rx_packets: u64_at(2),
-            rx_bytes: u64_at(3),
-            wire_tx_packets: u64_at(4),
-            wire_tx_bytes: u64_at(5),
-            wire_rx_packets: u64_at(6),
-            wire_rx_bytes: u64_at(7),
-            tx_drops: u64_at(8),
-            rx_drops: u64_at(9),
-            rtt_micros: u64_at(10),
-            swift_sources: u64_at(11),
-            swift_repairs: u64_at(12),
-            swift_retransmits: u64_at(13),
-            swift_recovered: u64_at(14),
-            swift_duplicates: u64_at(15),
-            rate_budget_bps: u64_at(16),
+            tx_bytes: u64_at(8),
+            rx_packets: u64_at(2 * 8),
+            rx_bytes: u64_at(3 * 8),
+            wire_tx_packets: u64_at(4 * 8),
+            wire_tx_bytes: u64_at(5 * 8),
+            wire_rx_packets: u64_at(6 * 8),
+            wire_rx_bytes: u64_at(7 * 8),
+            tx_drops: u64_at(8 * 8),
+            rx_drops: u64_at(9 * 8),
+            rtt_micros: u64_at(10 * 8),
+            swift_sources: u64_at(11 * 8),
+            swift_repairs: u64_at(12 * 8),
+            swift_retransmits: u64_at(13 * 8),
+            swift_recovered: u64_at(14 * 8),
+            swift_duplicates: u64_at(15 * 8),
+            rate_budget_bps,
             fec_numerator: u16::from_be_bytes([input[tail], input[tail + 1]]),
             fec_denominator: u16::from_be_bytes([input[tail + 2], input[tail + 3]]),
             device_mtu: u16::from_be_bytes([input[tail + 4], input[tail + 5]]),
             path_mtu: u16::from_be_bytes([input[tail + 6], input[tail + 7]]),
+            receive_rate_budget_bps,
+            tx_mux_channels: tx_mux,
+            rx_mux_channels: rx_mux,
+            record_epoch,
+            mux_admitted_packets,
         })
+    }
+}
+
+/// Cataloged Hub record-profile target for authenticated live epoch transitions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubRecordProfileSpec {
+    /// Selected record-family engine (`Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, `Packed`).
+    pub mode: HubDataPlaneMode,
+    /// Client->hub logical MUX channels (`1..=16`, independent of outer connections).
+    pub tx_mux_channels: u8,
+    /// Hub->client logical MUX channels (`1..=16`, independent of outer connections).
+    pub rx_mux_channels: u8,
+    /// Logical MUX flow-to-channel mapping policy.
+    pub mux_mapping: HubMuxMapping,
+    /// FEC repair numerator (`0..=fec_denominator`).
+    pub fec_numerator: u16,
+    /// FEC repair denominator (`1..=256`).
+    pub fec_denominator: u16,
+    /// Optional inner LZ4 compression (`None` for `Aligned`/`Packed`).
+    pub compression: HubCompression,
+}
+
+impl HubRecordProfileSpec {
+    /// Extract the active specification from a [`HubNegotiatedProfile`].
+    pub const fn from_profile(prof: &HubNegotiatedProfile) -> Self {
+        Self {
+            mode: prof.mode,
+            tx_mux_channels: prof.tx_mux_channels,
+            rx_mux_channels: prof.rx_mux_channels,
+            mux_mapping: prof.mux_mapping,
+            fec_numerator: prof.fec_numerator,
+            fec_denominator: prof.fec_denominator,
+            compression: prof.compression,
+        }
+    }
+
+    /// Build the default authenticated record-family catalog for a negotiated session.
+    pub fn default_catalog(base: &HubNegotiatedProfile) -> Vec<Self> {
+        let tx = base.tx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+        let rx = base.rx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+        let map = base.mux_mapping;
+        vec![
+            Self {
+                mode: HubDataPlaneMode::Direct,
+                tx_mux_channels: tx,
+                rx_mux_channels: rx,
+                mux_mapping: map,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: base.compression,
+            },
+            Self {
+                mode: HubDataPlaneMode::SwiftArq,
+                tx_mux_channels: tx,
+                rx_mux_channels: rx,
+                mux_mapping: map,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: base.compression,
+            },
+            Self {
+                mode: HubDataPlaneMode::SwiftFec,
+                tx_mux_channels: tx,
+                rx_mux_channels: rx,
+                mux_mapping: map,
+                fec_numerator: base.fec_numerator.max(1),
+                fec_denominator: base.fec_denominator.max(4),
+                compression: base.compression,
+            },
+            Self {
+                mode: HubDataPlaneMode::Aligned,
+                tx_mux_channels: tx,
+                rx_mux_channels: rx,
+                mux_mapping: map,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+            Self {
+                mode: HubDataPlaneMode::Packed,
+                tx_mux_channels: tx,
+                rx_mux_channels: rx,
+                mux_mapping: map,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+        ]
+    }
+
+    /// Validate all bounded fields before preparing a switch.
+    pub fn validate(&self) -> io::Result<()> {
+        if self.tx_mux_channels == 0
+            || self.tx_mux_channels > MAX_HUB_MUX_CHANNELS
+            || self.rx_mux_channels == 0
+            || self.rx_mux_channels > MAX_HUB_MUX_CHANNELS
+            || self.fec_denominator == 0
+            || self.fec_denominator > MAX_HUB_FEC_DENOMINATOR
+            || self.fec_numerator > self.fec_denominator
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Hub record profile specification",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deterministic domain-separated SHA-256 configuration digest binding the exact transition target.
+    pub fn config_digest(
+        &self,
+        layer: PacketLayer,
+        device_mtu: u16,
+        path_mtu: u16,
+        max_datagram_payload: u16,
+    ) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"l2tunnel/hub-record-profile/v1\0");
+        buf.push(match layer {
+            PacketLayer::Ethernet => 1,
+            PacketLayer::Ip => 2,
+        });
+        buf.push(self.mode as u8);
+        buf.push(self.tx_mux_channels);
+        buf.push(self.rx_mux_channels);
+        buf.push(self.mux_mapping as u8);
+        buf.extend_from_slice(&self.fec_numerator.to_be_bytes());
+        buf.extend_from_slice(&self.fec_denominator.to_be_bytes());
+        buf.push(self.compression as u8);
+        buf.extend_from_slice(&device_mtu.to_be_bytes());
+        buf.extend_from_slice(&path_mtu.to_be_bytes());
+        buf.extend_from_slice(&max_datagram_payload.to_be_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest(&SHA256, &buf).as_ref());
+        out
     }
 }
 
@@ -348,6 +552,80 @@ pub enum HubControlMsg {
         value: u64,
         /// Optional payload bytes (bounded to <= 1200 B).
         payload: Vec<u8>,
+    },
+    /// Authenticated PREPARE for a live cataloged record-profile / logical-MUX transition.
+    RecordSwitchPrepare {
+        /// Request identifier.
+        req_id: u32,
+        /// Target monotonic record epoch (`current_epoch + 1`).
+        next_epoch: u32,
+        /// Target record-family engine mode.
+        mode: HubDataPlaneMode,
+        /// Target client->hub logical MUX channel count (`1..=16`).
+        tx_mux_channels: u8,
+        /// Target hub->client logical MUX channel count (`1..=16`).
+        rx_mux_channels: u8,
+        /// Target logical MUX flow-to-channel mapping policy.
+        mux_mapping: HubMuxMapping,
+        /// Target FEC numerator.
+        fec_num: u16,
+        /// Target FEC denominator.
+        fec_den: u16,
+        /// Target inner compression mode.
+        compression: HubCompression,
+        /// Exact SHA-256 configuration digest binding the transition.
+        config_digest: [u8; 32],
+    },
+    /// Responder READY / refusal reply for a staged record-profile transition.
+    RecordSwitchReady {
+        /// Request identifier.
+        req_id: u32,
+        /// Staged target epoch.
+        next_epoch: u32,
+        /// Whether the target profile was validated and staged.
+        accepted: bool,
+        /// Matching configuration digest.
+        config_digest: [u8; 32],
+    },
+    /// Initiator COMMIT after drain barrier; activates `next_epoch`.
+    RecordSwitchCommit {
+        /// Request identifier.
+        req_id: u32,
+        /// Target epoch being activated.
+        next_epoch: u32,
+        /// Matching configuration digest.
+        config_digest: [u8; 32],
+    },
+    /// Responder COMMIT acknowledgement confirming `next_epoch` is live.
+    RecordSwitchCommitAck {
+        /// Request identifier.
+        req_id: u32,
+        /// Activated epoch.
+        next_epoch: u32,
+        /// Whether commit succeeded.
+        applied: bool,
+        /// Matching configuration digest.
+        config_digest: [u8; 32],
+    },
+    /// Authenticated independent send/receive wire rate-budget update request.
+    RateBudgetRequest {
+        /// Request identifier.
+        req_id: u32,
+        /// Requester (client) outbound send wire budget in bits/s (`0` = uncapped).
+        send_rate_bps: u64,
+        /// Peer (server) outbound send / requester download wire budget in bits/s (`0` = uncapped).
+        receive_rate_bps: u64,
+    },
+    /// Peer acknowledgement of an independent send/receive rate-budget update.
+    RateBudgetAck {
+        /// Request identifier.
+        req_id: u32,
+        /// Whether accepted.
+        accepted: bool,
+        /// Effective requester (client) outbound send wire budget in bits/s.
+        effective_send_rate_bps: u64,
+        /// Effective peer (server) outbound send / requester download wire budget in bits/s.
+        effective_receive_rate_bps: u64,
     },
 }
 
@@ -456,6 +734,86 @@ impl HubControlMsg {
                 out.extend_from_slice(&(capped as u16).to_be_bytes());
                 out.extend_from_slice(&payload[..capped]);
             }
+            Self::RecordSwitchPrepare {
+                req_id,
+                next_epoch,
+                mode,
+                tx_mux_channels,
+                rx_mux_channels,
+                mux_mapping,
+                fec_num,
+                fec_den,
+                compression,
+                config_digest,
+            } => {
+                out.push(11);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.extend_from_slice(&next_epoch.to_be_bytes());
+                out.push(*mode as u8);
+                out.push(*tx_mux_channels);
+                out.push(*rx_mux_channels);
+                out.push(*mux_mapping as u8);
+                out.extend_from_slice(&fec_num.to_be_bytes());
+                out.extend_from_slice(&fec_den.to_be_bytes());
+                out.push(*compression as u8);
+                out.extend_from_slice(config_digest);
+            }
+            Self::RecordSwitchReady {
+                req_id,
+                next_epoch,
+                accepted,
+                config_digest,
+            } => {
+                out.push(12);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.extend_from_slice(&next_epoch.to_be_bytes());
+                out.push(u8::from(*accepted));
+                out.extend_from_slice(config_digest);
+            }
+            Self::RecordSwitchCommit {
+                req_id,
+                next_epoch,
+                config_digest,
+            } => {
+                out.push(13);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.extend_from_slice(&next_epoch.to_be_bytes());
+                out.extend_from_slice(config_digest);
+            }
+            Self::RecordSwitchCommitAck {
+                req_id,
+                next_epoch,
+                applied,
+                config_digest,
+            } => {
+                out.push(14);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.extend_from_slice(&next_epoch.to_be_bytes());
+                out.push(u8::from(*applied));
+                out.extend_from_slice(config_digest);
+            }
+            Self::RateBudgetRequest {
+                req_id,
+                send_rate_bps,
+                receive_rate_bps,
+            } => {
+                out.push(15);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.extend_from_slice(&send_rate_bps.to_be_bytes());
+                out.extend_from_slice(&receive_rate_bps.to_be_bytes());
+            }
+            Self::RateBudgetAck {
+                req_id,
+                accepted,
+                effective_send_rate_bps,
+                effective_receive_rate_bps,
+            } => {
+                out.push(16);
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.push(u8::from(*accepted));
+                out.extend_from_slice(&effective_send_rate_bps.to_be_bytes());
+                out.extend_from_slice(&effective_receive_rate_bps.to_be_bytes());
+            }
         }
         out
     }
@@ -501,10 +859,12 @@ impl HubControlMsg {
             6 if body.len() == 4 => Some(Self::MetersRequest {
                 req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
             }),
-            7 if body.len() == 4 + 144 => Some(Self::MetersResponse {
-                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
-                metrics: HubPeerMetrics::decode(&body[4..])?,
-            }),
+            7 if body.len() == 4 + METRICS_V1_BYTES || body.len() == 4 + METRICS_V2_BYTES => {
+                Some(Self::MetersResponse {
+                    req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                    metrics: HubPeerMetrics::decode(&body[4..])?,
+                })
+            }
             8 if body.len() == 5 => Some(Self::CoverSwitchRequest {
                 req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
                 appearance: body[4],
@@ -531,6 +891,46 @@ impl HubControlMsg {
                     payload: body[23..].to_vec(),
                 })
             }
+            11 if body.len() == 49 => Some(Self::RecordSwitchPrepare {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                next_epoch: u32::from_be_bytes(body[4..8].try_into().ok()?),
+                mode: HubDataPlaneMode::from_wire(body[8]).ok()?,
+                tx_mux_channels: body[9],
+                rx_mux_channels: body[10],
+                mux_mapping: HubMuxMapping::from_wire(body[11]).ok()?,
+                fec_num: u16::from_be_bytes(body[12..14].try_into().ok()?),
+                fec_den: u16::from_be_bytes(body[14..16].try_into().ok()?),
+                compression: HubCompression::from_wire(body[16]).ok()?,
+                config_digest: body[17..49].try_into().ok()?,
+            }),
+            12 if body.len() == 41 && body[8] <= 1 => Some(Self::RecordSwitchReady {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                next_epoch: u32::from_be_bytes(body[4..8].try_into().ok()?),
+                accepted: body[8] == 1,
+                config_digest: body[9..41].try_into().ok()?,
+            }),
+            13 if body.len() == 40 => Some(Self::RecordSwitchCommit {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                next_epoch: u32::from_be_bytes(body[4..8].try_into().ok()?),
+                config_digest: body[8..40].try_into().ok()?,
+            }),
+            14 if body.len() == 41 && body[8] <= 1 => Some(Self::RecordSwitchCommitAck {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                next_epoch: u32::from_be_bytes(body[4..8].try_into().ok()?),
+                applied: body[8] == 1,
+                config_digest: body[9..41].try_into().ok()?,
+            }),
+            15 if body.len() == 20 => Some(Self::RateBudgetRequest {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                send_rate_bps: u64::from_be_bytes(body[4..12].try_into().ok()?),
+                receive_rate_bps: u64::from_be_bytes(body[12..20].try_into().ok()?),
+            }),
+            16 if body.len() == 21 && body[4] <= 1 => Some(Self::RateBudgetAck {
+                req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
+                accepted: body[4] == 1,
+                effective_send_rate_bps: u64::from_be_bytes(body[5..13].try_into().ok()?),
+                effective_receive_rate_bps: u64::from_be_bytes(body[13..21].try_into().ok()?),
+            }),
             _ => None,
         }
     }
@@ -893,7 +1293,341 @@ pub enum HubPipelineEvent {
         /// Payload bytes.
         payload: Vec<u8>,
     },
+    /// Peer applied or rejected an independent send/receive wire rate-budget update.
+    RateBudgetUpdated {
+        /// Request ID.
+        req_id: u32,
+        /// Whether accepted.
+        accepted: bool,
+        /// Effective client->hub wire send budget in bits/s.
+        send_rate_bps: u64,
+        /// Effective hub->client wire receive budget in bits/s.
+        receive_rate_bps: u64,
+        /// Updated negotiated profile snapshot.
+        profile: HubNegotiatedProfile,
+    },
+    /// Live cataloged record-profile / logical-MUX epoch transition finished or was rejected.
+    RecordSwitched {
+        /// Request ID.
+        req_id: u32,
+        /// Whether the transition committed.
+        accepted: bool,
+        /// Active record epoch after the transition.
+        epoch: u32,
+        /// Active negotiated profile after the transition.
+        profile: HubNegotiatedProfile,
+    },
 }
+
+/// Real per-direction logical MUX scheduler (`l2tunnel-packet` classification + `l2tunnel-mux`
+/// bounded FIFO-per-channel round-robin admission), completely independent of outer carrier lanes.
+struct LogicalMuxScheduler {
+    layer: FlowPacketLayer,
+    channels: u8,
+    flows: FlowTable,
+    mux: LogicalMux,
+    parse_limits: ParseLimits,
+    admitted: u64,
+}
+
+impl LogicalMuxScheduler {
+    fn new(layer: PacketLayer, channels: u8, mapping: HubMuxMapping) -> io::Result<Self> {
+        let channels = channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+        let pkt_mapping = match mapping {
+            HubMuxMapping::Crc32 => PacketMuxMapping::Crc32,
+            HubMuxMapping::ConnectionRoundRobin => PacketMuxMapping::ConnectionRoundRobin,
+        };
+        let flows = FlowTable::new(FlowTableConfig {
+            capacity: 256,
+            channels: u16::from(channels),
+            mapping: pkt_mapping,
+            idle_timeout: Duration::from_secs(60),
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hub mux flows: {e}")))?;
+        let mux = LogicalMux::new(u16::from(channels), 4 * 1024 * 1024, 1024)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hub mux: {e}")))?;
+        Ok(Self {
+            layer: match layer {
+                PacketLayer::Ethernet => FlowPacketLayer::Ethernet,
+                PacketLayer::Ip => FlowPacketLayer::Ip,
+            },
+            channels,
+            flows,
+            mux,
+            parse_limits: ParseLimits {
+                max_packet_bytes: MAX_HUB_INNER_PACKET,
+                ..ParseLimits::default()
+            },
+            admitted: 0,
+        })
+    }
+
+    fn classify_channel(&mut self, now_micros: u64, packet: &[u8]) -> u16 {
+        if self.channels <= 1 {
+            return 0;
+        }
+        let now = Duration::from_micros(now_micros);
+        if let Ok(class) = classify_packet(self.layer, packet, self.parse_limits)
+            && let Ok(binding) = self.flows.assign(class.key, now)
+        {
+            return binding.channel;
+        }
+        // Deterministic FNV-1a fallback for short/opaque test frames that lack a full L2/L3 header.
+        let mut h = 0x811c_9dc5u32;
+        for &b in packet.iter().take(64) {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        (h % u32::from(self.channels)) as u16
+    }
+
+    fn enqueue(&mut self, now_micros: u64, packet: &[u8]) -> bool {
+        let ch = self.classify_channel(now_micros, packet);
+        match self.mux.push(ch, packet.to_vec()) {
+            Ok(()) => {
+                self.admitted = self.admitted.saturating_add(1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn dequeue(&mut self) -> Option<(u8, Vec<u8>)> {
+        self.mux
+            .pop()
+            .map(|(ch, bytes)| (u8::try_from(ch).unwrap_or(0), bytes))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mux.queued_bytes() == 0
+    }
+}
+
+/// Active Common-family record owner (`Aligned` or `Packed`) hosted inside a Hub peer epoch.
+#[allow(clippy::large_enum_variant)]
+enum HubRecordOwner {
+    Aligned(Box<AlignedEndpoint>),
+    Packed(Box<aligned_packed::Endpoint>),
+}
+
+impl HubRecordOwner {
+    fn new(
+        mode: HubDataPlaneMode,
+        layer: PacketLayer,
+        prof: &HubNegotiatedProfile,
+        epoch: u32,
+        is_client: bool,
+    ) -> io::Result<Option<Self>> {
+        match mode {
+            HubDataPlaneMode::Aligned => {
+                let (send_ch, recv_ch) = if is_client {
+                    (prof.tx_mux_channels, prof.rx_mux_channels)
+                } else {
+                    (prof.rx_mux_channels, prof.tx_mux_channels)
+                };
+                let send_cfg = build_aligned_config(layer, prof, send_ch, false)?;
+                let recv_cfg = build_aligned_config(layer, prof, recv_ch, false)?;
+                let ctx = RecoveryContext {
+                    session: 0x4c32_5448,
+                    epoch: u64::from(epoch),
+                    role: if is_client {
+                        EndpointRole::Initiator
+                    } else {
+                        EndpointRole::Responder
+                    },
+                };
+                let ep = AlignedEndpoint::new_duplex(send_cfg, recv_cfg, ctx).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("hub aligned endpoint: {e}"),
+                    )
+                })?;
+                Ok(Some(Self::Aligned(Box::new(ep))))
+            }
+            HubDataPlaneMode::Packed => {
+                let (send_ch, recv_ch) = if is_client {
+                    (prof.tx_mux_channels, prof.rx_mux_channels)
+                } else {
+                    (prof.rx_mux_channels, prof.tx_mux_channels)
+                };
+                let send_cfg = build_packed_config(layer, prof, send_ch)?;
+                let recv_cfg = build_packed_config(layer, prof, recv_ch)?;
+                let ctx = RecoveryContext {
+                    session: 0x4c32_5448,
+                    epoch: u64::from(epoch),
+                    role: if is_client {
+                        EndpointRole::Initiator
+                    } else {
+                        EndpointRole::Responder
+                    },
+                };
+                let ep =
+                    aligned_packed::Endpoint::new_duplex(send_cfg, recv_cfg, ctx).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("hub packed endpoint: {e}"),
+                        )
+                    })?;
+                Ok(Some(Self::Packed(Box::new(ep))))
+            }
+            HubDataPlaneMode::Direct | HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec => {
+                Ok(None)
+            }
+        }
+    }
+
+    fn max_packet_bytes(&self) -> usize {
+        match self {
+            Self::Aligned(ep) => ep.max_packet_bytes(),
+            Self::Packed(ep) => ep.max_packet_bytes(),
+        }
+    }
+
+    fn enqueue(&mut self, channel: u8, frame: &[u8], now: Duration) -> Result<(), String> {
+        match self {
+            Self::Aligned(ep) => ep
+                .enqueue_admitted(AlignedChannelId(channel), frame, now)
+                .map_err(|e| format!("{e}")),
+            Self::Packed(ep) => ep
+                .enqueue_admitted(AlignedChannelId(channel), frame, now)
+                .map_err(|e| format!("{e}")),
+        }
+    }
+
+    fn tick(&mut self, now: Duration) {
+        let _ = match self {
+            Self::Aligned(ep) => ep.tick(now),
+            Self::Packed(ep) => ep.tick(now),
+        };
+    }
+
+    fn poll_feedback(&mut self, now: Duration, out: &mut [u8]) -> Option<usize> {
+        let mut budget = OutboundBudget {
+            packets: 1,
+            wire_bytes: out.len() + 256,
+        };
+        match self {
+            Self::Aligned(ep) => ep.poll_feedback(now, out, &mut budget).ok().flatten(),
+            Self::Packed(ep) => ep.poll_feedback(now, out, &mut budget).ok().flatten(),
+        }
+    }
+
+    fn poll_data(&mut self, now: Duration, out: &mut [u8]) -> Option<usize> {
+        let mut budget = OutboundBudget {
+            packets: 1,
+            wire_bytes: out.len() + 256,
+        };
+        match self {
+            Self::Aligned(ep) => ep.poll_data(now, out, &mut budget).ok().flatten(),
+            Self::Packed(ep) => ep.poll_data(now, out, &mut budget).ok().flatten(),
+        }
+    }
+
+    fn receive_authenticated(
+        &mut self,
+        packet: &[u8],
+        now: Duration,
+        recv_channels: u8,
+        delivered: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        let ok = match self {
+            Self::Aligned(ep) => ep.receive_authenticated(packet, now).is_ok(),
+            Self::Packed(ep) => ep.receive_authenticated(packet, now).is_ok(),
+        };
+        if !ok {
+            return false;
+        }
+        self.drain_deliveries(now, recv_channels, delivered);
+        true
+    }
+
+    fn drain_deliveries(&mut self, now: Duration, recv_channels: u8, delivered: &mut Vec<Vec<u8>>) {
+        let count = recv_channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+        for _ in 0..64 {
+            let mut progress = false;
+            for ch in 0..count {
+                let res = match self {
+                    Self::Aligned(ep) => ep.prepare(AlignedChannelId(ch), now, 8),
+                    Self::Packed(ep) => ep.prepare(AlignedChannelId(ch), now, 8),
+                };
+                match res {
+                    Ok(AlignedPrepared::Ready) => {
+                        let bytes = match self {
+                            Self::Aligned(ep) => ep.pending().map(|d| d.bytes.to_vec()),
+                            Self::Packed(ep) => ep.pending().map(|d| d.bytes.to_vec()),
+                        };
+                        if let Some(pkt) = bytes {
+                            delivered.push(pkt);
+                        }
+                        let _ = match self {
+                            Self::Aligned(ep) => ep.commit_delivery(now),
+                            Self::Packed(ep) => ep.commit_delivery(now),
+                        };
+                        progress = true;
+                    }
+                    Ok(AlignedPrepared::Progress) => progress = true,
+                    Ok(AlignedPrepared::Idle) | Err(_) => {}
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn feedback_deadline(&self) -> Option<Duration> {
+        match self {
+            Self::Aligned(ep) => ep.feedback_deadline(),
+            Self::Packed(ep) => ep.feedback_deadline(),
+        }
+    }
+}
+
+struct StagedEpochState {
+    profile: HubNegotiatedProfile,
+    swift_sender: Option<SwiftSender>,
+    swift_receiver: Option<SwiftReceiver>,
+    record_owner: Option<HubRecordOwner>,
+    mux_scheduler: Option<LogicalMuxScheduler>,
+}
+
+struct DrainingEpochState {
+    epoch: u32,
+    recv_channels: u8,
+    expires_micros: u64,
+    record_owner: Option<HubRecordOwner>,
+    swift_receiver: Option<SwiftReceiver>,
+}
+
+enum PendingRecordSwitch {
+    InitiatorPreparing {
+        req_id: u32,
+        next_epoch: u32,
+        spec: HubRecordProfileSpec,
+        config_digest: [u8; 32],
+        staged: Box<StagedEpochState>,
+        started_micros: u64,
+        last_tx_micros: u64,
+    },
+    InitiatorCommitting {
+        req_id: u32,
+        next_epoch: u32,
+        config_digest: [u8; 32],
+        started_micros: u64,
+        last_tx_micros: u64,
+    },
+    ResponderPrepared {
+        req_id: u32,
+        next_epoch: u32,
+        config_digest: [u8; 32],
+        staged: Box<StagedEpochState>,
+    },
+}
+
+const RECORD_SWITCH_RETRY_MICROS: u64 = 100_000;
+const RECORD_SWITCH_TIMEOUT_MICROS: u64 = 4_000_000;
+const DRAINING_EPOCH_TTL_MICROS: u64 = 2_000_000;
+const MAX_SWITCH_HOLD_PACKETS: usize = 256;
 
 /// Unified per-peer Hub v2 data & control plane engine.
 ///
@@ -902,11 +1636,21 @@ pub enum HubPipelineEvent {
 /// TCP/TLS 1.3, and `raw-packet` Hub sessions identically.
 pub struct HubSessionPipeline {
     layer: PacketLayer,
+    is_client: bool,
+    peer_max_bps: u64,
     negotiated: Option<HubNegotiatedProfile>,
+    record_epoch: u32,
+    last_committed_digest: Option<[u8; 32]>,
     swift_sender: Option<SwiftSender>,
     swift_receiver: Option<SwiftReceiver>,
     swift_seed: u64,
     swift_scratch: Vec<u8>,
+    record_owner: Option<HubRecordOwner>,
+    record_scratch: Vec<u8>,
+    mux_scheduler: Option<LogicalMuxScheduler>,
+    draining: Option<DrainingEpochState>,
+    pending_switch: Option<PendingRecordSwitch>,
+    switch_hold_queue: VecDeque<Vec<u8>>,
     codec_lz4: FrameCodec,
     codec_scratch: Vec<u8>,
     next_frag_id: u32,
@@ -928,11 +1672,22 @@ pub struct HubSessionPipeline {
 
 impl HubSessionPipeline {
     /// Construct a pipeline for either a legacy `v0.3.0` session (`negotiated = None`)
-    /// or an upgraded negotiated session (`negotiated = Some(profile)`).
+    /// or an upgraded negotiated session (`negotiated = Some(profile)`), defaulting to server role.
     pub fn new(
         layer: PacketLayer,
         negotiated: Option<HubNegotiatedProfile>,
         now_micros: u64,
+    ) -> io::Result<Self> {
+        Self::new_with_role(layer, negotiated, now_micros, false, 0)
+    }
+
+    /// Construct a pipeline with explicit endpoint role (`is_client`) and server-side peer rate cap.
+    pub fn new_with_role(
+        layer: PacketLayer,
+        negotiated: Option<HubNegotiatedProfile>,
+        now_micros: u64,
+        is_client: bool,
+        peer_max_bps: u64,
     ) -> io::Result<Self> {
         let frame_layer = match layer {
             PacketLayer::Ethernet => FrameLayer::Ethernet,
@@ -945,42 +1700,74 @@ impl HubSessionPipeline {
         })
         .map_err(|e| io::Error::other(format!("hub codec_lz4: {e}")))?;
 
-        let (swift_sender, swift_receiver, rate_budget, metrics) = if let Some(prof) = negotiated {
-            let mut m = HubPeerMetrics {
-                fec_numerator: prof.fec_numerator,
-                fec_denominator: prof.fec_denominator,
-                device_mtu: prof.device_mtu,
-                path_mtu: prof.path_mtu,
-                rate_budget_bps: prof.rate_budget_bps,
-                ..HubPeerMetrics::default()
-            };
-            let (ss, sr) = if matches!(
-                prof.mode,
-                HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
-            ) {
-                let scfg = swift_config_for(&prof)?;
-                m.fec_numerator = u16::try_from(scfg.repair_numerator).unwrap_or(0);
-                m.fec_denominator = u16::try_from(scfg.repair_denominator).unwrap_or(8);
-                let s = SwiftSender::new(scfg)
-                    .map_err(|e| io::Error::other(format!("hub swift sender: {e}")))?;
-                let r = SwiftReceiver::new(scfg)
-                    .map_err(|e| io::Error::other(format!("hub swift receiver: {e}")))?;
-                (Some(s), Some(r))
+        let record_epoch = 1u32;
+        let (swift_sender, swift_receiver, record_owner, mux_scheduler, rate_budget, metrics) =
+            if let Some(prof) = negotiated {
+                let (local_tx_rate, local_rx_rate) = if is_client {
+                    (prof.rate_budget_bps, prof.receive_rate_budget_bps)
+                } else {
+                    (prof.receive_rate_budget_bps, prof.rate_budget_bps)
+                };
+                let mut m = HubPeerMetrics {
+                    fec_numerator: prof.fec_numerator,
+                    fec_denominator: prof.fec_denominator,
+                    device_mtu: prof.device_mtu,
+                    path_mtu: prof.path_mtu,
+                    rate_budget_bps: local_tx_rate,
+                    receive_rate_budget_bps: local_rx_rate,
+                    tx_mux_channels: prof.tx_mux_channels,
+                    rx_mux_channels: prof.rx_mux_channels,
+                    record_epoch,
+                    ..HubPeerMetrics::default()
+                };
+                let staged = build_epoch_state(layer, &prof, record_epoch, is_client)?;
+                if staged.swift_sender.is_some()
+                    && let Ok(scfg) = swift_config_for(&prof)
+                {
+                    m.fec_numerator = u16::try_from(scfg.repair_numerator).unwrap_or(0);
+                    m.fec_denominator = u16::try_from(scfg.repair_denominator).unwrap_or(8);
+                }
+                (
+                    staged.swift_sender,
+                    staged.swift_receiver,
+                    staged.record_owner,
+                    staged.mux_scheduler,
+                    local_tx_rate,
+                    m,
+                )
             } else {
-                (None, None)
+                (
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    HubPeerMetrics {
+                        tx_mux_channels: 1,
+                        rx_mux_channels: 1,
+                        record_epoch,
+                        ..HubPeerMetrics::default()
+                    },
+                )
             };
-            (ss, sr, prof.rate_budget_bps, m)
-        } else {
-            (None, None, 0, HubPeerMetrics::default())
-        };
 
         Ok(Self {
             layer,
+            is_client,
+            peer_max_bps,
             negotiated,
+            record_epoch,
+            last_committed_digest: None,
             swift_sender,
             swift_receiver,
             swift_seed: 1,
             swift_scratch: Vec::with_capacity(2048),
+            record_owner,
+            record_scratch: vec![0u8; 4096],
+            mux_scheduler,
+            draining: None,
+            pending_switch: None,
+            switch_hold_queue: VecDeque::with_capacity(32),
             codec_lz4,
             codec_scratch: vec![0u8; MAX_HUB_INNER_PACKET + 32],
             next_frag_id: 1,
@@ -1004,6 +1791,76 @@ impl HubSessionPipeline {
     /// Active negotiated profile (`None` for legacy v0.3.0 clients).
     pub const fn negotiated(&self) -> Option<HubNegotiatedProfile> {
         self.negotiated
+    }
+
+    /// Current authenticated record-profile epoch (starts at `1`).
+    pub const fn record_epoch(&self) -> u32 {
+        self.record_epoch
+    }
+
+    /// Active negotiated outer lane role (`FullDuplex` for legacy sessions).
+    pub const fn lane_role(&self) -> HubLaneRole {
+        match self.negotiated {
+            Some(p) => p.lane_role,
+            None => HubLaneRole::FullDuplex,
+        }
+    }
+
+    /// Elapsed monotonic microseconds since the last authenticated wire payload arrived.
+    pub const fn since_last_authenticated_rx_micros(&self, now_micros: u64) -> u64 {
+        now_micros.saturating_sub(self.last_rx_micros)
+    }
+
+    /// Configured dead-peer idle timeout in seconds (`0` = disabled).
+    pub const fn idle_timeout_secs(&self) -> u16 {
+        match self.negotiated {
+            Some(p) => p.idle_timeout_secs,
+            None => 0,
+        }
+    }
+
+    fn local_tx_channels(&self) -> u8 {
+        match self.negotiated {
+            Some(p) => {
+                if self.is_client {
+                    p.tx_mux_channels
+                } else {
+                    p.rx_mux_channels
+                }
+            }
+            None => 1,
+        }
+    }
+
+    fn local_rx_channels(&self) -> u8 {
+        match self.negotiated {
+            Some(p) => {
+                if self.is_client {
+                    p.rx_mux_channels
+                } else {
+                    p.tx_mux_channels
+                }
+            }
+            None => 1,
+        }
+    }
+
+    /// Whether this side is permitted to admit outbound user data on this lane.
+    pub const fn allows_outbound_user_data(&self) -> bool {
+        match self.lane_role() {
+            HubLaneRole::FullDuplex => true,
+            HubLaneRole::PairedUplink => self.is_client,
+            HubLaneRole::PairedDownlink => !self.is_client,
+        }
+    }
+
+    /// Whether this side is permitted to deliver inbound user data from this lane.
+    pub const fn allows_inbound_user_data(&self) -> bool {
+        match self.lane_role() {
+            HubLaneRole::FullDuplex => true,
+            HubLaneRole::PairedUplink => !self.is_client,
+            HubLaneRole::PairedDownlink => self.is_client,
+        }
     }
 
     /// Whether this session uses the upgraded framed/Swift/control pipeline.
@@ -1030,6 +1887,10 @@ impl HubSessionPipeline {
             m.swift_recovered = rt.recovered;
             m.swift_duplicates = rt.duplicates;
         }
+        if let Some(mux) = &self.mux_scheduler {
+            m.mux_admitted_packets = m.mux_admitted_packets.max(mux.admitted);
+        }
+        m.record_epoch = self.record_epoch;
         m
     }
 
@@ -1069,6 +1930,47 @@ impl HubSessionPipeline {
             self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
             return false;
         }
+        if !self.allows_outbound_user_data() {
+            self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+            return false;
+        }
+        // Hold new admissions cleanly while a record-profile switch drain barrier is preparing.
+        if matches!(
+            self.pending_switch,
+            Some(PendingRecordSwitch::InitiatorPreparing { .. })
+        ) {
+            if self.switch_hold_queue.len() >= MAX_SWITCH_HOLD_PACKETS {
+                self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+                return false;
+            }
+            self.switch_hold_queue.push_back(packet.to_vec());
+            return true;
+        }
+        if let Some(mux) = &mut self.mux_scheduler {
+            if !mux.enqueue(now_micros, packet) {
+                self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+                return false;
+            }
+            self.metrics.mux_admitted_packets = self.metrics.mux_admitted_packets.saturating_add(1);
+            self.drain_mux_to_owner(now_micros);
+            return true;
+        }
+        self.enqueue_classified_packet(now_micros, 0, packet)
+    }
+
+    fn drain_mux_to_owner(&mut self, now_micros: u64) {
+        let mut drained = 0usize;
+        while drained < 64 {
+            let next = self.mux_scheduler.as_mut().and_then(|m| m.dequeue());
+            let Some((channel, pkt)) = next else {
+                break;
+            };
+            drained += 1;
+            let _ = self.enqueue_classified_packet(now_micros, channel, &pkt);
+        }
+    }
+
+    fn enqueue_classified_packet(&mut self, now_micros: u64, channel: u8, packet: &[u8]) -> bool {
         let Some(prof) = self.negotiated else {
             // Legacy v0.3.0 passthrough: raw packet bytes with no tag.
             if self.direct_out.len() >= 1024 {
@@ -1083,6 +1985,24 @@ impl HubSessionPipeline {
             });
             return true;
         };
+
+        let max_ch = self.local_tx_channels().saturating_sub(1);
+        if let Some(owner) = &mut self.record_owner {
+            let ch = channel.min(max_ch);
+            let now = Duration::from_micros(now_micros);
+            return match owner.enqueue(ch, packet, now) {
+                Ok(()) => {
+                    self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
+                    self.metrics.tx_bytes =
+                        self.metrics.tx_bytes.saturating_add(packet.len() as u64);
+                    true
+                }
+                Err(_) => {
+                    self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+                    false
+                }
+            };
+        }
 
         // Optional LZ4 compression before Swift or Direct framing.
         let (encoded_slice, is_lz4): (&[u8], bool) =
@@ -1186,11 +2106,11 @@ impl HubSessionPipeline {
     }
 
     /// Drive periodic timers (keepalive ping, adaptive FEC ratio check, stale reassembly cleanup)
-    /// and poll the next outbound wire frame (prioritizing control -> Swift feedback -> Swift/Direct data).
+    /// and poll the next outbound wire frame (prioritizing control -> recovery feedback -> data).
     pub fn poll_outbound(&mut self, now_micros: u64) -> Option<OutboundWireFrame> {
         self.maintenance_tick(now_micros);
 
-        // 1. Control frames always bypass data pacing so keepalives/tuning/acks stay responsive.
+        // 1. Control frames always bypass data pacing so keepalives/tuning/acks/switches stay responsive.
         if let Some(ctrl) = self.ctrl_out.pop_front() {
             self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
             self.metrics.wire_tx_bytes = self
@@ -1200,7 +2120,7 @@ impl HubSessionPipeline {
             return Some(ctrl);
         }
 
-        // 2. Swift receiver feedback also goes before bulk data so peer ARQ/RTT stays tight!
+        // 2. Recovery feedback (Swift or Aligned/Packed) goes before bulk data so peer ARQ/RTT stays tight!
         if let Some(receiver) = &mut self.swift_receiver
             && receiver.feedback(now_micros, &mut self.swift_scratch)
         {
@@ -1218,9 +2138,62 @@ impl HubSessionPipeline {
             });
         }
 
-        // 3. Paced user data (Swift sources/repairs/retransmits or Direct frames).
+        if let Some(owner) = &mut self.record_owner {
+            let need = owner.max_packet_bytes().max(256);
+            if self.record_scratch.len() < need {
+                self.record_scratch.resize(need, 0);
+            }
+            let now = Duration::from_micros(now_micros);
+            owner.tick(now);
+            if let Some(n) = owner.poll_feedback(now, &mut self.record_scratch[..need]) {
+                let mut frame = Vec::with_capacity(5 + n);
+                frame.push(TAG_RECORD_EPOCH_FEEDBACK);
+                frame.extend_from_slice(&self.record_epoch.to_be_bytes());
+                frame.extend_from_slice(&self.record_scratch[..n]);
+                self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
+                self.metrics.wire_tx_bytes = self
+                    .metrics
+                    .wire_tx_bytes
+                    .saturating_add(frame.len() as u64);
+                return Some(OutboundWireFrame {
+                    bytes: frame,
+                    strong_control: true,
+                });
+            }
+        }
+
+        // Also flush any queued logical MUX packets into the active owner.
+        if self.mux_scheduler.as_ref().is_some_and(|m| !m.is_empty()) {
+            self.drain_mux_to_owner(now_micros);
+        }
+
+        // 3. Paced user data (Aligned/Packed, Swift sources/repairs/retransmits, or Direct frames).
         if !self.pacer.can_send(now_micros) {
             return None;
+        }
+
+        if let Some(owner) = &mut self.record_owner {
+            let need = owner.max_packet_bytes().max(256);
+            if self.record_scratch.len() < need {
+                self.record_scratch.resize(need, 0);
+            }
+            let now = Duration::from_micros(now_micros);
+            if let Some(n) = owner.poll_data(now, &mut self.record_scratch[..need]) {
+                let mut frame = Vec::with_capacity(5 + n);
+                frame.push(TAG_RECORD_EPOCH_DATA);
+                frame.extend_from_slice(&self.record_epoch.to_be_bytes());
+                frame.extend_from_slice(&self.record_scratch[..n]);
+                self.pacer.charge(now_micros, frame.len());
+                self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
+                self.metrics.wire_tx_bytes = self
+                    .metrics
+                    .wire_tx_bytes
+                    .saturating_add(frame.len() as u64);
+                return Some(OutboundWireFrame {
+                    bytes: frame,
+                    strong_control: false,
+                });
+            }
         }
 
         if let Some(sender) = &mut self.swift_sender {
@@ -1267,8 +2240,17 @@ impl HubSessionPipeline {
         {
             return true;
         }
+        if let Some(o) = &self.record_owner
+            && o.feedback_deadline()
+                .is_some_and(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX) <= now_micros)
+        {
+            return true;
+        }
         if !self.pacer.can_send_readonly() {
             return false;
+        }
+        if self.mux_scheduler.as_ref().is_some_and(|m| !m.is_empty()) {
+            return true;
         }
         if !self.direct_out.is_empty() {
             return true;
@@ -1279,7 +2261,7 @@ impl HubSessionPipeline {
     }
 
     /// Earliest monotonic microsecond timestamp when [`Self::poll_outbound`] may have new work
-    /// (Swift flush/probe/feedback timer, pacer token refill, or keepalive timer).
+    /// (Swift flush/probe/feedback timer, Aligned/Packed timer, pacer token refill, switch retry, or keepalive timer).
     pub fn next_deadline_micros(&self, now_micros: u64) -> Option<u64> {
         if self.has_immediate_outbound(now_micros) {
             return Some(now_micros);
@@ -1297,6 +2279,22 @@ impl HubSessionPipeline {
             && let Some(t) = s.deadline()
         {
             consider(t);
+        }
+        if let Some(o) = &self.record_owner {
+            if let Some(fd) = o.feedback_deadline() {
+                consider(u64::try_from(fd.as_micros()).unwrap_or(u64::MAX));
+            }
+            // Packed/Aligned flush & ARQ polling cadence.
+            consider(now_micros.saturating_add(1_000));
+        }
+        if matches!(
+            self.pending_switch,
+            Some(
+                PendingRecordSwitch::InitiatorPreparing { .. }
+                    | PendingRecordSwitch::InitiatorCommitting { .. }
+            )
+        ) {
+            consider(now_micros.saturating_add(25_000));
         }
         if let Some(t) = self.pacer.next_ready_micros() {
             consider(t);
@@ -1351,6 +2349,18 @@ impl HubSessionPipeline {
 
         let tag = payload[0];
         let body = &payload[1..];
+        let is_user_data_tag = matches!(
+            tag,
+            TAG_DIRECT_RAW
+                | TAG_DIRECT_LZ4
+                | TAG_DIRECT_FRAG
+                | TAG_SWIFT_DATA
+                | TAG_RECORD_EPOCH_DATA
+        );
+        if is_user_data_tag && !self.allows_inbound_user_data() {
+            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+            return;
+        }
         match tag {
             TAG_DIRECT_RAW => {
                 if body.is_empty() || body.len() > MAX_HUB_INNER_PACKET {
@@ -1385,9 +2395,19 @@ impl HubSessionPipeline {
                 let swift_body = &body[8..];
                 let lz4_active = (prof.capabilities & capabilities::LZ4_COMPRESSION) != 0
                     && prof.compression == HubCompression::Lz4;
-                let Some(receiver) = &mut self.swift_receiver else {
-                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
-                    return;
+                let receiver = match self.swift_receiver.as_mut() {
+                    Some(r) => r,
+                    None => match self
+                        .draining
+                        .as_mut()
+                        .and_then(|d| d.swift_receiver.as_mut())
+                    {
+                        Some(r) => r,
+                        None => {
+                            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                            return;
+                        }
+                    },
                 };
                 if receiver.on_datagram(seed, swift_body).is_err() {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
@@ -1439,6 +2459,44 @@ impl HubSessionPipeline {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
                 }
             }
+            TAG_RECORD_EPOCH_DATA | TAG_RECORD_EPOCH_FEEDBACK => {
+                if tag == TAG_RECORD_EPOCH_FEEDBACK && !strongly_authenticated {
+                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                    return;
+                }
+                if body.len() < 5 {
+                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                    return;
+                }
+                let pkt_epoch = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let rec_body = &body[4..];
+                let now = Duration::from_micros(now_micros);
+                let before = delivered_packets.len();
+                let handled = if pkt_epoch == self.record_epoch {
+                    let recv_ch = self.local_rx_channels();
+                    self.record_owner.as_mut().is_some_and(|owner| {
+                        owner.receive_authenticated(rec_body, now, recv_ch, delivered_packets)
+                    })
+                } else if let Some(draining) = self.draining.as_mut()
+                    && draining.epoch == pkt_epoch
+                {
+                    let recv_ch = draining.recv_channels;
+                    draining.record_owner.as_mut().is_some_and(|owner| {
+                        owner.receive_authenticated(rec_body, now, recv_ch, delivered_packets)
+                    })
+                } else {
+                    false
+                };
+                if !handled {
+                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                } else {
+                    for pkt in &delivered_packets[before..] {
+                        self.metrics.rx_packets = self.metrics.rx_packets.saturating_add(1);
+                        self.metrics.rx_bytes =
+                            self.metrics.rx_bytes.saturating_add(pkt.len() as u64);
+                    }
+                }
+            }
             TAG_CONTROL => {
                 if !strongly_authenticated {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
@@ -1453,6 +2511,223 @@ impl HubSessionPipeline {
             _ => {
                 self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
             }
+        }
+    }
+
+    /// Apply independent send (client->hub) and receive (hub->client) wire rate budgets in bits/s.
+    ///
+    /// Fails closed with [`io::ErrorKind::Unsupported`] when `send_rate_bps != receive_rate_bps`
+    /// and the negotiated session lacks [`capabilities::ASYMMETRIC_RATE_BUDGET`].
+    pub fn apply_rate_budget(
+        &mut self,
+        now_micros: u64,
+        req_id: u32,
+        send_rate_bps: u64,
+        receive_rate_bps: u64,
+    ) -> io::Result<()> {
+        let Some(prof) = self.negotiated else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "live rate-budget tuning requires a negotiated Hub v2 session",
+            ));
+        };
+        if send_rate_bps > MAX_HUB_RATE_BUDGET_BPS || receive_rate_bps > MAX_HUB_RATE_BUDGET_BPS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rate budget exceeds 10 Gbit/s limit",
+            ));
+        }
+        if (prof.capabilities & capabilities::ASYMMETRIC_RATE_BUDGET) == 0 {
+            if send_rate_bps != receive_rate_bps {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "peer does not support independent send and receive rate budgets",
+                ));
+            }
+            let _ = self.apply_live_tune(
+                now_micros,
+                req_id,
+                prof.fec_numerator,
+                prof.fec_denominator,
+                prof.compression,
+                prof.device_mtu,
+                prof.path_mtu,
+                send_rate_bps,
+            )?;
+            return Ok(());
+        }
+        self.queue_control(&HubControlMsg::RateBudgetRequest {
+            req_id,
+            send_rate_bps,
+            receive_rate_bps,
+        });
+        Ok(())
+    }
+
+    /// Begin an authenticated, digest-bound live record-profile / logical-MUX epoch transition.
+    pub fn begin_record_switch(
+        &mut self,
+        now_micros: u64,
+        req_id: u32,
+        spec: HubRecordProfileSpec,
+    ) -> io::Result<()> {
+        let Some(prof) = self.negotiated else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "record-profile switching requires a negotiated Hub v2 session",
+            ));
+        };
+        if (prof.capabilities & capabilities::LOGICAL_MUX_CATALOG) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "peer does not advertise LOGICAL_MUX_CATALOG capability",
+            ));
+        }
+        if self.pending_switch.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a record-profile switch is already in progress",
+            ));
+        }
+        spec.validate()?;
+        let next_epoch = self
+            .record_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("record epoch exhausted"))?;
+        let target_profile = profile_with_record_spec(prof, spec);
+        let staged = Box::new(build_epoch_state(
+            self.layer,
+            &target_profile,
+            next_epoch,
+            self.is_client,
+        )?);
+        let config_digest = spec.config_digest(
+            self.layer,
+            prof.device_mtu,
+            prof.path_mtu,
+            prof.max_datagram_payload,
+        );
+        self.queue_control(&HubControlMsg::RecordSwitchPrepare {
+            req_id,
+            next_epoch,
+            mode: spec.mode,
+            tx_mux_channels: spec.tx_mux_channels,
+            rx_mux_channels: spec.rx_mux_channels,
+            mux_mapping: spec.mux_mapping,
+            fec_num: spec.fec_numerator,
+            fec_den: spec.fec_denominator,
+            compression: spec.compression,
+            config_digest,
+        });
+        self.pending_switch = Some(PendingRecordSwitch::InitiatorPreparing {
+            req_id,
+            next_epoch,
+            spec,
+            config_digest,
+            staged,
+            started_micros: now_micros,
+            last_tx_micros: now_micros,
+        });
+        Ok(())
+    }
+
+    /// Synchronize local rate budgets when the paired control lane (lane 0) updates budgets
+    /// for a companion downlink lane (lane 1).
+    pub fn apply_paired_lane_rates(
+        &mut self,
+        now_micros: u64,
+        client_send_bps: u64,
+        server_send_bps: u64,
+    ) {
+        if let Some(mut prof) = self.negotiated {
+            prof.rate_budget_bps = client_send_bps;
+            prof.receive_rate_budget_bps = server_send_bps;
+            self.install_rate_budgets_local(now_micros, prof);
+        }
+    }
+
+    /// Synchronize a paired downlink lane (lane 1) after a live tuning update on control lane 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_paired_lane_tuning(
+        &mut self,
+        now_micros: u64,
+        fec_num: u16,
+        fec_den: u16,
+        compression: HubCompression,
+        device_mtu: u16,
+        path_mtu: u16,
+        rate_budget_bps: u64,
+    ) {
+        if let Some(mut prof) = self.negotiated {
+            prof.fec_numerator = fec_num;
+            prof.fec_denominator = fec_den;
+            prof.compression = compression;
+            prof.device_mtu = device_mtu;
+            prof.path_mtu = path_mtu;
+            prof.rate_budget_bps = rate_budget_bps;
+            prof.receive_rate_budget_bps = rate_budget_bps;
+            self.install_tuning_local(now_micros, prof);
+        }
+    }
+
+    fn install_rate_budgets_local(&mut self, now_micros: u64, prof: HubNegotiatedProfile) {
+        self.negotiated = Some(prof);
+        let (local_tx, local_rx) = if self.is_client {
+            (prof.rate_budget_bps, prof.receive_rate_budget_bps)
+        } else {
+            (prof.receive_rate_budget_bps, prof.rate_budget_bps)
+        };
+        self.metrics.rate_budget_bps = local_tx;
+        self.metrics.receive_rate_budget_bps = local_rx;
+        self.pacer.set_rate(local_tx, now_micros);
+    }
+
+    fn install_staged_epoch(
+        &mut self,
+        now_micros: u64,
+        next_epoch: u32,
+        config_digest: [u8; 32],
+        staged: StagedEpochState,
+    ) {
+        let old_epoch = self.record_epoch;
+        let old_recv_ch = self.local_rx_channels();
+        let old_owner = self.record_owner.take();
+        let old_swift_rx = self.swift_receiver.take();
+        if old_owner.is_some() || old_swift_rx.is_some() {
+            self.draining = Some(DrainingEpochState {
+                epoch: old_epoch,
+                recv_channels: old_recv_ch,
+                expires_micros: now_micros.saturating_add(DRAINING_EPOCH_TTL_MICROS),
+                record_owner: old_owner,
+                swift_receiver: old_swift_rx,
+            });
+        }
+        self.record_epoch = next_epoch;
+        self.last_committed_digest = Some(config_digest);
+        self.swift_sender = staged.swift_sender;
+        self.swift_receiver = staged.swift_receiver;
+        self.record_owner = staged.record_owner;
+        self.mux_scheduler = staged.mux_scheduler;
+        self.negotiated = Some(staged.profile);
+        self.metrics.fec_numerator = staged.profile.fec_numerator;
+        self.metrics.fec_denominator = staged.profile.fec_denominator;
+        self.metrics.tx_mux_channels = staged.profile.tx_mux_channels;
+        self.metrics.rx_mux_channels = staged.profile.rx_mux_channels;
+        self.metrics.record_epoch = next_epoch;
+        self.install_rate_budgets_local(now_micros, staged.profile);
+    }
+
+    fn clamp_to_peer_quota(&self, bps: u64) -> u64 {
+        let cap = if self.peer_max_bps == 0 || self.peer_max_bps >= MAX_HUB_RATE_BUDGET_BPS {
+            0
+        } else {
+            self.peer_max_bps
+        };
+        match (bps, cap) {
+            (0, 0) => 0,
+            (0, q) => q,
+            (r, 0) => r,
+            (r, q) => r.min(q),
         }
     }
 
@@ -1493,6 +2768,7 @@ impl HubSessionPipeline {
         prof.device_mtu = device_mtu;
         prof.path_mtu = path_mtu;
         prof.rate_budget_bps = rate_budget_bps;
+        prof.receive_rate_budget_bps = rate_budget_bps;
         self.install_tuning_local(now_micros, prof);
         self.queue_control(&HubControlMsg::LiveTuneRequest {
             req_id,
@@ -1512,8 +2788,7 @@ impl HubSessionPipeline {
         self.metrics.fec_denominator = prof.fec_denominator;
         self.metrics.device_mtu = prof.device_mtu;
         self.metrics.path_mtu = prof.path_mtu;
-        self.metrics.rate_budget_bps = prof.rate_budget_bps;
-        self.pacer.set_rate(prof.rate_budget_bps, now_micros);
+        self.install_rate_budgets_local(now_micros, prof);
         if let Some(s) = &mut self.swift_sender {
             let _ = s.set_repair_ratio(
                 u32::from(prof.fec_numerator),
@@ -1699,6 +2974,7 @@ impl HubSessionPipeline {
                         prof.device_mtu = device_mtu;
                         prof.path_mtu = path_mtu;
                         prof.rate_budget_bps = rate_budget_bps;
+                        prof.receive_rate_budget_bps = rate_budget_bps;
                         self.install_tuning_local(now_micros, prof);
                         events.push(HubPipelineEvent::TuningUpdated(prof));
                     }
@@ -1731,6 +3007,7 @@ impl HubSessionPipeline {
                     prof.device_mtu = device_mtu;
                     prof.path_mtu = path_mtu;
                     prof.rate_budget_bps = rate_budget_bps;
+                    prof.receive_rate_budget_bps = rate_budget_bps;
                     self.install_tuning_local(now_micros, prof);
                     events.push(HubPipelineEvent::TuningUpdated(prof));
                 }
@@ -1791,10 +3068,377 @@ impl HubSessionPipeline {
                     });
                 }
             }
+            HubControlMsg::RateBudgetRequest {
+                req_id,
+                send_rate_bps,
+                receive_rate_bps,
+            } => {
+                if let Some(mut prof) = self.negotiated {
+                    let valid = (prof.capabilities & capabilities::ASYMMETRIC_RATE_BUDGET) != 0
+                        && send_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
+                        && receive_rate_bps <= MAX_HUB_RATE_BUDGET_BPS;
+                    if valid {
+                        let eff_send = self.clamp_to_peer_quota(send_rate_bps);
+                        let eff_recv = self.clamp_to_peer_quota(receive_rate_bps);
+                        prof.rate_budget_bps = eff_send;
+                        prof.receive_rate_budget_bps = eff_recv;
+                        self.install_rate_budgets_local(now_micros, prof);
+                        events.push(HubPipelineEvent::RateBudgetUpdated {
+                            req_id,
+                            accepted: true,
+                            send_rate_bps: eff_send,
+                            receive_rate_bps: eff_recv,
+                            profile: prof,
+                        });
+                        self.queue_control(&HubControlMsg::RateBudgetAck {
+                            req_id,
+                            accepted: true,
+                            effective_send_rate_bps: eff_send,
+                            effective_receive_rate_bps: eff_recv,
+                        });
+                    } else {
+                        self.queue_control(&HubControlMsg::RateBudgetAck {
+                            req_id,
+                            accepted: false,
+                            effective_send_rate_bps: prof.rate_budget_bps,
+                            effective_receive_rate_bps: prof.receive_rate_budget_bps,
+                        });
+                    }
+                }
+            }
+            HubControlMsg::RateBudgetAck {
+                req_id,
+                accepted,
+                effective_send_rate_bps,
+                effective_receive_rate_bps,
+            } => {
+                if let Some(mut prof) = self.negotiated {
+                    if accepted
+                        && effective_send_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
+                        && effective_receive_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
+                    {
+                        prof.rate_budget_bps = effective_send_rate_bps;
+                        prof.receive_rate_budget_bps = effective_receive_rate_bps;
+                        self.install_rate_budgets_local(now_micros, prof);
+                        events.push(HubPipelineEvent::RateBudgetUpdated {
+                            req_id,
+                            accepted: true,
+                            send_rate_bps: effective_send_rate_bps,
+                            receive_rate_bps: effective_receive_rate_bps,
+                            profile: prof,
+                        });
+                    } else {
+                        events.push(HubPipelineEvent::RateBudgetUpdated {
+                            req_id,
+                            accepted: false,
+                            send_rate_bps: prof.rate_budget_bps,
+                            receive_rate_bps: prof.receive_rate_budget_bps,
+                            profile: prof,
+                        });
+                    }
+                }
+            }
+            HubControlMsg::RecordSwitchPrepare {
+                req_id,
+                next_epoch,
+                mode,
+                tx_mux_channels,
+                rx_mux_channels,
+                mux_mapping,
+                fec_num,
+                fec_den,
+                compression,
+                config_digest,
+            } => {
+                let Some(prof) = self.negotiated else {
+                    return;
+                };
+                // Idempotent duplicate PREPARE while already staged for the exact same transaction.
+                if let Some(PendingRecordSwitch::ResponderPrepared {
+                    req_id: cur_req,
+                    next_epoch: cur_next,
+                    config_digest: cur_dig,
+                    ..
+                }) = &self.pending_switch
+                    && *cur_req == req_id
+                    && *cur_next == next_epoch
+                    && *cur_dig == config_digest
+                {
+                    self.queue_control(&HubControlMsg::RecordSwitchReady {
+                        req_id,
+                        next_epoch,
+                        accepted: true,
+                        config_digest,
+                    });
+                    return;
+                }
+                let spec = HubRecordProfileSpec {
+                    mode,
+                    tx_mux_channels,
+                    rx_mux_channels,
+                    mux_mapping,
+                    fec_numerator: fec_num,
+                    fec_denominator: fec_den,
+                    compression,
+                };
+                let expected_digest = spec.config_digest(
+                    self.layer,
+                    prof.device_mtu,
+                    prof.path_mtu,
+                    prof.max_datagram_payload,
+                );
+                let ok = (prof.capabilities & capabilities::LOGICAL_MUX_CATALOG) != 0
+                    && self.pending_switch.is_none()
+                    && next_epoch == self.record_epoch.saturating_add(1)
+                    && config_digest == expected_digest
+                    && spec.validate().is_ok();
+                if ok {
+                    let target_profile = profile_with_record_spec(prof, spec);
+                    if let Ok(staged) =
+                        build_epoch_state(self.layer, &target_profile, next_epoch, self.is_client)
+                    {
+                        self.pending_switch = Some(PendingRecordSwitch::ResponderPrepared {
+                            req_id,
+                            next_epoch,
+                            config_digest,
+                            staged: Box::new(staged),
+                        });
+                        self.queue_control(&HubControlMsg::RecordSwitchReady {
+                            req_id,
+                            next_epoch,
+                            accepted: true,
+                            config_digest,
+                        });
+                        return;
+                    }
+                }
+                self.queue_control(&HubControlMsg::RecordSwitchReady {
+                    req_id,
+                    next_epoch,
+                    accepted: false,
+                    config_digest,
+                });
+            }
+            HubControlMsg::RecordSwitchReady {
+                req_id,
+                next_epoch,
+                accepted,
+                config_digest,
+            } => {
+                let matches_pending = matches!(
+                    &self.pending_switch,
+                    Some(PendingRecordSwitch::InitiatorPreparing {
+                        req_id: r,
+                        next_epoch: e,
+                        config_digest: d,
+                        ..
+                    }) if *r == req_id && *e == next_epoch && *d == config_digest
+                );
+                if !matches_pending {
+                    return;
+                }
+                let Some(PendingRecordSwitch::InitiatorPreparing {
+                    staged,
+                    started_micros,
+                    ..
+                }) = self.pending_switch.take()
+                else {
+                    return;
+                };
+                if !accepted {
+                    let held = std::mem::take(&mut self.switch_hold_queue);
+                    for pkt in held {
+                        let _ = self.enqueue_inner_packet(now_micros, &pkt);
+                    }
+                    if let Some(prof) = self.negotiated {
+                        events.push(HubPipelineEvent::RecordSwitched {
+                            req_id,
+                            accepted: false,
+                            epoch: self.record_epoch,
+                            profile: prof,
+                        });
+                    }
+                    return;
+                }
+                self.install_staged_epoch(now_micros, next_epoch, config_digest, *staged);
+                self.pending_switch = Some(PendingRecordSwitch::InitiatorCommitting {
+                    req_id,
+                    next_epoch,
+                    config_digest,
+                    started_micros,
+                    last_tx_micros: now_micros,
+                });
+                self.queue_control(&HubControlMsg::RecordSwitchCommit {
+                    req_id,
+                    next_epoch,
+                    config_digest,
+                });
+                let held = std::mem::take(&mut self.switch_hold_queue);
+                for pkt in held {
+                    let _ = self.enqueue_inner_packet(now_micros, &pkt);
+                }
+            }
+            HubControlMsg::RecordSwitchCommit {
+                req_id,
+                next_epoch,
+                config_digest,
+            } => {
+                // Idempotent COMMIT retry when already installed at `next_epoch`.
+                if self.record_epoch == next_epoch
+                    && self.last_committed_digest == Some(config_digest)
+                {
+                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
+                        req_id,
+                        next_epoch,
+                        applied: true,
+                        config_digest,
+                    });
+                    return;
+                }
+                let matches_prepared = matches!(
+                    &self.pending_switch,
+                    Some(PendingRecordSwitch::ResponderPrepared {
+                        req_id: r,
+                        next_epoch: e,
+                        config_digest: d,
+                        ..
+                    }) if *r == req_id && *e == next_epoch && *d == config_digest
+                );
+                if !matches_prepared {
+                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
+                        req_id,
+                        next_epoch,
+                        applied: false,
+                        config_digest,
+                    });
+                    return;
+                }
+                if let Some(PendingRecordSwitch::ResponderPrepared { staged, .. }) =
+                    self.pending_switch.take()
+                {
+                    let installed_prof = staged.profile;
+                    self.install_staged_epoch(now_micros, next_epoch, config_digest, *staged);
+                    events.push(HubPipelineEvent::RecordSwitched {
+                        req_id,
+                        accepted: true,
+                        epoch: next_epoch,
+                        profile: installed_prof,
+                    });
+                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
+                        req_id,
+                        next_epoch,
+                        applied: true,
+                        config_digest,
+                    });
+                }
+            }
+            HubControlMsg::RecordSwitchCommitAck {
+                req_id,
+                next_epoch,
+                applied,
+                config_digest,
+            } => {
+                let matches_commit = matches!(
+                    &self.pending_switch,
+                    Some(PendingRecordSwitch::InitiatorCommitting {
+                        req_id: r,
+                        next_epoch: e,
+                        config_digest: d,
+                        ..
+                    }) if *r == req_id && *e == next_epoch && *d == config_digest
+                );
+                if matches_commit {
+                    self.pending_switch = None;
+                    if let Some(prof) = self.negotiated {
+                        events.push(HubPipelineEvent::RecordSwitched {
+                            req_id,
+                            accepted: applied,
+                            epoch: self.record_epoch,
+                            profile: prof,
+                        });
+                    }
+                }
+            }
         }
     }
 
     fn maintenance_tick(&mut self, now_micros: u64) {
+        // Retire draining prior epoch after bounded drain window.
+        if self
+            .draining
+            .as_ref()
+            .is_some_and(|d| now_micros >= d.expires_micros)
+        {
+            self.draining = None;
+        }
+
+        // Drive bounded idempotent retries for in-flight record-profile switch control messages.
+        let mut retry_msg: Option<HubControlMsg> = None;
+        let mut abort_preparing = false;
+        if let Some(pending) = self.pending_switch.as_mut() {
+            match pending {
+                PendingRecordSwitch::InitiatorPreparing {
+                    req_id,
+                    next_epoch,
+                    spec,
+                    config_digest,
+                    started_micros,
+                    last_tx_micros,
+                    ..
+                } => {
+                    if now_micros.saturating_sub(*started_micros) >= RECORD_SWITCH_TIMEOUT_MICROS {
+                        abort_preparing = true;
+                    } else if now_micros.saturating_sub(*last_tx_micros)
+                        >= RECORD_SWITCH_RETRY_MICROS
+                    {
+                        *last_tx_micros = now_micros;
+                        retry_msg = Some(HubControlMsg::RecordSwitchPrepare {
+                            req_id: *req_id,
+                            next_epoch: *next_epoch,
+                            mode: spec.mode,
+                            tx_mux_channels: spec.tx_mux_channels,
+                            rx_mux_channels: spec.rx_mux_channels,
+                            mux_mapping: spec.mux_mapping,
+                            fec_num: spec.fec_numerator,
+                            fec_den: spec.fec_denominator,
+                            compression: spec.compression,
+                            config_digest: *config_digest,
+                        });
+                    }
+                }
+                PendingRecordSwitch::InitiatorCommitting {
+                    req_id,
+                    next_epoch,
+                    config_digest,
+                    started_micros,
+                    last_tx_micros,
+                } => {
+                    if now_micros.saturating_sub(*started_micros) >= RECORD_SWITCH_TIMEOUT_MICROS {
+                        self.pending_switch = None;
+                    } else if now_micros.saturating_sub(*last_tx_micros)
+                        >= RECORD_SWITCH_RETRY_MICROS
+                    {
+                        *last_tx_micros = now_micros;
+                        retry_msg = Some(HubControlMsg::RecordSwitchCommit {
+                            req_id: *req_id,
+                            next_epoch: *next_epoch,
+                            config_digest: *config_digest,
+                        });
+                    }
+                }
+                PendingRecordSwitch::ResponderPrepared { .. } => {}
+            }
+        }
+        if abort_preparing {
+            self.pending_switch = None;
+            let held = std::mem::take(&mut self.switch_hold_queue);
+            for pkt in held {
+                let _ = self.enqueue_inner_packet(now_micros, &pkt);
+            }
+        } else if let Some(msg) = retry_msg {
+            self.queue_control(&msg);
+        }
+
         // Expire stale direct-mode reassembly entries.
         if !self.reassembly.is_empty() {
             let before = self.reassembly.len();
@@ -1990,6 +3634,202 @@ fn swift_config_for(prof: &HubNegotiatedProfile) -> io::Result<SwiftConfig> {
     Ok(cfg)
 }
 
+fn profile_with_record_spec(
+    mut base: HubNegotiatedProfile,
+    spec: HubRecordProfileSpec,
+) -> HubNegotiatedProfile {
+    base.mode = spec.mode;
+    base.tx_mux_channels = spec.tx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+    base.rx_mux_channels = spec.rx_mux_channels.clamp(1, MAX_HUB_MUX_CHANNELS);
+    base.mux_mapping = spec.mux_mapping;
+    base.fec_numerator = match spec.mode {
+        HubDataPlaneMode::Direct | HubDataPlaneMode::SwiftArq => 0,
+        HubDataPlaneMode::SwiftFec | HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed => {
+            spec.fec_numerator
+        }
+    };
+    base.fec_denominator = spec.fec_denominator.max(1);
+    base.compression = match spec.mode {
+        HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed => HubCompression::None,
+        _ => spec.compression,
+    };
+    base
+}
+
+fn build_epoch_state(
+    layer: PacketLayer,
+    prof: &HubNegotiatedProfile,
+    epoch: u32,
+    is_client: bool,
+) -> io::Result<StagedEpochState> {
+    let (swift_sender, swift_receiver) = if matches!(
+        prof.mode,
+        HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
+    ) {
+        let scfg = swift_config_for(prof)?;
+        let s = SwiftSender::new(scfg)
+            .map_err(|e| io::Error::other(format!("hub swift sender: {e}")))?;
+        let r = SwiftReceiver::new(scfg)
+            .map_err(|e| io::Error::other(format!("hub swift receiver: {e}")))?;
+        (Some(s), Some(r))
+    } else {
+        (None, None)
+    };
+    let record_owner = HubRecordOwner::new(prof.mode, layer, prof, epoch, is_client)?;
+    let local_tx_ch = if is_client {
+        prof.tx_mux_channels
+    } else {
+        prof.rx_mux_channels
+    };
+    let need_mux = local_tx_ch > 1 || record_owner.is_some();
+    let mux_scheduler = if need_mux {
+        Some(LogicalMuxScheduler::new(
+            layer,
+            local_tx_ch,
+            prof.mux_mapping,
+        )?)
+    } else {
+        None
+    };
+    Ok(StagedEpochState {
+        profile: *prof,
+        swift_sender,
+        swift_receiver,
+        record_owner,
+        mux_scheduler,
+    })
+}
+
+fn build_aligned_config(
+    layer: PacketLayer,
+    prof: &HubNegotiatedProfile,
+    channels: u8,
+    for_packed: bool,
+) -> io::Result<AlignedConfig> {
+    let native_policy = match layer {
+        PacketLayer::Ethernet => AlignedNativePolicy::RawEthernet,
+        PacketLayer::Ip => AlignedNativePolicy::RawIp,
+    };
+    let max_dg = usize::from(prof.max_datagram_payload);
+    let symbol = if for_packed {
+        max_dg.saturating_sub(220).clamp(128, 1152)
+    } else {
+        max_dg.saturating_sub(176).clamp(128, 1200)
+    };
+    let max_frame_bytes = usize::from(prof.device_mtu.max(1518))
+        .saturating_add(64)
+        .min(MAX_HUB_INNER_PACKET);
+    let largest_body = (max_frame_bytes + 29).clamp(69, 65_535);
+    let max_fragments_per_record = largest_body.div_ceil(symbol.saturating_sub(8).max(64));
+    let maximum_record = max_fragments_per_record
+        .saturating_mul(symbol.saturating_sub(8))
+        .min(65_535)
+        .max(symbol.saturating_sub(3));
+    let original = if for_packed {
+        56 + 8 * 4 + symbol
+    } else {
+        aligned_envelope::HEADER_BYTES + symbol
+    };
+    let max_sources = 4usize;
+    let fec_src_bytes = 44 + original;
+    let fec_pkt_bytes = 56 + max_sources + 2 + fec_src_bytes;
+    let repair_symbols = if prof.fec_numerator == 0 {
+        0usize
+    } else {
+        let ratio = (usize::from(prof.fec_numerator) * max_sources)
+            .div_ceil(usize::from(prof.fec_denominator.max(1)));
+        ratio.clamp(1, 4)
+    };
+    let send_records = 32usize;
+    let receive_records = 32usize;
+    let max_restored = send_records + max_sources;
+    let cfg = AlignedConfig {
+        native_policy,
+        receiver: aligned_receiver::Limits {
+            body: aligned_body::Config {
+                max_frame_bytes,
+                symbol_bytes: symbol,
+                elide_payload_length: false,
+                predictive: false,
+                timestamp_pair_dictionary: false,
+                independent_short_frame_bytes: 0,
+            },
+            channels: u16::from(channels.clamp(1, MAX_HUB_MUX_CHANNELS)),
+            first_record: aligned_receiver::RecordId(0),
+            first_source: aligned_receiver::SourceId(0),
+            record_window: 64,
+            source_window: (receive_records + max_restored).max(64),
+            lookahead_records: 8,
+            lookahead_bytes: 8 * maximum_record.max(max_frame_bytes),
+            lookahead_fragments: 8 * max_fragments_per_record,
+            max_fragments_per_record,
+            lifetime_ticks: 10_000,
+        },
+        recovery: ReliableConfig {
+            arq: ArqConfig {
+                max_source_bytes: original,
+                send_bytes: send_records * original,
+                receive_bytes: receive_records * original,
+                send_records,
+                receive_records,
+                initial_rto: Duration::from_millis(80),
+                maximum_rto: Duration::from_millis(400),
+                ack_delay: Duration::from_millis(1),
+                max_retries: 8,
+            },
+            fec: FecDecoderConfig {
+                block: FecBlockConfig {
+                    max_sources,
+                    max_source_bytes: fec_src_bytes,
+                    max_packet_bytes: fec_pkt_bytes,
+                    max_work_per_symbol: 1_000_000,
+                },
+                max_generations: 8,
+                max_symbols_per_generation: max_sources + repair_symbols,
+                max_reserved_bytes: 2 * 1024 * 1024,
+                max_lifetime_ticks: 500,
+                generation_window: 64,
+            },
+            repair_symbols,
+            flush_after: Duration::from_millis(2),
+            max_restored_packets: max_restored,
+            max_restored_bytes: max_restored * fec_src_bytes,
+            outer_overhead_bytes: 48,
+        },
+        max_recovery_packet_bytes: 8 + fec_pkt_bytes,
+    };
+    if !for_packed {
+        cfg.validate().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("hub aligned config: {e}"),
+            )
+        })?;
+    }
+    Ok(cfg)
+}
+
+fn build_packed_config(
+    layer: PacketLayer,
+    prof: &HubNegotiatedProfile,
+    channels: u8,
+) -> io::Result<aligned_packed::Config> {
+    let base = build_aligned_config(layer, prof, channels, true)?;
+    let cfg = aligned_packed::Config {
+        base,
+        hold_micros: 500,
+        max_units: 4,
+        work_limit: 4,
+    };
+    cfg.validate().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("hub packed config: {e}"),
+        )
+    })?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2124,6 +3964,173 @@ mod tests {
                 ..
             }
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn asymmetric_rate_budget_and_record_family_transitions_with_directional_mux() -> io::Result<()>
+    {
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+        offer.tx_mux_channels = 4;
+        offer.rx_mux_channels = 2;
+        offer.mux_mapping = HubMuxMapping::ConnectionRoundRobin;
+        let policy = HubServerTransportPolicy::default();
+        let neg = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &policy,
+            0,
+            ActiveCarrier::QuicLike,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+
+        let mut client = HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(neg), 0, true, 0)?;
+        let mut server =
+            HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(neg), 0, false, 0)?;
+
+        let pump = |now_base: u64,
+                    c: &mut HubSessionPipeline,
+                    s: &mut HubSessionPipeline,
+                    c_pkts: &mut Vec<Vec<u8>>,
+                    s_pkts: &mut Vec<Vec<u8>>,
+                    c_evs: &mut Vec<HubPipelineEvent>,
+                    s_evs: &mut Vec<HubPipelineEvent>| {
+            for step in 0..40u64 {
+                let now = now_base + step * 1_000;
+                while let Some(f) = c.poll_outbound(now) {
+                    s.on_wire_payload(now, &f.bytes, true, s_pkts, s_evs);
+                }
+                while let Some(f) = s.poll_outbound(now) {
+                    c.on_wire_payload(now, &f.bytes, true, c_pkts, c_evs);
+                }
+            }
+        };
+
+        // 1. Asymmetric live send/receive rate budgets apply independently on both peers.
+        client.apply_rate_budget(1_000, 1, 20_000_000, 60_000_000)?;
+        let (mut c_pkts, mut s_pkts, mut c_evs, mut s_evs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        pump(
+            2_000,
+            &mut client,
+            &mut server,
+            &mut c_pkts,
+            &mut s_pkts,
+            &mut c_evs,
+            &mut s_evs,
+        );
+        assert_eq!(client.metrics().rate_budget_bps, 20_000_000);
+        assert_eq!(client.metrics().receive_rate_budget_bps, 60_000_000);
+        assert_eq!(server.metrics().rate_budget_bps, 60_000_000);
+        assert_eq!(server.metrics().receive_rate_budget_bps, 20_000_000);
+
+        // 2. Switch across Aligned, Packed, Direct, SwiftArq, SwiftFec with directional MUX and verify payload delivery each time!
+        let specs = [
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Aligned,
+                tx_mux_channels: 4,
+                rx_mux_channels: 2,
+                mux_mapping: HubMuxMapping::ConnectionRoundRobin,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Packed,
+                tx_mux_channels: 3,
+                rx_mux_channels: 5,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 1,
+                fec_denominator: 4,
+                compression: HubCompression::None,
+            },
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::Direct,
+                tx_mux_channels: 2,
+                rx_mux_channels: 1,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: HubCompression::None,
+            },
+            HubRecordProfileSpec {
+                mode: HubDataPlaneMode::SwiftArq,
+                tx_mux_channels: 1,
+                rx_mux_channels: 2,
+                mux_mapping: HubMuxMapping::Crc32,
+                fec_numerator: 0,
+                fec_denominator: 8,
+                compression: HubCompression::None,
+            },
+        ];
+
+        let mut clock = 100_000u64;
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let req_id = (idx as u32) + 10;
+            client.begin_record_switch(clock, req_id, spec)?;
+            c_evs.clear();
+            s_evs.clear();
+            pump(
+                clock + 1_000,
+                &mut client,
+                &mut server,
+                &mut c_pkts,
+                &mut s_pkts,
+                &mut c_evs,
+                &mut s_evs,
+            );
+            clock += 60_000;
+            let expected_epoch = (idx as u32) + 2;
+            assert_eq!(client.record_epoch(), expected_epoch);
+            assert_eq!(server.record_epoch(), expected_epoch);
+            assert_eq!(
+                client
+                    .negotiated()
+                    .map(|p| (p.mode, p.tx_mux_channels, p.rx_mux_channels)),
+                Some((spec.mode, spec.tx_mux_channels, spec.rx_mux_channels))
+            );
+            assert_eq!(
+                server
+                    .negotiated()
+                    .map(|p| (p.mode, p.tx_mux_channels, p.rx_mux_channels)),
+                Some((spec.mode, spec.tx_mux_channels, spec.rx_mux_channels))
+            );
+
+            // Verify bidirectional payload delivery after each record-family switch!
+            c_pkts.clear();
+            s_pkts.clear();
+            let up_payload = format!("uplink-epoch-{expected_epoch}-payload").into_bytes();
+            let dn_payload = format!("downlink-epoch-{expected_epoch}-payload").into_bytes();
+            assert!(client.enqueue_inner_packet(clock, &up_payload));
+            assert!(server.enqueue_inner_packet(clock, &dn_payload));
+            pump(
+                clock + 1_000,
+                &mut client,
+                &mut server,
+                &mut c_pkts,
+                &mut s_pkts,
+                &mut c_evs,
+                &mut s_evs,
+            );
+            clock += 60_000;
+            assert_eq!(s_pkts, vec![up_payload]);
+            assert_eq!(c_pkts, vec![dn_payload]);
+        }
+
+        // 3. Unequal rate budgets against a peer without ASYMMETRIC_RATE_BUDGET must fail closed!
+        let mut legacy_neg = neg;
+        legacy_neg.capabilities &= !capabilities::ASYMMETRIC_RATE_BUDGET;
+        let mut legacy_client =
+            HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(legacy_neg), 0, true, 0)?;
+        let err = match legacy_client.apply_rate_budget(1_000, 1, 10_000_000, 20_000_000) {
+            Err(err) => err,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "asymmetric budget without capability must fail",
+                ));
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         Ok(())
     }
 }
