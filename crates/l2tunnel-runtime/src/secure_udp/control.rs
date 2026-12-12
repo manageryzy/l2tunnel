@@ -155,7 +155,19 @@ struct Legacy {
     limits: sc::Limits,
 }
 
+#[derive(Debug)]
+pub(super) struct LivenessExpired;
+
+impl std::fmt::Display for LivenessExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&messages::Error::Expired, f)
+    }
+}
+
+impl std::error::Error for LivenessExpired {}
+
 struct Outgoing {
+    ping_or_pong: bool,
     token: Token,
     scope: sc::Scope,
     deadline: Duration,
@@ -230,6 +242,32 @@ impl StreamOwners {
     }
 }
 impl Streamed {
+    // Profile operations also use this stream. Only a failed Ping/Pong
+    // ticket is evidence of peer timeout, including in read-only previews.
+    fn time_error(&self, i: usize, now: Duration, error: messages::Error) -> io::Error {
+        if error == messages::Error::Expired
+            && i == index(streams::Stream::Liveness)
+            && let Some(id) = self.owners[i].expired_submission_at(now)
+            && self.outgoing[i].iter().any(|entry| {
+                entry.ping_or_pong
+                    && matches!(entry.token.kind,
+                    TokenKind::Streamed { ticket, .. } if ticket.submission() == id)
+            })
+        {
+            return io::Error::new(io::ErrorKind::TimedOut, LivenessExpired);
+        }
+        protocol(error)
+    }
+
+    fn check_time(&self, now: Duration) -> io::Result<()> {
+        for (i, owner) in self.owners.iter().enumerate() {
+            owner
+                .check_time(now)
+                .map_err(|error| self.time_error(i, now, error))?;
+        }
+        Ok(())
+    }
+
     fn version(&self) -> u8 {
         if self.lifecycle.is_some() {
             streams::v2::VERSION
@@ -1048,6 +1086,10 @@ impl Owner {
                             kind: TokenKind::Streamed { stream, ticket },
                         };
                         streamed.outgoing[i].push(Outgoing {
+                            ping_or_pong: matches!(
+                                body,
+                                sc::Body::Ping { .. } | sc::Body::Pong { .. }
+                            ),
                             token,
                             scope,
                             deadline,
@@ -1779,7 +1821,9 @@ impl Owner {
                 ));
             }
             for i in 0..streamed.owners.len() {
-                streamed.owners[i].tick(now).map_err(protocol)?;
+                if let Err(error) = streamed.owners[i].tick(now) {
+                    return Err(streamed.time_error(i, now, error));
+                }
                 if let Some(held) = streamed.held[i].filter(|held| held.dispatched && !held.leased)
                     && let TokenKind::Streamed { ticket, .. } = held.incoming.token.kind
                 {

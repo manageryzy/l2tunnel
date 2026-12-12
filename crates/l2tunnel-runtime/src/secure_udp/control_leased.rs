@@ -333,9 +333,7 @@ impl Owner {
                 "original frozen control message deadline",
             ));
         }
-        for owner in streamed.owners.iter() {
-            owner.check_time(now).map_err(protocol)?;
-        }
+        streamed.check_time(now)?;
         let i = index(streams::Stream::Transaction);
         if streamed.held[i].is_some() {
             return Ok(None);
@@ -664,6 +662,7 @@ impl Owner {
                     },
                 };
                 streamed.outgoing[i].push(Outgoing {
+                    ping_or_pong: false,
                     token,
                     scope: output.context().origin(),
                     deadline: output.deadline(),

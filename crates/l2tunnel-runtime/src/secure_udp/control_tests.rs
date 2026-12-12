@@ -388,6 +388,66 @@ fn three_streams_share_the_original_packet_and_byte_quota() -> Result {
 }
 
 #[test]
+fn only_the_failed_ping_or_pong_ticket_proves_liveness_timeout() -> Result {
+    for first in [
+        sc::Body::Ping { nonce: 1 },
+        sc::Body::Pong { nonce: 1 },
+        sc::Body::ProfileControl {
+            tag: sc::ProfileTag::MetersV1,
+            bytes: b"meters",
+        },
+    ] {
+        let mut peers = pair(base(), true)?;
+        let deadline = Duration::from_millis(5);
+        peers[0]
+            .submit(scope(1), first, Duration::ZERO, deadline, true)?
+            .ok_or("first message")?;
+        peers[0]
+            .submit(
+                scope(1),
+                sc::Body::Ping { nonce: 2 },
+                Duration::ZERO,
+                Duration::from_millis(9),
+                true,
+            )?
+            .ok_or("next ping")?;
+        peers[0].observe(Duration::from_millis(4))?;
+        let liveness = !matches!(first, sc::Body::ProfileControl { .. });
+        let Backend::Streamed(streamed) = &peers[0].backend else {
+            return Err("missing streams".into());
+        };
+        let preview = streamed
+            .check_time(deadline)
+            .err()
+            .ok_or("missing preview expiry")?;
+        assert_eq!(
+            preview
+                .get_ref()
+                .is_some_and(|cause| cause.is::<LivenessExpired>()),
+            liveness
+        );
+        assert!(streamed.check_time(Duration::from_millis(4)).is_ok());
+        for now in [deadline, Duration::from_millis(10)] {
+            let e = peers[0].observe(now).err().ok_or("deadline must fail")?;
+            assert_eq!(
+                e.get_ref()
+                    .is_some_and(|cause| cause.is::<LivenessExpired>()),
+                liveness
+            );
+            assert_eq!(
+                e.kind(),
+                if liveness {
+                    io::ErrorKind::TimedOut
+                } else {
+                    io::ErrorKind::InvalidData
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn original_expiry_is_not_hidden_by_shared_quota_or_renewed_by_retries() -> Result {
     let mut peers = pair(base(), true)?;
     let token = peers[0]

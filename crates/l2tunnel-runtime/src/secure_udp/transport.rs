@@ -903,6 +903,11 @@ where
         Err(error) => driver.terminal.unwrap_or(
             if error.get_ref().is_some_and(|cause| cause.is::<Exhausted>()) {
                 StopReason::CounterExhausted
+            } else if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<control_owner::LivenessExpired>())
+            {
+                StopReason::PeerTimeout
             } else if error.kind() == io::ErrorKind::InvalidData {
                 StopReason::Protocol
             } else {

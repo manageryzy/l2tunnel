@@ -90,6 +90,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   Packed, and exercised the Direct frame ceiling. Linux passed all 104 filtered
   Hub and Common control cases. This measures pipeline custody and delivery.
 
+* Phase 1, FIX-05/11 Common outage classification. Tracing the intermittent
+  service recovery failure identified an expired outgoing Ping/Pong observed
+  by the read-only transaction preview before the challenge deadline. The
+  [message owner](../crates/l2tunnel-management/src/messages.rs) identifies
+  the original submission. Both [control checks](../crates/l2tunnel-runtime/src/secure_udp/control.rs)
+  report a peer timeout only for those liveness tickets. A meter on that stream
+  retains the protocol failure. The management suite passed 146 cases and
+  the Linux loopback lease/outage test passed five consecutive runs including
+  both expiration paths. No recovery or setup deadline was extended.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

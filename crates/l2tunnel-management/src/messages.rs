@@ -246,6 +246,7 @@ pub struct Owner {
     last_now: Duration,
     expires: Duration,
     failed: Option<Error>,
+    expired_submission: Option<SubmissionId>,
     last_submission: u64,
     outbound: OutboundStore,
     outbound_bytes: usize,
@@ -631,6 +632,7 @@ impl Owner {
             last_now: now,
             expires,
             failed: None,
+            expired_submission: None,
             last_submission: 0,
             outbound: construction
                 .outbound
@@ -680,6 +682,7 @@ impl Owner {
             last_now: now,
             expires,
             failed: None,
+            expired_submission: None,
             last_submission: 0,
             outbound: OutboundStore::Legacy(VecDeque::new()),
             outbound_bytes: 0,
@@ -986,6 +989,22 @@ impl Owner {
         Ok(())
     }
 
+    /// Identify an outbound deadline at this exact time check. A sticky failure
+    /// keeps its original cause, even if other tickets have since expired.
+    pub fn expired_submission_at(&self, now: Duration) -> Option<SubmissionId> {
+        if self.failed.is_some() {
+            return self.expired_submission;
+        }
+        let deadline = self.expiry();
+        if now < deadline || now >= self.expires {
+            return None;
+        }
+        self.outbound
+            .iter()
+            .find(|entry| !entry.confirmed && entry.deadline == deadline)
+            .map(|entry| entry.ticket.submission)
+    }
+
     fn observe(&mut self, now: Duration) -> Result<(), Error> {
         if let Some(error) = self.failed {
             return Err(error);
@@ -993,13 +1012,19 @@ impl Owner {
         if now < self.last_now {
             return self.fail(Error::NonMonotonicTime);
         }
-        if now >= self.expires
-            || self
-                .outbound
-                .iter()
-                .any(|entry| !entry.confirmed && now >= entry.deadline)
-            || self.held.as_ref().is_some_and(|held| now >= held.deadline)
-        {
+        if now >= self.expires {
+            return self.fail(Error::Expired);
+        }
+        let expired = self
+            .outbound
+            .iter()
+            .find(|entry| !entry.confirmed && now >= entry.deadline)
+            .map(|entry| entry.ticket.submission);
+        if expired.is_some() {
+            self.expired_submission = expired;
+            return self.fail(Error::Expired);
+        }
+        if self.held.as_ref().is_some_and(|held| now >= held.deadline) {
             return self.fail(Error::Expired);
         }
         let ticks = self.ticks(now)?;
