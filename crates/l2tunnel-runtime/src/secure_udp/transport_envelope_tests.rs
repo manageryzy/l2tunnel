@@ -46,11 +46,11 @@ fn assert_refused(value: Config, label: &str) -> Result {
     let immutable = value
         .immutable_contract_digest()
         .err()
-        .ok_or("invalid envelope was hashed")?;
+        .ok_or_else(|| format!("invalid envelope was hashed: {label}"))?;
     let canonical = value
         .canonical_digest()
         .err()
-        .ok_or("invalid full contract was hashed")?;
+        .ok_or_else(|| format!("invalid full contract was hashed: {label}"))?;
     assert_eq!(immutable.kind(), io::ErrorKind::InvalidInput, "{label}");
     assert_eq!(canonical.kind(), io::ErrorKind::InvalidInput, "{label}");
     Ok(())
@@ -370,6 +370,65 @@ fn local_reporting_is_excluded_without_skipping_its_validation() -> Result {
                 assert_refused(invalid, "unusable reporting interval")?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_swift_repair_bounds_are_independent_of_sender_adaptation() -> Result {
+    use l2tunnel_hub::{HubClientOffer, HubNegotiatedProfile};
+
+    let original = config(cover::Appearance::QuicLike);
+    let negotiated = HubNegotiatedProfile::negotiate(
+        Some(&HubClientOffer::default()),
+        &l2tunnel_hub::HubServerTransportPolicy::default(),
+        0,
+        l2tunnel_hub::ActiveCarrier::QuicLike,
+        None,
+    )
+    .ok_or("default Hub negotiation failed")?;
+    for (num, den) in [(0u16, 1u16), (1, 1), (5, 4), (3, 2), (2, 1), (9, 4), (0, 0)] {
+        let allowed = den != 0 && num <= den;
+        let label = format!("configured repairs {num}/{den}");
+        for send in [true, false] {
+            let mut value = original;
+            let direction = if send {
+                &mut value.send
+            } else {
+                &mut value.receive
+            };
+            direction.records.codec.repair_numerator = u32::from(num);
+            direction.records.codec.repair_denominator = u32::from(den);
+            assert_eq!(direction.records.validate().is_ok(), allowed, "{label}");
+            if allowed {
+                assert_eq!(
+                    value.immutable_contract_digest()?,
+                    original.immutable_contract_digest()?,
+                    "{label}"
+                );
+                assert_ne!(
+                    value.canonical_digest()?,
+                    original.canonical_digest()?,
+                    "{label}"
+                );
+            } else {
+                assert_refused(value, &label)?;
+            }
+        }
+        let offer = HubClientOffer {
+            fec_numerator: num,
+            fec_denominator: den,
+            ..HubClientOffer::default()
+        };
+        assert_eq!(offer.encode().is_ok(), allowed, "{label}");
+        let profile = HubNegotiatedProfile {
+            fec_numerator: num,
+            fec_denominator: den,
+            ..negotiated
+        };
+        assert_eq!(profile.validate().is_ok(), allowed, "{label}");
+        let spec = crate::hub::HubRecordProfileSpec::from_profile(&profile);
+        assert_eq!(spec.validate().is_ok(), allowed, "{label}");
     }
     Ok(())
 }

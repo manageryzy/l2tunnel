@@ -31,6 +31,20 @@ The preceding [batch9 scoped checkpoint](../work/parallel-features-20261115/para
 - [ ] [FIX-07] Finish the requirement-to-runtime/test audit, repair each confirmed behavior discrepancy, and remove superseded designs, duplicated progress prose and tests that do not distinguish correct behavior. Retain meaningful parser/security/deadline regressions and all historical experiment receipts.
 - [x] [FIX-08] Reject packed MUX channel256 at composition setup, before any flow is created; preserve packed255/unpacked256 delivery and correct the documented Python integer repair-credit behavior. Evidence must include the formerly accepted invalid composition and valid boundary transfers. Evidence: [composition regressions](../simulator/tests/test_mux_tcp.py) reject packed256 before flow construction and confirm packed255/unpacked256 both-direction delivery; [corrected repair-credit description](modules/local-global-rlnc.md), [complete source27e check](../work/implementation-wave27e/validation.json).
 
+## Common P2P and Hub v2 migration (FIX-07)
+
+The [review and migration sequence](common-hub-migration-review.md) records the
+starting behavior. Changes below have narrower evidence than the parent gates.
+
+* Phase 0, configured repair limits. Common Swift records retain the negotiated
+  1/1 ceiling independently of sender-local adaptive repair capacity. The
+  [envelope regression](../crates/l2tunnel-runtime/src/secure_udp/transport_envelope_tests.rs)
+  checks both Common directions, both digests and Hub offer/profile/switch limits.
+  All nine envelope tests passed locally on Linux. The local baseline under
+  `work/common-hub-migration-20261212/baseline/` preserves the starting patch,
+  source hashes, installed targets, plan, share fixtures, pipeline observations
+  and existing release binaries. Binary provenance was not inferred from HEAD.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -20,7 +20,8 @@ pub enum Layer {
 /// One direction's packing/recovery policy and fixed native format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
-    /// Existing bounded single-channel recovery configuration.
+    /// Configured record profiles allow up to one repair per source.
+    /// Sender-local adaptation has a separate implementation limit.
     pub codec: crate::Config,
     /// Number of connection-affinity ordering channels, in 1..=64.
     pub channels: usize,
@@ -33,7 +34,8 @@ impl Config {
     /// Check all scalar bounds before allocating channel state.
     pub fn validate(self) -> Result<(), Error> {
         self.codec.validate().map_err(Error::Codec)?;
-        if !(1..=crate::MAX_CHANNELS).contains(&self.channels)
+        if self.codec.repair_numerator > self.codec.repair_denominator
+            || !(1..=crate::MAX_CHANNELS).contains(&self.channels)
             || self.max_native.checked_add(header::MAX_EXPANSION) != Some(self.codec.max_packet)
         {
             return Err(Error::Configuration);
