@@ -1887,7 +1887,7 @@ impl HubClientFileConfig {
     }
 }
 
-fn parse_hub_mux_mapping(raw: &str) -> io::Result<HubMuxMapping> {
+pub(crate) fn parse_hub_mux_mapping(raw: &str) -> io::Result<HubMuxMapping> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "crc32" => Ok(HubMuxMapping::Crc32),
         "round-robin" | "connection-round-robin" | "rr" => Ok(HubMuxMapping::ConnectionRoundRobin),
@@ -3062,6 +3062,14 @@ pub struct HubAddPeerResult {
 
 /// Provision a new authenticated peer into `hub-server.json` and emit `client-<name>.json`.
 pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
+    prepare_hub_peer(req, |_| Ok(())).map(|(result, ())| result)
+}
+
+/// Validate optional provisioning output before persisting either configuration.
+pub(crate) fn prepare_hub_peer<T>(
+    req: &HubAddPeerRequest,
+    prepare: impl FnOnce(&HubClientFileConfig) -> io::Result<T>,
+) -> io::Result<(HubAddPeerResult, T)> {
     let server_path = req.hub_dir.join("hub-server.json");
     let mut server_cfg = HubServerFileConfig::load(&server_path)?;
     let (mode, profile, _) = server_cfg.validate()?;
@@ -3205,6 +3213,7 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
         paired_downlink_remote: None,
     };
     client_cfg.validate()?;
+    let output = prepare(&client_cfg)?;
 
     let server_bytes = serde_json::to_vec_pretty(&server_cfg).map_err(io::Error::other)?;
     write_secret_file(&server_path, &server_bytes)?;
@@ -3212,12 +3221,15 @@ pub fn add_hub_peer(req: &HubAddPeerRequest) -> io::Result<HubAddPeerResult> {
     let client_bytes = serde_json::to_vec_pretty(&client_cfg).map_err(io::Error::other)?;
     write_secret_file(&client_path, &client_bytes)?;
 
-    Ok(HubAddPeerResult {
-        peer_id: next_id,
-        name: req.name.clone(),
-        client_config: client_path,
-        server_config: server_path,
-    })
+    Ok((
+        HubAddPeerResult {
+            peer_id: next_id,
+            name: req.name.clone(),
+            client_config: client_path,
+            server_config: server_path,
+        },
+        output,
+    ))
 }
 
 /// Summary returned by [`remove_hub_peer`].

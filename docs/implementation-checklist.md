@@ -126,6 +126,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   liveness). The unchanged binaries passed 5/5 and 1/1 isolated replays
   respectively. No deadline or assertion was relaxed.
 
+* Phase 2, Hub v1 sharing. [Export](../crates/l2tunnel-client-core/src/local/share_uri.rs)
+  now refuses unrepresentable settings and never emits an obfuscation key
+  in a public link. Requested link generation precedes peer registration.
+  Linux `cargo test --offline --locked -p l2tunnel-client-core --lib share`
+  passed all 16 matching cases with loopback enabled, including canonical
+  vectors, explicit private key round trips, public refusal without file
+  mutation and nine unsupported config variants. No URI version change.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

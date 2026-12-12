@@ -18,7 +18,7 @@ use crate::hub_config::hub_control_request;
 use crate::hub_config::{
     HubAddPeerRequest, HubClientFileConfig, HubDomainConfig, HubExternalVtepConfig,
     HubHostTunConfig, HubInitRequest, HubPeerL2Config, HubPeerL3Config, HubPeerPlacementConfig,
-    HubServerFileConfig, add_hub_peer, init_hub_bundle, remove_hub_peer,
+    HubServerFileConfig, init_hub_bundle, prepare_hub_peer, remove_hub_peer,
 };
 use crate::local::share_uri::{HubShareProfile, MAX_SHARE_URI_BYTES};
 use crate::local::validate_profile_name;
@@ -646,30 +646,21 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
             req,
             share_uri,
             include_secrets,
-        } => match add_hub_peer(&req) {
-            Ok(res) => {
-                let encoded_uri = if share_uri {
-                    match HubClientFileConfig::load(&res.client_config)
-                        .map_err(|e| e.to_string())
-                        .and_then(|cli_cfg| {
-                            HubShareProfile::from_hub_client_config(
-                                Some(&res.name),
-                                &cli_cfg,
-                                &req.hub_dir,
-                                include_secrets,
-                            )
-                            .and_then(|p| p.encode())
-                            .map_err(|e| e.to_string())
-                        }) {
-                        Ok(uri) => Some(uri),
-                        Err(e) => {
-                            let _ = writeln!(err, "hub add-peer share URI failed: {e}");
-                            return Exit::Failed;
-                        }
-                    }
-                } else {
-                    None
-                };
+        } => match prepare_hub_peer(&req, |cfg| {
+            if !share_uri {
+                return Ok(None);
+            }
+            HubShareProfile::from_hub_client_config(
+                Some(&req.name),
+                cfg,
+                &req.hub_dir,
+                include_secrets,
+            )
+            .and_then(|p| p.encode())
+            .map(Some)
+            .map_err(std::io::Error::other)
+        }) {
+            Ok((res, encoded_uri)) => {
                 let write_res = if json {
                     let payload = if let Some(uri) = &encoded_uri {
                         serde_json::json!({
@@ -1014,6 +1005,7 @@ mod tests {
         init_opts.insert("--output".into(), srv_dir.display().to_string());
         init_opts.insert("--udp-bind".into(), "127.0.0.1:4433".into());
         init_opts.insert("--noise".into(), "ikpsk2".into());
+        init_opts.insert("--udp-obfs-bind".into(), "127.0.0.1:4434".into());
         let init_cmd = parse("init", &[], &init_opts, |_| false).map_err(|u| u.0)?;
         let (mut out, mut err_buf) = (Vec::new(), Vec::new());
         assert_eq!(run(init_cmd, true, &mut out, &mut err_buf), Exit::Completed);
@@ -1025,6 +1017,17 @@ mod tests {
         add_opts.insert("--carrier".into(), "quic-like".into());
         add_opts.insert("--remote".into(), "127.0.0.1:4433".into());
         add_opts.insert("--allowed-ips".into(), "10.231.0.10/32".into());
+        let before = std::fs::read(srv_dir.join("hub-server.json"))?;
+        let mut keyed = add_opts.clone();
+        keyed.insert("--carrier".into(), "udp-obfs".into());
+        let refused = parse("add-peer", &[], &keyed, |f| f == "--share-uri").map_err(|u| u.0)?;
+        out.clear();
+        assert_eq!(run(refused, true, &mut out, &mut err_buf), Exit::Failed);
+        assert!(out.is_empty());
+        assert!(std::str::from_utf8(&err_buf)?.contains("required obfuscation key"));
+        assert!(before == std::fs::read(srv_dir.join("hub-server.json"))?);
+        assert!(!srv_dir.join("client-alice.json").exists());
+
         let add_cmd = parse("add-peer", &[], &add_opts, |f| {
             matches!(f, "--share-uri" | "--include-secrets")
         })

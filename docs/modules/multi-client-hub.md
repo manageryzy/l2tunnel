@@ -184,8 +184,17 @@ Multi-client hub clients use a dedicated `l2tunnel://v1/hub-connect?...` prefix
 (separate from 1-to-1 Common v1 `l2tunnel://v1/connect?...`) that supports both
 `layer=tap` (L2/VXLAN) and `layer=tun` (L3), carries the hub server's pinned
 `server_pub`, outer TLS `sni`/`server_name`/`pin`/`ca` DER certificate when
-using `tcp` or `quic`, and omits private credentials (`key`, `member`, `psk`) by
-default unless `--include-secrets` is passed:
+using `tcp`, `https`, `raw-packet` or `quic`. Public exports omit `key`, `member`,
+`psk` and `obfs_key`. A profile requiring the obfuscation key needs explicit
+private provisioning with `--include-secrets`. Treat the resulting link as a
+credential. The CLI validates a requested link before registering a peer.
+
+The v1 exporter refuses settings the importer cannot preserve, including
+paired downlinks, nondefault MUX counts or mapping, explicit protection,
+rate or liveness overrides, automatic reconnect, raw carrier overrides and
+VXLAN or SOCKS attachments. Transfer the complete client configuration and
+its credential files privately when these options are needed. Existing v1
+links remain readable.
 
 ```bash
 # Export a public hub share URI (no private keys; importing generates fresh local client keys)

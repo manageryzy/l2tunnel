@@ -875,7 +875,7 @@ impl fmt::Debug for HubShareSecrets {
 }
 
 /// Portable multi-client Hub share payload encoded by `l2tunnel://v1/hub-connect?...`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct HubShareProfile {
     /// Optional suggested peer/client name (`[a-z0-9._-]`).
     pub name: Option<String>,
@@ -968,6 +968,17 @@ pub struct HubImportResult {
     pub routes: Vec<String>,
     /// Optional DNS servers hint from the URI.
     pub dns: Vec<String>,
+}
+
+impl fmt::Debug for HubShareProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubShareProfile")
+            .field("layer", &self.layer)
+            .field("carrier", &self.carrier)
+            .field("has_obfs_key", &self.obfs_key.is_some())
+            .field("secrets", &self.secrets)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HubShareProfile {
@@ -1418,6 +1429,53 @@ impl HubShareProfile {
         include_secrets: bool,
     ) -> Result<Self, ShareUriError> {
         cfg.validate().map_err(|e| err(e.to_string()))?;
+        // v1 import has fixed defaults for these fields. Reject lossy
+        // exports even for provisioning links, before reading credentials.
+        let unsupported = if cfg.is_paired() {
+            Some("paired downlink")
+        } else if cfg.tx_mux_channels != 1
+            || cfg.rx_mux_channels != 1
+            || crate::hub_config::parse_hub_mux_mapping(&cfg.mux_mapping)
+                .map_err(|e| err(e.to_string()))?
+                != l2tunnel_hub::HubMuxMapping::Crc32
+        {
+            Some("MUX channels or mapping")
+        } else if cfg
+            .protection
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && !p.trim().eq_ignore_ascii_case("auto"))
+        {
+            Some("explicit protection")
+        } else if cfg.rate_budget_bps != 0
+            || cfg.keepalive_secs != 15
+            || cfg.idle_timeout_secs != 90
+            || cfg.auto_reconnect
+        {
+            Some("rate budget, liveness or reconnect policy")
+        } else if cfg.raw_tls_like_cover
+            || cfg.raw_mark != l2tunnel_runtime::hub::DEFAULT_HUB_RAW_MARK
+        {
+            Some("raw carrier options")
+        } else if cfg.vxlan_bind.is_some()
+            || cfg.vxlan_peer.is_some()
+            || cfg.vni.is_some()
+            || cfg.socks_bind.is_some()
+        {
+            Some("VXLAN or SOCKS attachment")
+        } else {
+            None
+        };
+        if let Some(field) = unsupported {
+            return Err(err(format!("Hub share URI v1 cannot represent {field}")));
+        }
+        if !include_secrets
+            && (cfg.carrier == "udp-obfs"
+                || cfg.quic_wire_defense.trim().eq_ignore_ascii_case("obfs"))
+        {
+            return Err(err(
+                "public Hub share URI cannot include the required obfuscation key",
+            ));
+        }
         let server_pub = hex_decode_32(&cfg.server_noise_public_hex)?;
         let server_pin = cfg
             .server_pin_sha256
@@ -1455,7 +1513,11 @@ impl HubShareProfile {
                 secrets.noise_psk = Some(hex_decode_32(psk_hex)?);
             }
         }
-        let obfs_key = cfg.obfs_key_hex.as_deref().map(hex_decode_32).transpose()?;
+        let obfs_key = if include_secrets {
+            cfg.obfs_key_hex.as_deref().map(hex_decode_32).transpose()?
+        } else {
+            None
+        };
         let share = Self {
             name: name.map(str::to_owned),
             layer: cfg.layer.clone(),
@@ -2482,6 +2544,48 @@ mod tests {
             orig_cfg.server_noise_public_hex
         );
 
+        let export = |cfg: &HubClientFileConfig, private| {
+            HubShareProfile::from_hub_client_config(Some("alice"), cfg, &srv_dir, private)
+        };
+        let mut keyed = orig_cfg.clone();
+        keyed.obfs_key_hex = Some("ab".repeat(32));
+        assert!(!export(&keyed, false)?.encode()?.contains("obfs_key="));
+        for carrier in ["udp-obfs", "quic"] {
+            keyed.carrier = carrier.into();
+            if carrier == "quic" {
+                keyed.quic_wire_defense = "obfs".into();
+            }
+            assert!(export(&keyed, false).is_err());
+            let private = export(&keyed, true)?;
+            assert_eq!(
+                HubShareProfile::decode(&private.encode()?)?.obfs_key,
+                Some([0xab; 32])
+            );
+            assert!(!format!("{private:?}").contains("171, 171"));
+        }
+        for mutate in [
+            |c: &mut HubClientFileConfig| c.tx_mux_channels = 2,
+            |c: &mut HubClientFileConfig| c.rx_mux_channels = 4,
+            |c: &mut HubClientFileConfig| c.mux_mapping = "rr".into(),
+            |c: &mut HubClientFileConfig| c.paired_downlink_carrier = Some("tcp".into()),
+            |c: &mut HubClientFileConfig| c.protection = Some("aead".into()),
+            |c: &mut HubClientFileConfig| c.rate_budget_bps = 123,
+            |c: &mut HubClientFileConfig| c.auto_reconnect = true,
+            |c: &mut HubClientFileConfig| c.raw_tls_like_cover = true,
+            |c: &mut HubClientFileConfig| {
+                c.vni = Some(1);
+                c.vxlan_bind = Some(([127, 0, 0, 1], 4789).into());
+                c.vxlan_peer = Some(([127, 0, 0, 1], 4790).into());
+            },
+        ] {
+            let mut cfg = orig_cfg.clone();
+            mutate(&mut cfg);
+            for private in [false, true] {
+                assert!(
+                    matches!(export(&cfg, private), Err(e) if e.0.contains("cannot represent"))
+                );
+            }
+        }
         std::fs::remove_dir_all(&base)?;
         Ok(())
     }
