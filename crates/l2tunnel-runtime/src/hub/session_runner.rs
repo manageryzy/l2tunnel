@@ -416,6 +416,43 @@ impl ControlRpcState {
         now: u64,
         pipeline: &mut HubSessionPipeline,
     ) -> Option<HubSessionExitReason> {
+        self.pending_meters.retain(|_, tx| !tx.is_closed());
+        self.pending_cover.retain(|_, (_, tx)| !tx.is_closed());
+        self.pending_tune.retain(|&id, tx| {
+            if tx.is_closed() {
+                pipeline.cancel_update(id);
+                return false;
+            }
+            true
+        });
+        self.pending_rate_budget.retain(|&id, tx| {
+            if tx.is_closed() {
+                pipeline.cancel_update(id);
+                return false;
+            }
+            true
+        });
+        if let Some((&id, _)) = self
+            .pending_record_switch
+            .iter()
+            .find(|(_, tx)| tx.is_closed())
+        {
+            pipeline.cancel_switch(now, id);
+        }
+        if self
+            .active_ping
+            .as_ref()
+            .is_some_and(|p| p.reply.is_closed())
+        {
+            self.active_ping = None;
+        }
+        if self
+            .active_speed
+            .as_ref()
+            .is_some_and(|p| p.reply.is_closed())
+        {
+            self.active_speed = None;
+        }
         pipeline.expire_switch(now);
         if let Some(req_id) = pipeline.take_switch_timeout()
             && let Some(reply) = self.pending_record_switch.remove(&req_id)
@@ -428,7 +465,7 @@ impl ControlRpcState {
         if pipeline.requires_reconnect() {
             return Some(HubSessionExitReason::Io {
                 kind: io::ErrorKind::ConnectionAborted,
-                detail: "record switch commit unconfirmed; fresh authentication required",
+                detail: "Hub profile update unconfirmed, fresh authentication required",
             });
         }
         pipeline
@@ -453,18 +490,24 @@ impl ControlRpcState {
         on_cover_switch: &mut dyn FnMut(Appearance) -> bool,
     ) {
         match event {
-            HubPipelineEvent::TuningUpdated(prof) => {
-                // Resolve oldest pending tune reply if any.
-                if let Some((&k, _)) = self.pending_tune.iter().next()
-                    && let Some(tx) = self.pending_tune.remove(&k)
-                {
-                    let _ = tx.send(Ok(prof));
-                }
-                // Also resolve legacy symmetric rate-budget request if it fell back to LiveTune.
-                if let Some((&k, _)) = self.pending_rate_budget.iter().next()
-                    && let Some(tx) = self.pending_rate_budget.remove(&k)
-                {
-                    let _ = tx.send(Ok((prof.rate_budget_bps, prof.receive_rate_budget_bps)));
+            HubPipelineEvent::TuningUpdated(_) => {}
+            HubPipelineEvent::TuningReply {
+                req_id,
+                accepted,
+                profile,
+            } => {
+                let result = if accepted {
+                    Ok(profile)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "peer rejected live tuning",
+                    ))
+                };
+                if let Some(tx) = self.pending_tune.remove(&req_id) {
+                    let _ = tx.send(result);
+                } else if let Some(tx) = self.pending_rate_budget.remove(&req_id) {
+                    let _ = tx.send(result.map(|p| (p.rate_budget_bps, p.receive_rate_budget_bps)));
                 }
             }
             HubPipelineEvent::RateBudgetUpdated {
@@ -714,6 +757,9 @@ impl ControlRpcState {
                 rate_budget_bps,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let req_id = self.next_id();
                 match pipeline.apply_live_tune(
                     now_us,
@@ -734,6 +780,16 @@ impl ControlRpcState {
                 }
             }
             HubClientCommand::RemoteMeters { reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if self.pending_meters.len() >= 32 {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Hub control request limit reached",
+                    )));
+                    return;
+                }
                 if !pipeline.is_upgraded() {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -746,6 +802,16 @@ impl ControlRpcState {
                 pipeline.queue_control(&HubControlMsg::MetersRequest { req_id });
             }
             HubClientCommand::SwitchUdpCover { appearance, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if !self.pending_cover.is_empty() {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Hub control request limit reached",
+                    )));
+                    return;
+                }
                 if !pipeline.is_upgraded() {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -761,6 +827,16 @@ impl ControlRpcState {
                 });
             }
             HubClientCommand::TunnelPing { count, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if self.active_ping.is_some() {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Hub control request limit reached",
+                    )));
+                    return;
+                }
                 if !pipeline.is_upgraded() {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -794,6 +870,16 @@ impl ControlRpcState {
                 duration_ms,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if self.active_speed.is_some() {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Hub control request limit reached",
+                    )));
+                    return;
+                }
                 if !pipeline.is_upgraded() {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -828,6 +914,9 @@ impl ControlRpcState {
                 receive_rate_bps,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let req_id = self.next_id();
                 match pipeline.apply_rate_budget(now_us, req_id, send_rate_bps, receive_rate_bps) {
                     Ok(()) => {
@@ -839,6 +928,9 @@ impl ControlRpcState {
                 }
             }
             HubClientCommand::SwitchRecordProfile { spec, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let req_id = self.next_id();
                 match pipeline.begin_record_switch(now_us, req_id, spec) {
                     Ok(()) => {
@@ -3058,4 +3150,123 @@ pub async fn run_udp_obfs_client_session<P>(
         }
     }
     let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+    use l2tunnel_device::PacketLayer;
+    use l2tunnel_hub::{ActiveCarrier, HubClientOffer, HubServerTransportPolicy};
+
+    fn fixture() -> io::Result<HubSessionPipeline> {
+        let prof = HubNegotiatedProfile::negotiate(
+            Some(&HubClientOffer::default()),
+            &HubServerTransportPolicy::default(),
+            0,
+            ActiveCarrier::QuicLike,
+            None,
+        );
+        HubSessionPipeline::new_with_role(PacketLayer::Ip, prof, 0, true, 0)
+    }
+
+    #[test]
+    fn peer_events_and_wrong_ids_cannot_complete_local_rpcs() -> io::Result<()> {
+        let mut rpc = ControlRpcState::default();
+        let mut pipe = fixture()?;
+        let p = pipe
+            .negotiated()
+            .ok_or_else(|| io::Error::other("Hub profile"))?;
+        let (reply, mut tune) = oneshot::channel();
+        rpc.pending_tune.insert(11, reply);
+        let (reply, mut budget) = oneshot::channel();
+        rpc.pending_rate_budget.insert(12, reply);
+        for event in [
+            HubPipelineEvent::TuningUpdated(p),
+            HubPipelineEvent::TuningReply {
+                req_id: 10,
+                accepted: true,
+                profile: p,
+            },
+            HubPipelineEvent::TuningReply {
+                req_id: 11,
+                accepted: false,
+                profile: p,
+            },
+        ] {
+            rpc.handle_event(1, event, &mut pipe, &mut |_| false);
+        }
+        assert_eq!(
+            tune.try_recv().ok().and_then(Result::err).map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert!(matches!(
+            budget.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        rpc.handle_event(
+            2,
+            HubPipelineEvent::TuningReply {
+                req_id: 12,
+                accepted: true,
+                profile: p,
+            },
+            &mut pipe,
+            &mut |_| false,
+        );
+        assert_eq!(
+            budget.try_recv().ok().and_then(Result::ok),
+            Some((p.rate_budget_bps, p.receive_rate_budget_bps))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_requests_release_cancelled_slots_and_fence_an_uncertain_update() -> io::Result<()> {
+        let mut rpc = ControlRpcState::default();
+        let mut pipe = fixture()?;
+        let mut receivers = vec![];
+        for _ in 0..33 {
+            let (reply, rx) = oneshot::channel();
+            rpc.handle_client_cmd(
+                0,
+                HubClientCommand::RemoteMeters { reply },
+                &mut pipe,
+                &mut |_| Ok(()),
+            );
+            receivers.push(rx);
+        }
+        assert_eq!(rpc.pending_meters.len(), 32);
+        assert_eq!(
+            receivers
+                .pop()
+                .and_then(|mut r| r.try_recv().ok())
+                .and_then(Result::err)
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(receivers);
+        assert!(rpc.check_session(1, &mut pipe).is_none());
+        assert!(rpc.pending_meters.is_empty());
+        for sent in [false, true] {
+            let (reply, rx) = oneshot::channel();
+            rpc.handle_client_cmd(
+                2,
+                HubClientCommand::SetRateBudget {
+                    send_rate_bps: 1,
+                    receive_rate_bps: 2,
+                    reply,
+                },
+                &mut pipe,
+                &mut |_| Ok(()),
+            );
+            assert_eq!(rpc.pending_rate_budget.len(), 1);
+            if sent {
+                assert!(pipe.poll_outbound(2).is_some());
+            }
+            drop(rx);
+            assert_eq!(rpc.check_session(3, &mut pipe).is_some(), sent);
+            assert!(rpc.pending_rate_budget.is_empty());
+        }
+        Ok(())
+    }
 }

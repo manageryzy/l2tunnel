@@ -3335,6 +3335,31 @@ async fn hub_asymmetric_rate_budget_and_legacy_peer_refusal() -> io::Result<()> 
     assert_eq!(remote_metrics.rate_budget_bps, 80_000_000);
     assert_eq!(remote_metrics.receive_rate_budget_bps, 20_000_000);
 
+    // The service passes the current send rate on an unrelated FEC tune.
+    let tuned = alice
+        .live_tune(
+            1,
+            8,
+            HubCompression::None,
+            1500,
+            1350,
+            applied_send,
+            Duration::from_secs(3),
+        )
+        .await?;
+    assert_eq!(
+        (tuned.rate_budget_bps, tuned.receive_rate_budget_bps),
+        (applied_send, applied_recv)
+    );
+    let after_tune = alice.request_remote_meters(Duration::from_secs(3)).await?;
+    assert_eq!(
+        (
+            after_tune.rate_budget_bps,
+            after_tune.receive_rate_budget_bps
+        ),
+        (applied_recv, applied_send)
+    );
+
     // Server quota clamping applies independently per direction.
     let (clamped_send, clamped_recv) = alice
         .set_rate_budget(350_000_000, 50_000_000, Duration::from_secs(3))

@@ -28,8 +28,8 @@ use l2tunnel_device::PacketLayer;
 use l2tunnel_fec::{BlockConfig as FecBlockConfig, DecoderConfig as FecDecoderConfig};
 use l2tunnel_hub::{
     HubCompression, HubDataPlaneMode, HubLaneRole, HubMuxMapping, HubNegotiatedProfile,
-    HubProtectionSuite, MAX_HUB_DEVICE_MTU, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_MUX_CHANNELS,
-    MAX_HUB_PATH_MTU, MAX_HUB_RATE_BUDGET_BPS, MIN_HUB_MTU, capabilities,
+    HubProtectionSuite, MAX_HUB_FEC_DENOMINATOR, MAX_HUB_MUX_CHANNELS, MAX_HUB_RATE_BUDGET_BPS,
+    MIN_HUB_MTU, capabilities,
 };
 use l2tunnel_packet::{
     FlowTable, FlowTableConfig, Mapping as PacketMuxMapping, PacketLayer as FlowPacketLayer,
@@ -1128,8 +1128,17 @@ pub struct OutboundWireFrame {
 /// Event surfaced to the Hub runtime when an inbound control message arrives.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HubPipelineEvent {
-    /// Peer applied or requested a live tuning update.
+    /// The peer requested a profile update. Never resolves a local request.
     TuningUpdated(HubNegotiatedProfile),
+    /// Correlated reply to a local LiveTune, including legacy symmetric budgets.
+    TuningReply {
+        /// Request ID.
+        req_id: u32,
+        /// Whether this proposal was accepted.
+        accepted: bool,
+        /// Current effective profile.
+        profile: HubNegotiatedProfile,
+    },
     /// Remote peer metrics arrived in response to a `MetersRequest`.
     RemoteMeters {
         /// Request ID.
@@ -1468,6 +1477,7 @@ struct DrainingEpochState {
 }
 
 mod record_switch;
+mod tuning;
 
 const DRAINING_EPOCH_TTL_MICROS: u64 = 2_000_000;
 const MAX_SWITCH_HOLD_PACKETS: usize = 256;
@@ -1492,6 +1502,9 @@ pub struct HubSessionPipeline {
     mux_scheduler: Option<LogicalMuxScheduler>,
     draining: Option<DrainingEpochState>,
     switch: record_switch::SwitchState,
+    pending_update: Option<tuning::PendingUpdate>,
+    last_update: Option<(u32, HubControlMsg, HubControlMsg)>,
+    update_uncertain: bool,
     switch_hold_queue: VecDeque<Vec<u8>>,
     codec_lz4: FrameCodec,
     codec_scratch: Vec<u8>,
@@ -1608,6 +1621,9 @@ impl HubSessionPipeline {
             mux_scheduler,
             draining: None,
             switch: record_switch::SwitchState::default(),
+            pending_update: None,
+            last_update: None,
+            update_uncertain: false,
             switch_hold_queue: VecDeque::with_capacity(32),
             codec_lz4,
             codec_scratch: vec![0u8; MAX_HUB_INNER_PACKET + 32],
@@ -1955,7 +1971,7 @@ impl HubSessionPipeline {
             return None;
         }
         self.maintenance_tick(now_micros);
-        if let Some(msg) = self.poll_switch(now_micros) {
+        if let Some(msg) = self.poll_switch(now_micros).or_else(|| self.poll_update()) {
             let mut bytes = vec![TAG_CONTROL];
             bytes.extend_from_slice(&msg.encode());
             self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
@@ -2091,7 +2107,7 @@ impl HubSessionPipeline {
 
     /// Returns `true` when [`Self::poll_outbound`] has at least one ready frame right now.
     pub fn has_immediate_outbound(&self, now_micros: u64) -> bool {
-        if !self.ctrl_out.is_empty() {
+        if self.has_control_outbound() {
             return true;
         }
         if let Some(r) = &self.swift_receiver
@@ -2368,56 +2384,6 @@ impl HubSessionPipeline {
         }
     }
 
-    /// Apply independent send (client->hub) and receive (hub->client) wire rate budgets in bits/s.
-    ///
-    /// Fails closed with [`io::ErrorKind::Unsupported`] when `send_rate_bps != receive_rate_bps`
-    /// and the negotiated session lacks [`capabilities::ASYMMETRIC_RATE_BUDGET`].
-    pub fn apply_rate_budget(
-        &mut self,
-        now_micros: u64,
-        req_id: u32,
-        send_rate_bps: u64,
-        receive_rate_bps: u64,
-    ) -> io::Result<()> {
-        let Some(prof) = self.negotiated else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "live rate-budget tuning requires a negotiated Hub v2 session",
-            ));
-        };
-        if send_rate_bps > MAX_HUB_RATE_BUDGET_BPS || receive_rate_bps > MAX_HUB_RATE_BUDGET_BPS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rate budget exceeds 10 Gbit/s limit",
-            ));
-        }
-        if (prof.capabilities & capabilities::ASYMMETRIC_RATE_BUDGET) == 0 {
-            if send_rate_bps != receive_rate_bps {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "peer does not support independent send and receive rate budgets",
-                ));
-            }
-            let _ = self.apply_live_tune(
-                now_micros,
-                req_id,
-                prof.fec_numerator,
-                prof.fec_denominator,
-                prof.compression,
-                prof.device_mtu,
-                prof.path_mtu,
-                send_rate_bps,
-            )?;
-            return Ok(());
-        }
-        self.queue_control(&HubControlMsg::RateBudgetRequest {
-            req_id,
-            send_rate_bps,
-            receive_rate_bps,
-        });
-        Ok(())
-    }
-
     /// Synchronize local rate budgets when the paired control lane (lane 0) updates budgets
     /// for a companion downlink lane (lane 1).
     pub fn apply_paired_lane_rates(
@@ -2445,14 +2411,14 @@ impl HubSessionPipeline {
         path_mtu: u16,
         rate_budget_bps: u64,
     ) {
-        if let Some(mut prof) = self.negotiated {
-            prof.fec_numerator = fec_num;
-            prof.fec_denominator = fec_den;
-            prof.compression = compression;
-            prof.device_mtu = device_mtu;
-            prof.path_mtu = path_mtu;
-            prof.rate_budget_bps = rate_budget_bps;
-            prof.receive_rate_budget_bps = rate_budget_bps;
+        if let Ok(prof) = self.tune_target(
+            fec_num,
+            fec_den,
+            compression,
+            device_mtu,
+            path_mtu,
+            rate_budget_bps,
+        ) {
             self.install_tuning_local(now_micros, prof);
         }
     }
@@ -2511,57 +2477,6 @@ impl HubSessionPipeline {
         }
     }
 
-    /// Apply a local live tuning update and emit a `LiveTuneRequest` to synchronize the peer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_live_tune(
-        &mut self,
-        now_micros: u64,
-        req_id: u32,
-        fec_num: u16,
-        fec_den: u16,
-        compression: HubCompression,
-        device_mtu: u16,
-        path_mtu: u16,
-        rate_budget_bps: u64,
-    ) -> io::Result<HubNegotiatedProfile> {
-        let Some(mut prof) = self.negotiated else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "live tuning requires a negotiated Hub v2 session",
-            ));
-        };
-        if fec_den == 0
-            || fec_den > MAX_HUB_FEC_DENOMINATOR
-            || fec_num > fec_den
-            || !(MIN_HUB_MTU..=MAX_HUB_DEVICE_MTU).contains(&device_mtu)
-            || !(MIN_HUB_MTU..=MAX_HUB_PATH_MTU).contains(&path_mtu)
-            || rate_budget_bps > MAX_HUB_RATE_BUDGET_BPS
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid live tuning parameters",
-            ));
-        }
-        prof.fec_numerator = fec_num;
-        prof.fec_denominator = fec_den;
-        prof.compression = compression;
-        prof.device_mtu = device_mtu;
-        prof.path_mtu = path_mtu;
-        prof.rate_budget_bps = rate_budget_bps;
-        prof.receive_rate_budget_bps = rate_budget_bps;
-        self.install_tuning_local(now_micros, prof);
-        self.queue_control(&HubControlMsg::LiveTuneRequest {
-            req_id,
-            fec_num,
-            fec_den,
-            compression,
-            device_mtu,
-            path_mtu,
-            rate_budget_bps,
-        });
-        Ok(prof)
-    }
-
     fn install_tuning_local(&mut self, now_micros: u64, prof: HubNegotiatedProfile) {
         self.negotiated = Some(prof);
         self.metrics.fec_numerator = prof.fec_numerator;
@@ -2590,7 +2505,7 @@ impl HubSessionPipeline {
 
     /// True if at least one authenticated control or keepalive frame is queued.
     pub fn has_control_outbound(&self) -> bool {
-        !self.ctrl_out.is_empty()
+        !self.ctrl_out.is_empty() || self.pending_update.as_ref().is_some_and(|u| !u.sent)
     }
 
     /// Lower the local outer path MTU / fragment ceiling after a raw socket `EMSGSIZE`.
@@ -2731,66 +2646,11 @@ impl HubSessionPipeline {
                     self.pacer.set_rate(eff, now_micros);
                 }
             }
-            HubControlMsg::LiveTuneRequest {
-                req_id,
-                fec_num,
-                fec_den,
-                compression,
-                device_mtu,
-                path_mtu,
-                rate_budget_bps,
-            } => {
-                if let Some(mut prof) = self.negotiated {
-                    let valid = fec_den > 0
-                        && fec_den <= MAX_HUB_FEC_DENOMINATOR
-                        && fec_num <= fec_den
-                        && (MIN_HUB_MTU..=MAX_HUB_DEVICE_MTU).contains(&device_mtu)
-                        && (MIN_HUB_MTU..=MAX_HUB_PATH_MTU).contains(&path_mtu)
-                        && rate_budget_bps <= MAX_HUB_RATE_BUDGET_BPS;
-                    if valid {
-                        prof.fec_numerator = fec_num;
-                        prof.fec_denominator = fec_den;
-                        prof.compression = compression;
-                        prof.device_mtu = device_mtu;
-                        prof.path_mtu = path_mtu;
-                        prof.rate_budget_bps = rate_budget_bps;
-                        prof.receive_rate_budget_bps = rate_budget_bps;
-                        self.install_tuning_local(now_micros, prof);
-                        events.push(HubPipelineEvent::TuningUpdated(prof));
-                    }
-                    self.queue_control(&HubControlMsg::LiveTuneAck {
-                        req_id,
-                        accepted: valid,
-                        fec_num: prof.fec_numerator,
-                        fec_den: prof.fec_denominator,
-                        compression: prof.compression,
-                        device_mtu: prof.device_mtu,
-                        path_mtu: prof.path_mtu,
-                        rate_budget_bps: prof.rate_budget_bps,
-                    });
-                }
-            }
-            HubControlMsg::LiveTuneAck {
-                accepted,
-                fec_num,
-                fec_den,
-                compression,
-                device_mtu,
-                path_mtu,
-                rate_budget_bps,
-                ..
-            } => {
-                if accepted && let Some(mut prof) = self.negotiated {
-                    prof.fec_numerator = fec_num;
-                    prof.fec_denominator = fec_den;
-                    prof.compression = compression;
-                    prof.device_mtu = device_mtu;
-                    prof.path_mtu = path_mtu;
-                    prof.rate_budget_bps = rate_budget_bps;
-                    prof.receive_rate_budget_bps = rate_budget_bps;
-                    self.install_tuning_local(now_micros, prof);
-                    events.push(HubPipelineEvent::TuningUpdated(prof));
-                }
+            msg @ (HubControlMsg::LiveTuneRequest { .. }
+            | HubControlMsg::LiveTuneAck { .. }
+            | HubControlMsg::RateBudgetRequest { .. }
+            | HubControlMsg::RateBudgetAck { .. }) => {
+                self.handle_update(now_micros, msg, events);
             }
             HubControlMsg::MetersRequest { req_id } => {
                 let snap = self.metrics();
@@ -2846,76 +2706,6 @@ impl HubSessionPipeline {
                         value,
                         payload,
                     });
-                }
-            }
-            HubControlMsg::RateBudgetRequest {
-                req_id,
-                send_rate_bps,
-                receive_rate_bps,
-            } => {
-                if let Some(mut prof) = self.negotiated {
-                    let valid = (prof.capabilities & capabilities::ASYMMETRIC_RATE_BUDGET) != 0
-                        && send_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
-                        && receive_rate_bps <= MAX_HUB_RATE_BUDGET_BPS;
-                    if valid {
-                        let eff_send = self.clamp_to_peer_quota(send_rate_bps);
-                        let eff_recv = self.clamp_to_peer_quota(receive_rate_bps);
-                        prof.rate_budget_bps = eff_send;
-                        prof.receive_rate_budget_bps = eff_recv;
-                        self.install_rate_budgets_local(now_micros, prof);
-                        events.push(HubPipelineEvent::RateBudgetUpdated {
-                            req_id,
-                            accepted: true,
-                            send_rate_bps: eff_send,
-                            receive_rate_bps: eff_recv,
-                            profile: prof,
-                        });
-                        self.queue_control(&HubControlMsg::RateBudgetAck {
-                            req_id,
-                            accepted: true,
-                            effective_send_rate_bps: eff_send,
-                            effective_receive_rate_bps: eff_recv,
-                        });
-                    } else {
-                        self.queue_control(&HubControlMsg::RateBudgetAck {
-                            req_id,
-                            accepted: false,
-                            effective_send_rate_bps: prof.rate_budget_bps,
-                            effective_receive_rate_bps: prof.receive_rate_budget_bps,
-                        });
-                    }
-                }
-            }
-            HubControlMsg::RateBudgetAck {
-                req_id,
-                accepted,
-                effective_send_rate_bps,
-                effective_receive_rate_bps,
-            } => {
-                if let Some(mut prof) = self.negotiated {
-                    if accepted
-                        && effective_send_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
-                        && effective_receive_rate_bps <= MAX_HUB_RATE_BUDGET_BPS
-                    {
-                        prof.rate_budget_bps = effective_send_rate_bps;
-                        prof.receive_rate_budget_bps = effective_receive_rate_bps;
-                        self.install_rate_budgets_local(now_micros, prof);
-                        events.push(HubPipelineEvent::RateBudgetUpdated {
-                            req_id,
-                            accepted: true,
-                            send_rate_bps: effective_send_rate_bps,
-                            receive_rate_bps: effective_receive_rate_bps,
-                            profile: prof,
-                        });
-                    } else {
-                        events.push(HubPipelineEvent::RateBudgetUpdated {
-                            req_id,
-                            accepted: false,
-                            send_rate_bps: prof.rate_budget_bps,
-                            receive_rate_bps: prof.receive_rate_budget_bps,
-                            profile: prof,
-                        });
-                    }
                 }
             }
             msg @ (HubControlMsg::RecordSwitchPrepare { .. }

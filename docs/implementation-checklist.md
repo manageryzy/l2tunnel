@@ -61,6 +61,17 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   failed before the fix. Linux passed six Hub protocol and 35 Hub runtime tests,
   including the corrected UDP recovery fixture (also three isolated runs).
 
+* Phase 1, HUB-PAR-04 directional tuning and FIX-05 request ownership. The
+  [tuning state](../crates/l2tunnel-runtime/src/hub/session_pipeline/tuning.rs)
+  stages one mutation per lane and accepts only a matching reply. Capability
+  bit 15 preserves the independent receive rate when tuning at the current
+  send rate. Older peers retain symmetric operation and refuse ambiguous tunes.
+  [Runner tests](../crates/l2tunnel-runtime/src/hub/session_runner.rs) check
+  cancellation, request bounds, negative replies and crossed IDs. Linux passed
+  six Hub protocol and 39 runtime cases, including a [UDP FEC change at
+  20/80 Mbit/s](../crates/l2tunnel-runtime/src/hub/tests.rs). These are
+  negotiated values. Paired outcomes and full platform qualification remain open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

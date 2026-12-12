@@ -79,6 +79,9 @@ pub mod capabilities {
     /// Support per-direction logical MUX channel layouts and live cataloged record-family switching.
     pub const LOGICAL_MUX_CATALOG: u32 = 1 << 14;
 
+    /// LiveTune preserves an independent receive rate when the send rate is unchanged.
+    pub const DIRECTIONAL_TUNING: u32 = 1 << 15;
+
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
         | INNER_FRAGMENTATION
@@ -94,7 +97,8 @@ pub mod capabilities {
         | REPLAY_TIMESTAMP
         | PAIRED_LANES
         | ASYMMETRIC_RATE_BUDGET
-        | LOGICAL_MUX_CATALOG;
+        | LOGICAL_MUX_CATALOG
+        | DIRECTIONAL_TUNING;
 }
 
 /// Authenticated outer-connection lane role for one Hub peer.
@@ -761,6 +765,11 @@ pub struct HubNegotiatedProfile {
 }
 
 impl HubNegotiatedProfile {
+    /// Whether a live tune may enable this compression on the active record family.
+    pub const fn allows_tuning_compression(&self, compression: HubCompression) -> bool {
+        self.mode.allows_compression(compression, self.capabilities)
+    }
+
     /// Whether this session negotiated the control path and the target record features.
     pub const fn allows_record_switch(
         &self,

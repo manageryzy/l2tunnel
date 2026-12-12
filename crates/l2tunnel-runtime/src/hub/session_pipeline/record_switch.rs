@@ -43,9 +43,9 @@ impl HubSessionPipeline {
         self.switch.pending.is_some()
     }
 
-    /// A COMMIT may have reached the peer. Only fresh authentication may resume data.
+    /// A state change may have reached the peer. Only fresh authentication may resume data.
     pub const fn requires_reconnect(&self) -> bool {
-        self.switch.uncertain
+        self.switch.uncertain || self.update_uncertain
     }
 
     pub(crate) fn take_switch_timeout(&mut self) -> Option<u32> {
@@ -82,6 +82,16 @@ impl HubSessionPipeline {
             } else {
                 self.release_held(now);
             }
+        }
+    }
+
+    pub(crate) fn cancel_switch(&mut self, now: u64, req_id: u32) {
+        if let Some(p) = &mut self.switch.pending
+            && p.phase != Phase::Responding
+            && p.id.req_id == req_id
+        {
+            p.expires = now;
+            self.expire_switch(now);
         }
     }
 
@@ -133,7 +143,7 @@ impl HubSessionPipeline {
                 "record switch requires Hub v2",
             ));
         };
-        if self.switching() {
+        if self.switching() || self.pending_update.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "record switch busy",
@@ -294,6 +304,7 @@ impl HubSessionPipeline {
                     .is_none_or(|last| (1..=i32::MAX as u32).contains(&req_id.wrapping_sub(last)));
                 if fresh
                     && !self.switching()
+                    && self.pending_update.is_none()
                     && self.record_epoch.checked_add(1) == Some(next_epoch)
                     && config_digest
                         == spec.config_digest(
