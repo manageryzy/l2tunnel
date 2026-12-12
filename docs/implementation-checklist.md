@@ -199,6 +199,15 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   Eight Hub library tests and eight Linux-hosted Android service tests
   passed. Neither Windows nor Android driver execution was exercised.
 
+* Phase 3, FIX-12. Dropping a running Hub server retained its UDP socket
+  on the Linux baseline. [Server startup](../crates/l2tunnel-runtime/src/hub/mod.rs)
+  now arms a shutdown guard before spawning the first task. The 55 Hub
+  runtime tests passed, including a second listener failing to bind, direct
+  owner drop, cancelling paired setup and retaining a client control handle.
+  Both client cases passed before the fix. Only the server needed a guard.
+  These tests check local socket reuse and task completion, not remote
+  expiration or native device teardown.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

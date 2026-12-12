@@ -774,6 +774,23 @@ pub(crate) enum FabricCommand {
     },
 }
 
+/// The unique owner, independent of cloned API handles. Dropping a join
+/// handle alone detaches it, and a closed watch with a false last value
+/// cannot signal the runners to leave their event loops.
+struct ShutdownOnDrop(watch::Sender<bool>);
+
+impl ShutdownOnDrop {
+    fn request(&self) {
+        let _ = self.0.send(true);
+    }
+}
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.request();
+    }
+}
+
 /// Running multi-client hub server handle.
 pub struct HubServer {
     mode: HubFabricMode,
@@ -791,7 +808,7 @@ pub struct HubServer {
     peer_telemetry: PeerTelemetryMap,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown: ShutdownOnDrop,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -858,6 +875,9 @@ impl HubServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (fabric_tx, mut fabric_rx) = mpsc::channel::<FabricCommand>(8192);
 
+        // Arm cleanup before any listener is spawned. A later bind error
+        // or cancelled startup must release already running owners.
+        let shutdown = ShutdownOnDrop(shutdown_tx);
         let mut tasks = Vec::new();
 
         // 1. Spawn the fabric owner loop (fair batch draining + immediate host-uplink polling,
@@ -1369,7 +1389,7 @@ impl HubServer {
             peer_telemetry,
             udp_stats,
             fabric_tx,
-            shutdown_tx,
+            shutdown,
             tasks,
         })
     }
@@ -1541,7 +1561,7 @@ impl HubServer {
 
     /// Gracefully stop all hub listeners, client sessions, and the fabric loop.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown.request();
         for task in self.tasks {
             let _ = task.await;
         }

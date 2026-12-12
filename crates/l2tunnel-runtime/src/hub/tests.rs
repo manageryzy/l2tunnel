@@ -2660,6 +2660,37 @@ impl ParityFixture {
         Ok(reg)
     }
 
+    fn l3_config(
+        &self,
+        policy: HubServerTransportPolicy,
+        max_bps: u64,
+    ) -> io::Result<HubServerConfig> {
+        Ok(HubServerConfig {
+            mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
+            server_noise_secret: self.server_noise_secret.clone(),
+            noise_profile: NoiseProfile::Ik,
+            registry: self.registry(max_bps)?,
+            peer_psks: BTreeMap::new(),
+            udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            tcp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            server_tls: Some(self.server_tls.clone()),
+            quic_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+            quic_server_config: Some(self.server_quic.clone()),
+            max_sessions: 16,
+            handshake_timeout: Duration::from_secs(5),
+            raw_bind: None,
+            raw_mark: DEFAULT_HUB_RAW_MARK,
+            raw_tls_like_cover: false,
+            udp_obfs_bind: None,
+            udp_obfs_key: None,
+            https_bind: None,
+            https_server_tls: None,
+            https_authority: String::new(),
+            https_path: String::new(),
+            transport_policy: policy,
+        })
+    }
+
     async fn start_l3_server(
         &self,
         policy: HubServerTransportPolicy,
@@ -2670,34 +2701,7 @@ impl ParityFixture {
             ClientToClientMode::UserspaceHairpin,
         ))?;
         fabric.attach_host_tun(0, Box::new(host_dev))?;
-        let server = HubServer::start(
-            HubServerConfig {
-                mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
-                server_noise_secret: self.server_noise_secret.clone(),
-                noise_profile: NoiseProfile::Ik,
-                registry: self.registry(max_bps)?,
-                peer_psks: BTreeMap::new(),
-                udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
-                tcp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
-                server_tls: Some(self.server_tls.clone()),
-                quic_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
-                quic_server_config: Some(self.server_quic.clone()),
-                max_sessions: 16,
-                handshake_timeout: Duration::from_secs(5),
-                raw_bind: None,
-                raw_mark: DEFAULT_HUB_RAW_MARK,
-                raw_tls_like_cover: false,
-                udp_obfs_bind: None,
-                udp_obfs_key: None,
-                https_bind: None,
-                https_server_tls: None,
-                https_authority: String::new(),
-                https_path: String::new(),
-                transport_policy: policy,
-            },
-            fabric,
-        )
-        .await?;
+        let server = HubServer::start(self.l3_config(policy, max_bps)?, fabric).await?;
         Ok((server, host_in, host_out))
     }
 
@@ -3763,6 +3767,113 @@ async fn hub_udp_same_flow_recovery_after_transient_send_error() -> io::Result<(
 
     server.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn owner_drop_stops_session_even_with_retained_control() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    let client = HubClient::connect(fx.alice_udp_cfg(udp, None)).await?;
+    let control = client.control();
+    let task = client.task.abort_handle();
+    drop(client);
+    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+        while !task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    control.request_shutdown();
+    server.shutdown().await;
+    observed.map_err(|_| io::Error::other("retained control kept a dropped session running"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_drop_cancelling_pair_setup_releases_uplink_socket() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    let pending = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let up = fx.alice_udp_cfg(
+        udp,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    );
+    let down = fx.alice_tcp_cfg(
+        pending.local_addr()?,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+    );
+    let setup = tokio::spawn(HubClient::connect_pair(up, down));
+    let (_held, _) = tokio::time::timeout(Duration::from_secs(4), pending.accept()).await??;
+    let addr = server
+        .snapshot()
+        .await?
+        .active_sessions
+        .into_iter()
+        .find(|s| s.lane_role == HubLaneRole::PairedUplink)
+        .ok_or_else(|| io::Error::other("missing paired uplink"))?
+        .remote_addr;
+    assert!(matches!(UdpSocket::bind(addr).await,Err(e) if e.kind()==io::ErrorKind::AddrInUse));
+    setup.abort();
+    assert!(matches!(setup.await, Err(e) if e.is_cancelled()));
+    let released = wait_for_udp_release(addr).await;
+    server.shutdown().await;
+    released
+}
+
+async fn wait_for_udp_release(addr: SocketAddr) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match UdpSocket::bind(addr).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("cancelled owner retained UDP socket"))?
+}
+
+#[tokio::test]
+async fn owner_drop_failed_late_bind_releases_earlier_listener() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let mut config = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+    let occupied = TcpListener::bind("127.0.0.1:0").await?;
+    let udp = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
+    config.udp_bind = Some(udp);
+    config.tcp_bind = Some(occupied.local_addr()?);
+    let fabric = HubFabric::new(config.mode)?;
+    let error = HubServer::start(config, fabric)
+        .await
+        .err()
+        .ok_or_else(|| io::Error::other("occupied listener accepted"))?;
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    wait_for_udp_release(udp).await
+}
+
+#[tokio::test]
+async fn owner_drop_releases_running_server_listener() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    drop(server);
+    wait_for_udp_release(udp).await
 }
 
 #[tokio::test]
