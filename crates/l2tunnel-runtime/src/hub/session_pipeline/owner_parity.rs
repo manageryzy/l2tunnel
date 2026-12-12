@@ -78,12 +78,12 @@ struct Side {
 }
 
 impl Side {
-    fn new(profile: &HubNegotiatedProfile, role: Role) -> TestResult<Self> {
+    fn new(profile: &HubNegotiatedProfile, role: Role, epoch: u32) -> TestResult<Self> {
         let hub = HubRecordOwner::new(
             profile.mode,
             PacketLayer::Ethernet,
             profile,
-            1,
+            epoch,
             role == Role::Client,
         )?
         .ok_or("missing Hub owner")?;
@@ -91,7 +91,7 @@ impl Side {
             configuration(profile)?,
             common::Context {
                 session: 0x4c32_5448,
-                epoch: 1,
+                epoch: u64::from(epoch),
                 role,
             },
             common::Geometry {
@@ -132,13 +132,13 @@ impl Side {
         Ok(accepted)
     }
 
-    fn send(
+    fn cross_feed(
         &mut self,
         dst: &mut Self,
         micros: u64,
         drop_first: bool,
         stats: &mut Stats,
-    ) -> TestResult {
+    ) -> TestResult<Option<Vec<Vec<u8>>>> {
         let now = Duration::from_micros(micros);
         let tick = common::Tick(micros);
         self.hub.tick(now)?;
@@ -176,7 +176,7 @@ impl Side {
             "frame at {micros} us"
         );
         let Some(emission) = candidate else {
-            return Ok(());
+            return Ok(None);
         };
         let n = emission.bytes;
         assert!(
@@ -198,7 +198,7 @@ impl Side {
         if drop_first && stats.lost == 0 && matches!(emission.kind, common::EmissionKind::Source(_))
         {
             stats.lost += 1;
-            return Ok(());
+            return Ok(None);
         }
         let mut originals = Vec::new();
         assert!(
@@ -211,6 +211,20 @@ impl Side {
             emission.kind,
             &mut old[..n],
         )?;
+        Ok(Some(originals))
+    }
+
+    fn send(
+        &mut self,
+        dst: &mut Self,
+        micros: u64,
+        drop_first: bool,
+        stats: &mut Stats,
+    ) -> TestResult {
+        let Some(originals) = self.cross_feed(dst, micros, drop_first, stats)? else {
+            return Ok(());
+        };
+        let tick = common::Tick(micros);
         let mut delivered = Vec::new();
         let mut native = [0; 2048];
         for _ in 0..64 {
@@ -266,7 +280,7 @@ fn frame(id: u8, len: usize) -> Vec<u8> {
     packet
 }
 
-fn compare(mode: HubDataPlaneMode, loss: bool) -> TestResult {
+fn negotiate(mode: HubDataPlaneMode) -> TestResult<HubNegotiatedProfile> {
     let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
     offer.preferred_mode = mode;
     offer.fec_numerator = 0;
@@ -282,8 +296,13 @@ fn compare(mode: HubDataPlaneMode, loss: bool) -> TestResult {
     )
     .ok_or("Hub negotiation")?;
     assert_eq!(profile.mode, mode);
-    let mut client = Side::new(&profile, Role::Client)?;
-    let mut server = Side::new(&profile, Role::Server)?;
+    Ok(profile)
+}
+
+fn compare(mode: HubDataPlaneMode, loss: bool) -> TestResult {
+    let profile = negotiate(mode)?;
+    let mut client = Side::new(&profile, Role::Client, 1)?;
+    let mut server = Side::new(&profile, Role::Server, 1)?;
     let inputs = [frame(1, 100), frame(2, 1498), frame(3, 117)];
     for packet in &inputs {
         client.offer(packet)?;
@@ -316,12 +335,91 @@ fn compare(mode: HubDataPlaneMode, loss: bool) -> TestResult {
     Ok(())
 }
 
+// Hub hands native bytes to its delivery queue immediately. The proposed
+// engine must retain a physical write until the caller confirms it, even
+// when reverse feedback has already cleared all sender debt.
+fn hold_native(
+    profile: &HubNegotiatedProfile,
+    epoch: u32,
+) -> TestResult<(Side, common::PreparedNative)> {
+    let mut client = Side::new(profile, Role::Client, epoch)?;
+    let mut server = Side::new(profile, Role::Server, epoch)?;
+    let packet = frame(epoch as u8, 100);
+    client.offer(&packet)?;
+    assert!(client.admit(&packet, 0)?);
+    let mut stats = Stats::default();
+    for micros in [1_000, 2_000, 3_000, 4_000, 5_000] {
+        let Some(originals) = client.cross_feed(&mut server, micros, false, &mut stats)? else {
+            continue;
+        };
+        assert!(originals.as_slice() == std::slice::from_ref(&packet));
+        let mut bytes = [0; 2048];
+        let deadline = common::Tick(20_000);
+        let common::NativePreparation::Ready(pending) =
+            server
+                .candidate
+                .prepare_native(common::Tick(micros), 8, deadline, &mut bytes)?
+        else {
+            return Err("missing native delivery".into());
+        };
+        assert_eq!(&bytes[..pending.bytes()], packet);
+        assert_eq!(pending.deadline(), deadline);
+        server.send(&mut client, 10_000, false, &mut stats)?;
+        assert_eq!(stats.feedback, 1);
+        assert!(client.candidate.drained()? && client.hub.drained());
+        assert!(server.hub.drained());
+        assert!(!server.candidate.drained()?);
+        let retained = bytes;
+        assert_eq!(
+            server.candidate.prepare_native(
+                common::Tick(15_000),
+                8,
+                common::Tick(60_000),
+                &mut bytes,
+            )?,
+            common::NativePreparation::AlreadyPending(pending)
+        );
+        assert!(bytes == retained);
+        return Ok((server, pending));
+    }
+    Err("no record emitted".into())
+}
+
+fn delayed_native(mode: HubDataPlaneMode) -> TestResult {
+    let profile = negotiate(mode)?;
+    let (mut slow, first) = hold_native(&profile, 1)?;
+    let (mut healthy, second) = hold_native(&profile, 2)?;
+    let before = common::Tick(19_999);
+    assert_eq!(
+        healthy.candidate.commit_native(before, first.token()),
+        Err(common::Error::Token)
+    );
+    assert_eq!(healthy.candidate.pending_native(), Some(second));
+    healthy.candidate.commit_native(before, second.token())?;
+    assert_eq!(
+        healthy.candidate.commit_native(before, second.token()),
+        Err(common::Error::Token)
+    );
+    assert!(healthy.candidate.drained()?);
+    slow.candidate.tick(before)?;
+    assert_eq!(slow.candidate.pending_native(), Some(first));
+    assert_eq!(
+        slow.candidate.tick(first.deadline()),
+        Err(common::Error::Expired)
+    );
+    assert_eq!(slow.candidate.drained(), Err(common::Error::Expired));
+    healthy.candidate.tick(common::Tick(25_000))?;
+    assert!(healthy.candidate.drained()?);
+    Ok(())
+}
+
 fn trace(mode: HubDataPlaneMode) -> TestResult {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             compare(mode, false)
                 .and_then(|()| compare(mode, true))
+                .and_then(|()| delayed_native(mode))
                 .map_err(|e| e.to_string())
         })?
         .join()

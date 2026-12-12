@@ -380,6 +380,14 @@ Keep the following gates open.
   recovers in order. Linux `cargo test --offline --locked -p l2tunnel-runtime
   --lib hub::` passed 63/63 with loopback access.
 
+* Phase 5, FIX-07. Extended both offline record traces to retain a physical
+  write after the sender receives all feedback. Hub has already delivered
+  to its queue at this boundary. Common remains undrained. A second prepare
+  preserves bytes, token and deadline. Another epoch rejects the foreign token,
+  commits its own write exactly once and remains healthy across the first
+  epoch's exact expiry. All three Linux owner parity tests passed. These
+  independent in-memory owners do not establish device or scheduler isolation.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
