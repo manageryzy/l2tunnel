@@ -116,6 +116,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   Hub receiver-credit bit is now omitted. Six Hub protocol tests and 49 Hub
   runtime tests passed on Linux. See [limits and frame layout](modules/multi-client-hub.md#hub-v2-transition-limits).
 
+* Phase 1, FIX-05 Hub cover changes. The [runner](../crates/l2tunnel-runtime/src/hub/session_runner.rs)
+  derives its provisional decoder only from the admitted operation. Duplicate
+  and reordered requests cannot roll a cover back. Losing the caller after
+  admission or failing to apply a positive acknowledgement fences the lane.
+  All 51 Hub runtime tests passed on Linux, including the conflicting target,
+  wraparound and cancelled caller cases. The preceding four-thread workspace
+  run had two Common failures (OpenVPN switch outcome, half-duplex raw IP
+  liveness). The unchanged binaries passed 5/5 and 1/1 isolated replays
+  respectively. No deadline or assertion was relaxed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -373,7 +373,9 @@ pub(crate) struct ControlRpcState {
     pending_tune: BTreeMap<u32, oneshot::Sender<io::Result<HubNegotiatedProfile>>>,
     pending_rate_budget: BTreeMap<u32, oneshot::Sender<io::Result<(u64, u64)>>>,
     pending_record_switch: BTreeMap<u32, oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>>,
-    pending_cover: BTreeMap<u32, (Appearance, oneshot::Sender<io::Result<()>>)>,
+    pending_cover: Option<CoverRequest>,
+    last_cover_reply: Option<(u32, u8, bool)>,
+    cover_uncertain: bool,
     active_ping: Option<ActivePingTest>,
     active_speed: Option<ActiveSpeedTest>,
     // Responder-side upload byte accumulator per test_id.
@@ -384,6 +386,12 @@ pub(crate) struct ControlRpcState {
 
 fn control_busy() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "Hub control admission full")
+}
+
+struct CoverRequest {
+    id: u32,
+    appearance: Appearance,
+    reply: oneshot::Sender<io::Result<()>>,
 }
 
 struct ActivePingTest {
@@ -447,7 +455,12 @@ impl ControlRpcState {
         pipeline: &mut HubSessionPipeline,
     ) -> Option<HubSessionExitReason> {
         self.pending_meters.retain(|_, tx| !tx.is_closed());
-        self.pending_cover.retain(|_, (_, tx)| !tx.is_closed());
+        // The responder switches before sending its acknowledgement. Once
+        // admitted, a missing reply cannot prove the old cover is still valid.
+        self.cover_uncertain |= self
+            .pending_cover
+            .as_ref()
+            .is_some_and(|p| p.reply.is_closed());
         self.pending_tune.retain(|&id, tx| {
             if tx.is_closed() {
                 pipeline.cancel_update(id);
@@ -492,7 +505,7 @@ impl ControlRpcState {
                 "record switch deadline expired",
             )));
         }
-        if pipeline.requires_reconnect() {
+        if self.cover_uncertain || pipeline.requires_reconnect() {
             return Some(HubSessionExitReason::Io {
                 kind: io::ErrorKind::ConnectionAborted,
                 detail: "Hub session fenced, fresh authentication required",
@@ -588,17 +601,33 @@ impl ControlRpcState {
             } => {
                 let target = appearance_from_u8(appearance);
                 if is_request {
-                    let ok = target.is_some_and(on_cover_switch);
+                    let ok = match self.last_cover_reply {
+                        Some((last, prior, accepted)) if last == req_id => {
+                            prior == appearance && accepted
+                        }
+                        Some((last, _, _)) if req_id.wrapping_sub(last) >= 1 << 31 => false,
+                        _ => {
+                            let result = target.is_some_and(on_cover_switch);
+                            self.last_cover_reply = Some((req_id, appearance, result));
+                            result
+                        }
+                    };
                     pipeline.queue_control(&HubControlMsg::CoverSwitchAck {
                         req_id,
                         accepted: ok,
                         appearance,
                     });
-                } else if let Some((desired, tx)) = self.pending_cover.remove(&req_id) {
-                    if accepted && target == Some(desired) && on_cover_switch(desired) {
-                        let _ = tx.send(Ok(()));
+                } else if self.pending_cover.as_ref().is_some_and(|p| p.id == req_id)
+                    && let Some(pending) = self.pending_cover.take()
+                {
+                    if accepted
+                        && target == Some(pending.appearance)
+                        && on_cover_switch(pending.appearance)
+                    {
+                        self.cover_uncertain |= pending.reply.send(Ok(())).is_err();
                     } else {
-                        let _ = tx.send(Err(io::Error::new(
+                        self.cover_uncertain |= accepted;
+                        let _ = pending.reply.send(Err(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "peer rejected live UDP cover switch",
                         )));
@@ -845,7 +874,7 @@ impl ControlRpcState {
                 if reply.is_closed() {
                     return;
                 }
-                if !self.pending_cover.is_empty() {
+                if self.pending_cover.is_some() || self.cover_uncertain {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "Hub control request limit reached",
@@ -864,7 +893,11 @@ impl ControlRpcState {
                     req_id,
                     appearance: appearance_to_u8(appearance),
                 }) {
-                    self.pending_cover.insert(req_id, (appearance, reply));
+                    self.pending_cover = Some(CoverRequest {
+                        id: req_id,
+                        appearance,
+                        reply,
+                    });
                 } else {
                     let _ = reply.send(Err(control_busy()));
                 }
@@ -1999,7 +2032,6 @@ where
     let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
     let mut prev_cover: Option<CoverConfig> = None;
-    let mut pending_rx_cover: Option<CoverConfig> = None;
     let mut retained: Option<RetainedUdpSend> = None;
     let mut recovery = HubUdpFlowRecoverySnapshot::default();
     let mut exit_reason = HubSessionExitReason::Shutdown;
@@ -2185,10 +2217,6 @@ where
             }
             maybe_cmd = cmd_rx.recv() => {
                 if let Some(cmd) = maybe_cmd {
-                    if let HubClientCommand::SwitchUdpCover { appearance, .. } = &cmd {
-                        pending_rx_cover =
-                            rebuild_cover(*appearance, client_cid, server_cid, server_ssrc);
-                    }
                     let now = now_us();
                     let mut roam_cb = |bind: SocketAddr| {
                         pending_roam_bind = Some(bind);
@@ -2227,9 +2255,9 @@ where
                         .decode(&rx_buf[..cur_n])
                         .ok()
                         .or_else(|| {
-                            pending_rx_cover
-                                .as_ref()
-                                .and_then(|nc| nc.decode(&rx_buf[..cur_n]).ok())
+                            let pending = rpc.pending_cover.as_ref()?;
+                            rebuild_cover(pending.appearance, client_cid, server_cid, server_ssrc)?
+                                .decode(&rx_buf[..cur_n]).ok()
                         })
                         .or_else(|| {
                             prev_cover
@@ -2260,7 +2288,6 @@ where
                     if let Some(new_cover) = rebuild_cover(new_app, client_cid, server_cid, server_ssrc) {
                         prev_cover = Some(cover);
                         cover = new_cover;
-                        pending_rx_cover = None;
                         true
                     } else {
                         false
@@ -3217,6 +3244,68 @@ mod rpc_tests {
             None,
         );
         HubSessionPipeline::new_with_role(PacketLayer::Ip, prof, 0, true, 0)
+    }
+
+    #[test]
+    fn rejected_cover_commands_leave_the_first_request_intact_and_timeout_fences() -> io::Result<()>
+    {
+        let mut rpc = ControlRpcState::default();
+        let mut pipe = fixture()?;
+        let mut submit = |appearance| {
+            let (reply, rx) = oneshot::channel();
+            rpc.handle_client_cmd(
+                0,
+                HubClientCommand::SwitchUdpCover { appearance, reply },
+                &mut pipe,
+                &mut |_| Ok(()),
+            );
+            rx
+        };
+        let rx = submit(Appearance::MediaLike);
+        let mut busy = submit(Appearance::TlsLike);
+        assert_eq!(
+            busy.try_recv().ok().and_then(Result::err).map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(
+            rpc.pending_cover.as_ref().map(|p| p.appearance),
+            Some(Appearance::MediaLike)
+        );
+        assert!(rpc.check_session(1, &mut pipe).is_none());
+        drop(rx);
+        assert!(matches!(
+            rpc.check_session(2, &mut pipe),
+            Some(HubSessionExitReason::Io {
+                kind: io::ErrorKind::ConnectionAborted,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicated_and_reordered_cover_requests_cannot_reapply_an_old_cover() -> io::Result<()> {
+        let mut rpc = ControlRpcState::default();
+        let mut pipe = fixture()?;
+        let mut applied = Vec::new();
+        for (req_id, appearance) in [(u32::MAX, 1), (u32::MAX, 1), (1, 2), (1, 3), (u32::MAX, 1)] {
+            rpc.handle_event(
+                1,
+                HubPipelineEvent::CoverSwitch {
+                    req_id,
+                    appearance,
+                    is_request: true,
+                    accepted: true,
+                },
+                &mut pipe,
+                &mut |a| {
+                    applied.push(a);
+                    true
+                },
+            );
+        }
+        assert_eq!(applied, [Appearance::MediaLike, Appearance::TlsLike]);
+        Ok(())
     }
 
     #[test]
