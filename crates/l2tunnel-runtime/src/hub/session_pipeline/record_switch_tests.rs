@@ -312,3 +312,133 @@ fn switch_target_is_never_silently_rewritten() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn initial_wire_is_unchanged_and_old_peer_cannot_switch_without_epoch_framing() -> io::Result<()> {
+    let (_, _, spec) = pair()?;
+    let offer = HubClientOffer {
+        capabilities: (capabilities::ALL & !capabilities::RECORD_EPOCH_FRAMING)
+            | capabilities::L2CR_CREDIT,
+        preferred_mode: HubDataPlaneMode::Direct,
+        ..HubClientOffer::default()
+    };
+    let policy = HubServerTransportPolicy {
+        allowed_capabilities: u32::MAX,
+        ..HubServerTransportPolicy::default()
+    };
+    let p =
+        HubNegotiatedProfile::negotiate(Some(&offer), &policy, 0, ActiveCarrier::QuicLike, None)
+            .ok_or_else(|| io::Error::other("legacy negotiation"))?;
+    assert_eq!(p.capabilities & capabilities::L2CR_CREDIT, 0);
+    assert!(HubRecordProfileSpec::default_catalog(&p).is_empty());
+    let mut a = Pipe::new(PacketLayer::Ip, Some(p), 0)?;
+    assert_eq!(
+        a.begin_record_switch(0, 1, spec).err().map(|e| e.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert!(a.enqueue_inner_packet(0, b"old"));
+    let frame = a
+        .poll_outbound(0)
+        .ok_or_else(|| io::Error::other("missing initial frame"))?;
+    assert_eq!(frame.bytes, b"\x01old");
+    Ok(())
+}
+
+#[test]
+fn direct_data_overtaking_commit_ack_is_released_once_and_stale_frames_are_rejected()
+-> io::Result<()> {
+    let (mut a, mut b, base) = pair()?;
+    let spec = HubRecordProfileSpec {
+        mode: HubDataPlaneMode::Direct,
+        fec_numerator: 0,
+        ..base
+    };
+    a.begin_record_switch(1, 1, spec)?;
+    input(&mut b, 1, &control(&mut a, 1)?);
+    input(&mut a, 2, &control(&mut b, 2)?);
+    input(&mut b, 3, &control(&mut a, 3)?);
+    let ack = control(&mut b, 4)?;
+    assert!(b.enqueue_inner_packet(5, b"next"));
+    let frame = b
+        .poll_outbound(5)
+        .ok_or_else(|| io::Error::other("missing new frame"))?;
+    assert_eq!(frame.bytes, b"\x81\x00\x00\x00\x02next");
+    let mut packets = vec![];
+    a.on_wire_payload(6, &frame.bytes, true, &mut packets, &mut vec![]);
+    assert!(packets.is_empty());
+    assert_eq!(a.record_epoch(), 1);
+    for now in [7, 8] {
+        a.on_wire_payload(now, &ack, true, &mut packets, &mut vec![]);
+    }
+    assert_eq!(a.record_epoch(), 2);
+    assert_eq!(packets, vec![b"next".to_vec()]);
+    for stale in [
+        &b"\x01old"[..],
+        b"\x81\x00\x00\x00\x01old",
+        b"\x81",
+        b"\x86\x00\x00\x00\x02",
+    ] {
+        a.on_wire_payload(9, stale, true, &mut packets, &mut vec![]);
+    }
+    assert_eq!(packets.len(), 1);
+    assert_eq!(a.metrics().rx_drops, 4);
+    Ok(())
+}
+
+#[test]
+fn swift_epoch_rejects_old_data_and_feedback_before_dispatch() -> io::Result<()> {
+    let (mut a, mut b, base) = pair()?;
+    let spec = HubRecordProfileSpec {
+        mode: HubDataPlaneMode::SwiftFec,
+        ..base
+    };
+    a.begin_record_switch(0, 1, spec)?;
+    for t in 1..=2 {
+        input(&mut b, t, &control(&mut a, t)?);
+        input(&mut a, t, &control(&mut b, t)?);
+    }
+    assert_eq!(b.record_epoch(), 2);
+    assert!(a.enqueue_inner_packet(3, &[9; 1000]));
+    let mut packets = vec![];
+    let mut seen_data = false;
+    let mut seen_feedback = false;
+    for t in 1..=100 {
+        let now = t * 1000;
+        if let Some(frame) = a.poll_outbound(now) {
+            if frame.bytes[0] == (TAG_SWIFT_DATA | EPOCH_FLAG) && !seen_data {
+                assert!(
+                    frame.bytes.len()
+                        <= usize::from(
+                            a.negotiated()
+                                .ok_or_else(|| io::Error::other("no profile"))?
+                                .max_datagram_payload
+                        )
+                );
+                let mut stale = vec![TAG_SWIFT_DATA];
+                stale.extend_from_slice(&frame.bytes[5..]);
+                b.on_wire_payload(now, &stale, true, &mut packets, &mut vec![]);
+                assert!(packets.is_empty());
+                assert_eq!(b.metrics().rx_drops, 1);
+                seen_data = true;
+            }
+            b.on_wire_payload(now, &frame.bytes, true, &mut packets, &mut vec![]);
+        }
+        if let Some(frame) = b.poll_outbound(now) {
+            if frame.bytes[0] == (TAG_SWIFT_FEEDBACK | EPOCH_FLAG) && !seen_feedback {
+                let mut stale = frame.bytes.clone();
+                stale[4] = 1;
+                let before = a.metrics().rx_drops;
+                input(&mut a, now, &stale);
+                assert_eq!(a.metrics().rx_drops, before + 1);
+                seen_feedback = true;
+            }
+            input(&mut a, now, &frame.bytes);
+        }
+        if seen_feedback && !packets.is_empty() {
+            break;
+        }
+    }
+    assert!(seen_data && seen_feedback);
+    assert_eq!(packets, vec![vec![9; 1000]]);
+    Ok(())
+}

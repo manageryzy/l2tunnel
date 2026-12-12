@@ -109,6 +109,13 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   pressure and delivered 256/256 after draining. The initial review lost 223.
   Lost READY allowed a fresh request and lost COMMIT required reconnect.
 
+* Phase 1, HUB-PAR-03 epoch isolation. Capability bit 16 is required for
+  hot switching. [Mixed-version and reorder tests](../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch_tests.rs)
+  cover the original Direct bytes, refusal without that capability, traffic
+  overtaking COMMIT_ACK and stale Swift data and feedback. The unsupported
+  Hub receiver-credit bit is now omitted. Six Hub protocol tests and 49 Hub
+  runtime tests passed on Linux. See [limits and frame layout](modules/multi-client-hub.md#hub-v2-transition-limits).
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -60,6 +60,11 @@ impl HubSessionPipeline {
 
     fn fail_uncertain(&mut self) {
         self.switch.uncertain = true;
+        self.metrics.rx_drops = self
+            .metrics
+            .rx_drops
+            .saturating_add(self.early_records.len() as u64);
+        self.early_records.clear();
         self.metrics.tx_drops = self
             .metrics
             .tx_drops
@@ -93,6 +98,13 @@ impl HubSessionPipeline {
             p.expires = now;
             self.expire_switch(now);
         }
+    }
+
+    pub(super) fn awaiting_commit_ack(&self, epoch: u32) -> bool {
+        self.switch
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.phase == Phase::Committing && p.sent && p.id.next_epoch == epoch)
     }
 
     fn record_drained(&self) -> bool {

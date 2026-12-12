@@ -303,11 +303,49 @@ out-of-scope or deferred design decisions:
 | **Outer connections per peer** | Single full-duplex or paired half-duplex (2 directional lanes) | Single full-duplex (default, atomic reconnect/replacement) OR opt-in 2-connection directional pairing (`PAIRED_LANES`, `HubClient::connect_pair`, `--paired-downlink-carrier` / `--paired-downlink-remote`) | Arbitrary multi-connection fan-out (`> 2`), same-direction packet striping across outer flows, and automatic multi-path failover are separate future design decisions and remain out of scope here. |
 | **Control & data lane bindings** | Explicit control/data lane reporting | Explicit `HubPeerBindingSnapshot` (`control_lane`, `uplink_data_lane`, `downlink_data_lane`, each with `active`/`interrupted`/`unbound`, carrier, transport channel, remote endpoint) in `HubSnapshot`, `HubClient::lane_binding()`, `hub peers --json`, and `HubStatusSnapshot` | Authoritative control shares Lane 0 (`PairedUplink`) and survives Lane 1 (`PairedDownlink`) interruption. |
 | **Per-direction logical MUX** | Independent `send_channels`/`receive_channels` distinct from outer connections | Independent `tx_mux_channels` / `rx_mux_channels` (`1..=16` per direction) with `crc32` or `connection-round-robin` flow mapping (`LOGICAL_MUX_CATALOG`) | Always reported separately from outer connections (`outer_connections` / `lanes.len()` vs `tx_mux_channels` / `rx_mux_channels`). |
-| **Live cataloged record-profile switches** | Authenticated `L2SC` epoch/digest/drain-barrier hot switches | Authenticated `RecordSwitchPrepare`/`Ready`/`Commit`/`CommitAck` (`HubClient::switch_record_profile`) across `Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, and `Packed` with monotonic `record_epoch`, SHA-256 config digest, and draining old-epoch receiver | Runs in-session without reconnecting or displacing peer state. |
+| **Live cataloged record-profile switches** | Authenticated `L2SC` epoch/digest/drain-barrier hot switches | Authenticated `RecordSwitchPrepare`/`Ready`/`Commit`/`CommitAck` (`HubClient::switch_record_profile`) across `Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, and `Packed` with a monotonic epoch and SHA-256 target digest | Requires `RECORD_EPOCH_FRAMING`. See [transition limits](#hub-v2-transition-limits). |
 | **Independent live send/receive rate budgets** | Local API v5 `RateBudgetSet { send_rate, receive_rate }` | Local API v5 `RateBudgetSet` forwards both `send_rate` and `receive_rate` (`ASYMMETRIC_RATE_BUDGET`), applying independent wire pacers on both client and server | Fails closed (`io::ErrorKind::Unsupported`) for unequal values against legacy peers lacking `ASYMMETRIC_RATE_BUDGET`; equal values remain supported. |
 | **Bare-UDP transient send-error recovery** | Bounded same-flow retained-datagram retry, authenticated-rx resumption (`common-flow-recovery.md`) | Bounded same-flow retained-datagram retry on `ConnectionRefused`, `HostUnreachable`, `NetworkUnreachable`, `NetworkDown` in `run_udp_client_session_with_sender` | Retains exact immutable sealed+cover datagram and original deadline without repolling/resealing/recharging; pauses admission until a fresh authenticated same-session datagram arrives. |
 | **Observable client exit reason** | Structured terminal reason in service API & CLI | Typed `HubSessionExitReason` / `HubSessionTermination` (`shutdown`, `cancelled`, `idle_timeout`, `device_closed`, `peer_closed`, `io_error`) + `since_last_authenticated_rx_micros`, emitted in one `hub_disconnected` JSON event and mapped to daemon `recovery.rs` & non-zero `Err` when `auto_reconnect = false` | Only intentional `Shutdown` returns `Ok(())`; idle expiry, device closure, peer closure, and I/O failures return typed errors. |
 | **TCP-proxy record profiles (`new_proxy*`, fixed & measured TCP proxy)** | Supported via explicit `--profile proxy` (owns split TCP receive-window legs + SOCKS5) | **Intentionally out of scope (not planned)** | Multi-Client Hub is a multi-tenant L2 switch / VXLAN / L3 router preserving end-to-end endpoint TCP congestion and window ownership (TAP and transparent-TUN domains). `HubClientFileConfig::validate()` explicitly rejects `proxy` / `tcp-proxy` / `measured-proxy` / `new_proxy` with an explanatory `InvalidInput` error. Use 1-to-1 Common `--profile proxy` when tunnel-owned split-TCP legs are required. |
+
+## Hub v2 transition limits
+
+The [negotiated capability mask](../../crates/l2tunnel-hub/src/transport_profile.rs)
+controls live operations independently of the carrier name. Existing peers can
+continue using their original profile. Two additions use existing mask space
+without changing the offer or assignment length.
+
+* Bit 15 (`DIRECTIONAL_TUNING`) keeps an independent receive budget when
+  LiveTune supplies the unchanged send rate. Set unequal rates through
+  RateBudget first. A mixed pair refuses tuning on an asymmetric session.
+* Bit 16 (`RECORD_EPOCH_FRAMING`) is required alongside the record catalog
+  and in-band control for a live record switch. Epoch 1 retains the original
+  Direct and Swift bytes. Beginning at epoch 2, Direct frames and Swift data
+  and feedback set bit 7 of the existing tag and insert a big-endian 32-bit
+  epoch before the body. The sender reserves the four additional bytes.
+  Aligned and Packed retain their existing epoch tags. Management framing
+  stays independent. Stale, untagged and out-of-family records are discarded.
+* Bit 6 (`L2CR_CREDIT`) remains decodable. Hub omits it from offers and
+  negotiated capabilities until a receiver actually produces processing
+  credit and the sender enforces the outstanding window. Configured wire
+  budgets remain available.
+
+The [switch owner](../../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch.rs)
+holds new input on both sides and waits for local queues, reassembly and record
+engines to drain. Preparation expires after four seconds. Retries do not reset
+the original deadline. An unconfirmed COMMIT requires fresh authentication.
+Up to 64 authenticated next-epoch frames may wait for the matching COMMIT_ACK.
+Excess frames count as receive drops. This barrier covers the pipeline.
+Completion at every physical socket and native device remains unqualified.
+
+[Paired operations](../../crates/l2tunnel-runtime/src/hub/client_operations.rs)
+share one absolute deadline. After primary confirmation a downlink failure or
+disagreement returns `PartialLaneUpdate` and interrupts that downlink.
+Use `HubClientControl::live_tune_primary` for a surviving uplink after downlink
+termination. These lane commits are sequential. A peer-wide atomic barrier
+remains open. See the [migration ledger](../implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
+for the exact Linux checks.
 
 ## Common-to-Hub Parity Checklist
 

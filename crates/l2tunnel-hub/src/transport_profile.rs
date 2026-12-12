@@ -58,7 +58,7 @@ pub mod capabilities {
     pub const LZ4_COMPRESSION: u32 = 1 << 4;
     /// Support authenticated in-band `HubControl` (keepalive/RTT, live tuning, meters, tunnel test, cover switch, rekey).
     pub const INBAND_CONTROL: u32 = 1 << 5;
-    /// Support `L2CR` session receiver credit & rate-budget pacing.
+    /// Legacy bit for decoding credit hints. The runtime has no full credit producer.
     pub const L2CR_CREDIT: u32 = 1 << 6;
     /// Support adaptive loss-driven FEC ratio scaling on Swift sessions.
     pub const ADAPTIVE_FEC: u32 = 1 << 7;
@@ -82,6 +82,10 @@ pub mod capabilities {
     /// LiveTune preserves an independent receive rate when the send rate is unchanged.
     pub const DIRECTIONAL_TUNING: u32 = 1 << 15;
 
+    /// Direct/Swift data and Swift feedback bind to the negotiated record epoch
+    /// after switching. The initial record wire format remains unchanged.
+    pub const RECORD_EPOCH_FRAMING: u32 = 1 << 16;
+
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
         | INNER_FRAGMENTATION
@@ -89,7 +93,6 @@ pub mod capabilities {
         | OUTER_AEAD_ONLY
         | LZ4_COMPRESSION
         | INBAND_CONTROL
-        | L2CR_CREDIT
         | ADAPTIVE_FEC
         | COALESCED_STREAM
         | COMPACT_SUITES
@@ -98,7 +101,8 @@ pub mod capabilities {
         | PAIRED_LANES
         | ASYMMETRIC_RATE_BUDGET
         | LOGICAL_MUX_CATALOG
-        | DIRECTIONAL_TUNING;
+        | DIRECTIONAL_TUNING
+        | RECORD_EPOCH_FRAMING;
 }
 
 /// Authenticated outer-connection lane role for one Hub peer.
@@ -776,7 +780,9 @@ impl HubNegotiatedProfile {
         mode: HubDataPlaneMode,
         compression: HubCompression,
     ) -> bool {
-        let required = capabilities::LOGICAL_MUX_CATALOG | capabilities::INBAND_CONTROL;
+        let required = capabilities::LOGICAL_MUX_CATALOG
+            | capabilities::INBAND_CONTROL
+            | capabilities::RECORD_EPOCH_FRAMING;
         self.capabilities & required == required
             && mode.allowed_by(self.capabilities)
             && mode.allows_compression(compression, self.capabilities)
@@ -798,7 +804,7 @@ impl HubNegotiatedProfile {
         if offer.validate().is_err() {
             return None;
         }
-        let mut caps = offer.capabilities & policy.allowed_capabilities;
+        let mut caps = offer.capabilities & policy.allowed_capabilities & capabilities::ALL;
         if !policy.allow_quic_datagram || carrier != ActiveCarrier::Quic {
             caps &= !capabilities::QUIC_DATAGRAM;
         }

@@ -1480,20 +1480,29 @@ struct StagedEpochState {
     mux_scheduler: Option<LogicalMuxScheduler>,
 }
 
-struct DrainingEpochState {
-    epoch: u32,
-    recv_channels: u8,
-    expires_micros: u64,
-    record_owner: Option<HubRecordOwner>,
-    swift_receiver: Option<SwiftReceiver>,
-}
-
 #[cfg(test)]
 mod admission_tests;
 mod record_switch;
 mod tuning;
 
-const DRAINING_EPOCH_TTL_MICROS: u64 = 2_000_000;
+// The high bit only extends Direct/Swift frames after both peers agreed to switch.
+// Management and Aligned/Packed have independent, unchanged framing.
+const EPOCH_FLAG: u8 = 0x80;
+fn epoch_overhead(epoch: u32) -> usize {
+    if epoch == 1 { 0 } else { 4 }
+}
+
+fn record_frame(tag: u8, epoch: u32, body_len: usize) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(1 + epoch_overhead(epoch) + body_len);
+    if epoch == 1 {
+        frame.push(tag);
+    } else {
+        frame.push(tag | EPOCH_FLAG);
+        frame.extend_from_slice(&epoch.to_be_bytes());
+    }
+    frame
+}
+
 const MAX_SWITCH_HOLD_PACKETS: usize = 256;
 
 /// Unified per-peer Hub v2 data & control plane engine.
@@ -1514,7 +1523,7 @@ pub struct HubSessionPipeline {
     record_owner: Option<HubRecordOwner>,
     record_scratch: Vec<u8>,
     mux_scheduler: Option<LogicalMuxScheduler>,
-    draining: Option<DrainingEpochState>,
+    early_records: VecDeque<(Vec<u8>, bool)>,
     switch: record_switch::SwitchState,
     pending_update: Option<tuning::PendingUpdate>,
     last_update: Option<(u32, HubControlMsg, HubControlMsg)>,
@@ -1595,7 +1604,7 @@ impl HubSessionPipeline {
                 };
                 let staged = build_epoch_state(layer, &prof, record_epoch, is_client)?;
                 if staged.swift_sender.is_some()
-                    && let Ok(scfg) = swift_config_for(&prof)
+                    && let Ok(scfg) = swift_config_for(&prof, record_epoch)
                 {
                     m.fec_numerator = u16::try_from(scfg.repair_numerator).unwrap_or(0);
                     m.fec_denominator = u16::try_from(scfg.repair_denominator).unwrap_or(8);
@@ -1637,7 +1646,7 @@ impl HubSessionPipeline {
             record_owner,
             record_scratch: vec![0u8; 4096],
             mux_scheduler,
-            draining: None,
+            early_records: VecDeque::new(),
             switch: record_switch::SwitchState::default(),
             pending_update: None,
             last_update: None,
@@ -2018,17 +2027,18 @@ impl HubSessionPipeline {
             }
         } else {
             // Direct mode with optional LZ4 + inner MTU fragmentation when packet exceeds max_datagram_payload.
-            let max_dg = usize::from(prof.max_datagram_payload);
+            let max_dg = usize::from(prof.max_datagram_payload)
+                .saturating_sub(epoch_overhead(self.record_epoch));
             if self.direct_out.len() >= 1024 {
                 return Transfer::Retry;
             }
             if encoded_slice.len() < max_dg {
-                let mut frame = Vec::with_capacity(1 + encoded_slice.len());
-                frame.push(if is_lz4 {
+                let tag = if is_lz4 {
                     TAG_DIRECT_LZ4
                 } else {
                     TAG_DIRECT_RAW
-                });
+                };
+                let mut frame = record_frame(tag, self.record_epoch, encoded_slice.len());
                 frame.extend_from_slice(encoded_slice);
                 self.direct_out.push_back(OutboundWireFrame {
                     bytes: frame,
@@ -2047,8 +2057,11 @@ impl HubSessionPipeline {
                 let msg_id = self.next_frag_id;
                 self.next_frag_id = self.next_frag_id.wrapping_add(1).max(1);
                 for (idx, chunk) in encoded_slice.chunks(chunk_cap).enumerate() {
-                    let mut frame = Vec::with_capacity(1 + FRAG_HEADER_BYTES + chunk.len());
-                    frame.push(TAG_DIRECT_FRAG);
+                    let mut frame = record_frame(
+                        TAG_DIRECT_FRAG,
+                        self.record_epoch,
+                        FRAG_HEADER_BYTES + chunk.len(),
+                    );
                     frame.extend_from_slice(&msg_id.to_be_bytes());
                     frame.push(idx as u8);
                     frame.push(total as u8);
@@ -2062,12 +2075,12 @@ impl HubSessionPipeline {
                 }
             } else {
                 // Stream carrier or peer without fragmentation: send directly.
-                let mut frame = Vec::with_capacity(1 + encoded_slice.len());
-                frame.push(if is_lz4 {
+                let tag = if is_lz4 {
                     TAG_DIRECT_LZ4
                 } else {
                     TAG_DIRECT_RAW
-                });
+                };
+                let mut frame = record_frame(tag, self.record_epoch, encoded_slice.len());
                 frame.extend_from_slice(encoded_slice);
                 self.direct_out.push_back(OutboundWireFrame {
                     bytes: frame,
@@ -2116,8 +2129,11 @@ impl HubSessionPipeline {
         if let Some(receiver) = &mut self.swift_receiver
             && receiver.feedback(now_micros, &mut self.swift_scratch)
         {
-            let mut frame = Vec::with_capacity(1 + self.swift_scratch.len());
-            frame.push(TAG_SWIFT_FEEDBACK);
+            let mut frame = record_frame(
+                TAG_SWIFT_FEEDBACK,
+                self.record_epoch,
+                self.swift_scratch.len(),
+            );
             frame.extend_from_slice(&self.swift_scratch);
             self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
             self.metrics.wire_tx_bytes = self
@@ -2211,8 +2227,11 @@ impl HubSessionPipeline {
             let seed = self.swift_seed;
             if let Ok(true) = sender.poll(now_micros, seed, &mut self.swift_scratch) {
                 self.swift_seed = self.swift_seed.wrapping_add(1).max(1);
-                let mut frame = Vec::with_capacity(9 + self.swift_scratch.len());
-                frame.push(TAG_SWIFT_DATA);
+                let mut frame = record_frame(
+                    TAG_SWIFT_DATA,
+                    self.record_epoch,
+                    8 + self.swift_scratch.len(),
+                );
                 frame.extend_from_slice(&seed.to_be_bytes());
                 frame.extend_from_slice(&self.swift_scratch);
                 return Some(OutboundWireFrame {
@@ -2339,6 +2358,30 @@ impl HubSessionPipeline {
             .wire_rx_bytes
             .saturating_add(payload.len() as u64);
 
+        self.dispatch_payload(
+            now_micros,
+            payload,
+            strongly_authenticated,
+            delivered_packets,
+            events,
+        );
+        // Authenticated data can overtake COMMIT_ACK. Release only after installation,
+        // without counting wire bytes twice or replaying management.
+        if !self.switching() && !self.requires_reconnect() {
+            while let Some((bytes, strong)) = self.early_records.pop_front() {
+                self.dispatch_payload(now_micros, &bytes, strong, delivered_packets, events);
+            }
+        }
+    }
+
+    fn dispatch_payload(
+        &mut self,
+        now_micros: u64,
+        payload: &[u8],
+        strongly_authenticated: bool,
+        delivered_packets: &mut Vec<Vec<u8>>,
+        events: &mut Vec<HubPipelineEvent>,
+    ) {
         let Some(prof) = self.negotiated else {
             // Legacy v0.3.0 client: raw packet directly.
             self.metrics.rx_packets = self.metrics.rx_packets.saturating_add(1);
@@ -2347,8 +2390,51 @@ impl HubSessionPipeline {
             return;
         };
 
-        let tag = payload[0];
-        let body = &payload[1..];
+        let mut tag = payload[0];
+        let mut body = &payload[1..];
+        let extended = tag & EPOCH_FLAG != 0;
+        if extended {
+            tag &= !EPOCH_FLAG;
+        }
+        let simple = matches!(
+            tag,
+            TAG_DIRECT_RAW | TAG_DIRECT_LZ4 | TAG_DIRECT_FRAG | TAG_SWIFT_DATA | TAG_SWIFT_FEEDBACK
+        );
+        let records = matches!(tag, TAG_RECORD_EPOCH_DATA | TAG_RECORD_EPOCH_FEEDBACK);
+        if extended && !simple {
+            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+            return;
+        }
+        if extended || records {
+            let Some((encoded, rest)) = body.split_first_chunk::<4>() else {
+                self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                return;
+            };
+            let epoch = u32::from_be_bytes(*encoded);
+            if epoch != self.record_epoch {
+                if self.awaiting_commit_ack(epoch)
+                    && self.early_records.len() < 64
+                    && payload.len() <= MAX_HUB_INNER_PACKET + 64
+                {
+                    self.early_records
+                        .push_back((payload.to_vec(), strongly_authenticated));
+                } else {
+                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                }
+                return;
+            }
+            if extended {
+                body = rest;
+            }
+        }
+        if (simple && extended != (self.record_epoch > 1))
+            || (matches!(tag, TAG_DIRECT_RAW | TAG_DIRECT_LZ4 | TAG_DIRECT_FRAG)
+                && prof.mode != HubDataPlaneMode::Direct)
+            || (matches!(tag, TAG_SWIFT_DATA | TAG_SWIFT_FEEDBACK) && self.swift_receiver.is_none())
+        {
+            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+            return;
+        }
         let is_user_data_tag = matches!(
             tag,
             TAG_DIRECT_RAW
@@ -2395,19 +2481,9 @@ impl HubSessionPipeline {
                 let swift_body = &body[8..];
                 let lz4_active = (prof.capabilities & capabilities::LZ4_COMPRESSION) != 0
                     && prof.compression == HubCompression::Lz4;
-                let receiver = match self.swift_receiver.as_mut() {
-                    Some(r) => r,
-                    None => match self
-                        .draining
-                        .as_mut()
-                        .and_then(|d| d.swift_receiver.as_mut())
-                    {
-                        Some(r) => r,
-                        None => {
-                            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
-                            return;
-                        }
-                    },
+                let Some(receiver) = self.swift_receiver.as_mut() else {
+                    self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                    return;
                 };
                 if receiver.on_datagram(seed, swift_body).is_err() {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
@@ -2468,25 +2544,13 @@ impl HubSessionPipeline {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
                     return;
                 }
-                let pkt_epoch = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 let rec_body = &body[4..];
                 let now = Duration::from_micros(now_micros);
                 let before = delivered_packets.len();
-                let handled = if pkt_epoch == self.record_epoch {
-                    let recv_ch = self.local_rx_channels();
-                    self.record_owner.as_mut().is_some_and(|owner| {
-                        owner.receive_authenticated(rec_body, now, recv_ch, delivered_packets)
-                    })
-                } else if let Some(draining) = self.draining.as_mut()
-                    && draining.epoch == pkt_epoch
-                {
-                    let recv_ch = draining.recv_channels;
-                    draining.record_owner.as_mut().is_some_and(|owner| {
-                        owner.receive_authenticated(rec_body, now, recv_ch, delivered_packets)
-                    })
-                } else {
-                    false
-                };
+                let recv_ch = self.local_rx_channels();
+                let handled = self.record_owner.as_mut().is_some_and(|owner| {
+                    owner.receive_authenticated(rec_body, now, recv_ch, delivered_packets)
+                });
                 if !handled {
                     self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
                 } else {
@@ -2566,19 +2630,6 @@ impl HubSessionPipeline {
     }
 
     fn install_staged_epoch(&mut self, now_micros: u64, next_epoch: u32, staged: StagedEpochState) {
-        let old_epoch = self.record_epoch;
-        let old_recv_ch = self.local_rx_channels();
-        let old_owner = self.record_owner.take();
-        let old_swift_rx = self.swift_receiver.take();
-        if old_owner.is_some() || old_swift_rx.is_some() {
-            self.draining = Some(DrainingEpochState {
-                epoch: old_epoch,
-                recv_channels: old_recv_ch,
-                expires_micros: now_micros.saturating_add(DRAINING_EPOCH_TTL_MICROS),
-                record_owner: old_owner,
-                swift_receiver: old_swift_rx,
-            });
-        }
         self.record_epoch = next_epoch;
         self.swift_sender = staged.swift_sender;
         self.swift_receiver = staged.swift_receiver;
@@ -2848,15 +2899,6 @@ impl HubSessionPipeline {
     }
 
     fn maintenance_tick(&mut self, now_micros: u64) {
-        // Retire draining prior epoch after bounded drain window.
-        if self
-            .draining
-            .as_ref()
-            .is_some_and(|d| now_micros >= d.expires_micros)
-        {
-            self.draining = None;
-        }
-
         // Expire stale direct-mode reassembly entries.
         if !self.reassembly.is_empty() {
             let before = self.reassembly.len();
@@ -3014,10 +3056,10 @@ impl HubSessionPipeline {
     }
 }
 
-fn swift_config_for(prof: &HubNegotiatedProfile) -> io::Result<SwiftConfig> {
+fn swift_config_for(prof: &HubNegotiatedProfile, epoch: u32) -> io::Result<SwiftConfig> {
     // Reserve 9 bytes inside outer max_datagram_payload for TAG_SWIFT_DATA(1) + seed(8).
     let datagram_bytes = usize::from(prof.max_datagram_payload)
-        .saturating_sub(9)
+        .saturating_sub(9 + epoch_overhead(epoch))
         .clamp(256, 8900);
     let max_packet = usize::from(prof.device_mtu.max(1518))
         .saturating_add(64)
@@ -3062,7 +3104,7 @@ fn build_epoch_state(
         prof.mode,
         HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
     ) {
-        let scfg = swift_config_for(prof)?;
+        let scfg = swift_config_for(prof, epoch)?;
         let s = SwiftSender::new(scfg)
             .map_err(|e| io::Error::other(format!("hub swift sender: {e}")))?;
         let r = SwiftReceiver::new(scfg)
