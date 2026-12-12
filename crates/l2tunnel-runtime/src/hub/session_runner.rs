@@ -465,7 +465,7 @@ impl ControlRpcState {
         if pipeline.requires_reconnect() {
             return Some(HubSessionExitReason::Io {
                 kind: io::ErrorKind::ConnectionAborted,
-                detail: "Hub profile update unconfirmed, fresh authentication required",
+                detail: "Hub session fenced, fresh authentication required",
             });
         }
         pipeline

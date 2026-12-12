@@ -1196,6 +1196,13 @@ pub enum HubPipelineEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transfer {
+    Accepted,
+    Retry,
+    Dropped,
+}
+
 /// Real per-direction logical MUX scheduler (`l2tunnel-packet` classification + `l2tunnel-mux`
 /// bounded FIFO-per-channel round-robin admission), completely independent of outer carrier lanes.
 struct LogicalMuxScheduler {
@@ -1204,7 +1211,7 @@ struct LogicalMuxScheduler {
     flows: FlowTable,
     mux: LogicalMux,
     parse_limits: ParseLimits,
-    admitted: u64,
+    retry_at: u64,
 }
 
 impl LogicalMuxScheduler {
@@ -1235,7 +1242,7 @@ impl LogicalMuxScheduler {
                 max_packet_bytes: MAX_HUB_INNER_PACKET,
                 ..ParseLimits::default()
             },
-            admitted: 0,
+            retry_at: 0,
         })
     }
 
@@ -1260,19 +1267,7 @@ impl LogicalMuxScheduler {
 
     fn enqueue(&mut self, now_micros: u64, packet: &[u8]) -> bool {
         let ch = self.classify_channel(now_micros, packet);
-        match self.mux.push(ch, packet.to_vec()) {
-            Ok(()) => {
-                self.admitted = self.admitted.saturating_add(1);
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn dequeue(&mut self) -> Option<(u8, Vec<u8>)> {
-        self.mux
-            .pop()
-            .map(|(ch, bytes)| (u8::try_from(ch).unwrap_or(0), bytes))
+        self.mux.push_borrowed(ch, packet).is_ok()
     }
 
     fn is_empty(&self) -> bool {
@@ -1360,14 +1355,16 @@ impl HubRecordOwner {
         }
     }
 
-    fn enqueue(&mut self, channel: u8, frame: &[u8], now: Duration) -> Result<(), String> {
+    fn enqueue(
+        &mut self,
+        channel: u8,
+        frame: &[u8],
+        now: Duration,
+    ) -> Result<(), l2tunnel_aligned::Error> {
+        let channel = AlignedChannelId(channel);
         match self {
-            Self::Aligned(ep) => ep
-                .enqueue_admitted(AlignedChannelId(channel), frame, now)
-                .map_err(|e| format!("{e}")),
-            Self::Packed(ep) => ep
-                .enqueue_admitted(AlignedChannelId(channel), frame, now)
-                .map_err(|e| format!("{e}")),
+            Self::Aligned(ep) => ep.enqueue_admitted(channel, frame, now),
+            Self::Packed(ep) => ep.enqueue_admitted(channel, frame, now),
         }
     }
 
@@ -1476,6 +1473,8 @@ struct DrainingEpochState {
     swift_receiver: Option<SwiftReceiver>,
 }
 
+#[cfg(test)]
+mod admission_tests;
 mod record_switch;
 mod tuning;
 
@@ -1505,6 +1504,7 @@ pub struct HubSessionPipeline {
     pending_update: Option<tuning::PendingUpdate>,
     last_update: Option<(u32, HubControlMsg, HubControlMsg)>,
     update_uncertain: bool,
+    mux_failed: bool,
     switch_hold_queue: VecDeque<Vec<u8>>,
     codec_lz4: FrameCodec,
     codec_scratch: Vec<u8>,
@@ -1624,6 +1624,7 @@ impl HubSessionPipeline {
             pending_update: None,
             last_update: None,
             update_uncertain: false,
+            mux_failed: false,
             switch_hold_queue: VecDeque::with_capacity(32),
             codec_lz4,
             codec_scratch: vec![0u8; MAX_HUB_INNER_PACKET + 32],
@@ -1744,9 +1745,6 @@ impl HubSessionPipeline {
             m.swift_recovered = rt.recovered;
             m.swift_duplicates = rt.duplicates;
         }
-        if let Some(mux) = &self.mux_scheduler {
-            m.mux_admitted_packets = m.mux_admitted_packets.max(mux.admitted);
-        }
         m.record_epoch = self.record_epoch;
         m
     }
@@ -1781,7 +1779,15 @@ impl HubSessionPipeline {
         });
     }
 
-    /// Enqueue one inner Ethernet/IP packet from local TAP/TUN or HubFabric for outbound sending.
+    /// Bytes in the negotiated per-peer MUX that have not crossed to a record owner.
+    pub fn queued_mux_bytes(&self) -> usize {
+        self.mux_scheduler
+            .as_ref()
+            .map_or(0, |m| m.mux.queued_bytes())
+    }
+
+    /// True transfers custody to bounded local storage. It does not prove wire transmission.
+    /// False reports a counted peer-local drop, including exhausted admission capacity.
     pub fn enqueue_inner_packet(&mut self, now_micros: u64, packet: &[u8]) -> bool {
         if packet.is_empty() || packet.len() > MAX_HUB_INNER_PACKET {
             self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
@@ -1805,35 +1811,67 @@ impl HubSessionPipeline {
             return true;
         }
         if let Some(mux) = &mut self.mux_scheduler {
+            let was_empty = mux.is_empty();
             if !mux.enqueue(now_micros, packet) {
                 self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
                 return false;
             }
             self.metrics.mux_admitted_packets = self.metrics.mux_admitted_packets.saturating_add(1);
-            self.drain_mux_to_owner(now_micros);
-            return true;
+            // If older frames own the head, the new packet stays in bounded custody.
+            return !was_empty || self.drain_mux_to_owner(now_micros) != Transfer::Dropped;
         }
-        self.enqueue_classified_packet(now_micros, 0, packet)
+        // Exact legacy passthrough has no negotiated MUX or record owner.
+        self.enqueue_classified_packet(now_micros, 0, packet) == Transfer::Accepted
     }
 
-    fn drain_mux_to_owner(&mut self, now_micros: u64) {
-        let mut drained = 0usize;
-        while drained < 64 {
-            let next = self.mux_scheduler.as_mut().and_then(|m| m.dequeue());
-            let Some((channel, pkt)) = next else {
-                break;
-            };
-            drained += 1;
-            let _ = self.enqueue_classified_packet(now_micros, channel, &pkt);
+    /// Offer only the actual round-robin head. A retry keeps its bytes, channel,
+    /// cursor and budget. Only an explicit permanent failure releases a dropped head.
+    fn drain_mux_to_owner(&mut self, now: u64) -> Transfer {
+        let Some(mut scheduler) = self.mux_scheduler.take() else {
+            return Transfer::Retry;
+        };
+        let mut result = Transfer::Retry;
+        if now >= scheduler.retry_at {
+            for _ in 0..64 {
+                if scheduler.is_empty() {
+                    break;
+                }
+                let offered = scheduler.mux.offer_front_borrowed(|channel, packet| {
+                    let status = self.enqueue_classified_packet(now, channel as u8, packet);
+                    Ok::<_, std::convert::Infallible>((status != Transfer::Retry).then_some(status))
+                });
+                match offered {
+                    Ok(Some((_, status))) => {
+                        result = status;
+                        scheduler.retry_at = 0;
+                    }
+                    Ok(None) => {
+                        scheduler.retry_at = now.saturating_add(1_000);
+                        break;
+                    }
+                    Err(_) => {
+                        // A MUX invariant failure cannot be retried as a peer packet.
+                        self.mux_failed = true;
+                        break;
+                    }
+                }
+            }
         }
+        self.mux_scheduler = Some(scheduler);
+        result
     }
 
-    fn enqueue_classified_packet(&mut self, now_micros: u64, channel: u8, packet: &[u8]) -> bool {
+    fn enqueue_classified_packet(
+        &mut self,
+        now_micros: u64,
+        channel: u8,
+        packet: &[u8],
+    ) -> Transfer {
         let Some(prof) = self.negotiated else {
             // Legacy v0.3.0 passthrough: raw packet bytes with no tag.
             if self.direct_out.len() >= 1024 {
                 self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                return false;
+                return Transfer::Dropped;
             }
             self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
             self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(packet.len() as u64);
@@ -1841,7 +1879,7 @@ impl HubSessionPipeline {
                 bytes: packet.to_vec(),
                 strong_control: false,
             });
-            return true;
+            return Transfer::Accepted;
         };
 
         let max_ch = self.local_tx_channels().saturating_sub(1);
@@ -1853,11 +1891,12 @@ impl HubSessionPipeline {
                     self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
                     self.metrics.tx_bytes =
                         self.metrics.tx_bytes.saturating_add(packet.len() as u64);
-                    true
+                    Transfer::Accepted
                 }
+                Err(error) if error.is_backpressure() => Transfer::Retry,
                 Err(_) => {
                     self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                    false
+                    Transfer::Dropped
                 }
             };
         }
@@ -1894,19 +1933,19 @@ impl HubSessionPipeline {
                     self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
                     self.metrics.tx_bytes =
                         self.metrics.tx_bytes.saturating_add(packet.len() as u64);
-                    true
+                    Transfer::Accepted
                 }
-                _ => {
+                Ok(false) => Transfer::Retry,
+                Err(_) => {
                     self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                    false
+                    Transfer::Dropped
                 }
             }
         } else {
             // Direct mode with optional LZ4 + inner MTU fragmentation when packet exceeds max_datagram_payload.
             let max_dg = usize::from(prof.max_datagram_payload);
             if self.direct_out.len() >= 1024 {
-                self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                return false;
+                return Transfer::Retry;
             }
             if encoded_slice.len() < max_dg {
                 let mut frame = Vec::with_capacity(1 + encoded_slice.len());
@@ -1925,7 +1964,10 @@ impl HubSessionPipeline {
                 let total = encoded_slice.len().div_ceil(chunk_cap);
                 if total > MAX_FRAGMENTS_PER_PACKET {
                     self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                    return false;
+                    return Transfer::Dropped;
+                }
+                if total > 1024usize.saturating_sub(self.direct_out.len()) {
+                    return Transfer::Retry;
                 }
                 let msg_id = self.next_frag_id;
                 self.next_frag_id = self.next_frag_id.wrapping_add(1).max(1);
@@ -1959,7 +2001,7 @@ impl HubSessionPipeline {
             }
             self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
             self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(packet.len() as u64);
-            true
+            Transfer::Accepted
         }
     }
 
@@ -2038,7 +2080,11 @@ impl HubSessionPipeline {
         }
 
         // Also flush any queued logical MUX packets into the active owner.
-        if self.mux_scheduler.as_ref().is_some_and(|m| !m.is_empty()) {
+        if self
+            .mux_scheduler
+            .as_ref()
+            .is_some_and(|m| !m.is_empty() && now_micros >= m.retry_at)
+        {
             self.drain_mux_to_owner(now_micros);
         }
 
@@ -2124,7 +2170,11 @@ impl HubSessionPipeline {
         if !self.pacer.can_send_readonly() {
             return false;
         }
-        if self.mux_scheduler.as_ref().is_some_and(|m| !m.is_empty()) {
+        if self
+            .mux_scheduler
+            .as_ref()
+            .is_some_and(|m| !m.is_empty() && now_micros >= m.retry_at)
+        {
             return true;
         }
         if !self.direct_out.is_empty() {
@@ -2161,6 +2211,12 @@ impl HubSessionPipeline {
             }
             // Packed/Aligned flush & ARQ polling cadence.
             consider(now_micros.saturating_add(1_000));
+        }
+        if let Some(mux) = &self.mux_scheduler
+            && !mux.is_empty()
+            && mux.retry_at > now_micros
+        {
+            consider(mux.retry_at);
         }
         if let Some(at) = self.switch_deadline(now_micros) {
             consider(at);
@@ -2947,16 +3003,11 @@ fn build_epoch_state(
     } else {
         prof.rx_mux_channels
     };
-    let need_mux = local_tx_ch > 1 || record_owner.is_some();
-    let mux_scheduler = if need_mux {
-        Some(LogicalMuxScheduler::new(
-            layer,
-            local_tx_ch,
-            prof.mux_mapping,
-        )?)
-    } else {
-        None
-    };
+    let mux_scheduler = Some(LogicalMuxScheduler::new(
+        layer,
+        local_tx_ch,
+        prof.mux_mapping,
+    )?);
     Ok(StagedEpochState {
         profile: *prof,
         swift_sender,

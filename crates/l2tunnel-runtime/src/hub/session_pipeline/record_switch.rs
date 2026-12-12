@@ -45,7 +45,7 @@ impl HubSessionPipeline {
 
     /// A state change may have reached the peer. Only fresh authentication may resume data.
     pub const fn requires_reconnect(&self) -> bool {
-        self.switch.uncertain || self.update_uncertain
+        self.switch.uncertain || self.update_uncertain || self.mux_failed
     }
 
     pub(crate) fn take_switch_timeout(&mut self) -> Option<u32> {

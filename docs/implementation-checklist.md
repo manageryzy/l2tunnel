@@ -82,6 +82,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   command queue. The combined control and Hub runtime filter passed 102 cases.
   A common deadline and failure report do not establish a two-lane atomic commit.
 
+* Phase 1, HUB-PAR-02 admission under pressure. The [Hub pipeline](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+  uses the same bounded logical MUX for one or many channels. A busy record
+  owner retains the exact queued head for retry. Direct reserves space for a
+  complete fragment set. The [admission regressions](../crates/l2tunnel-runtime/src/hub/session_pipeline/admission_tests.rs)
+  delivered all 256 distinct packets in order with zero drops for Aligned and
+  Packed, and exercised the Direct frame ceiling. Linux passed all 104 filtered
+  Hub and Common control cases. This measures pipeline custody and delivery.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
