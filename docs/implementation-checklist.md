@@ -255,6 +255,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   No production owner was replaced. Reservation, native completion, expiry,
   multi-peer isolation, resource cost and live mixed-version gates remain open.
 
+* Phase 6, FIX-07. Removed eight direct Cargo dependencies after checking
+  each removal independently with offline Cargo metadata on Linux x86-64,
+  Windows x86-64 GNU and Android arm64, with all features and with default
+  features disabled. Only the selected edge changed in each resolution.
+  Runtime no longer imports Active, UDP or Datagram directly. Client Core
+  dropped UDP and Datagram. Device, MUX and Recovery dropped Core.
+  Removed three stale dead-code exemptions from the [Common engine bank](../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs).
+  The [transaction owner](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+  still uses the methods. No public library, URI reader or profile was retired.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

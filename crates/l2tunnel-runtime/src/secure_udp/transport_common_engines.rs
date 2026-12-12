@@ -299,18 +299,15 @@ impl Bank {
             .map_err(io::Error::other)
     }
 
-    #[allow(dead_code)] // Typed common Driver packet access is a required next consumer.
     pub(super) fn engine(&self, epoch: Epoch) -> io::Result<&records::Engine> {
         self.storage
             .engine(self.generation(epoch)?.engine)
             .map_err(io::Error::other)
     }
-    #[allow(dead_code)] // No mutable Engine escape is introduced for the future Driver.
     pub(super) fn entry(&mut self, epoch: Epoch) -> io::Result<storage::Entry<'_>> {
         let engine = self.generation(epoch)?.engine;
         self.storage.entry(engine).map_err(io::Error::other)
     }
-    #[allow(dead_code)] // Complete common Bank observation awaits selected Driver status.
     pub(super) fn usage(&self) -> storage::storage::Usage {
         self.storage.usage()
     }

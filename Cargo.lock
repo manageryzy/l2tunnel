@@ -2302,7 +2302,6 @@ dependencies = [
  "l2tunnel-codec",
  "l2tunnel-core",
  "l2tunnel-cover",
- "l2tunnel-datagram",
  "l2tunnel-device",
  "l2tunnel-fec",
  "l2tunnel-flow-control",
@@ -2329,7 +2328,6 @@ dependencies = [
  "l2tunnel-switch",
  "l2tunnel-tcp-proxy",
  "l2tunnel-tunnel-test",
- "l2tunnel-udp",
  "l2tunnel-udp-control",
  "l2tunnel-vxlan",
  "rcgen",
@@ -2385,9 +2383,6 @@ dependencies = [
 [[package]]
 name = "l2tunnel-device"
 version = "0.3.4"
-dependencies = [
- "l2tunnel-core",
-]
 
 [[package]]
 name = "l2tunnel-fec"
@@ -2473,9 +2468,6 @@ version = "0.3.4"
 [[package]]
 name = "l2tunnel-mux"
 version = "0.3.4"
-dependencies = [
- "l2tunnel-core",
-]
 
 [[package]]
 name = "l2tunnel-openvpn"
@@ -2607,9 +2599,6 @@ dependencies = [
 [[package]]
 name = "l2tunnel-recovery"
 version = "0.3.4"
-dependencies = [
- "l2tunnel-core",
-]
 
 [[package]]
 name = "l2tunnel-reliable"
@@ -2632,13 +2621,11 @@ name = "l2tunnel-runtime"
 version = "0.3.4"
 dependencies = [
  "l2tunnel",
- "l2tunnel-active",
  "l2tunnel-aligned",
  "l2tunnel-auth",
  "l2tunnel-codec",
  "l2tunnel-core",
  "l2tunnel-cover",
- "l2tunnel-datagram",
  "l2tunnel-device",
  "l2tunnel-fec",
  "l2tunnel-flow-control",
@@ -2665,7 +2652,6 @@ dependencies = [
  "l2tunnel-switch",
  "l2tunnel-tcp-proxy",
  "l2tunnel-tunnel-test",
- "l2tunnel-udp",
  "l2tunnel-udp-control",
  "l2tunnel-vxlan",
  "l2tunnel-wire",

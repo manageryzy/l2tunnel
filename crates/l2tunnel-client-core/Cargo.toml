@@ -39,8 +39,6 @@ l2tunnel-device = { path = "../l2tunnel-device" }
 l2tunnel-runtime = { path = "../l2tunnel-runtime" }
 l2tunnel-tunnel-test = { path = "../l2tunnel-tunnel-test" }
 l2tunnel-meters = { path = "../l2tunnel-meters" }
-l2tunnel-datagram = { path = "../l2tunnel-datagram" }
-l2tunnel-udp = { path = "../l2tunnel-udp" }
 l2tunnel-quic = { path = "../l2tunnel-quic" }
 l2tunnel-https = { path = "../l2tunnel-https" }
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
