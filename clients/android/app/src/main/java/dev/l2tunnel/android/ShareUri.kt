@@ -551,9 +551,7 @@ data class HubShareUri(
     companion object {
         const val PREFIX = "l2tunnel://v1/hub-connect"
         private val SUPPORTED_LAYERS = setOf("tap", "tun")
-        private val SUPPORTED_CARRIERS = setOf(
-            "quic-like", "media-like", "tls-like", "stun-like", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
-        )
+        private val SUPPORTED_CARRIERS = AndroidVpnProfile.SUPPORTED_HUB_CARRIERS
         private val SUPPORTED_NOISE = setOf("ik", "ikpsk2")
         private val KNOWN_KEYS = setOf(
             "name", "layer", "carrier", "remote", "noise", "server_pub", "device",

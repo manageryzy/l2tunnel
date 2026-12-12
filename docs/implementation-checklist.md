@@ -134,6 +134,21 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   vectors, explicit private key round trips, public refusal without file
   mutation and nine unsupported config variants. No URI version change.
 
+* Phase 2, DGUI-14. The [typed carrier choices](../crates/l2tunnel-client-core/src/carriers.rs)
+  feed Common and Hub switch status, the desktop selector, Hub validation
+  and Android Hub operations. The [table](modules/multi-client-hub.md#client-carrier-inventory)
+  describes configuration and switch scope. Linux passed 18 focused cases
+  covering all ten Hub constructors, both Common UDP variants, control-lane
+  eligibility and Kotlin identifiers. Android `testDebugUnitTest` passed
+  36 JVM tests offline. No device or platform qualification is implied.
+
+* Phase 1 Linux validation at `8d4c7ea` with the shared working tree.
+  `cargo build --offline --locked --release -p l2tunneld -p l2tunnelctl`
+  succeeded. `sudo -n python3 tools/opengfw_lab.py --run-matrix` and
+  `python3 tools/benchmark_protocol_matrix.py --output ...` both exited
+  before any cells because this environment prevents sudo elevation.
+  `ip netns list` was empty before and after. No throughput conclusion.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

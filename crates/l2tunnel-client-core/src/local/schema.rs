@@ -134,7 +134,7 @@ fn is_zero_u64(v: &u64) -> bool {
 pub struct HubStatusSnapshot {
     /// `"hub-client"` or `"hub-server"`.
     pub role: String,
-    /// Effective outer carrier (`quic`, `quic-like`, `media-like`, `tls-like`, `openvpn-like`, `tcp`, `raw-packet`, or server listeners).
+    /// Effective Hub carrier identifier or server listener summary.
     pub carrier: String,
     /// Inner packet layer (`"tap"` or `"tun"`).
     pub layer: String,

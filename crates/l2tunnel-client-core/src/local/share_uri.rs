@@ -993,22 +993,11 @@ impl HubShareProfile {
                 self.layer
             )));
         }
-        if !matches!(
-            self.carrier.as_str(),
-            "quic-like"
-                | "media-like"
-                | "tls-like"
-                | "stun-like"
-                | "openvpn-like"
-                | "udp-obfs"
-                | "tcp"
-                | "https"
-                | "quic"
-                | "raw-packet"
-        ) {
+        if crate::carriers::Carrier::find(&self.carrier).is_none() {
             return Err(err(format!(
-                "unsupported hub share URI carrier '{}' (expected quic-like|media-like|tls-like|stun-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)",
-                self.carrier
+                "unsupported hub share URI carrier '{}' (expected {})",
+                self.carrier,
+                crate::carriers::CARRIER_IDS.join("|")
             )));
         }
         if self.remote.trim().is_empty()
@@ -1582,11 +1571,10 @@ impl HubShareProfile {
                 self.remote
             ))
         })?;
-        if matches!(
-            self.carrier.as_str(),
-            "tcp" | "https" | "quic" | "raw-packet"
-        ) && self.ca_der.is_none()
-        {
+        let requires_ca = crate::carriers::Carrier::find(&self.carrier)
+            .ok_or_else(|| err("unsupported hub carrier"))?
+            .hub_requires_ca();
+        if requires_ca && self.ca_der.is_none() {
             return Err(err(
                 "tcp/https/quic/raw-packet hub share URI is missing ca= (DER certificate)",
             ));
@@ -1638,13 +1626,10 @@ impl HubShareProfile {
             None
         };
 
-        let server_name = self.server_name.clone().or_else(|| {
-            matches!(
-                self.carrier.as_str(),
-                "tcp" | "https" | "quic" | "raw-packet"
-            )
-            .then(|| "hub.l2tunnel.internal".to_owned())
-        });
+        let server_name = self
+            .server_name
+            .clone()
+            .or_else(|| requires_ca.then(|| "hub.l2tunnel.internal".to_owned()));
         let device = device_override
             .map(str::to_owned)
             .or_else(|| self.device.clone());

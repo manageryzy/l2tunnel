@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout_at};
 
+/// Shared carrier choices and operation availability.
+pub mod carriers;
 /// Strict command-line entry adapter; connection functions remain UI independent.
 pub mod cli;
 /// Shared strict native delivery policy for versioned profile configuration.

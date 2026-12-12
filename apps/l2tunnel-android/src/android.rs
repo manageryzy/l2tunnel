@@ -1,10 +1,10 @@
+use l2tunnel_client_core::carriers::CoverSession;
 use l2tunnel_client_core::hub_config::{
     HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex, parse_fec_ratio,
 };
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
 use l2tunnel_client_core::{local, native::Native, service};
-use l2tunnel_cover::Appearance;
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
 use l2tunnel_platform_linux::netconf::{Netconf, Prefix, Route};
@@ -1533,33 +1533,19 @@ async fn serve_hub_local_api(
                             serde_json::json!({ "version": 5, "ok": true, "code": "accepted" })
                         }
                         "carrier_switch_get" => {
-                            let is_udp = matches!(cur_carrier.as_str(), "quic-like" | "media-like" | "tls-like");
+                            let view = CoverSession::hub(ctrl.as_ref()).hub_view(
+                                cur_carrier, t.layer.clone(), t.peer.clone(), t.cover_switches.load(Ordering::Relaxed),
+                            );
                             serde_json::json!({
                                 "version": 5,
                                 "ok": true,
                                 "code": "ok",
-                                "carrier_switch": {
-                                    "current_carrier": if is_udp { "udp" } else { &cur_carrier },
-                                    "current_cover": if is_udp { Some(&cur_carrier) } else { None },
-                                    "local": t.layer,
-                                    "peer": t.peer,
-                                    "switches": t.cover_switches.load(Ordering::Relaxed),
-                                    "choices": [
-                                        { "id": "quic-like", "label": "UDP · QUIC-like", "available": is_udp },
-                                        { "id": "media-like", "label": "UDP · Media-like (RTP)", "available": is_udp },
-                                        { "id": "tls-like", "label": "UDP · TLS-like", "available": is_udp },
-                                    ]
-                                }
+                                "carrier_switch": view,
                             })
                         }
                         "carrier_switch" => {
                             let target = action.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                            let app = match target {
-                                "quic-like" => Some(Appearance::QuicLike),
-                                "media-like" => Some(Appearance::MediaLike),
-                                "tls-like" => Some(Appearance::TlsLike),
-                                _ => None,
-                            };
+                            let app = CoverSession::hub(ctrl.as_ref()).target(target);
                             match (ctrl.as_ref(), app) {
                                 (Some(c), Some(appearance)) => {
                                     match c.switch_udp_cover(appearance, Duration::from_secs(5)).await {

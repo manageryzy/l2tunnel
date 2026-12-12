@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierChoice {
-    /// Canonical target identifier (`quic-like`, `media-like`, `tls-like`, `tcp`, `quic`).
+    /// Canonical target identifier from [`crate::carriers::CARRIER_IDS`].
     pub id: String,
     /// Human-readable label shown in CLI and GUI.
     pub label: String,
@@ -21,9 +21,9 @@ pub struct CarrierChoice {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierSwitchView {
-    /// Effective outer carrier family (`udp`, `tcp`, `quic`, `raw-packet`, `openvpn-like`).
+    /// Effective carrier family, including any retained UDP obfuscation.
     pub current_carrier: String,
-    /// Effective UDP cover (`quic-like`, `media-like`, `tls-like`), when applicable.
+    /// Effective UDP cover, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_cover: Option<String>,
     /// Current active local endpoint.

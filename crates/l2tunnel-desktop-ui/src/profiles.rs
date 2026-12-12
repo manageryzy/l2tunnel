@@ -600,7 +600,10 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 ui.label("Config file *").on_hover_text("--config");
                 let cfg_val = editor.values.entry("--config".to_owned()).or_default();
                 ui.horizontal(|ui| {
-                    ui.add_sized([INPUT_WIDTH - 80.0, 22.0], egui::TextEdit::singleline(cfg_val));
+                    ui.add_sized(
+                        [INPUT_WIDTH - 80.0, 22.0],
+                        egui::TextEdit::singleline(cfg_val),
+                    );
                     if ui.button("Browse").clicked() {
                         *browser = Some(Browser::open("--config", cfg_val));
                     }
@@ -612,15 +615,16 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 });
                 ui.end_row();
                 if !editor.serve {
+                    let carriers = l2tunnel_client_core::carriers::CARRIER_IDS.join(" | ");
                     for (opt, label, hint) in [
-                        (
-                            "--carrier",
-                            "Carrier override",
-                            "quic | https | udp-obfs | quic-like | media-like | tls-like | stun-like | openvpn-like | tcp | raw-packet",
-                        ),
+                        ("--carrier", "Carrier override", carriers.as_str()),
                         ("--remote", "Remote override", "IP:PORT (optional)"),
                         ("--device", "Local device", "l2t0 / tap0 (optional)"),
-                        ("--engine", "Data engine", "swift-fec | swift-arq | direct | legacy"),
+                        (
+                            "--engine",
+                            "Data engine",
+                            "swift-fec | swift-arq | direct | legacy",
+                        ),
                         ("--fec", "FEC repair ratio", "off | 1/8 | 1/4 | 1/3"),
                         ("--compression", "Compression", "none | lz4"),
                         ("--device-mtu", "Device MTU", "1500..9000"),
@@ -634,11 +638,23 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                         ),
                         ("--quic-prefer-low-sport", "QUIC low sport", "true | false"),
                         ("--sni", "Cover SNI", "allowed.example (optional)"),
-                        ("--tls-fragment-hello", "Fragment ClientHello", "true | false"),
+                        (
+                            "--tls-fragment-hello",
+                            "Fragment ClientHello",
+                            "true | false",
+                        ),
                         ("--tcp-raw-capsule", "TCP raw capsule", "auto | on | off"),
-                        ("--https-authority", "HTTPS :authority", "allowed.example (optional)"),
+                        (
+                            "--https-authority",
+                            "HTTPS :authority",
+                            "allowed.example (optional)",
+                        ),
                         ("--https-path", "HTTPS :path", "/api/v1/stream (optional)"),
-                        ("--obfs-key-hex", "Obfs key (64 hex)", "optional for udp-obfs / quic obfs"),
+                        (
+                            "--obfs-key-hex",
+                            "Obfs key (64 hex)",
+                            "optional for udp-obfs / quic obfs",
+                        ),
                     ] {
                         ui.label(label).on_hover_text(opt);
                         let val = editor.values.entry(opt.to_owned()).or_default();

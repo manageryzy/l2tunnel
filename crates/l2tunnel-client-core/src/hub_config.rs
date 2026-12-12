@@ -2,6 +2,7 @@
 //! (`init_hub_bundle` / `add_hub_peer`), and live Linux `hub-serve` / `hub-connect`
 //! runners bridging real kernel TUN/TAP/VXLAN interfaces into [`l2tunnel_runtime::hub`].
 
+use crate::carriers::{CARRIER_IDS, Carrier};
 use l2tunnel_auth::{ClientSni, ClientTls, MemberKey, ServerIdentity, ServerTls};
 use l2tunnel_cover::Appearance;
 use l2tunnel_device::PacketLayer;
@@ -729,21 +730,16 @@ pub fn parse_quic_cc(cc: &str) -> io::Result<QuicCongestionControl> {
 
 /// Parse a Hub carrier string into [`ActiveCarrier`].
 pub fn parse_hub_carrier(carrier: &str) -> io::Result<ActiveCarrier> {
-    match carrier {
-        "quic-like" => Ok(ActiveCarrier::QuicLike),
-        "media-like" => Ok(ActiveCarrier::MediaLike),
-        "tls-like" => Ok(ActiveCarrier::TlsLike),
-        "stun-like" => Ok(ActiveCarrier::StunLike),
-        "openvpn-like" => Ok(ActiveCarrier::OpenVpnLike),
-        "udp-obfs" => Ok(ActiveCarrier::UdpObfs),
-        "tcp" => Ok(ActiveCarrier::TcpTls),
-        "https" => Ok(ActiveCarrier::HttpsH2),
-        "quic" => Ok(ActiveCarrier::Quic),
-        "raw-packet" => Ok(ActiveCarrier::RawPacket),
-        other => Err(invalid(format!(
-            "invalid carrier '{other}' (expected quic-like|media-like|tls-like|stun-like|openvpn-like|udp-obfs|tcp|https|quic|raw-packet)"
-        ))),
-    }
+    Ok(carrier_profile(carrier)?.hub)
+}
+
+fn carrier_profile(carrier: &str) -> io::Result<Carrier> {
+    Carrier::find(carrier).ok_or_else(|| {
+        invalid(format!(
+            "invalid carrier '{carrier}' (expected {})",
+            CARRIER_IDS.join("|")
+        ))
+    })
 }
 
 /// Parse a `tcp_raw_capsule` setting (`"auto"`, `"on"`, or `"off"`).
@@ -1484,7 +1480,7 @@ impl HubClientFileConfig {
                 )));
             }
         };
-        let _ = parse_hub_carrier(&self.carrier)?;
+        let carrier = carrier_profile(&self.carrier)?;
         let profile = parse_noise_profile(&self.noise_profile)?;
         let _ = decode_hex_32(&self.client_noise_secret_hex, "client_noise_secret_hex")?;
         let _ = decode_hex_32(&self.server_noise_public_hex, "server_noise_public_hex")?;
@@ -1498,11 +1494,7 @@ impl HubClientFileConfig {
         let pkcs8 = decode_hex(&self.member_pkcs8_hex)?;
         let _ = MemberKey::from_pkcs8(&pkcs8)
             .map_err(|e| invalid(format!("invalid member_pkcs8_hex: {e:?}")))?;
-        if matches!(
-            self.carrier.as_str(),
-            "tcp" | "https" | "quic" | "raw-packet"
-        ) && self.tls_ca_der.is_none()
-        {
+        if carrier.hub_requires_ca() && self.tls_ca_der.is_none() {
             return Err(invalid(
                 "tcp, https, quic, and raw-packet carriers require tls_ca_der",
             ));
@@ -1575,15 +1567,13 @@ impl HubClientFileConfig {
                     "paired two-connection mode requires a Hub v2 engine (not legacy)",
                 ));
             }
-            if let Some(dn_carrier) = &self.paired_downlink_carrier {
-                let _ = parse_hub_carrier(dn_carrier)?;
-                if matches!(dn_carrier.as_str(), "tcp" | "https" | "quic" | "raw-packet")
-                    && self.tls_ca_der.is_none()
-                {
-                    return Err(invalid(
-                        "paired_downlink_carrier tcp/https/quic/raw-packet requires tls_ca_der",
-                    ));
-                }
+            if let Some(dn_carrier) = &self.paired_downlink_carrier
+                && carrier_profile(dn_carrier)?.hub_requires_ca()
+                && self.tls_ca_der.is_none()
+            {
+                return Err(invalid(
+                    "paired_downlink_carrier tcp/https/quic/raw-packet requires tls_ca_der",
+                ));
             }
         }
         if let Some(fec) = &self.fec {
@@ -1761,27 +1751,27 @@ impl HubClientFileConfig {
                 Ok((ca_der, sni, pin, server_name))
             };
 
-        let carrier = match self.carrier.as_str() {
-            "quic-like" => HubClientCarrier::Udp {
+        let carrier = match parse_hub_carrier(&self.carrier)? {
+            ActiveCarrier::QuicLike => HubClientCarrier::Udp {
                 remote: self.remote,
                 appearance: Appearance::QuicLike,
             },
-            "media-like" => HubClientCarrier::Udp {
+            ActiveCarrier::MediaLike => HubClientCarrier::Udp {
                 remote: self.remote,
                 appearance: Appearance::MediaLike,
             },
-            "tls-like" => HubClientCarrier::Udp {
+            ActiveCarrier::TlsLike => HubClientCarrier::Udp {
                 remote: self.remote,
                 appearance: Appearance::TlsLike,
             },
-            "stun-like" => HubClientCarrier::Udp {
+            ActiveCarrier::StunLike => HubClientCarrier::Udp {
                 remote: self.remote,
                 appearance: Appearance::StunLike,
             },
-            "openvpn-like" => HubClientCarrier::OpenVpnLike {
+            ActiveCarrier::OpenVpnLike => HubClientCarrier::OpenVpnLike {
                 remote: self.remote,
             },
-            "udp-obfs" => {
+            ActiveCarrier::UdpObfs => {
                 let hex = self
                     .obfs_key_hex
                     .as_deref()
@@ -1792,7 +1782,7 @@ impl HubClientFileConfig {
                     key,
                 }
             }
-            "tcp" => {
+            ActiveCarrier::TcpTls => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
                     .map_err(|e| invalid(format!("client TLS config: {e:?}")))?
@@ -1803,7 +1793,7 @@ impl HubClientFileConfig {
                     server_name,
                 }
             }
-            "https" => {
+            ActiveCarrier::HttpsH2 => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
                     &[ca_der],
@@ -1826,7 +1816,7 @@ impl HubClientFileConfig {
                     path,
                 }
             }
-            "quic" => {
+            ActiveCarrier::Quic => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let mut tuning = hub_quic_transport_tuning();
                 tuning.congestion_control = parse_quic_cc(&self.quic_cc)?;
@@ -1858,7 +1848,7 @@ impl HubClientFileConfig {
                     server_name,
                 }
             }
-            "raw-packet" => {
+            ActiveCarrier::RawPacket => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
                 let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
                     .map_err(|e| invalid(format!("client TLS config: {e:?}")))?;
@@ -1870,7 +1860,6 @@ impl HubClientFileConfig {
                     mark: self.raw_mark,
                 }
             }
-            other => return Err(invalid(format!("unsupported carrier '{other}'"))),
         };
 
         Ok(HubClientConfig {
@@ -3117,10 +3106,8 @@ pub(crate) fn prepare_hub_peer<T>(
     });
     server_cfg.validate()?;
 
-    let (tls_ca_der, server_pin_sha256) = if matches!(
-        req.carrier.as_str(),
-        "tcp" | "https" | "quic" | "raw-packet"
-    ) {
+    let requires_ca = carrier_profile(&req.carrier)?.hub_requires_ca();
+    let (tls_ca_der, server_pin_sha256) = if requires_ca {
         let cert_rel = server_cfg.tls_cert_der.clone().ok_or_else(|| {
             invalid("hub-server.json has no tls_cert_der for tcp/https/quic/raw-packet client")
         })?;
@@ -3157,10 +3144,7 @@ pub(crate) fn prepare_hub_peer<T>(
         psk_hex,
         member_pkcs8_hex: encode_hex(&member_pkcs8),
         tls_ca_der,
-        server_name: if matches!(
-            req.carrier.as_str(),
-            "tcp" | "https" | "quic" | "raw-packet"
-        ) {
+        server_name: if requires_ca {
             Some("hub.l2tunnel.internal".to_owned())
         } else {
             None
@@ -3706,7 +3690,15 @@ mod tests {
         let loaded_bob = HubClientFileConfig::load(&bob.client_config)?;
         assert_eq!(loaded_bob.sni.as_deref(), Some("google.com"));
         assert!(loaded_bob.server_pin_sha256.is_some());
-        let _ = loaded_bob.build_client_config(&dir)?;
+        for carrier in crate::carriers::CARRIERS {
+            let mut cfg = loaded_bob.clone();
+            cfg.carrier = carrier.id.to_owned();
+            cfg.obfs_key_hex = (carrier.hub == ActiveCarrier::UdpObfs).then(|| "aa".repeat(32));
+            let built = cfg.build_client_config(&dir)?;
+            assert_eq!(built.carrier.active_carrier(), carrier.hub);
+            cfg.tls_ca_der = None;
+            assert_eq!(cfg.validate().is_err(), carrier.hub_requires_ca());
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -3867,6 +3859,12 @@ mod tests {
             })
             .await;
         assert!(sw.ok, "carrier switch failed: {sw:?}");
+        let view = sw
+            .carrier_switch
+            .ok_or_else(|| io::Error::other("missing carrier choices"))?;
+        assert_eq!(view.current_cover.as_deref(), Some("media-like"));
+        assert_eq!(view.choices.len(), CARRIER_IDS.len());
+        assert_eq!(view.choices.iter().filter(|c| c.available).count(), 4);
 
         let tune_key = cli_handle
             .next_key()

@@ -2,14 +2,14 @@
 //! the daemon lifecycle, Local API v5 (`status`, `metrics`, `meters`, `tuning`,
 //! `rate_budget`, `carrier_switch`, `tests`, `sessions`), and Desktop/CLI frontends.
 
+use crate::carriers::CoverSession;
 use crate::hub_config::{HubClientFileConfig, HubServerFileConfig, parse_fec_ratio};
 use crate::local::tunnel_test::{Direction, PingResult, TestPhase, TestRequest, TestState};
 use crate::local::{
-    CarrierChoice, CarrierSwitchView, Compression, DeviceCounters, HubStatusSnapshot, LaneMetrics,
-    Metrics, SessionState, Snapshot, TuningSetting, TuningView, WireCounters,
+    CarrierSwitchView, Compression, DeviceCounters, HubStatusSnapshot, LaneMetrics, Metrics,
+    SessionState, Snapshot, TuningSetting, TuningView, WireCounters,
 };
 use l2tunnel::live_tuning::{Repair, Setting};
-use l2tunnel_cover::Appearance;
 use l2tunnel_hub::{
     HubCompression, HubDataPlaneMode, HubLaneState, HubMuxMapping, HubNegotiatedProfile,
     HubProtectionSuite,
@@ -405,89 +405,18 @@ impl HubClientBackend {
     }
 
     pub(crate) fn carrier_switch_view(&self) -> CarrierSwitchView {
-        let cur = self.current_carrier();
-        let is_udp_cover = matches!(
-            cur.as_str(),
-            "quic-like" | "media-like" | "tls-like" | "stun-like"
-        );
-        let reason = if !is_udp_cover {
-            Some(
-                "live UDP cover switching is supported on quic-like/media-like/tls-like/stun-like Hub sessions"
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
-        let choice = |id: &str, label: &str| CarrierChoice {
-            id: id.into(),
-            label: label.into(),
-            available: reason.is_none(),
-            reason: reason.clone(),
-        };
-        CarrierSwitchView {
-            current_carrier: if is_udp_cover {
-                "udp".into()
-            } else {
-                cur.clone()
-            },
-            current_cover: is_udp_cover.then_some(cur),
-            local: self.local_label.clone(),
-            peer: self.remote.to_string(),
-            switches: self.cover_switches.load(Ordering::Relaxed),
-            choices: vec![
-                choice("quic-like", "UDP · QUIC-like"),
-                choice("media-like", "UDP · Media-like (RTP)"),
-                choice("tls-like", "UDP · TLS-like"),
-                choice("stun-like", "UDP · STUN-like (RFC 8489)"),
-                CarrierChoice {
-                    id: "openvpn-like".into(),
-                    label: "UDP · OpenVPN-like".into(),
-                    available: false,
-                    reason: Some("switch via profile carrier setting and reconnect".into()),
-                },
-                CarrierChoice {
-                    id: "quic".into(),
-                    label: "QUIC (BBR + DATAGRAM)".into(),
-                    available: false,
-                    reason: Some(
-                        "requires TLS credentials; switch via profile and reconnect".into(),
-                    ),
-                },
-                CarrierChoice {
-                    id: "tcp".into(),
-                    label: "TCP / TLS".into(),
-                    available: false,
-                    reason: Some(
-                        "requires TLS credentials; switch via profile and reconnect".into(),
-                    ),
-                },
-                CarrierChoice {
-                    id: "raw-packet".into(),
-                    label: "Fake TCP (raw-packet)".into(),
-                    available: false,
-                    reason: Some(
-                        "requires root raw socket; switch via profile and reconnect".into(),
-                    ),
-                },
-            ],
-        }
+        CoverSession::hub(Some(&self.control)).hub_view(
+            self.current_carrier(),
+            self.local_label.clone(),
+            self.remote.to_string(),
+            self.cover_switches.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) async fn switch_carrier(&self, target: &str) -> Result<(), &'static str> {
-        let appearance = match target {
-            "quic-like" => Appearance::QuicLike,
-            "media-like" => Appearance::MediaLike,
-            "tls-like" => Appearance::TlsLike,
-            "stun-like" => Appearance::StunLike,
-            _ => return Err("unsupported_carrier"),
-        };
-        let cur = self.current_carrier();
-        if !matches!(
-            cur.as_str(),
-            "quic-like" | "media-like" | "tls-like" | "stun-like"
-        ) {
-            return Err("unsupported_carrier");
-        }
+        let appearance = CoverSession::hub(Some(&self.control))
+            .target(target)
+            .ok_or("unsupported_carrier")?;
         self.control
             .switch_udp_cover(appearance, Duration::from_secs(5))
             .await

@@ -1362,12 +1362,32 @@ async fn version5_unix_socket_drives_real_common_connect_events_and_test_refusal
 
 #[tokio::test]
 async fn live_carrier_switch_migrates_udp_socket_and_cover_without_dropping_session() -> Result {
+    exercise_live_carrier_switch(false).await
+}
+
+#[tokio::test]
+async fn live_carrier_switch_keeps_common_udp_obfs_and_reports_both_layers() -> Result {
+    exercise_live_carrier_switch(true).await
+}
+
+async fn exercise_live_carrier_switch(obfs: bool) -> Result {
     use crate::local::{OperationAction, OperationRequest};
 
     let hosts = support::hosts();
     let TransactionPlans { plans, .. } =
         transaction_plans(l2tunnel_cover::Appearance::QuicLike, &hosts)?;
-    let [client_plan, server_plan] = plans;
+    let [client_plan, server_plan] = if obfs {
+        let key =
+            l2tunnel_security::udp_obfs::UdpObfs::new(&[42; 32]).map_err(|_| "invalid test key")?;
+        let hardening = crate::service::CarrierHardening {
+            udp_obfs: Some(Arc::new(key)),
+            ..Default::default()
+        };
+        plans.map(|p| p.with_carrier_hardening(hardening.clone()))
+    } else {
+        plans
+    };
+    let carrier = if obfs { "udp-obfs" } else { "udp" };
     let (client, client_run) = channel();
     let (server, server_run) = channel();
     let client_task = tokio::spawn(client_run);
@@ -1389,9 +1409,19 @@ async fn live_carrier_switch_migrates_udp_socket_and_cover_without_dropping_sess
         .await;
     assert!(before.ok, "{before:?}");
     let view = before.carrier_switch.ok_or("missing carrier_switch view")?;
-    assert_eq!(view.current_carrier, "udp");
+    assert_eq!(view.current_carrier, carrier);
     assert_eq!(view.current_cover.as_deref(), Some("quic-like"));
     assert_eq!(view.switches, 0);
+    assert_eq!(view.choices.iter().filter(|c| c.available).count(), 4);
+    let server_view = server
+        .operations_request(OperationRequest::new(OperationAction::CarrierSwitchGet {}))
+        .await;
+    assert!(
+        server_view
+            .carrier_switch
+            .is_some_and(|v| v.current_carrier == carrier
+                && v.choices.iter().all(|c| !c.available && c.reason.is_some()))
+    );
     let initial_local = view.local.clone();
     let initial_peer = view.peer.clone();
 
@@ -1476,6 +1506,7 @@ async fn live_carrier_switch_migrates_udp_socket_and_cover_without_dropping_sess
         .carrier_switch
         .ok_or("missing carrier_switch after second switch")?;
     assert_eq!(after2.current_cover.as_deref(), Some("tls-like"));
+    assert_eq!(after2.current_carrier, carrier);
     assert_eq!(after2.switches, 2);
 
     let pkt_ab2 = packet(0x43, 512);

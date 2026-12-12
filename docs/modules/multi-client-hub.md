@@ -5,6 +5,32 @@ multi-client hub server (`1..=1024` authenticated peers on one `l2tunneld`
 process) while keeping all existing 1-to-1 `serve`/`connect`/`daemon` commands
 and the v1 handshake unchanged.
 
+## Client carrier inventory
+
+The [client-core inventory](../../crates/l2tunnel-client-core/src/carriers.rs)
+checks these rows against the profile identifiers, Hub certificate requirements
+and live targets. Live means an active client may request that cover on a
+compatible UDP control lane. Hub requires a negotiated v2 session. Common can
+retain an existing UDP obfuscation layer across a cover change. Changing the
+obfuscation layer itself requires reconnecting. Server roles cannot initiate.
+
+| Profile ID | Hub CA required | Live cover target |
+| --- | --- | --- |
+| `quic-like` | no | yes |
+| `media-like` | no | yes |
+| `tls-like` | no | yes |
+| `stun-like` | no | yes |
+| `udp-obfs` | no | no |
+| `openvpn-like` | no | no |
+| `tcp` | yes | no |
+| `https` | yes | no |
+| `quic` | yes | no |
+| `raw-packet` | yes | no |
+
+These are configuration and local API contracts. Negotiation determines the
+actual channel and record mode. Device permissions and native platform
+qualification remain separate.
+
 ## Key Capabilities
 
 1. **Multi-client authentication & mixed carriers on one server**
