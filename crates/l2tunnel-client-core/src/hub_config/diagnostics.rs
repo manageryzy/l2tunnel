@@ -1,0 +1,299 @@
+//! Stable CLI, daemon and control-socket observation formats.
+use l2tunnel_hub::{AssignedDebugInfo, HubLaneBinding, HubMuxMapping};
+use l2tunnel_runtime::hub::{HubSessionExitReason, HubSessionTermination, HubSnapshot};
+use l2tunnel_vxlan::Vni;
+use std::io;
+
+/// Format read-only server-assigned debug info as structured JSON for client CLI/GUI visibility.
+pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
+    let negotiated = info.negotiated.map(|n| {
+        serde_json::json!({
+            "mode": format!("{:?}", n.mode),
+            "protection": format!("{:?}", n.protection),
+            "compression": format!("{:?}", n.compression),
+            "fec_numerator": n.fec_numerator,
+            "fec_denominator": n.fec_denominator,
+            "device_mtu": n.device_mtu,
+            "path_mtu": n.path_mtu,
+            "rate_budget_bps": n.rate_budget_bps,
+            "receive_rate_budget_bps": n.receive_rate_budget_bps,
+            "use_quic_datagram": n.use_quic_datagram,
+            "keepalive_secs": n.keepalive_secs,
+            "idle_timeout_secs": n.idle_timeout_secs,
+            "lane_role": n.lane_role.as_str(),
+            "tx_mux_channels": n.tx_mux_channels,
+            "rx_mux_channels": n.rx_mux_channels,
+            "mux_mapping": match n.mux_mapping {
+                HubMuxMapping::Crc32 => "crc32",
+                HubMuxMapping::ConnectionRoundRobin => "connection-round-robin",
+            },
+        })
+    });
+    serde_json::json!({
+        "event": "hub_connected",
+        "peer_id": info.peer_id.0,
+        "peer_name": info.peer_name,
+        "assigned_cid": format!("{:016x}", info.assigned_cid.0),
+        "assigned_ssrc": format!("{:08x}", info.assigned_ssrc.0),
+        "forced_vni": info.forced_vni.map(Vni::get),
+        "domain_id": info.domain_id.map(|d| d.0),
+        "vrf_id": info.vrf_id,
+        "assigned_ipv4": info.assigned_ipv4.map(|ip| ip.to_string()),
+        "assigned_ipv6": info.assigned_ipv6.map(|ip| ip.to_string()),
+        "isolated": info.isolated,
+        "negotiated": negotiated,
+    })
+}
+
+fn lane_binding_json(binding: Option<HubLaneBinding>) -> serde_json::Value {
+    match binding {
+        Some(b) => serde_json::json!({
+            "lane_id": b.lane_id.0,
+            "role": b.role.as_str(),
+            "state": b.state.as_str(),
+            "carrier": format!("{:?}", b.carrier),
+            "channel": b.channel.as_str(),
+            "remote_addr": b.remote_addr.to_string(),
+            "generation": b.generation,
+            "cid": format!("{:016x}", b.cid.0),
+            "ssrc": format!("{:08x}", b.ssrc.0),
+            "last_authenticated_micros": b.last_authenticated_micros,
+        }),
+        None => serde_json::json!({
+            "state": "unbound",
+        }),
+    }
+}
+
+/// Format a typed [`HubSessionTermination`] as one structured JSON event (`"hub_disconnected"`).
+pub fn hub_termination_json(term: &HubSessionTermination) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "event": "hub_disconnected",
+        "reason": term.reason.code(),
+        "intentional": term.reason.is_intentional(),
+        "since_last_authenticated_rx_micros": term.since_last_authenticated_rx_micros,
+        "session_uptime_micros": term.session_uptime_micros,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        match term.reason {
+            HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs,
+                since_last_authenticated_rx_micros,
+            } => {
+                map.insert(
+                    "idle_timeout_secs".to_owned(),
+                    serde_json::json!(idle_timeout_secs),
+                );
+                map.insert(
+                    "since_last_authenticated_rx_micros".to_owned(),
+                    serde_json::json!(since_last_authenticated_rx_micros),
+                );
+            }
+            HubSessionExitReason::Io { kind, detail } => {
+                map.insert("io_kind".to_owned(), serde_json::json!(format!("{kind:?}")));
+                map.insert("detail".to_owned(), serde_json::json!(detail));
+            }
+            _ => {}
+        }
+    }
+    obj
+}
+
+/// Map a typed [`HubSessionTermination`] to an `io::Result<()>` (`Ok(())` only on intentional shutdown).
+pub fn hub_termination_to_io_result(term: &HubSessionTermination) -> io::Result<()> {
+    match term.reason {
+        HubSessionExitReason::Shutdown => Ok(()),
+        HubSessionExitReason::IdleTimeout {
+            idle_timeout_secs,
+            since_last_authenticated_rx_micros,
+        } => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "hub session idle timeout expired after {idle_timeout_secs}s (since_last_authenticated_rx_micros={since_last_authenticated_rx_micros})"
+            ),
+        )),
+        HubSessionExitReason::DeviceClosed => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "hub local device closed",
+        )),
+        HubSessionExitReason::PeerClosed => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "hub peer closed session",
+        )),
+        HubSessionExitReason::Cancelled => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "hub session cancelled",
+        )),
+        HubSessionExitReason::Io { kind, detail } => Err(io::Error::new(
+            kind,
+            format!("hub session I/O error: {detail}"),
+        )),
+    }
+}
+
+/// Serialize a live [`HubSnapshot`] to structured JSON for the hub control API.
+pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = snap
+        .active_sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "peer_id": s.peer_id.0,
+                "lane_id": s.lane_id.0,
+                "lane_role": s.lane_role.as_str(),
+                "generation": s.generation,
+                "carrier": format!("{:?}", s.carrier),
+                "channel": s.channel.as_str(),
+                "remote_addr": s.remote_addr.to_string(),
+                "cid": format!("{:016x}", s.cid.0),
+                "ssrc": format!("{:08x}", s.ssrc.0),
+                "activated_micros": s.activated_micros,
+                "last_authenticated_micros": s.last_authenticated_micros,
+            })
+        })
+        .collect();
+    let peer_bindings: serde_json::Map<String, serde_json::Value> = snap
+        .peer_bindings
+        .iter()
+        .map(|(pid, b)| {
+            (
+                pid.0.to_string(),
+                serde_json::json!({
+                    "peer_id": b.peer_id.0,
+                    "paired": b.paired,
+                    "active_outer_connections": b.active_outer_connections,
+                    "control_shares_data_channel": b.control_shares_data_channel,
+                    "control_lane": lane_binding_json(b.control_lane),
+                    "uplink_data_lane": lane_binding_json(b.uplink_data_lane),
+                    "downlink_data_lane": lane_binding_json(b.downlink_data_lane),
+                }),
+            )
+        })
+        .collect();
+    let fdb: Vec<serde_json::Value> = snap
+        .fabric
+        .fdb
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "domain": e.domain.0,
+                "vni": e.vni.map(Vni::get),
+                "vlan": e.vlan,
+                "mac": format!(
+                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    e.mac.0[0], e.mac.0[1], e.mac.0[2], e.mac.0[3], e.mac.0[4], e.mac.0[5]
+                ),
+                "port": format!("{:?}", e.port),
+                "last_seen_micros": e.last_seen_micros,
+            })
+        })
+        .collect();
+    let l2 = snap.fabric.l2.map(|s| {
+        serde_json::json!({
+            "forwarded_frames": s.forwarded_frames,
+            "unicast_deliveries": s.unicast_deliveries,
+            "bum_deliveries": s.bum_deliveries,
+            "broadcast_deliveries": s.broadcast_deliveries,
+            "multicast_deliveries": s.multicast_deliveries,
+            "unknown_unicast_deliveries": s.unknown_unicast_deliveries,
+            "bpdu_guard_drops": s.bpdu_guard_drops,
+            "recursive_vxlan_drops": s.recursive_vxlan_drops,
+            "mac_policy_drops": s.mac_policy_drops,
+            "isolation_drops": s.isolation_drops,
+            "bum_budget_drops": s.bum_budget_drops,
+            "vlan_drops": s.vlan_drops,
+            "loop_drops": s.loop_drops,
+            "mcast_snooping_pruned": s.mcast_snooping_pruned,
+            "flap_quarantines": s.flap_quarantines,
+        })
+    });
+    let l3 = snap.fabric.l3.map(|r| {
+        serde_json::json!({
+            "routed_to_host": r.forwarded_to_host,
+            "routed_to_peer": r.forwarded_to_peer,
+            "routed_hairpin": r.hairpinned_client_to_client,
+            "dropped_malformed": r.dropped_malformed,
+            "dropped_spoofed_source": r.dropped_spoofed_source,
+            "dropped_no_route": r.dropped_no_route,
+            "dropped_client_to_client": r.dropped_client_to_client,
+            "link_local_passed": r.routing_link_local_admitted,
+        })
+    });
+    let udp = serde_json::json!({
+        "m1_received": snap.udp.m1_received,
+        "m1_rejected": snap.udp.m1_rejected,
+        "m1_replayed": snap.udp.m1_replayed,
+        "m2_sent": snap.udp.m2_sent,
+        "c_conf_received": snap.udp.c_conf_received,
+        "c_conf_rejected": snap.udp.c_conf_rejected,
+        "s_conf_sent": snap.udp.s_conf_sent,
+        "s_conf_replayed": snap.udp.s_conf_replayed,
+        "handshakes_expired": snap.udp.handshakes_expired,
+        "rx_datagrams": snap.udp.rx_datagrams,
+        "rx_peek_rejected": snap.udp.rx_peek_rejected,
+        "rx_unknown_session": snap.udp.rx_unknown_session,
+        "rx_cover_decode_errors": snap.udp.rx_cover_decode_errors,
+        "rx_aead_open_errors": snap.udp.rx_aead_open_errors,
+        "rx_forwarded_to_fabric": snap.udp.rx_forwarded_to_fabric,
+        "rx_max_datagram_bytes": snap.udp.rx_max_datagram_bytes,
+        "tx_datagrams": snap.udp.tx_datagrams,
+        "tx_send_errors": snap.udp.tx_send_errors,
+        "tx_max_datagram_bytes": snap.udp.tx_max_datagram_bytes,
+    });
+    let peer_metrics: serde_json::Map<String, serde_json::Value> = snap
+        .peer_metrics
+        .iter()
+        .map(|(pid, m)| {
+            (
+                pid.0.to_string(),
+                serde_json::json!({
+                    "tx_packets": m.tx_packets,
+                    "tx_bytes": m.tx_bytes,
+                    "rx_packets": m.rx_packets,
+                    "rx_bytes": m.rx_bytes,
+                    "wire_tx_packets": m.wire_tx_packets,
+                    "wire_tx_bytes": m.wire_tx_bytes,
+                    "wire_rx_packets": m.wire_rx_packets,
+                    "wire_rx_bytes": m.wire_rx_bytes,
+                    "tx_drops": m.tx_drops,
+                    "rx_drops": m.rx_drops,
+                    "rtt_micros": m.rtt_micros,
+                    "swift_sources": m.swift_sources,
+                    "swift_repairs": m.swift_repairs,
+                    "swift_retransmits": m.swift_retransmits,
+                    "swift_recovered": m.swift_recovered,
+                    "swift_duplicates": m.swift_duplicates,
+                    "fec_numerator": m.fec_numerator,
+                    "fec_denominator": m.fec_denominator,
+                    "device_mtu": m.device_mtu,
+                    "path_mtu": m.path_mtu,
+                    "rate_budget_bps": m.rate_budget_bps,
+                    "receive_rate_budget_bps": m.receive_rate_budget_bps,
+                    "tx_mux_channels": m.tx_mux_channels,
+                    "rx_mux_channels": m.rx_mux_channels,
+                    "record_epoch": m.record_epoch,
+                    "mux_admitted_packets": m.mux_admitted_packets,
+                }),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "mode": format!("{:?}", snap.mode),
+        "udp_addr": snap.udp_addr.map(|a| a.to_string()),
+        "udp_obfs_addr": snap.udp_obfs_addr.map(|a| a.to_string()),
+        "tcp_addr": snap.tcp_addr.map(|a| a.to_string()),
+        "https_addr": snap.https_addr.map(|a| a.to_string()),
+        "quic_addr": snap.quic_addr.map(|a| a.to_string()),
+        "raw_addr": snap.raw_addr.map(|a| a.to_string()),
+        "configured_peers": snap.configured_peers,
+        "active_sessions": sessions,
+        "peer_bindings": peer_bindings,
+        "peer_metrics": peer_metrics,
+        "routing_control_packets": snap.fabric.routing_control_packets,
+        "udp": udp,
+        "l2": l2,
+        "l3": l3,
+        "fdb": fdb,
+    })
+}

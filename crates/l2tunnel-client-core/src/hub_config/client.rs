@@ -1,0 +1,448 @@
+//! Validated client offers and single or paired carrier configuration.
+use super::files::{read_bounded, resolve_path};
+use super::parse::{
+    carrier_profile, decode_hex, decode_hex_32, parse_fec_ratio, parse_hub_carrier,
+    parse_hub_compression, parse_hub_mux_mapping, parse_hub_protection, parse_noise_profile,
+    parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense, parse_tcp_raw_capsule,
+};
+use super::schema::{HubClientFileConfig, default_https_authority, default_https_path};
+use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
+use l2tunnel_auth::{ClientSni, ClientTls, MemberKey, ServerIdentity};
+use l2tunnel_cover::Appearance;
+use l2tunnel_device::PacketLayer;
+use l2tunnel_handshake::{PeerKey, Profile as NoiseProfile};
+use l2tunnel_hub::{
+    ActiveCarrier, HubClientOffer, HubDataPlaneMode, MAX_HUB_MUX_CHANNELS, TcpRawCapsuleMode,
+};
+use l2tunnel_quic::ClientConfig as QuicClientConfig;
+use l2tunnel_runtime::hub::{
+    HubClientCarrier, HubClientConfig, hub_quic_limits, hub_quic_profile, hub_quic_transport_tuning,
+};
+use l2tunnel_vxlan::Vni;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+impl HubClientFileConfig {
+    /// Load and validate a `client-<name>.json` file.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = read_bounded(path, MAX_CONFIG_FILE_BYTES)?;
+        let cfg: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| invalid(format!("invalid hub client JSON: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Strictly validate client config fields without performing I/O.
+    pub fn validate(&self) -> io::Result<(PacketLayer, NoiseProfile)> {
+        if self.version != HUB_CONFIG_VERSION {
+            return Err(invalid(format!(
+                "unsupported hub client config version {} (expected {HUB_CONFIG_VERSION})",
+                self.version
+            )));
+        }
+        let layer = match self.layer.as_str() {
+            "tap" => PacketLayer::Ethernet,
+            "tun" => PacketLayer::Ip,
+            other => {
+                return Err(invalid(format!(
+                    "invalid layer '{other}' (expected tap|tun)"
+                )));
+            }
+        };
+        let carrier = carrier_profile(&self.carrier)?;
+        let profile = parse_noise_profile(&self.noise_profile)?;
+        let _ = decode_hex_32(&self.client_noise_secret_hex, "client_noise_secret_hex")?;
+        let _ = decode_hex_32(&self.server_noise_public_hex, "server_noise_public_hex")?;
+        if matches!(profile, NoiseProfile::IkPsk2) {
+            let p = self
+                .psk_hex
+                .as_deref()
+                .ok_or_else(|| invalid("psk_hex required for ikpsk2"))?;
+            let _ = decode_hex_32(p, "psk_hex")?;
+        }
+        let pkcs8 = decode_hex(&self.member_pkcs8_hex)?;
+        let _ = MemberKey::from_pkcs8(&pkcs8)
+            .map_err(|e| invalid(format!("invalid member_pkcs8_hex: {e:?}")))?;
+        if carrier.hub_requires_ca() && self.tls_ca_der.is_none() {
+            return Err(invalid(
+                "tcp, https, quic, and raw-packet carriers require tls_ca_der",
+            ));
+        }
+        if self.carrier == "udp-obfs" {
+            let hex = self
+                .obfs_key_hex
+                .as_deref()
+                .ok_or_else(|| invalid("udp-obfs carrier requires obfs_key_hex (64 hex chars)"))?;
+            let key = decode_hex_32(hex, "obfs_key_hex")?;
+            if key == [0u8; 32] {
+                return Err(invalid("obfs_key_hex must not be all-zero"));
+            }
+        }
+        let _ = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
+        let _ = parse_quic_disguise(
+            &self.quic_disguise,
+            self.https_authority.as_deref(),
+            self.https_path.as_deref(),
+        )?;
+        let _ = parse_quic_wire_defense(&self.quic_wire_defense, self.obfs_key_hex.as_deref())?;
+        if self.carrier == "https" {
+            let auth = self.https_authority.as_deref().unwrap_or("allowed.example");
+            let path = self.https_path.as_deref().unwrap_or("/api/v1/stream");
+            l2tunnel_auth::https_request::Request::new(
+                auth,
+                path,
+                l2tunnel_core::ConfigDigest([0; 32]),
+            )
+            .map_err(|e| invalid(format!("invalid https_authority/https_path: {e:?}")))?;
+        }
+        if let Some(pin) = &self.server_pin_sha256 {
+            let _ = decode_hex_32(pin, "server_pin_sha256")?;
+        }
+        if self.handshake_timeout_secs == 0 || self.handshake_timeout_secs > 120 {
+            return Err(invalid("handshake_timeout_secs must be 1..=120"));
+        }
+        let engine_lc = self.engine.trim().to_ascii_lowercase();
+        if matches!(
+            engine_lc.as_str(),
+            "proxy" | "tcp-proxy" | "measured-proxy" | "new_proxy"
+        ) {
+            return Err(invalid(
+                "Common TCP-proxy record profiles are intentionally out of scope for Multi-Client Hub; use swift-fec|swift-arq|direct|aligned|packed|legacy",
+            ));
+        }
+        if !matches!(
+            engine_lc.as_str(),
+            "" | "swift-fec" | "swift-arq" | "direct" | "aligned" | "packed" | "legacy"
+        ) {
+            return Err(invalid(format!(
+                "invalid engine '{}' (expected swift-fec|swift-arq|direct|aligned|packed|legacy)",
+                self.engine
+            )));
+        }
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.tx_mux_channels) {
+            return Err(invalid(format!(
+                "tx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.rx_mux_channels) {
+            return Err(invalid(format!(
+                "rx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        let _ = parse_hub_mux_mapping(&self.mux_mapping)?;
+        if self.is_paired() {
+            if engine_lc == "legacy" {
+                return Err(invalid(
+                    "paired two-connection mode requires a Hub v2 engine (not legacy)",
+                ));
+            }
+            if let Some(dn_carrier) = &self.paired_downlink_carrier
+                && carrier_profile(dn_carrier)?.hub_requires_ca()
+                && self.tls_ca_der.is_none()
+            {
+                return Err(invalid(
+                    "paired_downlink_carrier tcp/https/quic/raw-packet requires tls_ca_der",
+                ));
+            }
+        }
+        if let Some(fec) = &self.fec {
+            let _ = parse_fec_ratio(fec)?;
+        }
+        let _ = parse_hub_compression(&self.compression)?;
+        if let Some(prot) = &self.protection {
+            let _ = parse_hub_protection(prot)?;
+        }
+        let _ = parse_quic_cc(&self.quic_cc)?;
+        if !(1280..=9000).contains(&self.device_mtu) {
+            return Err(invalid("device_mtu must be 1280..=9000"));
+        }
+        if !(1200..=1500).contains(&self.path_mtu) {
+            return Err(invalid("path_mtu must be 1200..=1500"));
+        }
+        if self.vxlan_bind.is_some() || self.vxlan_peer.is_some() || self.vni.is_some() {
+            if layer != PacketLayer::Ethernet {
+                return Err(invalid("client VXLAN attachment requires layer=tap"));
+            }
+            if self.vxlan_bind.is_none() || self.vxlan_peer.is_none() || self.vni.is_none() {
+                return Err(invalid(
+                    "client VXLAN requires vxlan_bind, vxlan_peer, and vni together",
+                ));
+            }
+            if let Some(raw_vni) = self.vni {
+                let _ = Vni::new(raw_vni)
+                    .map_err(|e| invalid(format!("invalid client VNI {raw_vni}: {e:?}")))?;
+            }
+        }
+        Ok((layer, profile))
+    }
+
+    /// Build the Hub v2 [`HubClientOffer`] from this file config (`None` when `engine == "legacy"`).
+    pub fn build_transport_offer(&self) -> io::Result<Option<HubClientOffer>> {
+        let engine_lc = self.engine.trim().to_ascii_lowercase();
+        if engine_lc == "legacy" {
+            return Ok(None);
+        }
+        let active_carrier = parse_hub_carrier(&self.carrier)?;
+        let mut offer = HubClientOffer::for_carrier(active_carrier);
+        match engine_lc.as_str() {
+            "" | "swift-fec" => {
+                if !matches!(
+                    active_carrier,
+                    ActiveCarrier::TcpTls | ActiveCarrier::HttpsH2
+                ) {
+                    offer.preferred_mode = HubDataPlaneMode::SwiftFec;
+                }
+            }
+            "swift-arq" => {
+                offer.preferred_mode = HubDataPlaneMode::SwiftArq;
+                offer.fec_numerator = 0;
+                offer.fec_denominator = 8;
+            }
+            "direct" => {
+                offer.preferred_mode = HubDataPlaneMode::Direct;
+                offer.fec_numerator = 0;
+                offer.fec_denominator = 8;
+            }
+            "aligned" => {
+                offer.preferred_mode = HubDataPlaneMode::Aligned;
+            }
+            "packed" => {
+                offer.preferred_mode = HubDataPlaneMode::Packed;
+            }
+            other => {
+                return Err(invalid(format!("invalid engine '{other}'")));
+            }
+        }
+        if let Some(fec_str) = &self.fec {
+            let (num, den) = parse_fec_ratio(fec_str)?;
+            offer.fec_numerator = num;
+            offer.fec_denominator = den;
+            if num == 0 && matches!(offer.preferred_mode, HubDataPlaneMode::SwiftFec) {
+                offer.preferred_mode = HubDataPlaneMode::SwiftArq;
+            }
+        }
+        offer.preferred_compression = parse_hub_compression(&self.compression)?;
+        if let Some(prot_str) = &self.protection
+            && let Some(suite) = parse_hub_protection(prot_str)?
+        {
+            offer.preferred_protection = suite;
+        }
+        offer.device_mtu = self.device_mtu;
+        offer.path_mtu = self.path_mtu;
+        offer.rate_budget_bps = self.rate_budget_bps;
+        offer.keepalive_secs = self.keepalive_secs;
+        offer.idle_timeout_secs = self.idle_timeout_secs;
+        offer.tx_mux_channels = self.tx_mux_channels;
+        offer.rx_mux_channels = self.rx_mux_channels;
+        offer.mux_mapping = parse_hub_mux_mapping(&self.mux_mapping)?;
+        if matches!(active_carrier, ActiveCarrier::Quic) && !self.quic_datagram {
+            offer.capabilities &= !l2tunnel_hub::capabilities::QUIC_DATAGRAM;
+        }
+        if matches!(active_carrier, ActiveCarrier::HttpsH2)
+            || parse_tcp_raw_capsule(&self.tcp_raw_capsule)? == TcpRawCapsuleMode::Off
+        {
+            offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
+        }
+        Ok(Some(offer))
+    }
+
+    /// Whether opt-in paired two-connection directional mode is configured.
+    pub const fn is_paired(&self) -> bool {
+        self.paired_downlink_carrier.is_some() || self.paired_downlink_remote.is_some()
+    }
+
+    /// Build paired `(uplink, downlink)` [`HubClientConfig`]s ready for [`l2tunnel_runtime::hub::HubClient::connect_pair`].
+    pub fn build_paired_client_configs(
+        &self,
+        base_dir: &Path,
+    ) -> io::Result<(HubClientConfig, HubClientConfig)> {
+        if !self.is_paired() {
+            return Err(invalid(
+                "paired client configs require paired_downlink_carrier or paired_downlink_remote",
+            ));
+        }
+        let uplink = self.build_client_config(base_dir)?;
+        let mut dn_file = self.clone();
+        if let Some(dn_carrier) = &self.paired_downlink_carrier {
+            dn_file.carrier = dn_carrier.clone();
+        }
+        if let Some(dn_remote) = self.paired_downlink_remote {
+            dn_file.remote = dn_remote;
+        }
+        dn_file.paired_downlink_carrier = None;
+        dn_file.paired_downlink_remote = None;
+        let downlink = dn_file.build_client_config(base_dir)?;
+        Ok((uplink, downlink))
+    }
+
+    /// Build a live [`HubClientConfig`] ready for [`l2tunnel_runtime::hub::HubClient::connect`].
+    pub fn build_client_config(&self, base_dir: &Path) -> io::Result<HubClientConfig> {
+        let (layer, noise_profile) = self.validate()?;
+        let client_noise_secret = Zeroizing::new(decode_hex_32(
+            &self.client_noise_secret_hex,
+            "client_noise_secret_hex",
+        )?);
+        let server_noise_public = PeerKey(decode_hex_32(
+            &self.server_noise_public_hex,
+            "server_noise_public_hex",
+        )?);
+        let psk = self
+            .psk_hex
+            .as_deref()
+            .map(|h| decode_hex_32(h, "psk_hex").map(Zeroizing::new))
+            .transpose()?;
+        let member_pkcs8 = Zeroizing::new(decode_hex(&self.member_pkcs8_hex)?);
+        let transport_offer = self.build_transport_offer()?;
+
+        let load_tls_parts =
+            || -> io::Result<(Vec<u8>, ClientSni, Option<ServerIdentity>, String)> {
+                let ca_path = resolve_path(
+                    base_dir,
+                    self.tls_ca_der
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing tls_ca_der"))?,
+                );
+                let ca_der = read_bounded(&ca_path, MAX_CERT_DER_BYTES)?;
+                let sni = match &self.sni {
+                    Some(name) => ClientSni::named(name)
+                        .map_err(|e| invalid(format!("invalid sni '{name}': {e:?}")))?,
+                    None => ClientSni::default(),
+                };
+                let pin = self
+                    .server_pin_sha256
+                    .as_deref()
+                    .map(|h| decode_hex_32(h, "server_pin_sha256").map(ServerIdentity))
+                    .transpose()?;
+                let server_name = self
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| "hub.l2tunnel.internal".to_owned());
+                Ok((ca_der, sni, pin, server_name))
+            };
+
+        let carrier = match parse_hub_carrier(&self.carrier)? {
+            ActiveCarrier::QuicLike => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::QuicLike,
+            },
+            ActiveCarrier::MediaLike => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::MediaLike,
+            },
+            ActiveCarrier::TlsLike => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::TlsLike,
+            },
+            ActiveCarrier::StunLike => HubClientCarrier::Udp {
+                remote: self.remote,
+                appearance: Appearance::StunLike,
+            },
+            ActiveCarrier::OpenVpnLike => HubClientCarrier::OpenVpnLike {
+                remote: self.remote,
+            },
+            ActiveCarrier::UdpObfs => {
+                let hex = self
+                    .obfs_key_hex
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing obfs_key_hex for udp-obfs"))?;
+                let key = Zeroizing::new(decode_hex_32(hex, "obfs_key_hex")?);
+                HubClientCarrier::UdpObfs {
+                    remote: self.remote,
+                    key,
+                }
+            }
+            ActiveCarrier::TcpTls => {
+                let (ca_der, sni, pin, server_name) = load_tls_parts()?;
+                let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
+                    .map_err(|e| invalid(format!("client TLS config: {e:?}")))?
+                    .with_fragment_hello(self.tls_fragment_hello);
+                HubClientCarrier::TcpTls {
+                    remote: self.remote,
+                    tls,
+                    server_name,
+                }
+            }
+            ActiveCarrier::HttpsH2 => {
+                let (ca_der, sni, pin, server_name) = load_tls_parts()?;
+                let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
+                    &[ca_der],
+                    sni,
+                    pin,
+                    self.tls_fragment_hello,
+                )
+                .map_err(|e| invalid(format!("client HTTPS config: {e:?}")))?
+                .with_window_size(4 * 1024 * 1024)?;
+                let authority = self
+                    .https_authority
+                    .clone()
+                    .unwrap_or_else(default_https_authority);
+                let path = self.https_path.clone().unwrap_or_else(default_https_path);
+                HubClientCarrier::HttpsH2 {
+                    remote: self.remote,
+                    tls,
+                    server_name,
+                    authority,
+                    path,
+                }
+            }
+            ActiveCarrier::Quic => {
+                let (ca_der, sni, pin, server_name) = load_tls_parts()?;
+                let mut tuning = hub_quic_transport_tuning();
+                tuning.congestion_control = parse_quic_cc(&self.quic_cc)?;
+                let disguise = parse_quic_disguise(
+                    &self.quic_disguise,
+                    self.https_authority.as_deref(),
+                    self.https_path.as_deref(),
+                )?;
+                let defense =
+                    parse_quic_wire_defense(&self.quic_wire_defense, self.obfs_key_hex.as_deref())?;
+                let qcfg = QuicClientConfig::from_der_roots_with_policy(
+                    &[ca_der],
+                    sni,
+                    pin,
+                    hub_quic_profile(),
+                    hub_quic_limits(4, Duration::from_secs(self.handshake_timeout_secs)),
+                )
+                .map_err(|e| invalid(format!("client QUIC config: {e}")))?
+                .with_transport_tuning(tuning)
+                .map_err(|e| invalid(format!("client QUIC transport tuning: {e}")))?
+                .with_disguise(disguise)
+                .map_err(|e| invalid(format!("client QUIC disguise: {e}")))?
+                .with_wire_defense(defense)
+                .map_err(|e| invalid(format!("client QUIC wire defense: {e}")))?
+                .with_prefer_low_sport(self.quic_prefer_low_sport);
+                HubClientCarrier::Quic {
+                    remote: self.remote,
+                    config: qcfg,
+                    server_name,
+                }
+            }
+            ActiveCarrier::RawPacket => {
+                let (ca_der, sni, pin, server_name) = load_tls_parts()?;
+                let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
+                    .map_err(|e| invalid(format!("client TLS config: {e:?}")))?;
+                HubClientCarrier::RawPacket {
+                    remote: self.remote,
+                    tls,
+                    server_name,
+                    tls_like_cover: self.raw_tls_like_cover,
+                    mark: self.raw_mark,
+                }
+            }
+        };
+
+        Ok(HubClientConfig {
+            layer,
+            carrier,
+            noise_profile,
+            client_noise_secret,
+            server_noise_public,
+            psk,
+            member_pkcs8,
+            handshake_timeout: Duration::from_secs(self.handshake_timeout_secs),
+            transport_offer,
+        })
+    }
+}

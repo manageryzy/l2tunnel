@@ -1,0 +1,878 @@
+//! Profile, provisioning and service integration fixtures.
+use super::profile::prepare_hub_profile;
+use super::provision::{
+    HubAddPeerRequest, HubInitRequest, add_hub_peer, init_hub_bundle, remove_hub_peer,
+};
+use super::runner::drive_hub_client_session;
+use super::schema::{
+    HubClientFileConfig, HubDomainConfig, HubPeerL2Config, HubPeerL3Config, HubPeerPlacementConfig,
+    HubServerFileConfig,
+};
+use crate::carriers::CARRIER_IDS;
+use l2tunnel_hub::{ActiveCarrier, HubPeerId};
+use l2tunnel_router::ClientToClientMode;
+#[cfg(target_os = "linux")]
+use l2tunnel_runtime::hub::HubServer;
+use l2tunnel_runtime::hub::{HubClient, HubClientConfig, HubFabricMode, HubSessionExitReason};
+use l2tunnel_vxlan::vtep::Mac;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(tag: &str) -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("l2t-hub-cfg-{tag}-{nanos}"));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[test]
+fn hub_init_and_add_peer_mixed_carriers_and_forced_vni() -> io::Result<()> {
+    let dir = temp_dir("vxlan")?;
+    let init = init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l2-vxlan".to_owned(),
+        client_to_client: "disabled".to_owned(),
+        noise_profile: "ikpsk2".to_owned(),
+        udp_bind: Some("127.0.0.1:4433".parse().map_err(io::Error::other)?),
+        tcp_bind: Some("127.0.0.1:8443".parse().map_err(io::Error::other)?),
+        quic_bind: Some("127.0.0.1:8444".parse().map_err(io::Error::other)?),
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: Some("127.0.0.1:4789".parse().map_err(io::Error::other)?),
+        domains: vec![
+            HubDomainConfig {
+                domain_id: 10,
+                vni: Some(10010),
+                stp: "bpdu-guard".to_owned(),
+                reject_recursive_vxlan: true,
+                igmp_mld_snooping: false,
+                max_frame_bytes: 1518,
+                host_tap: None,
+                external_vteps: Vec::new(),
+            },
+            HubDomainConfig {
+                domain_id: 20,
+                vni: Some(20020),
+                stp: "bpdu-guard".to_owned(),
+                reject_recursive_vxlan: true,
+                igmp_mld_snooping: false,
+                max_frame_bytes: 1518,
+                host_tap: None,
+                external_vteps: Vec::new(),
+            },
+        ],
+        host_tuns: Vec::new(),
+    })?;
+    assert!(init.server_pin_sha256.is_some());
+
+    let alice = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "alice".to_owned(),
+        carrier: "quic-like".to_owned(),
+        remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+        device: Some("l2t-alice".to_owned()),
+        l2: Some(HubPeerL2Config {
+            placement: HubPeerPlacementConfig::ForcedVni {
+                domain_id: 10,
+                vni: 10010,
+            },
+            client_isolation: false,
+            max_macs: 32,
+            allowed_macs: vec!["02:aa:00:00:00:01".to_owned()],
+        }),
+        l3: None,
+        per_peer_device: None,
+        sni: None,
+    })?;
+    assert_eq!(alice.peer_id, 1);
+
+    let bob = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "bob".to_owned(),
+        carrier: "tcp".to_owned(),
+        remote: "127.0.0.1:8443".parse().map_err(io::Error::other)?,
+        device: Some("l2t-bob".to_owned()),
+        l2: Some(HubPeerL2Config {
+            placement: HubPeerPlacementConfig::ForcedVni {
+                domain_id: 10,
+                vni: 10010,
+            },
+            client_isolation: false,
+            max_macs: 32,
+            allowed_macs: Vec::new(),
+        }),
+        l3: None,
+        per_peer_device: None,
+        sni: Some("google.com".to_owned()),
+    })?;
+    assert_eq!(bob.peer_id, 2);
+
+    // Add a VLAN-to-VNI trunk peer mapped cleanly to both configured domains.
+    let mut trunk_map = BTreeMap::new();
+    trunk_map.insert(100, (10, 10010));
+    trunk_map.insert(200, (20, 20020));
+    let trunk = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "trunk1".to_owned(),
+        carrier: "quic".to_owned(),
+        remote: "127.0.0.1:8444".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: Some(HubPeerL2Config {
+            placement: HubPeerPlacementConfig::VlanTrunkToVni {
+                vlan_map: trunk_map,
+                strip_outer_vlan: true,
+            },
+            client_isolation: false,
+            max_macs: 64,
+            allowed_macs: Vec::new(),
+        }),
+        l3: None,
+        per_peer_device: None,
+        sni: None,
+    })?;
+    assert_eq!(trunk.peer_id, 3);
+
+    // Reject peer with mismatched forced VNI.
+    let bad = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "mallory".to_owned(),
+        carrier: "tls-like".to_owned(),
+        remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: Some(HubPeerL2Config {
+            placement: HubPeerPlacementConfig::ForcedVni {
+                domain_id: 10,
+                vni: 99999,
+            },
+            client_isolation: false,
+            max_macs: 16,
+            allowed_macs: Vec::new(),
+        }),
+        l3: None,
+        per_peer_device: None,
+        sni: None,
+    });
+    assert!(bad.is_err());
+
+    // Reject peer with invalid MAC syntax.
+    let bad_mac = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "badmac".to_owned(),
+        carrier: "quic-like".to_owned(),
+        remote: "127.0.0.1:4433".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: Some(HubPeerL2Config {
+            placement: HubPeerPlacementConfig::ForcedVni {
+                domain_id: 10,
+                vni: 10010,
+            },
+            client_isolation: false,
+            max_macs: 16,
+            allowed_macs: vec!["not-a-mac".to_owned()],
+        }),
+        l3: None,
+        per_peer_device: None,
+        sni: None,
+    });
+    assert!(bad_mac.is_err());
+
+    let loaded_srv = HubServerFileConfig::load(&init.server_config)?;
+    assert_eq!(loaded_srv.peers.len(), 3);
+    let (_, _, reg) = loaded_srv.validate()?;
+    let alice_rec = reg
+        .get(HubPeerId(1))
+        .ok_or_else(|| io::Error::other("missing alice"))?;
+    assert!(
+        alice_rec
+            .l2
+            .as_ref()
+            .and_then(|l| l.allowed_macs.as_ref())
+            .is_some_and(|s| s.contains(&Mac([0x02, 0xaa, 0, 0, 0, 1])))
+    );
+
+    // Remove trunk1 cleanly and confirm both hub-server.json and client-trunk1.json updated.
+    let rem = remove_hub_peer(&dir, "trunk1")?;
+    assert_eq!(rem.peer_id, 3);
+    assert!(rem.client_config_removed);
+    assert!(!trunk.client_config.exists());
+    assert_eq!(
+        HubServerFileConfig::load(&init.server_config)?.peers.len(),
+        2
+    );
+
+    let loaded_bob = HubClientFileConfig::load(&bob.client_config)?;
+    assert_eq!(loaded_bob.sni.as_deref(), Some("google.com"));
+    assert!(loaded_bob.server_pin_sha256.is_some());
+    for carrier in crate::carriers::CARRIERS {
+        let mut cfg = loaded_bob.clone();
+        cfg.carrier = carrier.id.to_owned();
+        cfg.obfs_key_hex = (carrier.hub == ActiveCarrier::UdpObfs).then(|| "aa".repeat(32));
+        let built = cfg.build_client_config(&dir)?;
+        assert_eq!(built.carrier.active_carrier(), carrier.hub);
+        cfg.tls_ca_der = None;
+        assert_eq!(cfg.validate().is_err(), carrier.hub_requires_ca());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn l3_shared_tun_defaults_to_disabled_client_to_client() -> io::Result<()> {
+    let dir = temp_dir("l3")?;
+    let init = init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l3-shared-tun".to_owned(),
+        client_to_client: "disabled".to_owned(),
+        noise_profile: "ik".to_owned(),
+        udp_bind: Some("127.0.0.1:4434".parse().map_err(io::Error::other)?),
+        tcp_bind: None,
+        quic_bind: None,
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: None,
+        domains: Vec::new(),
+        host_tuns: Vec::new(),
+    })?;
+    let loaded = HubServerFileConfig::load(&init.server_config)?;
+    let (mode, _, _) = loaded.validate()?;
+    assert_eq!(
+        mode,
+        HubFabricMode::L3SharedTun(ClientToClientMode::Disabled)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::Result<()> {
+    use crate::local::tunnel_test::{Direction, TestPhase, TestRequest};
+    use crate::local::{
+        OPERATIONS_VERSION, OperationAction, OperationRequest, PROFILE_VERSION, ProfileDocument,
+        ProfileRole, TuningSetting,
+    };
+    use crate::service;
+
+    let dir = temp_dir("daemon-v5")?;
+    let init = init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l3-shared-tun".to_owned(),
+        client_to_client: "hairpin".to_owned(),
+        noise_profile: "ik".to_owned(),
+        udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+        tcp_bind: None,
+        quic_bind: None,
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: None,
+        domains: Vec::new(),
+        host_tuns: Vec::new(),
+    })?;
+    let alice = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "alice".to_owned(),
+        carrier: "quic-like".to_owned(),
+        remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: None,
+        l3: Some(HubPeerL3Config {
+            allowed_ips: vec!["10.231.9.10/32".to_owned()],
+            assigned_ipv4: Some(Ipv4Addr::new(10, 231, 9, 10)),
+            assigned_ipv6: None,
+            vrf_id: 0,
+            routing_link_local_allow: false,
+        }),
+        per_peer_device: None,
+        sni: None,
+    })?;
+
+    // 1. Start HubServer inside a unified daemon `service::channel()`!
+    let mut srv_opts = BTreeMap::new();
+    srv_opts.insert(
+        "--config".to_owned(),
+        init.server_config.to_string_lossy().into_owned(),
+    );
+    let srv_doc = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubServe,
+        options: srv_opts,
+    };
+    let srv_plan = prepare_hub_profile(&srv_doc)?;
+    let (srv_handle, srv_run) = service::channel();
+    let srv_task = tokio::spawn(srv_run);
+    let srv_key = srv_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let srv_acc = srv_handle
+        .connect(srv_plan, srv_key)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = srv_handle.wait(srv_acc.operation).await;
+    let srv_status = srv_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Status {},
+        })
+        .await;
+    assert!(srv_status.ok);
+    let listen_addr = srv_status
+        .status
+        .as_ref()
+        .and_then(|s| s.listening.clone())
+        .ok_or_else(|| io::Error::other("hub-serve missing listening addr"))?;
+
+    // 2. Connect HubClient inside a second unified daemon `service::channel()`!
+    let mut cli_opts = BTreeMap::new();
+    cli_opts.insert(
+        "--config".to_owned(),
+        alice.client_config.to_string_lossy().into_owned(),
+    );
+    cli_opts.insert("--remote".to_owned(), listen_addr);
+    let cli_doc = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubConnect,
+        options: cli_opts,
+    };
+    let cli_plan = prepare_hub_profile(&cli_doc)?;
+    let (cli_handle, cli_run) = service::channel();
+    let cli_task = tokio::spawn(cli_run);
+    let cli_key = cli_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let cli_acc = cli_handle
+        .connect(cli_plan, cli_key)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = cli_handle.wait(cli_acc.operation).await;
+
+    // Verify Local API v5 status (HubStatusSnapshot), metrics, local + remote meters,
+    // live carrier cover switch, live tuning, rate budget, and in-band ping + speed test!
+    let st = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Status {},
+        })
+        .await;
+    assert!(st.ok);
+    let hub_obs = st
+        .status
+        .as_ref()
+        .and_then(|s| s.observation.as_ref())
+        .and_then(|o| o.hub.as_ref())
+        .ok_or_else(|| io::Error::other("missing hub observation"))?;
+    assert_eq!(hub_obs.peer_name.as_deref(), Some("alice"));
+    assert_eq!(hub_obs.assigned_ipv4.as_deref(), Some("10.231.9.10"));
+
+    let sw = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::CarrierSwitch {
+                target: "media-like".to_owned(),
+            },
+        })
+        .await;
+    assert!(sw.ok, "carrier switch failed: {sw:?}");
+    let view = sw
+        .carrier_switch
+        .ok_or_else(|| io::Error::other("missing carrier choices"))?;
+    assert_eq!(view.current_cover.as_deref(), Some("media-like"));
+    assert_eq!(view.choices.len(), CARRIER_IDS.len());
+    assert_eq!(view.choices.iter().filter(|c| c.available).count(), 4);
+
+    let tune_key = cli_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?
+        .value();
+    let tuned = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::TuningSwitch {
+                request_key: tune_key,
+                setting: TuningSetting {
+                    repair: "1/4".to_owned(),
+                    device_mtu: 4096,
+                    path_mtu: 1400,
+                },
+            },
+        })
+        .await;
+    assert!(tuned.ok, "live tuning failed: {tuned:?}");
+
+    let rb = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::RateBudgetSet {
+                send_rate: 12_500_000,
+                receive_rate: 12_500_000,
+            },
+        })
+        .await;
+    assert!(rb.ok, "rate budget failed: {rb:?}");
+
+    let rm = cli_handle
+        .meters_remote("", None, 32)
+        .await
+        .map_err(|e| io::Error::other(format!("remote meters failed: {e}")))?;
+    assert!(!rm.entries.is_empty());
+
+    let ping_start = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::TestStart {
+                test: TestRequest::Ping {
+                    count: 3,
+                    interval_ms: 100,
+                },
+            },
+        })
+        .await;
+    assert!(ping_start.ok);
+    let ping_id = ping_start
+        .test
+        .as_ref()
+        .and_then(|t| t.test.as_ref())
+        .map(|s| s.id);
+    let ping_done = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::TestGet {
+                id: ping_id,
+                timeout_ms: 5_000,
+            },
+        })
+        .await;
+    assert_eq!(
+        ping_done
+            .test
+            .as_ref()
+            .and_then(|t| t.test.as_ref())
+            .map(|s| s.state),
+        Some(TestPhase::Completed)
+    );
+
+    let spd_start = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::TestStart {
+                test: TestRequest::Speed {
+                    direction: Direction::Upload,
+                    streams: 1,
+                    duration_ms: 1_000,
+                },
+            },
+        })
+        .await;
+    assert!(spd_start.ok);
+    let spd_id = spd_start
+        .test
+        .as_ref()
+        .and_then(|t| t.test.as_ref())
+        .map(|s| s.id);
+    let spd_done = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::TestGet {
+                id: spd_id,
+                timeout_ms: 5_000,
+            },
+        })
+        .await;
+    assert!(
+        spd_done
+            .test
+            .as_ref()
+            .and_then(|t| t.test.as_ref())
+            .is_some_and(|s| s.state == TestPhase::Completed && s.bytes > 0)
+    );
+
+    let dkey = cli_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = cli_handle.disconnect(dkey);
+    let skey = srv_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = srv_handle.disconnect(skey);
+    cli_task.abort();
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings()
+-> io::Result<()> {
+    use crate::local::{
+        OPERATIONS_VERSION, OperationAction, OperationRequest, PROFILE_VERSION, ProfileDocument,
+        ProfileRole,
+    };
+    use crate::service;
+
+    let dir = temp_dir("daemon-v5-parity")?;
+    let init = init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l3-shared-tun".to_owned(),
+        client_to_client: "hairpin".to_owned(),
+        noise_profile: "ik".to_owned(),
+        udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+        tcp_bind: None,
+        quic_bind: None,
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: None,
+        domains: Vec::new(),
+        host_tuns: Vec::new(),
+    })?;
+    let alice = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "alice".to_owned(),
+        carrier: "quic-like".to_owned(),
+        remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: None,
+        l3: Some(HubPeerL3Config {
+            allowed_ips: vec!["10.232.9.10/32".to_owned()],
+            assigned_ipv4: Some(Ipv4Addr::new(10, 232, 9, 10)),
+            assigned_ipv6: None,
+            vrf_id: 0,
+            routing_link_local_allow: false,
+        }),
+        per_peer_device: None,
+        sni: None,
+    })?;
+
+    // 1. Start HubServer inside a unified daemon `service::channel()`.
+    let mut srv_opts = BTreeMap::new();
+    srv_opts.insert(
+        "--config".to_owned(),
+        init.server_config.to_string_lossy().into_owned(),
+    );
+    let srv_plan = prepare_hub_profile(&ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubServe,
+        options: srv_opts,
+    })?;
+    let (srv_handle, srv_run) = service::channel();
+    let srv_task = tokio::spawn(srv_run);
+    let srv_key = srv_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let srv_acc = srv_handle
+        .connect(srv_plan, srv_key)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = srv_handle.wait(srv_acc.operation).await;
+    let srv_status = srv_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Status {},
+        })
+        .await;
+    assert!(srv_status.ok);
+    let listen_addr = srv_status
+        .status
+        .as_ref()
+        .and_then(|s| s.listening.clone())
+        .ok_or_else(|| io::Error::other("hub-serve missing listening addr"))?;
+
+    // 2. Connect paired two-connection HubClient with asymmetric logical MUX channels (4 tx / 2 rx).
+    let mut cli_opts = BTreeMap::new();
+    cli_opts.insert(
+        "--config".to_owned(),
+        alice.client_config.to_string_lossy().into_owned(),
+    );
+    cli_opts.insert("--remote".to_owned(), listen_addr.clone());
+    cli_opts.insert(
+        "--paired-downlink-carrier".to_owned(),
+        "quic-like".to_owned(),
+    );
+    cli_opts.insert("--paired-downlink-remote".to_owned(), listen_addr);
+    cli_opts.insert("--tx-mux-channels".to_owned(), "4".to_owned());
+    cli_opts.insert("--rx-mux-channels".to_owned(), "2".to_owned());
+    cli_opts.insert("--mux-mapping".to_owned(), "round-robin".to_owned());
+    let cli_plan = prepare_hub_profile(&ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubConnect,
+        options: cli_opts,
+    })?;
+    let (cli_handle, cli_run) = service::channel();
+    let cli_task = tokio::spawn(cli_run);
+    let cli_key = cli_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let cli_acc = cli_handle
+        .connect(cli_plan, cli_key)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = cli_handle.wait(cli_acc.operation).await;
+
+    // Verify explicit outer connections (2), lane states (active), and logical MUX counts (4/2).
+    let st = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Status {},
+        })
+        .await;
+    assert!(st.ok);
+    let hub_obs = st
+        .status
+        .as_ref()
+        .and_then(|s| s.observation.as_ref())
+        .and_then(|o| o.hub.as_ref())
+        .ok_or_else(|| io::Error::other("missing hub client observation"))?;
+    assert_eq!(hub_obs.outer_connections, Some(2));
+    assert_eq!(hub_obs.tx_mux_channels, Some(4));
+    assert_eq!(hub_obs.rx_mux_channels, Some(2));
+    assert_eq!(
+        hub_obs.mux_mapping.as_deref(),
+        Some("connection-round-robin")
+    );
+    assert_eq!(hub_obs.control_lane_state.as_deref(), Some("active"));
+    assert_eq!(hub_obs.uplink_lane_state.as_deref(), Some("active"));
+    assert_eq!(hub_obs.downlink_lane_state.as_deref(), Some("active"));
+
+    // Verify independent live send/receive RateBudgetSet (20 Mbps send / 80 Mbps receive).
+    let rb = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::RateBudgetSet {
+                send_rate: 2_500_000,
+                receive_rate: 10_000_000,
+            },
+        })
+        .await;
+    assert!(rb.ok, "asymmetric rate budget failed: {rb:?}");
+
+    let metrics_rep = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Metrics {},
+        })
+        .await;
+    assert!(metrics_rep.ok);
+    let metrics = metrics_rep
+        .metrics
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing metrics"))?;
+    assert_eq!(metrics.selected_send_rate, Some(2_500_000));
+    assert_eq!(metrics.selected_receive_rate, Some(10_000_000));
+    // Logical MUX channels (4/2) are distinct from outer connections (lanes.len() == 2).
+    assert_eq!(metrics.send_channels, Some(4));
+    assert_eq!(metrics.receive_channels, Some(2));
+    assert_eq!(metrics.lanes.len(), 2);
+
+    let st_after = cli_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::Status {},
+        })
+        .await;
+    let hub_after = st_after
+        .status
+        .as_ref()
+        .and_then(|s| s.observation.as_ref())
+        .and_then(|o| o.hub.as_ref())
+        .ok_or_else(|| io::Error::other("missing hub status after budget"))?;
+    assert_eq!(hub_after.rate_budget_bps, 20_000_000);
+    assert_eq!(hub_after.receive_rate_budget_bps, 80_000_000);
+
+    // Server sees 1 distinct logical peer with 2 active outer lane sessions once its snapshot ticks.
+    let srv_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let srv_hub = loop {
+        let srv_st = srv_handle
+            .operations_request(OperationRequest {
+                version: OPERATIONS_VERSION,
+                action: OperationAction::Status {},
+            })
+            .await;
+        let hub = srv_st
+            .status
+            .as_ref()
+            .and_then(|s| s.observation.as_ref())
+            .and_then(|o| o.hub.as_ref())
+            .cloned()
+            .ok_or_else(|| io::Error::other("missing hub server status"))?;
+        if hub.active_peers == 1 && hub.outer_connections == Some(2) {
+            break hub;
+        }
+        if tokio::time::Instant::now() >= srv_deadline {
+            break hub;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(srv_hub.active_peers, 1);
+    assert_eq!(srv_hub.outer_connections, Some(2));
+
+    let srv_sessions = srv_handle
+        .operations_request(OperationRequest {
+            version: OPERATIONS_VERSION,
+            action: OperationAction::SessionList {},
+        })
+        .await;
+    assert!(srv_sessions.ok);
+    assert_eq!(
+        srv_sessions.sessions.as_ref().map(Vec::len),
+        Some(2),
+        "server sessions list should expose both paired outer lanes"
+    );
+
+    let dkey = cli_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = cli_handle.disconnect(dkey);
+    let skey = srv_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let _ = srv_handle.disconnect(skey);
+    cli_task.abort();
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> io::Result<()> {
+    let dir = temp_dir("exit-reasons")?;
+    let init = init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l3-shared-tun".to_owned(),
+        client_to_client: "hairpin".to_owned(),
+        noise_profile: "ik".to_owned(),
+        udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+        tcp_bind: None,
+        quic_bind: None,
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: None,
+        domains: Vec::new(),
+        host_tuns: Vec::new(),
+    })?;
+    let alice = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "alice".to_owned(),
+        carrier: "quic-like".to_owned(),
+        remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: None,
+        l3: Some(HubPeerL3Config {
+            allowed_ips: vec!["10.233.9.10/32".to_owned()],
+            assigned_ipv4: Some(Ipv4Addr::new(10, 233, 9, 10)),
+            assigned_ipv6: None,
+            vrf_id: 0,
+            routing_link_local_allow: false,
+        }),
+        per_peer_device: None,
+        sni: None,
+    })?;
+
+    // 1. Validate TCP-proxy record-profile scope rejection and catalog engine acceptance.
+    let base_cli = HubClientFileConfig::load(&alice.client_config)?;
+    for rejected in ["proxy", "tcp-proxy", "measured-proxy", "new_proxy"] {
+        let mut bad = base_cli.clone();
+        bad.engine = rejected.to_owned();
+        let err = match bad.validate() {
+            Err(err) => err,
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "TCP-proxy engine must be explicitly rejected in Hub config",
+                ));
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    for accepted in ["aligned", "packed", "swift-fec", "swift-arq", "direct"] {
+        let mut good = base_cli.clone();
+        good.engine = accepted.to_owned();
+        good.tx_mux_channels = 4;
+        good.rx_mux_channels = 2;
+        good.validate()?;
+    }
+
+    // 2. Start HubServer with fast idle timeout for deterministic exit-reason verification.
+    let srv_file = HubServerFileConfig::load(&init.server_config)?;
+    let (mut srv_cfg, fabric) = srv_file.build_runtime(&dir)?;
+    srv_cfg.transport_policy.default_keepalive_secs = 0;
+    srv_cfg.transport_policy.default_idle_timeout_secs = 1;
+    let server = HubServer::start(srv_cfg, fabric).await?;
+    let udp_addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing udp_addr"))?;
+
+    let make_client = |keepalive: u16, idle: u16| -> io::Result<HubClientConfig> {
+        let mut f = base_cli.clone();
+        f.remote = udp_addr;
+        let mut cfg = f.build_client_config(&dir)?;
+        if let Some(offer) = cfg.transport_offer.as_mut() {
+            offer.keepalive_secs = keepalive;
+            offer.idle_timeout_secs = idle;
+        }
+        Ok(cfg)
+    };
+
+    // Case A: Idle expiry -> single hub_disconnected event + non-zero TimedOut Err.
+    let cli_idle = HubClient::connect(make_client(0, 1)?).await?;
+    let (_sd_tx_a, sd_rx_a) = tokio::sync::watch::channel(false);
+    let (term_a, ev_a, res_a) = tokio::time::timeout(
+        Duration::from_secs(4),
+        drive_hub_client_session(cli_idle, None, None, sd_rx_a),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle driver timeout"))?;
+    assert_eq!(term_a.reason.code(), "idle_timeout");
+    assert!(term_a.since_last_authenticated_rx_micros >= 1_000_000);
+    assert_eq!(ev_a["event"], "hub_disconnected");
+    assert_eq!(ev_a["reason"], "idle_timeout");
+    let err_a = match res_a {
+        Err(err) => err,
+        Ok(()) => return Err(io::Error::other("idle expiry must return Err")),
+    };
+    assert_eq!(err_a.kind(), io::ErrorKind::TimedOut);
+
+    // Case B: Local device closure -> single hub_disconnected event + non-zero BrokenPipe Err.
+    let cli_dev = HubClient::connect(make_client(5, 30)?).await?;
+    let (dev_in_tx, dev_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (_sd_tx_b, sd_rx_b) = tokio::sync::watch::channel(false);
+    drop(dev_in_tx);
+    let (term_b, ev_b, res_b) = tokio::time::timeout(
+        Duration::from_secs(3),
+        drive_hub_client_session(cli_dev, Some(dev_in_rx), None, sd_rx_b),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "device-closed driver timeout"))?;
+    assert_eq!(term_b.reason, HubSessionExitReason::DeviceClosed);
+    assert_eq!(ev_b["event"], "hub_disconnected");
+    assert_eq!(ev_b["reason"], "device_closed");
+    let err_b = match res_b {
+        Err(err) => err,
+        Ok(()) => return Err(io::Error::other("device closure must return Err")),
+    };
+    assert_eq!(err_b.kind(), io::ErrorKind::BrokenPipe);
+
+    // Case C: Intentional shutdown -> single hub_disconnected event + Ok(()).
+    let cli_sd = HubClient::connect(make_client(5, 30)?).await?;
+    let (sd_tx_c, sd_rx_c) = tokio::sync::watch::channel(false);
+    let driver = tokio::spawn(drive_hub_client_session(cli_sd, None, None, sd_rx_c));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = sd_tx_c.send(true);
+    let (term_c, ev_c, res_c) = tokio::time::timeout(Duration::from_secs(3), driver)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown driver timeout"))?
+        .map_err(|e| io::Error::other(format!("driver panicked: {e}")))?;
+    assert_eq!(term_c.reason, HubSessionExitReason::Shutdown);
+    assert_eq!(ev_c["event"], "hub_disconnected");
+    assert_eq!(ev_c["reason"], "shutdown");
+    assert!(res_c.is_ok(), "intentional shutdown must return Ok(())");
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

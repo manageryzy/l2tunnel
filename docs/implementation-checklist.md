@@ -176,6 +176,13 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   65 OpenVPN library tests. This does not qualify clean close under arbitrary
   ongoing loss.
 
+* Phase 3, FIX-12. The [Hub configuration facade](../crates/l2tunnel-client-core/src/hub_config.rs)
+  preserves public imports while separate modules own schema, parsing,
+  files, client and server construction, diagnostics, provisioning, profile
+  preparation and live runners. Linux passed strict client-core Clippy
+  with all targets and features, plus all five Hub configuration fixtures
+  including paired control, provisioning and typed disconnects.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
