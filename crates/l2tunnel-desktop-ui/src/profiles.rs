@@ -12,6 +12,7 @@ use l2tunnel_client_core::local::{
     self, Feature, PROFILE_VERSION, ProfileChange, ProfileDocument, ProfileRole,
     validate_profile_name,
 };
+use l2tunnel_client_core::{carriers::CARRIER_IDS, hub_config};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,14 @@ use std::path::{Path, PathBuf};
 const IMPORT_LIMIT: u64 = 4096;
 /// Width of an editor input.
 const INPUT_WIDTH: f32 = 360.0;
+
+// The carrier and device fields have different meanings for each topology.
+// Preserve unfinished edits without submitting hidden values to another owner.
+#[derive(Debug, Default)]
+struct Draft {
+    values: BTreeMap<String, String>,
+    extra: Vec<(String, String)>,
+}
 
 /// Editor state.
 #[derive(Debug, Default)]
@@ -31,6 +40,7 @@ pub struct Editor {
     pub serve: bool,
     /// Multi-client Hub v2 profile (`hub-connect` or `hub-serve`).
     pub hub: bool,
+    drafts: BTreeMap<&'static str, Draft>,
     /// Values of the labeled options.
     pub values: BTreeMap<String, String>,
     /// Other options as raw rows.
@@ -64,6 +74,35 @@ impl Editor {
             ..Self::default()
         }
     }
+    fn select_role(&mut self, hub: bool, serve: bool) {
+        let key = |hub, serve| match (hub, serve) {
+            (false, _) => "common",
+            (true, false) => "hub-connect",
+            (true, true) => "hub-serve",
+        };
+        let current = key(self.hub, self.serve);
+        let target = key(hub, serve);
+        if current != target {
+            self.drafts.insert(
+                current,
+                Draft {
+                    values: std::mem::take(&mut self.values),
+                    extra: std::mem::take(&mut self.extra),
+                },
+            );
+            if let Some(saved) = self.drafts.remove(target) {
+                self.values = saved.values;
+                self.extra = saved.extra;
+            } else if !hub {
+                self.values = Self::template().values;
+            }
+            self.save_error = None;
+            self.share_include_secrets = false;
+        }
+        self.hub = hub;
+        self.serve = serve;
+    }
+
     /// Split a stored document into labeled values and other rows.
     pub fn from_document(name: String, document: ProfileDocument) -> Self {
         let mut editor = Self {
@@ -76,7 +115,13 @@ impl Editor {
             ..Self::default()
         };
         for (key, value) in document.options {
-            if editor.hub || profile_fields::find(&key).is_some() {
+            let labeled = if editor.hub {
+                key == "--config"
+                    || (!editor.serve && HUB_FIELDS.iter().any(|(opt, _, _)| *opt == key))
+            } else {
+                profile_fields::find(&key).is_some()
+            };
+            if labeled {
                 editor.values.insert(key, value);
             } else {
                 editor.extra.push((key, value));
@@ -133,7 +178,11 @@ impl Editor {
             role,
             options,
         };
-        document.validate().map_err(str::to_owned)?;
+        if self.hub {
+            hub_config::validate_hub_document(&document).map_err(|e| e.to_string())?;
+        } else {
+            document.validate().map_err(str::to_owned)?;
+        }
         Ok(document)
     }
     /// Hard errors (block Save) and advisory warnings (do not block Save).
@@ -551,7 +600,54 @@ pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState)
     commands
 }
 
+const HUB_FIELDS: &[(&str, &str, &str)] = &[
+    ("--carrier", "Carrier override", "Primary connection"),
+    ("--remote", "Remote override", "IP:PORT"),
+    ("--device", "Local device", "l2t0 / tap0"),
+    ("--engine", "Data engine", "Requested record profile"),
+    ("--tx-mux-channels", "Uplink channels", "1..=16"),
+    ("--rx-mux-channels", "Downlink channels", "1..=16"),
+    ("--mux-mapping", "Channel selection", "crc32 | round-robin"),
+    (
+        "--paired-downlink-carrier",
+        "Second carrier",
+        "Enables paired lanes",
+    ),
+    (
+        "--paired-downlink-remote",
+        "Second remote",
+        "IP:PORT enables paired lanes",
+    ),
+    ("--fec", "FEC repair ratio", "off | 1/8 | 1/4 | 1/3"),
+    ("--compression", "Compression", "none | lz4"),
+    ("--device-mtu", "Device MTU", "Bytes"),
+    ("--path-mtu", "Path MTU", "Bytes"),
+    ("--quic-cc", "QUIC congestion", "bbr | cubic"),
+    ("--quic-disguise", "QUIC disguise", "legacy | h3"),
+    (
+        "--quic-wire-defense",
+        "QUIC wire defense",
+        "standard | prelude | obfs | stun-prelude | stun | stun-auto",
+    ),
+    ("--quic-prefer-low-sport", "QUIC low sport", "true | false"),
+    ("--sni", "Cover SNI", "allowed.example"),
+    (
+        "--tls-fragment-hello",
+        "Fragment ClientHello",
+        "true | false",
+    ),
+    ("--tcp-raw-capsule", "TCP raw capsule", "auto | on | off"),
+    ("--https-authority", "HTTPS :authority", "allowed.example"),
+    ("--https-path", "HTTPS :path", "/api/v1/stream"),
+    (
+        "--obfs-key-hex",
+        "Obfs key (64 hex)",
+        "Required for keyed modes",
+    ),
+];
+
 fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Option<Browser>) {
+    let (mut hub, mut serve) = (editor.hub, editor.serve);
     egui::Grid::new("profile-head")
         .num_columns(2)
         .spacing([12.0, 8.0])
@@ -566,17 +662,21 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
             ui.end_row();
             ui.label("This computer is the");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut editor.serve, false, "client (connects out)");
-                ui.radio_value(&mut editor.serve, true, "server (waits for a client)");
+                ui.radio_value(&mut serve, false, "client (connects out)");
+                ui.radio_value(&mut serve, true, "server (waits for a client)");
             });
             ui.end_row();
             ui.label("Topology");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut editor.hub, false, "1-to-1 Common");
-                ui.radio_value(&mut editor.hub, true, "Multi-Client Hub v2");
+                ui.radio_value(&mut hub, false, "1-to-1 Common");
+                ui.radio_value(&mut hub, true, "Multi-Client Hub v2");
             });
             ui.end_row();
         });
+    if (editor.hub, editor.serve) != (hub, serve) {
+        editor.select_role(hub, serve);
+        *browser = None;
+    }
     let carrier = editor.carrier();
     let devices: Vec<String> = model
         .devices()
@@ -615,54 +715,34 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
                 });
                 ui.end_row();
                 if !editor.serve {
-                    let carriers = l2tunnel_client_core::carriers::CARRIER_IDS.join(" | ");
-                    for (opt, label, hint) in [
-                        ("--carrier", "Carrier override", carriers.as_str()),
-                        ("--remote", "Remote override", "IP:PORT (optional)"),
-                        ("--device", "Local device", "l2t0 / tap0 (optional)"),
-                        (
-                            "--engine",
-                            "Data engine",
-                            "swift-fec | swift-arq | direct | legacy",
-                        ),
-                        ("--fec", "FEC repair ratio", "off | 1/8 | 1/4 | 1/3"),
-                        ("--compression", "Compression", "none | lz4"),
-                        ("--device-mtu", "Device MTU", "1500..9000"),
-                        ("--path-mtu", "Path MTU", "1200..1500"),
-                        ("--quic-cc", "QUIC congestion", "bbr | cubic"),
-                        ("--quic-disguise", "QUIC disguise", "legacy | h3"),
-                        (
-                            "--quic-wire-defense",
-                            "QUIC wire defense",
-                            "standard | prelude | obfs | stun-prelude | stun | stun-auto",
-                        ),
-                        ("--quic-prefer-low-sport", "QUIC low sport", "true | false"),
-                        ("--sni", "Cover SNI", "allowed.example (optional)"),
-                        (
-                            "--tls-fragment-hello",
-                            "Fragment ClientHello",
-                            "true | false",
-                        ),
-                        ("--tcp-raw-capsule", "TCP raw capsule", "auto | on | off"),
-                        (
-                            "--https-authority",
-                            "HTTPS :authority",
-                            "allowed.example (optional)",
-                        ),
-                        ("--https-path", "HTTPS :path", "/api/v1/stream (optional)"),
-                        (
-                            "--obfs-key-hex",
-                            "Obfs key (64 hex)",
-                            "optional for udp-obfs / quic obfs",
-                        ),
-                    ] {
+                    for &(opt, label, hint) in HUB_FIELDS {
                         ui.label(label).on_hover_text(opt);
                         let val = editor.values.entry(opt.to_owned()).or_default();
-                        ui.add_sized(
-                            [INPUT_WIDTH, 22.0],
-                            egui::TextEdit::singleline(val).hint_text(hint),
-                        );
-                        ui.weak(hint);
+                        match opt {
+                            "--carrier" | "--paired-downlink-carrier" => {
+                                choice(ui, opt, val, &CARRIER_IDS, Some("Use config file"))
+                            }
+                            "--engine" => choice(
+                                ui,
+                                opt,
+                                val,
+                                &hub_config::HUB_ENGINES,
+                                Some("Use config file"),
+                            ),
+                            _ => {
+                                ui.add_sized(
+                                    [INPUT_WIDTH, 22.0],
+                                    egui::TextEdit::singleline(val)
+                                        .hint_text(hint)
+                                        .password(opt == "--obfs-key-hex"),
+                                );
+                            }
+                        }
+                        match opt {
+                            "--device-mtu" => ui.weak(format!("{:?}", hub_config::HUB_DEVICE_MTU)),
+                            "--path-mtu" => ui.weak(format!("{:?}", hub_config::HUB_PATH_MTU)),
+                            _ => ui.weak(hint),
+                        };
                         ui.end_row();
                     }
                 }
@@ -727,6 +807,30 @@ fn form(ui: &mut egui::Ui, model: &Model, editor: &mut Editor, browser: &mut Opt
         });
 }
 
+fn choice(
+    ui: &mut egui::Ui,
+    key: &str,
+    value: &mut String,
+    options: &[&str],
+    default: Option<&str>,
+) {
+    egui::ComboBox::from_id_salt(key)
+        .width(INPUT_WIDTH - 8.0)
+        .selected_text(if value.is_empty() {
+            default.unwrap_or("choose…")
+        } else {
+            value.as_str()
+        })
+        .show_ui(ui, |ui| {
+            if let Some(label) = default {
+                ui.selectable_value(value, String::new(), label);
+            }
+            for option in options {
+                ui.selectable_value(value, (*option).to_owned(), *option);
+            }
+        });
+}
+
 fn input(
     ui: &mut egui::Ui,
     field: &profile_fields::Field,
@@ -735,23 +839,13 @@ fn input(
     browser: &mut Option<Browser>,
 ) {
     match field.kind {
-        Kind::Choice(values) => {
-            egui::ComboBox::from_id_salt(field.option)
-                .width(INPUT_WIDTH - 8.0)
-                .selected_text(if value.is_empty() {
-                    "choose…"
-                } else {
-                    value.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    if !field.required {
-                        ui.selectable_value(value, String::new(), "(default)");
-                    }
-                    for choice in values {
-                        ui.selectable_value(value, (*choice).to_owned(), *choice);
-                    }
-                });
-        }
+        Kind::Choice(values) => choice(
+            ui,
+            field.option,
+            value,
+            values,
+            (!field.required).then_some("(default)"),
+        ),
         Kind::File => {
             ui.horizontal(|ui| {
                 let hover = if value.is_empty() {
@@ -1126,6 +1220,49 @@ fn key_table(ui: &mut egui::Ui, model: &mut Model, keys_of: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_hub_profile_inherits_only_the_config_file() -> Result<(), String> {
+        let mut editor = Editor::template();
+        editor.name = "branch".into();
+        let common = editor.document()?;
+        editor.select_role(true, false);
+        editor
+            .values
+            .insert("--config".into(), "branch.json".into());
+        let doc = editor.document()?;
+        assert_eq!(doc.role, ProfileRole::HubConnect);
+        assert_eq!(
+            doc.options,
+            BTreeMap::from([("--config".into(), "branch.json".into())])
+        );
+        editor.values.insert("--engine".into(), "packed".into());
+        editor
+            .values
+            .insert("--paired-downlink-carrier".into(), "tcp".into());
+        editor.extra.push(("--protection".into(), "auto".into()));
+        let client = editor.document()?;
+        let loaded = Editor::from_document("branch".into(), client.clone());
+        assert_eq!(loaded.extra, editor.extra);
+        assert_eq!(loaded.document()?, client);
+        editor.select_role(true, true);
+        assert!(editor.document().is_err());
+        editor
+            .values
+            .insert("--config".into(), "server.json".into());
+        let server = editor.document()?;
+        assert_eq!(server.options.len(), 1);
+        assert_eq!(server.role, ProfileRole::HubServe);
+        editor.select_role(false, false);
+        assert_eq!(editor.document()?, common);
+        editor.select_role(true, false);
+        assert_eq!(editor.document()?, client);
+        editor.values.insert("--engine".into(), "invalid".into());
+        assert!(editor.document().is_err());
+        editor.select_role(true, true);
+        assert_eq!(editor.document()?, server);
+        Ok(())
+    }
 
     #[test]
     fn editor_documents_are_checked_like_the_service() {

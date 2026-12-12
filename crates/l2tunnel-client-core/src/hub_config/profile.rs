@@ -1,6 +1,7 @@
 //! Shared CLI, desktop and service profile preparation.
 use super::invalid;
 use super::schema::{HubClientFileConfig, HubServerFileConfig};
+use crate::local::{ProfileDocument, ProfileRole, bool_option};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,6 @@ const HUB_CONNECT_PROFILE_OPTIONS: &[&str] = &[
     "--vxlan-bind",
     "--vxlan-peer",
     "--vni",
-    "--socks-bind",
     "--obfs-key-hex",
     "--https-authority",
     "--https-path",
@@ -41,44 +41,62 @@ const HUB_CONNECT_PROFILE_OPTIONS: &[&str] = &[
 
 const HUB_SERVE_PROFILE_OPTIONS: &[&str] = &["--config", "--mode", "--hub-control-socket"];
 
+/// Check editor and service options without reading any profile or credentials.
+/// Carrier requirements that depend on the file are checked after overrides.
+pub fn validate_hub_document(document: &ProfileDocument) -> io::Result<&Path> {
+    document.validate().map_err(invalid)?;
+    let options = &document.options;
+    let allowed = match document.role {
+        ProfileRole::HubConnect => {
+            if options.contains_key("--socks-bind") {
+                return Err(super::client::unsupported_socks());
+            }
+            for key in ["--carrier", "--paired-downlink-carrier"] {
+                if let Some(id) = options.get(key) {
+                    super::parse_hub_carrier(id)?;
+                }
+            }
+            if let Some(engine) = options.get("--engine") {
+                super::parse_hub_engine(engine)?;
+            }
+            HUB_CONNECT_PROFILE_OPTIONS
+        }
+        ProfileRole::HubServe => HUB_SERVE_PROFILE_OPTIONS,
+        _ => return Err(invalid("not a hub profile role")),
+    };
+    let role = document.role.command();
+    if let Some(key) = options.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid(format!("{key} is not a {role} profile option")));
+    }
+    options
+        .get("--config")
+        .map(Path::new)
+        .ok_or_else(|| invalid(format!("{role} profile requires --config FILE")))
+}
+
 /// Build a Hub client or Hub server [`crate::service::Prepared`] plan from a daemon
 /// [`crate::local::ProfileDocument`]. Shared across Linux (`l2tunneld daemon`) and
 /// Windows (`l2tunnel-windows` service) hosts.
-pub fn prepare_hub_profile(
-    document: &crate::local::ProfileDocument,
-) -> io::Result<crate::service::Prepared> {
+pub fn prepare_hub_profile(document: &ProfileDocument) -> io::Result<crate::service::Prepared> {
     prepare_hub_profile_with_attachment(document, None)
 }
 
 /// Build a Hub client or Hub server [`crate::service::Prepared`] plan with an optional
 /// platform-specific [`crate::service::Attachment`] (used on Windows for Wintun adapters).
 pub fn prepare_hub_profile_with_attachment(
-    document: &crate::local::ProfileDocument,
+    document: &ProfileDocument,
     custom_attachment: Option<crate::service::Attachment>,
 ) -> io::Result<crate::service::Prepared> {
-    use crate::local::{ProfileRole, bool_option};
     use crate::service::hub_backend::{HubClientPlan, HubServerPlan};
 
-    document.validate().map_err(invalid)?;
+    let path = validate_hub_document(document)?;
+    let base_dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let options = &document.options;
     match document.role {
         ProfileRole::HubConnect => {
-            if let Some(key) = options
-                .keys()
-                .find(|k| !HUB_CONNECT_PROFILE_OPTIONS.contains(&k.as_str()))
-            {
-                return Err(invalid(format!(
-                    "{key} is not a hub-connect profile option"
-                )));
-            }
-            let cfg_path = options
-                .get("--config")
-                .ok_or_else(|| invalid("hub-connect profile requires --config FILE"))?;
-            let path = Path::new(cfg_path);
-            let base_dir = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
             let mut cfg = HubClientFileConfig::load(path)?;
             if let Some(dev) = options.get("--device") {
                 cfg.device = Some(dev.clone());
@@ -137,9 +155,6 @@ pub fn prepare_hub_profile_with_attachment(
             }
             if let Some(vni) = options.get("--vni") {
                 cfg.vni = Some(vni.parse().map_err(|_| invalid("invalid --vni"))?);
-            }
-            if options.contains_key("--socks-bind") {
-                return Err(super::client::unsupported_socks());
             }
             if let Some(key) = options.get("--obfs-key-hex") {
                 cfg.obfs_key_hex = Some(key.clone());
@@ -206,20 +221,6 @@ pub fn prepare_hub_profile_with_attachment(
             )
         }
         ProfileRole::HubServe => {
-            if let Some(key) = options
-                .keys()
-                .find(|k| !HUB_SERVE_PROFILE_OPTIONS.contains(&k.as_str()))
-            {
-                return Err(invalid(format!("{key} is not a hub-serve profile option")));
-            }
-            let cfg_path = options
-                .get("--config")
-                .ok_or_else(|| invalid("hub-serve profile requires --config FILE"))?;
-            let path = Path::new(cfg_path);
-            let base_dir = path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf();
             let cfg = HubServerFileConfig::load(path)?;
             if options.get("--mode").is_some_and(|mode| mode != &cfg.mode) {
                 return Err(invalid("--mode must match the server fabric in --config"));

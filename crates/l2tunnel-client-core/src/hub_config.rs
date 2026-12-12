@@ -44,7 +44,9 @@ pub use parse::{
     parse_tcp_raw_capsule,
 };
 pub(crate) use parse::{parse_hub_mux_mapping, validate_hub_mtu};
-pub use profile::{prepare_hub_profile, prepare_hub_profile_with_attachment};
+pub use profile::{
+    prepare_hub_profile, prepare_hub_profile_with_attachment, validate_hub_document,
+};
 pub(crate) use provision::prepare_hub_peer;
 pub use provision::{
     HubAddPeerRequest, HubAddPeerResult, HubInitRequest, HubInitResult, HubRemovePeerResult,

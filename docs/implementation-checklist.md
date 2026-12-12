@@ -497,6 +497,15 @@ python3 tools/benchmark_protocol_matrix.py \
   share tests. All 38 Android JVM tests passed with the offline Gradle
   runner. The original canonical URI vectors still pass.
 
+* Phase 2, DGUI-10 / DGUI-14. A new Hub editor draft inherited five hidden
+  Common defaults, including a primary carrier override. Separate drafts now
+  preserve Common, Hub client and Hub server edits. Unlabelled Hub settings
+  appear in Other options. The editor and service share file-independent
+  role validation. The desktop uses both typed menus and the Hub MTU bounds,
+  with separate paired-lane and logical-channel fields. Linux passed all
+  25 selected client-core and three editor tests. The regression checks
+  serialized documents and restoration, without native UI automation.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

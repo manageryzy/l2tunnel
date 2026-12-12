@@ -31,6 +31,19 @@ These are configuration and local API contracts. Negotiation determines the
 actual channel and record mode. Device permissions and native platform
 qualification remain separate.
 
+The [engine list](../../crates/l2tunnel-client-core/src/hub_config/parse.rs)
+contains `swift-fec`, `swift-arq`, `direct`, `aligned`, `packed` and
+`legacy`. The default Swift FEC setting uses the HTTPS carrier's Direct
+preset. A zero FEC override on a Swift FEC offer selects Swift ARQ.
+Legacy omits the v2 offer and cannot use paired lanes. The service reports
+the negotiated engine and active lane states. A stored selection alone
+does not establish that the peer accepted it.
+
+Daemon preflight builds both requested lanes before attachment, including
+any certificate, key and HTTPS path requirements on the second lane.
+Android supports one protected Hub connection. Hub has no local SOCKS
+listener. Use the Common proxy profile for that operation.
+
 ## Key Capabilities
 
 1. **Multi-client authentication & mixed carriers on one server**
@@ -109,7 +122,7 @@ qualification remain separate.
        and live UDP cover switch), Windows daemon (`l2tunnel-windows`: Wintun
        L3, TAP-Windows6 L2, driverless VXLAN L2, Hub Server), and Android
        (`l2tunnel-android` Local API v5 Hub backend + Kotlin UI/ShareURI
-       support for all 7 carriers and driverless VXLAN L2).
+       support for the client carrier inventory above and driverless VXLAN L2).
    - **Recoverable UDP handshake & per-stage telemetry:** `connect_hub_udp`
      retries `M1 -> M2` and `C_CONF -> S_CONF` with bounded deadline-driven
      exponential backoff, while the hub caches `M2` and bounded authenticated

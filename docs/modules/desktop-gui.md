@@ -46,10 +46,13 @@ tasks closed). This does not by itself complete CL-18..CL-23 or CL-33 in
   frontends compute rates and keep their own bounded history.
 - Profiles: a service-owned, permission-restricted store reached through the
   local API (CL-12, CL-24).
-- Profile form: a profile is a named, versioned set of the same validated
-  `connect`/`serve` run options (without `--control-socket`, `--state-dir`,
-  `--runtime-model`). Keys stay files the options name; typed editors
-  (CL-19) can follow later.
+- The profile form edits versioned Common and Hub connection or server
+  options. It keeps separate drafts for Common, Hub client and Hub server.
+  Switching back restores unfinished edits. The Hub client starts with
+  file defaults, including its carrier and engine. A second remote or
+  carrier requests paired lanes. Logical channel counts are independent.
+  Unlabelled options remain editable under Other options. The service
+  validates the complete plan against the selected file before activation.
 - Profile activation: in-process. One long-running service
   (`daemon --control-socket PATH --state-dir DIR`) owns the API, the store,
   devices/routes and keys, can start idle, and connects a stored profile as
@@ -326,9 +329,9 @@ queries; everything that changes state is a keyed operation.
 | Peers and sessions | `session list\|kick`, `member revoke --allow-key FILE` | `session_list`, keyed `session_kick`; revoke = keyed `profile` save + keyed `profile_connect` (replace) | implemented (1-to-1 server role; multi-client hub sessions use `l2tunnelctl hub status\|peers\|fdb\|kick\|unquarantine`) |
 | Events, export | `events`, `diagnostics export --output FILE [--include-addresses]` | `events`; the export is assembled client-side from read-only queries (no new action) | implemented |
 
-Note: SOCKS5 over TCP-proxy (`DGUI-08`), CSR recovery/MUX/flow counters
+Common provides SOCKS5 over TCP-proxy (`DGUI-08`), CSR recovery/MUX/flow counters
 (`MCSR-05`/`07`), and live make-before-break UDP carrier/cover switching
-(`DGUI-14`) are now implemented. Multi-client deployments (up to 1024 peers with
+(`DGUI-14`). Hub rejects requests for a SOCKS listener. Multi-client deployments (up to 1024 peers with
 per-peer `kick`/`unquarantine`) are served separately by
 [multi-client hub mode](multi-client-hub.md).
 
