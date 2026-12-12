@@ -437,6 +437,34 @@ Simultaneous device writes, real blocked peers, mixed-version sessions and
 carrier throughput remain open. A direct owner substitution would change
 native completion semantics and adds CPU work in this workload.
 
+#### Verification at `c58e787`
+
+* `python3 tools/check.py` passed with the optimized serial settings above.
+  The Linux workspace recorded 3,167 passing Rust test executions, six
+  ignored and no failures. The simulator recorded 1,895 tests and two
+  subtests passing. This run and the release build include the seven
+  existing working-tree edits. The previously intermittent debug TLS and
+  shutdown cases remain separate from the repaired membership fixture.
+* A clean `git archive c58e787` passed 80 focused runtime tests and all
+  301 active Common and Aligned library tests (one ignored), including
+  loopback coverage. Offline `cargo check` passed for `l2tunnel-windows`
+  on `x86_64-pc-windows-gnu` and `l2tunnel-android` on `aarch64-linux-android`.
+  Android still emitted the same 31 client-core warnings. These were
+  cross-checks without device execution.
+* `cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+  passed. Both hashes matched `release-owner2.sha256` in the local evidence
+  directory. The two commands below exited 1 before any cells started.
+  The host's no-new-privileges setting prevented sudo elevation in both
+  cases. Both namespace lists were empty. No throughput or classification
+  conclusion follows from these attempts.
+
+```sh
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm12v3 \
+  --output-dir work/common-hub-migration-20261212/ogfw-owners2
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261212/speed-owners2
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
