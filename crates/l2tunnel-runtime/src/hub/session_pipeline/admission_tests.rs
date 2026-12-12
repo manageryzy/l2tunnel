@@ -107,6 +107,9 @@ fn direct_admission_is_bounded_and_never_queues_partial_fragments() -> io::Resul
 fn synthetic_load_shares_mux_budget_and_never_starves_management() -> io::Result<()> {
     let (mut a, _) = pair(HubDataPlaneMode::Direct)?;
     a.pacer.set_rate(8000, 0);
+    // Model earlier traffic consuming all but one byte of the initial
+    // burst. The next frame can borrow once, irrespective of burst tuning.
+    a.pacer.charge(0, a.pacer.burst_bytes as usize - 1);
     let msg = HubControlMsg::TunnelTest {
         test_id: 12,
         kind: 3,
@@ -127,7 +130,7 @@ fn synthetic_load_shares_mux_budget_and_never_starves_management() -> io::Result
         n += 1;
         assert!(n <= 32);
     }
-    assert!((1..32).contains(&n));
+    assert_eq!(n, 1);
     assert!(a.try_queue_control(&HubControlMsg::MetersRequest { req_id: 17 }));
     let frame = a
         .poll_outbound(1)

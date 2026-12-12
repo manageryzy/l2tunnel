@@ -222,6 +222,12 @@ fn typed_setup_reasons_do_not_infer_authentication_from_io_kind() {
 
 #[tokio::test]
 async fn observed_admission_failure_preserves_noop_wire_and_original_bound() -> Result {
+    establish::ADMISSION_UNIX_SECS
+        .scope(1_797_093_298, compare_admission_wire())
+        .await
+}
+
+async fn compare_admission_wire() -> Result {
     for appearance in [cover::Appearance::QuicLike, cover::Appearance::MediaLike] {
         let (a, b, path) = sockets().await?;
         let mut config = config(path, appearance, true, false)?;

@@ -282,6 +282,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   raw selections. The separate Hub service speed assertion failed once
   during concurrent checks and passed three unchanged isolated replays.
 
+* Phase 0 follow-up, FIX-07. The [paced probe fixture](../crates/l2tunnel-runtime/src/hub/session_pipeline/admission_tests.rs)
+  assumed the working tree's smaller burst. A clean source archive showed
+  that 32 probes fit the committed 64 KiB burst. The test now charges the
+  initial burst down to one byte and checks exactly one send before blocking.
+  Both trees passed. The [admission wire fixture](../crates/l2tunnel-runtime/src/secure_udp/diagnostics_tests.rs)
+  captured two otherwise identical admissions at consecutive Unix seconds
+  1797093298 and 1797093299. A test-only task-local timestamp keeps their
+  authenticated input identical. Twelve consecutive Linux loopback runs
+  passed the full byte comparison. Production time and deadlines are unchanged.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

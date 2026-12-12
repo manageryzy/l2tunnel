@@ -2200,7 +2200,19 @@ fn gate_packet(
     body[1..].copy_from_slice(frame);
     Ok(setup.config.cover.encode(metadata(number), &body, output)?)
 }
+
+#[cfg(test)]
+tokio::task_local! {
+    // Byte comparisons of independent admissions need one authenticated
+    // timestamp. Tokio's paused monotonic clock does not freeze SystemTime.
+    pub(super) static ADMISSION_UNIX_SECS: u64;
+}
+
 fn unix_now_secs() -> u64 {
+    #[cfg(test)]
+    if let Ok(seconds) = ADMISSION_UNIX_SECS.try_with(|seconds| *seconds) {
+        return seconds;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
