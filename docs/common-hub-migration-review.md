@@ -2,11 +2,15 @@
 
 2026-12-12 · Design proposal for [FIX-07](implementation-checklist.md) · Linux working tree based on `d62e9e292029ee27c3f285c37a989bf37c282dd5` (workspace version 0.3.4)
 
+This review preserves the original findings and line numbers. For subsequent
+fixes, module moves and remaining evidence, see the [migration ledger](implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
+and [current scope](implementation-status.md).
+
 **Keep two deployment modes. Share the machinery for one authenticated peer.** Keep the current Common and Hub wire protocols, configuration formats and defaults during the migration. Consolidate operation handling, resource accounting and record execution behind them. Keep Hub responsible for peer admission and forwarding between ports. Keep the explicit TCP proxy in Common.
 
 Start with failures that a refactor could otherwise preserve. The most urgent one is a Hub switch that can leave two healthy pipelines on different epochs after a temporary outage. The next useful deletion is three copies of Common setup logic. Renaming the entire `secure_udp` tree, replacing every carrier loop at once, or making P2P a one-peer Hub would mix compatibility, correctness and performance changes in one rollout.
 
-## What runs today
+## What ran at the baseline
 
 Paths below are relative to the repository. **C** means `crates/l2tunnel-client-core/src`, **R** means `crates/l2tunnel-runtime/src`, **P** means `crates/l2tunnel/src`. Line numbers refer to the reviewed files. The working tree had concurrent changes in Hub and Swift. No product code was changed for this review.
 

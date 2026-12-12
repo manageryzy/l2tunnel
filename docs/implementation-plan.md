@@ -7,67 +7,37 @@ checks and separately qualified upstream comparisons. `P-kcp-like-l2` is additiv
 existing FEC modes, the pinned `P-kcp-baseline`, management, platforms and the
 single-flow throughput target retain their original requirements.
 
-Status: compact Common cutover and multi-client hub mode are active and verified
-on Linux, Android Compose `VpnService` is live-verified on Android 12 & 15
-emulators, and the Windows multi-profile service/GUI/TAP/VXLAN host is
-cross-compiled (`x86_64`/`aarch64`) with a live x64 Wintun test; formal native
-Windows/Android hardware qualification and remaining parity gates stay tracked in
-[docs/implementation-checklist.md](implementation-checklist.md) and
-[docs/implementation-status.md](implementation-status.md). Removing an obsolete
-entry never counts as implementing its replacement.
+Use [implementation status](implementation-status.md) for current support
+and platform qualification. The [architecture](architecture.md#common-record-geometry)
+defines the current record costs. The [compact cutover](modules/compact-wire-cleanup.md#evidence-and-remaining-work)
+records earlier removals.
 
-The owner-authorized [compact cutover](modules/compact-wire-cleanup.md) removed
-obsolete standalone entry points and legacy wire encoders (Git retains their
-history). **Common per-flow transparent TUN active credit** remains pending
-(session-level receiver credit `L2CR` is implemented and active across Common
-profiles), alongside **fresh-DH integration with the Compact owner** and
-**native Windows/Android device qualification**.
-
-Current Common Records use a five-byte kind/reader and packet-number prefix.
-Data protection adds a 16-byte ChaCha20-Poly1305 tag by default (21 bytes total),
-a 32-byte HMAC-SHA256 tag (37 bytes), or an explicitly selected four-byte CCM tag
-or unkeyed CRC32C check (9 bytes). Management and recovery feedback use their
-independent full-tag domain (21 bytes). Raw IPv4/TCP adds 40 bytes (plus 5 bytes
-with `--udp-cover tls-like`). Selected Block FEC systematic records transmit
-only their exact original length-prefixed source extent, and Rolling/Research/
-sliding repairs serialize the maximum encoded source extent in their support.
-
-Use the [implementation checklist](implementation-checklist.md) as the durable
-progress ledger. Detailed FC, MG, VX, UDP and CL checklists cover TUN active
-flow control, QoS, internal L2 management, VXLAN, carrier covers and GUI/CLI
-work. Update checkbox evidence and capability status with every implementation
-change. All 49 entries in `config/mode-catalog.toml` (`48 planned`, `1 implemented`:
-`kcp-like-l2`), full SW-11, native/platform, raw-kernel, resource,
-protocol-identification and measured QoS/performance gates remain in scope. See
-[implementation status](implementation-status.md) and
-[compact-wire-cleanup.md](modules/compact-wire-cleanup.md#evidence-and-remaining-work).
+Follow the [Common P2P and Hub v2 migration](common-hub-migration-review.md)
+one change at a time. Record evidence against the stable IDs in the
+[implementation checklist](implementation-checklist.md) and its FC, MG,
+VX, UDP and CL task lists. Keep the [simulator parity requirements](mode-parity.md),
+full SW-11, native platform, raw kernel, resource, protocol identification
+and measured QoS and performance gates open until their individual criteria pass.
 
 ## Target architecture and migration scope
 
-The approved target is a fixed point-to-point tunnel between an owner's client
-and server. A reusable common inner secure session must provide peer authentication,
-key exchange, record protection, replay defense, rekeying and authenticated
-management across every selected carrier, including TCP/HTTPS. This is a
-WireGuard-like separation of responsibilities, not a decision to use WireGuard's
-wire protocol, a particular library, provisioning scheme, packet format or cipher
-negotiation. Those contracts remain open in the
-[secure-session design and SEC-01..SEC-12 ledger](modules/secure-session.md).
-Account systems and external identity providers are not assumed by the 1-to-1
-point-to-point design; optional multi-client hub deployments (up to 1024
-explicitly provisioned peers across mixed carriers with forced-VNI VXLAN / L2
-switch / strict-RPF L3 routing) are provided separately by
-[multi-client hub mode](modules/multi-client-hub.md).
+Common targets a fixed point-to-point tunnel between controlled endpoints.
+It requires no account service. [Hub v2](modules/multi-client-hub.md) adds
+separately provisioned peers and L2, VXLAN or strict-RPF L3 forwarding.
+Keep the two wire protocols and their public configuration formats independent.
 
-The operator selects the outer carrier/cover independently of the data algorithm:
-OpenVPN-like UDP, QUIC header cover, minimal RTP audio/video-like UDP, or the
-original HTTPS TCP/TLS-to-raw path. Swift provides packing, ordering and recovery
-inside the selected carrier; it is not an independent default carrier. Its
-existing AEAD behavior must survive moving security into the common session.
-All other recovery, codec, packed, rolling, proxy and 49 catalog-parity requirements
-remain in scope, including SW-11 switching between Swift and other record profiles.
-QUIC header cover does not require the native QUIC congestion controller. Existing
-genuine QUIC remains a separate implemented transport/reference capability. The
-RTP cover is a minimal media-like encapsulation, not full WebRTC.
+The [secure-session ledger](modules/secure-session.md#current-source-and-evidence)
+tracks peer authentication, key exchange, record protection, replay defense,
+rekeying and authenticated management on the selected carrier. Preserve
+those guarantees when extracting per-peer execution. A fresh authentication
+does not establish state-retaining recovery or timed fresh-DH rekeying.
+
+Select the outer carrier and cover independently of the record algorithm,
+subject to the [carrier inventory](modules/multi-client-hub.md#client-carrier-inventory)
+and negotiated capabilities. Swift supplies packing, ordering and recovery.
+Keep genuine QUIC distinct from a QUIC header cover and media-like UDP
+distinct from a full WebRTC stack. The SW-11 profile switching and simulator
+parity requirements still apply.
 
 Carrier handshake, common inner authentication, data and management continue on
 the same carrier connection or UDP socket and five-tuple. Separate TCP/TLS
@@ -79,8 +49,8 @@ compatibility profile; it does not satisfy that raw requirement. Each cover need
 its own explicit wire/handshake contract and parser validation. Parseability,
 endpoint interoperability and measured ISP classification remain separate claims.
 
-Default automatic recovery is required with bounded timers, retained state and
-retry work. A temporary outage retains bounded logical session, delivery and
+The CL-38 target requires automatic recovery with bounded timers, retained state and
+retry work. During an outage, the target retains bounded session, delivery and
 recovery state for authenticated reconciliation. Peer restart requires fresh
 authentication and a new cryptographic session; never blindly replay old-session
 packets or reuse their nonces. State retention, expiry, terminal failure and any

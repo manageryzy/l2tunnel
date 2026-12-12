@@ -5,22 +5,23 @@ recovery policy inside Common. It reuses native framing, packing, authentication
 carrier ownership and management; it is not another carrier or a new default.
 Its upstream KCP comparison and native performance qualification remain separate.
 
-Status: current-format cutover and verification in progress. Public Rust
-protocol libraries remain independent of OS handles, clocks and async runtimes.
-Swift and other record algorithms operate inside the selected same-owner carrier;
-they are not independent connection defaults. Existing Linux component and
-user-space integration receipts have finite scope.
+## Session boundaries
 
-The owner-authorized [compact cutover](modules/compact-wire-cleanup.md) removed
-obsolete production entry points and wire encoders (Git retains their history).
-**Common per-flow transparent TUN active credit** remains pending (session-level
-receiver credit `L2CR` is implemented and live across all Common profiles; see
-[receiver-credit.md](modules/receiver-credit.md)); **native Windows/Android
-device qualification** and **fresh-DH integration with the Compact owner** also
-remain open (Windows multi-profile service + Wintun/TAP/VXLAN + GUI has a live
-x64 Wintun test, and Android `l2tunnel-android-service` + Jetpack Compose
-`VpnService` app is emulator-verified on Android 12 & 15). No full mode or
-platform gate closes through deletion.
+Common P2P owns a single authenticated peer and its record bank. Hub v2
+authenticates each peer separately, selects the forwarding domain and owns
+peer registration and lane lifetimes. A shared record algorithm does not
+imply compatible handshakes, packet numbers or transition messages.
+For current support and qualification, see [implementation status](implementation-status.md).
+The [migration ledger](implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
+tracks changes since the [baseline review](common-hub-migration-review.md).
+
+Public Rust protocol libraries consume injected time and packet bytes.
+The runtime owns I/O.
+Swift and other record algorithms run inside the selected carrier. Common
+[receiver credit](modules/receiver-credit.md) applies to the session. It
+does not own the TCP window of a transparent TUN flow.
+
+## Common record geometry
 
 Current Common Records use a five-byte kind/reader and packet-number prefix.
 Data protection adds a 16-byte ChaCha20-Poly1305 tag by default (21 bytes total),
@@ -28,8 +29,8 @@ a 32-byte HMAC-SHA256 tag (37 bytes), or an explicitly selected four-byte CCM ta
 or unkeyed CRC32C check (9 bytes). Management and recovery feedback use their
 independent full-tag domain (21 bytes). Proxy records carrying lifecycle or
 credit controls use the strong authenticated-data arm when ordinary data selects
-a short check. These are record costs: algorithm union fields, packing, fragments
-and the selected carrier remain additional. Raw IPv4/TCP adds 40 bytes, giving
+a short check. Algorithm union fields, packing, fragments and the selected carrier
+add to these record costs. Raw IPv4/TCP adds 40 bytes, giving
 49, 61 or 77 bytes before algorithm fields for the respective data selections
 (plus 5 bytes when `--udp-cover tls-like` is enabled); its bootstrap geometry is
 separate. Genuine TLS and QUIC retain their mandatory outer protection and
@@ -40,8 +41,10 @@ length-prefixed source extent (the receiver restores omitted zero tails);
 Rolling, Research, and sliding repairs serialize the maximum encoded source
 extent in their complete support. Common configuration/catalog domains are v5.
 
-The shared CLI/GUI service keeps requested and observed configuration separate:
-local API v5 (`l2tunnel-client-core::local`) serves async keyed operations,
+## Client service
+
+The shared CLI/GUI service separates requested and observed configuration.
+Local API v5 (`l2tunnel-client-core::local`) serves async keyed operations,
 bounded events, profiles, `l2tunnel://v1/connect` share URIs, GeoIP/ASN redirect
 rules, host devices/routes, live tuning (`tuning_get` / `tuning_switch` across
 Swift/Aligned/Packed), authenticated live speed-budget tuning (`rate_budget_set`,
@@ -235,28 +238,37 @@ amount of earned byte credit. Production Common path authentication and
 joining remain a separate integration requirement.
 [Measured qualifications and open policies](modules/frame-channel-experiment.md#native-delivery-order-and-sender-pacing-in-the-linux-path-bundle).
 
-The 2026-11-13 owner discussion confirmed a fixed point-to-point deployment for
-studying tunnel transport and QoS between controlled endpoints. The target uses
-one shared internal secure-session protocol across explicitly selected carriers,
-including TCP/HTTPS-like. Swift remains a packing/recovery algorithm inside it.
-The owner preferred lightweight WireGuard-like authentication and session lifecycle,
-while retaining Swift's encrypted and authenticated data. The preceding TLS-based
-bootstrap is the integration boundary being replaced; data security is retained.
+### Common and Hub ownership
 
-The [secure-session contract](modules/secure-session.md) separates those confirmed
-requirements from unselected dependencies, wire formats, key/provisioning APIs,
-timeout values and migration policies. Its SEC-* parent gates remain open. The
-following are evidence boundaries, not a declaration that the target is running:
+The 2026-11-13 [secure-session specification](modules/secure-session.md)
+records the original point-to-point requirements. Common runs that session
+on the selected carrier. A TLS carrier may protect the outer connection
+while the inner session authenticates the peer and its management traffic.
+The [subsystem summary](implementation-status.md#implemented-subsystems)
+and [qualification gates](implementation-status.md#open-qualification-gates)
+track the current implementation and the limits of its evidence.
 
-| Area | Current evidence | Target gap |
+| Responsibility | Common P2P | Hub v2 |
 | --- | --- | --- |
-| Pure protocol libraries | Typed bounded engines with injected time/I/O: reserved Swift/Aligned/Packed/Compact/Rolling/Striped/Research owners, Pipeline/MUX, two-slot Bank, session receiver credit (`L2CR`), CSR meters, and in-process `smoltcp` tunnel tests. | Complete nested/external allocator qualification and full selected-runtime acceptance; preserve pure boundaries across carriers. |
-| Swift | Common record profile running over UDP (`quic-like`, `media-like`, `tls-like`, `openvpn-like`), `raw-packet`, `tcp`, and `quic`, with SIMD GF(2^8), base-first rotating gap requests, tighter RTT retries, and HoL retry protection. Real-kernel Linux netns TUN sweeps (`work/high-bdp-20261125/RESULTS.md`, 70 ms / 15% loss) pass `100/10` (81.8%), `200/20` (79.7%), and `300/30` (73.4%), and characterize the single-core CPU ceiling at `500/50`–`1000/100` (`224–238 Mbit/s`). | Multi-core scaling past the single-core CPU ceiling, state-retaining outage recovery, and full SW-11 parity. |
-| Common record runtime | Sole Tokio loop (`l2tunnel-runtime::secure_udp`) with reserved Bank, `L2CR` receiver credit, live tuning + dynamic MTU (up to `9000 B` internal over `1400 B` wire), live speed-budget (`RateBudgetV1`), live make-before-break UDP cover switching (`CarrierSwitchV1`), SOCKS5 over TCP-proxy, CSR meters (`MetersV1`), tunnel tests (`TunnelTestV1`), bounded auto-recovery (fresh-auth), 80-cell OpenGFW lab, and multi-client hub (`l2tunnel-runtime::hub`, up to 1024 peers). | Complete resource/fault/lifecycle matrices, state-retaining outage recovery, fresh-DH rekey integration, cross-protocol live carrier migration (`UDP <-> TCP/TLS <-> QUIC`), and multi-core 1-to-1 scaling. |
-| Genuine QUIC | Maintained Quinn QUIC connection (`--carrier quic`, `--server-pin`) with `TunnelBbr` congestion control, UDP GSO disabled (`enable_segmentation_offload(false)`), and RFC 9221 `DATAGRAM` Swift FEC integrated into Common and multi-client hub (`57–73 Mbit/s` DL / `6.7–6.9 Mbit/s` UL on `100/10 Mbps, 70 ms RTT, 10% loss` single-stream Linux netns). | Distinct from appearance-only `quic-like` UDP; outer ACK/probe overhead remains slightly higher than raw UDP cover carriers. |
-| OpenVPN-like UDP | Standard outer handshake/control layout (`l2tunnel-openvpn-wire`, `l2tunnel-openvpn`, `--server-pin`) composed with the Common inner session on one UDP socket, with Linux TAP/TUN and OpenGFW evidence. | Complete fault/resource matrices, unmodified dissector audit, and full ISP qualification. |
-| HTTPS / Raw TCP / TCP Capsule | `l2tunnel-https` (TLS/HTTP2), `raw-packet` TCP-to-raw Common carrier (`--sni`, `--server-pin`, synchronous fast-path send, optional `--udp-cover tls-like`), and `--carrier tcp` single-connection zero-`iptables` raw TCP capsule (real TCP+TLS 1.3+Noise handshake, then BPF-silenced `TcpStream` + `SOCK_RAW` `0x17 0x03 0x03 <len>` TLS 1.3 Application Data cover + inner Noise AEAD, reaching `69–76 Mbit/s` DL / `6.2–7.6 Mbit/s` UL at `100/10 Mbps, 70 ms RTT, 10% loss`) with automatic kernel TLS 1.3 fallback when unprivileged, non-Linux, IPv6, or peering with legacy `v0.3.0` hubs. | General-path NAT/firewall/middlebox feasibility and cross-platform raw packet ownership. |
-| Platforms | Linux TAP/TUN/VXLAN + multi-client hub + `l2tunnel-linux-gui` verified locally. Windows multi-profile service + Wintun L3 + TAP-Windows6 L2 + driverless VXLAN L2 + DPAPI + IP Helper routes + named-pipe API v5 + UAC auto-install + `l2tunnel-windows-gui` cross-compiled (`x86_64`/`aarch64`) with a live x64 Wintun test. Android `l2tunnel-android-service` (`ScmRights` FD broker) + Jetpack Compose Material 3 `clients/android` `VpnService` app live-verified on Android 12 & 15 emulators. | Formal Windows `Verify-L2TunnelWindows.ps1` / TAP & VXLAN / ACL / ARM64 receipts and physical Android device runs (`CL-35`, `TEST-14`). |
+| Authentication and admission | Selected carrier setup and the Common peer contract | Peer registry, domain and lane assignment, per-peer policy |
+| Packet ownership | Reserved record bank, native delivery confirmation and session credit | Per-lane pipeline, logical MUX and forwarding fabric |
+| Change of record profile | Common prepare, drain, commit and retire transaction | Negotiated [Hub epoch and drain rules](modules/multi-client-hub.md#hub-v2-transition-limits) |
+| Swift packing | Ordered channels with per-channel header records | Swift sender and receiver with optional negotiated LZ4 framing |
+| Endpoint TCP window | Explicit TCP proxy can terminate TCP legs | Endpoint TCP stack retains ownership |
+
+The [offline comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity.rs)
+exercises a shared Aligned or Packed endpoint under Hub geometry. Sending
+Common Swift literals to an uncompressed Hub peer would expose the literal
+tag as part of the Ethernet address. Keep the wire adapter specific to
+each mode and authenticate each outgoing record once.
+
+**Historical measurements.** The earlier architecture review recorded
+single-stream Linux namespace results at 100/10 Mbit/s, 70 ms RTT and
+10% loss. Genuine QUIC with Swift FEC measured 57–73 Mbit/s down and
+6.7–6.9 Mbit/s up. TCP capsule measured 69–76 Mbit/s down and 6.2–7.6
+Mbit/s up. The [Swift results](implementation-status.md#implemented-subsystems)
+use a different loss model and stream count. These observations predate
+the Common and Hub migration.
 
 The owner relaxed QUIC-like to header appearance without native QUIC data ACK or
 congestion semantics, and added minimal audio/video media (`media-like`) and

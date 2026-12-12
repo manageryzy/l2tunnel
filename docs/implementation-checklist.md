@@ -265,6 +265,13 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   The [transaction owner](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
   still uses the methods. No public library, URI reader or profile was retired.
 
+* Phase 6, FIX-07 documentation. [Implementation status](implementation-status.md#common-p2p-and-hub-v2-migration)
+  summarizes current scope. [Architecture](architecture.md#common-and-hub-ownership)
+  identifies the owners and the [plan](implementation-plan.md) links to those
+  sources. The [original review](common-hub-migration-review.md) preserves the
+  baseline line numbers and observations. Historical benchmark values remain
+  distinct from this revision's test evidence.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

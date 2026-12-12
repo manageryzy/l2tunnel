@@ -12,6 +12,16 @@ all-carrier native qualification, and public ISP classification studies remain
 open. Priority blocking items are tracked at the top of
 [docs/implementation-checklist.md](implementation-checklist.md#blocking-behavior-corrections--execute-before-new-feature-work).
 
+## Common P2P and Hub v2 migration
+
+The [two modes](architecture.md#common-and-hub-ownership) share carrier
+selection and client service code. Hub has its own peer registry, forwarding
+fabric, session control and wire framing. The [migration ledger](implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
+records the switch, admission, tuning and lifecycle fixes. Aligned and
+Packed owner comparisons are offline tests. Swift packing differs across
+the two modes. Live owner replacement and performance qualification remain
+open.
+
 ## Implemented subsystems
 
 | Subsystem | Status | Scope & key references |
