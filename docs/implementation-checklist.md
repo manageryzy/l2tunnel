@@ -72,6 +72,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   20/80 Mbit/s](../crates/l2tunnel-runtime/src/hub/tests.rs). These are
   negotiated values. Paired outcomes and full platform qualification remain open.
 
+* Phase 1, HUB-PAR-01/04 paired operation outcomes. The
+  [client operations](../crates/l2tunnel-runtime/src/hub/client_operations.rs)
+  share a queue and reply deadline across both lanes and serialize mutations.
+  The API reports a downlink refusal after primary confirmation as
+  `PartialLaneUpdate` and interrupts that downlink. An already interrupted pair
+  can use `live_tune_primary` explicitly. The [Linux tests](../crates/l2tunnel-runtime/src/hub/tests.rs)
+  cover paired rates, a downlink refusal, surviving primary control and a full
+  command queue. The combined control and Hub runtime filter passed 102 cases.
+  A common deadline and failure report do not establish a two-lane atomic commit.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

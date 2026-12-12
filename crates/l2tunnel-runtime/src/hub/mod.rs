@@ -4,6 +4,9 @@
 //! authenticated NAT roaming, atomic session replacement, and pluggable L2/VXLAN/L3
 //! fabrics.
 
+mod client_operations;
+pub use client_operations::PartialLaneUpdate;
+
 /// Pluggable L2/VXLAN/L3 server data-plane fabric.
 pub mod fabric;
 /// Full-packet obfuscated UDP (`udp-obfs`) wire framing for Hub v2.
@@ -3598,6 +3601,7 @@ pub struct HubClientConfig {
 
 #[derive(Clone)]
 struct HubClientLaneMeta {
+    update_lock: Arc<tokio::sync::Mutex<()>>,
     carrier: ActiveCarrier,
     remote: SocketAddr,
     cid: SessionCid,
@@ -3757,225 +3761,6 @@ impl HubClientControl {
             .map_err(|_| io::Error::other("hub client roam reply dropped"))?
     }
 
-    /// Live-tune FEC ratio, LZ4 compression, internal/path MTU, and wire rate budget.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn live_tune(
-        &self,
-        fec_num: u16,
-        fec_den: u16,
-        compression: HubCompression,
-        device_mtu: u16,
-        path_mtu: u16,
-        rate_budget_bps: u64,
-        timeout: Duration,
-    ) -> io::Result<HubNegotiatedProfile> {
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::LiveTune {
-                fec_num,
-                fec_den,
-                compression,
-                device_mtu,
-                path_mtu,
-                rate_budget_bps,
-                reply,
-            })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        let applied = tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub live tuning timed out"))?
-            .map_err(|_| io::Error::other("hub live tuning reply dropped"))??;
-        if let Some(sec) = &self.secondary
-            && sec.telemetry.termination().is_none()
-        {
-            let (sreply, srx) = oneshot::channel();
-            if sec
-                .cmd_tx
-                .send(HubClientCommand::LiveTune {
-                    fec_num: applied.fec_numerator,
-                    fec_den: applied.fec_denominator,
-                    compression: applied.compression,
-                    device_mtu: applied.device_mtu,
-                    path_mtu: applied.path_mtu,
-                    rate_budget_bps: applied.rate_budget_bps,
-                    reply: sreply,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
-            }
-        }
-        Ok(applied)
-    }
-
-    /// Request independent live send and receive wire rate budgets (in bits/s).
-    ///
-    /// Fails closed with `io::ErrorKind::Unsupported` if `send_rate_bps != receive_rate_bps`
-    /// and the negotiated peer lacks `capabilities::ASYMMETRIC_RATE_BUDGET`.
-    pub async fn set_rate_budget(
-        &self,
-        send_rate_bps: u64,
-        receive_rate_bps: u64,
-        timeout: Duration,
-    ) -> io::Result<(u64, u64)> {
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::SetRateBudget {
-                send_rate_bps,
-                receive_rate_bps,
-                reply,
-            })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        let applied = tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub rate budget timed out"))?
-            .map_err(|_| io::Error::other("hub rate budget reply dropped"))??;
-        if let Some(sec) = &self.secondary
-            && sec.telemetry.termination().is_none()
-        {
-            let (sreply, srx) = oneshot::channel();
-            if sec
-                .cmd_tx
-                .send(HubClientCommand::SetRateBudget {
-                    send_rate_bps: applied.0,
-                    receive_rate_bps: applied.1,
-                    reply: sreply,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
-            }
-        }
-        Ok(applied)
-    }
-
-    /// Live-switch the active cataloged record family (`Direct`, `SwiftArq`, `SwiftFec`,
-    /// `Aligned`, `Packed`) and per-direction logical MUX layout using authenticated epochs,
-    /// digests, and drain barriers without reconnecting.
-    pub async fn switch_record_profile(
-        &self,
-        spec: HubRecordProfileSpec,
-        timeout: Duration,
-    ) -> io::Result<(u32, HubNegotiatedProfile)> {
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::SwitchRecordProfile { spec, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        let applied = tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub record switch timed out"))?
-            .map_err(|_| io::Error::other("hub record switch reply dropped"))??;
-        if let Some(sec) = &self.secondary
-            && sec.telemetry.termination().is_none()
-        {
-            let (sreply, srx) = oneshot::channel();
-            if sec
-                .cmd_tx
-                .send(HubClientCommand::SwitchRecordProfile {
-                    spec,
-                    reply: sreply,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), srx).await;
-            }
-        }
-        Ok(applied)
-    }
-
-    /// Query remote Hub server CSR metrics for this peer.
-    pub async fn request_remote_meters(&self, timeout: Duration) -> io::Result<HubPeerMetrics> {
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::RemoteMeters { reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub remote meters timed out"))?
-            .map_err(|_| io::Error::other("hub remote meters reply dropped"))?
-    }
-
-    /// Switch active UDP cover appearance (`quic-like` <-> `media-like` <-> `tls-like`) live.
-    pub async fn switch_udp_cover(
-        &self,
-        appearance: Appearance,
-        timeout: Duration,
-    ) -> io::Result<()> {
-        if !self.primary.is_udp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "live UDP cover switching is only supported for UDP hub clients",
-            ));
-        }
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::SwitchUdpCover { appearance, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub cover switch timed out"))?
-            .map_err(|_| io::Error::other("hub cover switch reply dropped"))?
-    }
-
-    /// Execute an in-band tunnel ping test without touching TUN/TAP.
-    pub async fn tunnel_ping(
-        &self,
-        count: u32,
-        timeout: Duration,
-    ) -> io::Result<HubTunnelPingResult> {
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::TunnelPing { count, reply })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub tunnel ping timed out"))?
-            .map_err(|_| io::Error::other("hub tunnel ping reply dropped"))?
-    }
-
-    /// Execute an in-band tunnel speed test (`upload = true` or `download = false`).
-    pub async fn tunnel_speed_test(
-        &self,
-        upload: bool,
-        duration: Duration,
-        timeout: Duration,
-    ) -> io::Result<HubTunnelSpeedResult> {
-        let duration_ms = u64::try_from(duration.as_millis())
-            .unwrap_or(2000)
-            .clamp(100, 10_000);
-        let (reply, rx) = oneshot::channel();
-        self.primary
-            .cmd_tx
-            .send(HubClientCommand::TunnelSpeedTest {
-                upload,
-                duration_ms,
-                reply,
-            })
-            .await
-            .map_err(|_| io::Error::other("hub client task stopped"))?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "hub tunnel speed test timed out")
-            })?
-            .map_err(|_| io::Error::other("hub tunnel speed test reply dropped"))?
-    }
-
     /// Explicitly interrupt only the paired downlink outer lane while keeping the primary
     /// control + uplink outer lane alive.
     pub fn interrupt_downlink(&self) -> io::Result<()> {
@@ -4047,6 +3832,7 @@ impl HubClient {
             assigned,
             port_handle,
             primary: HubClientLaneMeta {
+                update_lock: Arc::new(tokio::sync::Mutex::new(())),
                 carrier,
                 remote,
                 cid,

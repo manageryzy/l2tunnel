@@ -2819,6 +2819,23 @@ async fn hub_paired_two_connections_directional_data_and_single_reconnect_preser
     assert_eq!(alice.lane_binding().active_outer_connections, 2);
     assert!(alice.lane_binding().paired);
 
+    let budgets = alice
+        .set_rate_budget(20_000_000, 60_000_000, Duration::from_secs(3))
+        .await?;
+    assert_eq!(budgets, (20_000_000, 60_000_000));
+    let comp = alice
+        .secondary
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing downlink"))?;
+    let down = comp
+        .telemetry
+        .negotiated()
+        .ok_or_else(|| io::Error::other("missing downlink profile"))?;
+    assert_eq!(
+        (down.rate_budget_bps, down.receive_rate_budget_bps),
+        budgets
+    );
+
     let snap = server.snapshot().await?;
     assert_eq!(
         snap.peer_bindings.len(),
@@ -2979,6 +2996,74 @@ async fn hub_paired_two_connections_directional_data_and_single_reconnect_preser
 }
 
 #[tokio::test]
+async fn hub_paired_update_reports_downlink_refusal_and_retains_primary_control() -> io::Result<()>
+{
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("UDP port"))?;
+    let tcp = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("TCP port"))?;
+    let offer = HubClientOffer::for_carrier(ActiveCarrier::TcpTls);
+    let alice = HubClient::connect_pair(
+        fx.alice_udp_cfg(
+            udp,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        fx.alice_tcp_cfg(tcp, Some(offer)),
+    )
+    .await?;
+    // A lane that advertised support can still reject a specific command after preflight.
+    let mut control = alice.control();
+    let (tx, mut rx) = mpsc::channel(1);
+    control
+        .secondary
+        .as_mut()
+        .ok_or_else(|| io::Error::other("downlink"))?
+        .cmd_tx = tx;
+    let reject = async {
+        if let Some(HubClientCommand::SetRateBudget { reply, .. }) = rx.recv().await {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "injected refusal",
+            )));
+        }
+    };
+    let (result, responded) = tokio::join!(
+        control.set_rate_budget(10_000_000, 20_000_000, Duration::from_secs(3)),
+        tokio::time::timeout(Duration::from_secs(4), reject)
+    );
+    assert!(responded.is_ok());
+
+    let error = result
+        .err()
+        .ok_or_else(|| io::Error::other("reported success for partial update"))?;
+    assert!(
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<PartialLaneUpdate>())
+    );
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    let remote = alice.request_remote_meters(Duration::from_secs(3)).await?;
+    assert_eq!(remote.rate_budget_bps, 20_000_000);
+    assert_eq!(remote.receive_rate_budget_bps, 10_000_000);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while alice.downlink_termination().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("divergent downlink still running"))?;
+    alice.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn hub_lane_bindings_inspection_and_control_survives_downlink_interruption() -> io::Result<()>
 {
     let fx = ParityFixture::new()?;
@@ -3098,8 +3183,14 @@ async fn hub_lane_bindings_inspection_and_control_survives_downlink_interruption
     assert!(remote_meters.record_epoch >= 1);
     let ping = alice.tunnel_ping(2, Duration::from_secs(3)).await?;
     assert_eq!(ping.received, 2);
+    let rejected = alice.set_rate_budget(10, 20, Duration::from_secs(3)).await;
+    assert_eq!(
+        rejected.err().map(|e| e.kind()),
+        Some(io::ErrorKind::NotConnected)
+    );
     let tuned = alice
-        .live_tune(
+        .control()
+        .live_tune_primary(
             1,
             8,
             HubCompression::None,
