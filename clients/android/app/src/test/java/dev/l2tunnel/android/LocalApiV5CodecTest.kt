@@ -12,6 +12,17 @@ import java.io.IOException
 
 class LocalApiV5CodecTest {
     @Test
+    fun hubRatesUseBothNegotiatedDirectionsAndConvertBitsOnlyOnce() {
+        for (source in listOf("hub", "negotiated")) {
+            val negotiated = JSONObject().put("rate_budget_bps", 1000000).put("receive_rate_budget_bps", 24000000)
+            val status = JSONObject().put("observation", JSONObject().put(source, negotiated))
+            val view = LocalApiV5Codec.parseStatus(JSONObject().put("status", status).put("ok", true))
+            assertEquals(125000L, view.sendRateBytesPerSec)
+            assertEquals(3000000L, view.receiveRateBytesPerSec)
+        }
+    }
+
+    @Test
     fun roundTripsLengthDelimitedRequestAndStatusReply() {
         val reqBytes = LocalApiV5Codec.encodeRequest(JSONObject().put("command", "status"))
         val wire = ByteArrayOutputStream()

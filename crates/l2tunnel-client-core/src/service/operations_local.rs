@@ -468,7 +468,7 @@ impl Handle {
                     }
                 };
                 if let Some(hub) = hub_backend {
-                    return match hub.apply_tuning(&setting).await {
+                    return match hub.commands().apply_tuning(&setting).await {
                         Ok(_) => OperationReply {
                             status: Some(self.service_status()),
                             tuning: Some(Box::new(hub.tuning_view())),
@@ -515,7 +515,11 @@ impl Handle {
                 match target {
                     Err(code) => self.reply(false, code),
                     Ok(RateBackend::Hub(hub)) => {
-                        match hub.set_rate_budget(send_rate, receive_rate).await {
+                        match hub
+                            .commands()
+                            .set_rate_budget(send_rate, receive_rate)
+                            .await
+                        {
                             Ok(_) => OperationReply {
                                 status: Some(self.service_status()),
                                 ..self.reply(true, "ok")

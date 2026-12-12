@@ -188,6 +188,144 @@ pub(crate) struct HubClientBackend {
     recorded_termination: Mutex<Option<HubSessionTermination>>,
 }
 
+/// Shared Local API v5 Hub tuning projection for host and Android clients.
+pub fn hub_tuning_view(neg: Option<HubNegotiatedProfile>) -> TuningView {
+    let current = neg.map(|n| {
+        let repair = if n.fec_numerator == 0 || n.fec_denominator == 0 {
+            Repair::Off
+        } else {
+            Repair::Rate {
+                numerator: u32::from(n.fec_numerator),
+                denominator: u32::from(n.fec_denominator),
+            }
+        };
+        Setting {
+            repair,
+            device_mtu: n.device_mtu,
+            path_mtu: n.path_mtu,
+        }
+    });
+    let repairs = [
+        Repair::Off,
+        Repair::Rate {
+            numerator: 1,
+            denominator: 8,
+        },
+        Repair::Rate {
+            numerator: 1,
+            denominator: 4,
+        },
+        Repair::Rate {
+            numerator: 1,
+            denominator: 3,
+        },
+    ];
+    let device_mtus = [1500u16, 4096, 9000];
+    let path_mtus = [1280u16, 1400, 1500];
+    let mut choices = Vec::new();
+    for repair in repairs {
+        for device_mtu in device_mtus {
+            for path_mtu in path_mtus {
+                choices.push(Setting {
+                    repair,
+                    device_mtu,
+                    path_mtu,
+                });
+            }
+        }
+    }
+    TuningView::new(neg.is_some(), current, choices, None)
+}
+
+/// Validated Hub operations shared by the daemon and Android control sockets.
+pub struct HubCommands<'a> {
+    control: &'a HubClientControl,
+}
+
+impl<'a> HubCommands<'a> {
+    /// Bind commands to one authenticated client generation.
+    pub const fn new(control: &'a HubClientControl) -> Self {
+        Self { control }
+    }
+
+    /// Change the active UDP control lane cover.
+    pub async fn switch_carrier(&self, target: &str) -> Result<(), &'static str> {
+        let appearance = CoverSession::hub(Some(self.control))
+            .target(target)
+            .ok_or("unsupported_carrier")?;
+        self.control
+            .switch_udp_cover(appearance, Duration::from_secs(5))
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => "peer_timeout",
+                io::ErrorKind::WouldBlock => "busy",
+                io::ErrorKind::Unsupported => "unsupported_carrier",
+                _ => "peer_refused",
+            })
+    }
+
+    /// Apply the validated MTU and repair setting to the configured lanes.
+    pub async fn apply_tuning(
+        &self,
+        wanted: &TuningSetting,
+    ) -> Result<HubNegotiatedProfile, &'static str> {
+        let Some(cur) = self.control.negotiated_profile() else {
+            return Err("unsupported");
+        };
+        let (fec_num, fec_den) = parse_fec_ratio(&wanted.repair).map_err(|_| "invalid_setting")?;
+        if !(1280..=9000).contains(&wanted.device_mtu) || !(1200..=1500).contains(&wanted.path_mtu)
+        {
+            return Err("invalid_setting");
+        }
+        self.control
+            .live_tune(
+                fec_num,
+                fec_den,
+                cur.compression,
+                wanted.device_mtu,
+                wanted.path_mtu,
+                cur.rate_budget_bps,
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => "peer_timeout",
+                io::ErrorKind::WouldBlock => "busy",
+                _ => "peer_refused",
+            })
+    }
+
+    /// Accept Local API byte rates and return peer-confirmed directional bit rates.
+    pub async fn set_rate_budget(
+        &self,
+        send_rate_bytes_per_sec: u64,
+        receive_rate_bytes_per_sec: u64,
+    ) -> Result<(u64, u64), &'static str> {
+        if self.control.negotiated_profile().is_none() {
+            return Err("unsupported");
+        }
+        const MIN_BYTES_PER_SEC: u64 = 125_000; // 1 Mbps
+        const MAX_BYTES_PER_SEC: u64 = 1_250_000_000; // 10 Gbps
+        if !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&send_rate_bytes_per_sec)
+            || !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&receive_rate_bytes_per_sec)
+        {
+            return Err("invalid_rate");
+        }
+        let send_bps = send_rate_bytes_per_sec * 8;
+        let recv_bps = receive_rate_bytes_per_sec * 8;
+        self.control
+            .set_rate_budget(send_bps, recv_bps, Duration::from_secs(5))
+            .await
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::Unsupported => "unsupported",
+                io::ErrorKind::InvalidInput => "invalid_rate",
+                io::ErrorKind::TimedOut => "peer_timeout",
+                io::ErrorKind::WouldBlock => "busy",
+                _ => "peer_refused",
+            })
+    }
+}
+
 impl HubClientBackend {
     pub(crate) fn new(
         control: HubClientControl,
@@ -414,17 +552,7 @@ impl HubClientBackend {
     }
 
     pub(crate) async fn switch_carrier(&self, target: &str) -> Result<(), &'static str> {
-        let appearance = CoverSession::hub(Some(&self.control))
-            .target(target)
-            .ok_or("unsupported_carrier")?;
-        self.control
-            .switch_udp_cover(appearance, Duration::from_secs(5))
-            .await
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::TimedOut => "peer_timeout",
-                io::ErrorKind::Unsupported => "unsupported_carrier",
-                _ => "peer_refused",
-            })?;
+        self.commands().switch_carrier(target).await?;
         *self
             .carrier
             .lock()
@@ -433,110 +561,12 @@ impl HubClientBackend {
         Ok(())
     }
 
+    pub(crate) fn commands(&self) -> HubCommands<'_> {
+        HubCommands::new(&self.control)
+    }
+
     pub(crate) fn tuning_view(&self) -> TuningView {
-        let neg = self.control.negotiated_profile();
-        let current = neg.map(|n| {
-            let repair = if n.fec_numerator == 0 || n.fec_denominator == 0 {
-                Repair::Off
-            } else {
-                Repair::Rate {
-                    numerator: u32::from(n.fec_numerator),
-                    denominator: u32::from(n.fec_denominator),
-                }
-            };
-            Setting {
-                repair,
-                device_mtu: n.device_mtu,
-                path_mtu: n.path_mtu,
-            }
-        });
-        let repairs = [
-            Repair::Off,
-            Repair::Rate {
-                numerator: 1,
-                denominator: 8,
-            },
-            Repair::Rate {
-                numerator: 1,
-                denominator: 4,
-            },
-            Repair::Rate {
-                numerator: 1,
-                denominator: 3,
-            },
-        ];
-        let device_mtus = [1500u16, 4096, 9000];
-        let path_mtus = [1280u16, 1400, 1500];
-        let mut choices = Vec::new();
-        for repair in repairs {
-            for device_mtu in device_mtus {
-                for path_mtu in path_mtus {
-                    choices.push(Setting {
-                        repair,
-                        device_mtu,
-                        path_mtu,
-                    });
-                }
-            }
-        }
-        TuningView::new(neg.is_some(), current, choices, None)
-    }
-
-    pub(crate) async fn apply_tuning(
-        &self,
-        wanted: &TuningSetting,
-    ) -> Result<HubNegotiatedProfile, &'static str> {
-        let Some(cur) = self.control.negotiated_profile() else {
-            return Err("unsupported");
-        };
-        let (fec_num, fec_den) = parse_fec_ratio(&wanted.repair).map_err(|_| "invalid_setting")?;
-        if !(1280..=9000).contains(&wanted.device_mtu) || !(1200..=1500).contains(&wanted.path_mtu)
-        {
-            return Err("invalid_setting");
-        }
-        self.control
-            .live_tune(
-                fec_num,
-                fec_den,
-                cur.compression,
-                wanted.device_mtu,
-                wanted.path_mtu,
-                cur.rate_budget_bps,
-                Duration::from_secs(5),
-            )
-            .await
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::TimedOut => "peer_timeout",
-                _ => "peer_refused",
-            })
-    }
-
-    pub(crate) async fn set_rate_budget(
-        &self,
-        send_rate_bytes_per_sec: u64,
-        receive_rate_bytes_per_sec: u64,
-    ) -> Result<(u64, u64), &'static str> {
-        if self.control.negotiated_profile().is_none() {
-            return Err("unsupported");
-        }
-        const MIN_BYTES_PER_SEC: u64 = 125_000; // 1 Mbps
-        const MAX_BYTES_PER_SEC: u64 = 1_250_000_000; // 10 Gbps
-        if !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&send_rate_bytes_per_sec)
-            || !(MIN_BYTES_PER_SEC..=MAX_BYTES_PER_SEC).contains(&receive_rate_bytes_per_sec)
-        {
-            return Err("invalid_rate");
-        }
-        let send_bps = send_rate_bytes_per_sec.saturating_mul(8);
-        let recv_bps = receive_rate_bytes_per_sec.saturating_mul(8);
-        self.control
-            .set_rate_budget(send_bps, recv_bps, Duration::from_secs(5))
-            .await
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::Unsupported => "unsupported",
-                io::ErrorKind::InvalidInput => "invalid_rate",
-                io::ErrorKind::TimedOut => "peer_timeout",
-                _ => "peer_refused",
-            })
+        hub_tuning_view(self.control.negotiated_profile())
     }
 
     pub(crate) fn test_start(

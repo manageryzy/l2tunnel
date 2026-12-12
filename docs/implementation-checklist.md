@@ -159,6 +159,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   Android JVM suite passed, as did the Linux-hosted Rust Android loader
   fixture and Android Clippy. Native Android execution remains unqualified.
 
+* Phase 3, FIX-12 and CL-38. The daemon and Android share [Hub commands](../crates/l2tunnel-client-core/src/service/hub_backend.rs)
+  for carrier changes, tuning and directional budgets, and the same v5 tuning
+  view. Android rejects incomplete or out-of-range requests and reads both
+  budget directions. The 37 offline JVM tests, Linux-hosted Android socket
+  test, daemon Hub control fixture and workspace Clippy passed. The serial
+  Linux check also exposed a separate OpenVPN impaired-close timeout after
+  exact delivery. Five unchanged isolated replays passed. The first failure
+  is preserved in `work/common-hub-migration-20261212/check-inventory.log`.
+  Native Android lifecycle qualification remains open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -1,9 +1,8 @@
 use l2tunnel_client_core::carriers::CoverSession;
-use l2tunnel_client_core::hub_config::{
-    HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex, parse_fec_ratio,
-};
+use l2tunnel_client_core::hub_config::{HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex};
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
+use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_tuning_view};
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
@@ -1109,6 +1108,37 @@ fn parse_hub_tap_mac(text: &str) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
+async fn apply_hub_command(
+    telemetry: &HubTelemetry,
+    control: Option<&HubClientControl>,
+    command: local::OperationAction,
+) -> Result<(), &'static str> {
+    let commands = HubCommands::new(control.ok_or("not_running")?);
+    match command {
+        local::OperationAction::CarrierSwitch { target } => {
+            commands.switch_carrier(&target).await?;
+            telemetry.record_event("carrier_switch", &format!("switched UDP cover to {target}"));
+            *telemetry
+                .carrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+            telemetry.cover_switches.fetch_add(1, Ordering::Relaxed);
+        }
+        local::OperationAction::TuningSwitch { setting, .. } => {
+            commands.apply_tuning(&setting).await?;
+            telemetry.record_event("tuning", "applied Hub tuning");
+        }
+        local::OperationAction::RateBudgetSet {
+            send_rate,
+            receive_rate,
+        } => {
+            commands.set_rate_budget(send_rate, receive_rate).await?;
+        }
+        _ => return Err("unsupported"),
+    }
+    Ok(())
+}
+
 async fn serve_hub_local_api(
     path: PathBuf,
     app_uid: u32,
@@ -1194,6 +1224,9 @@ async fn serve_hub_local_api(
                                         "device_mtu": n.device_mtu,
                                         "path_mtu": n.path_mtu,
                                         "rate_budget_bps": n.rate_budget_bps,
+                                        "receive_rate_budget_bps": n.receive_rate_budget_bps,
+                                        "tx_mux_channels": n.tx_mux_channels,
+                                        "rx_mux_channels": n.rx_mux_channels,
                                         "use_quic_datagram": n.use_quic_datagram,
                                     })),
                                 )
@@ -1233,6 +1266,7 @@ async fn serve_hub_local_api(
                                     "carrier": cur_carrier,
                                     "rtt_micros": (pm.rtt_micros > 0).then_some(pm.rtt_micros),
                                     "selected_send_rate": (pm.rate_budget_bps > 0).then_some(pm.rate_budget_bps / 8),
+                                    "selected_receive_rate": (pm.receive_rate_budget_bps > 0).then_some(pm.receive_rate_budget_bps / 8),
                                     "wire": {
                                         "sent_bytes": pm.wire_tx_bytes.max(t.tx_bytes.load(Ordering::Relaxed)),
                                         "sent_packets": pm.wire_tx_packets.max(t.tx_packets.load(Ordering::Relaxed)),
@@ -1347,85 +1381,27 @@ async fn serve_hub_local_api(
                                 "carrier_switch": view,
                             })
                         }
-                        "carrier_switch" => {
-                            let target = action.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                            let app = CoverSession::hub(ctrl.as_ref()).target(target);
-                            match (ctrl.as_ref(), app) {
-                                (Some(c), Some(appearance)) => {
-                                    match c.switch_udp_cover(appearance, Duration::from_secs(5)).await {
-                                        Ok(()) => {
-                                            *t.carrier.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target.to_owned();
-                                            t.cover_switches.fetch_add(1, Ordering::Relaxed);
-                                            t.record_event("carrier_switch", &format!("switched UDP cover to {target}"));
-                                            serde_json::json!({ "version": 5, "ok": true, "code": "ok" })
-                                        }
-                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
-                                    }
-                                }
-                                (None, _) => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
-                                (_, None) => serde_json::json!({ "version": 5, "ok": false, "code": "invalid_target" }),
-                            }
-                        }
                         "tuning_get" => {
                             let neg = ctrl.as_ref().and_then(HubClientControl::negotiated_profile);
-                            let current = neg.map(|n| {
-                                let repair = if n.fec_numerator == 0 || n.fec_denominator == 0 {
-                                    "off".to_owned()
-                                } else {
-                                    format!("{}/{}", n.fec_numerator, n.fec_denominator)
-                                };
-                                serde_json::json!({
-                                    "repair": repair,
-                                    "device_mtu": n.device_mtu,
-                                    "path_mtu": n.path_mtu,
-                                })
-                            });
-                            serde_json::json!({
-                                "version": 5,
-                                "ok": true,
-                                "code": "ok",
-                                "tuning": {
-                                    "live": neg.is_some(),
-                                    "current": current,
-                                    "repair_choices": ["off", "1/8", "1/4", "1/3"],
-                                    "device_mtu_choices": [1500, 4096, 9000],
-                                    "path_mtu_choices": [1280, 1400, 1500],
-                                }
-                            })
+                            serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_tuning_view(neg)})
                         }
-                        "tuning_switch" => {
-                            let setting = action.get("setting").cloned().unwrap_or(serde_json::Value::Null);
-                            let repair_str = setting.get("repair").and_then(|v| v.as_str()).unwrap_or("1/8");
-                            let dev_mtu = setting.get("device_mtu").and_then(|v| v.as_u64()).unwrap_or(1500) as u16;
-                            let path_mtu = setting.get("path_mtu").and_then(|v| v.as_u64()).unwrap_or(1400) as u16;
-                            match (ctrl.as_ref(), parse_fec_ratio(repair_str)) {
-                                (Some(c), Ok((num, den))) => {
-                                    let cur = c.negotiated_profile();
-                                    let comp = cur.map_or(l2tunnel_hub::HubCompression::None, |n| n.compression);
-                                    let rate = cur.map_or(0, |n| n.rate_budget_bps);
-                                    match c.live_tune(num, den, comp, dev_mtu, path_mtu, rate, Duration::from_secs(5)).await {
-                                        Ok(_) => {
-                                            t.record_event("tuning", &format!("tuned fec={repair_str} mtu={dev_mtu}/{path_mtu}"));
-                                            serde_json::json!({ "version": 5, "ok": true, "code": "ok" })
-                                        }
-                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
-                                    }
-                                }
-                                (None, _) => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
-                                (_, Err(_)) => serde_json::json!({ "version": 5, "ok": false, "code": "invalid_setting" }),
+                        "carrier_switch" | "tuning_switch" | "rate_budget_set" => {
+                            let mut canonical = action.clone();
+                            if let Some(obj) = canonical.as_object_mut()
+                                && let Some(alias) = obj.remove("type") {
+                                obj.entry("command").or_insert(alias);
                             }
-                        }
-                        "rate_budget_set" => {
-                            let send_rate = action.get("send_rate").and_then(|v| v.as_u64()).unwrap_or(0);
-                            match ctrl.as_ref().and_then(|c| c.negotiated_profile().map(|n| (c, n))) {
-                                Some((c, n)) => {
-                                    let bps = send_rate.saturating_mul(8);
-                                    match c.live_tune(n.fec_numerator, n.fec_denominator, n.compression, n.device_mtu, n.path_mtu, bps, Duration::from_secs(5)).await {
-                                        Ok(_) => serde_json::json!({ "version": 5, "ok": true, "code": "ok" }),
-                                        Err(e) => serde_json::json!({ "version": 5, "ok": false, "code": "peer_refused", "detail": e.to_string() }),
-                                    }
-                                }
-                                None => serde_json::json!({ "version": 5, "ok": false, "code": "not_running" }),
+                            let result = match serde_json::from_value::<local::OperationAction>(canonical) {
+                                Ok(command) => apply_hub_command(&t,ctrl.as_ref(),command).await,
+                                Err(_) => Err(match action_type {
+                                    "rate_budget_set" => "invalid_rate",
+                                    "carrier_switch" => "invalid_target",
+                                    _ => "invalid_setting",
+                                })
+                            };
+                            match result {
+                                Ok(()) => serde_json::json!({"version":5,"ok":true,"code":"ok"}),
+                                Err(code) => serde_json::json!({"version":5,"ok":false,"code":code}),
                             }
                         }
                         "test_start" => {
@@ -2400,6 +2376,28 @@ mod tests {
             metrics["metrics"]["wire"]["received_packets"],
             serde_json::json!(9)
         );
+
+        let view = call(&sock_path, serde_json::json!({"command":"tuning_get"})).await?;
+        let tuning: local::TuningView = serde_json::from_value(view["tuning"].clone())?;
+        assert!(!tuning.live);
+        for (action, code) in [
+            (
+                serde_json::json!({"command":"rate_budget_set","send_rate":125000}),
+                "invalid_rate",
+            ),
+            (
+                serde_json::json!({"command":"rate_budget_set","send_rate":125000,"receive_rate":250000}),
+                "not_running",
+            ),
+            (
+                serde_json::json!({"command":"tuning_switch","request_key":1,"setting":{"repair":"off","device_mtu":67036,"path_mtu":1400}}),
+                "invalid_setting",
+            ),
+        ] {
+            let response = call(&sock_path, action).await?;
+            assert_eq!(response["code"], code);
+            assert_eq!(response["ok"], false);
+        }
 
         let disc = call(
             &sock_path,

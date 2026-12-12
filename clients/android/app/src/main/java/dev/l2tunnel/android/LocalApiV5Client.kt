@@ -58,6 +58,8 @@ object LocalApiV5Codec {
         val status = reply.optJSONObject("status")
         val observation = status?.optJSONObject("observation")
         val common = observation?.optJSONObject("common")
+        val hub = observation?.optJSONObject("hub") ?: observation?.optJSONObject("negotiated")
+        fun hubBytes(field: String) = hub?.let { optLongOrNull(it, field) }?.takeIf { it > 0L }?.div(8L)
         val recoveryObj = status?.optJSONObject("recovery")
         val recovery = recoveryObj?.let {
             RecoverySnapshot(
@@ -82,8 +84,8 @@ object LocalApiV5Codec {
             cover = common?.optString("carrier", "")?.ifEmpty { null }
                 ?: observation?.optString("udp_cover", "")?.ifEmpty { null },
             connectedMs = status?.let { optLongOrNull(it, "connected_ms") },
-            sendRateBytesPerSec = common?.let { optLongOrNull(it, "send_rate") },
-            receiveRateBytesPerSec = common?.let { optLongOrNull(it, "receive_rate") },
+            sendRateBytesPerSec = common?.let { optLongOrNull(it, "send_rate") } ?: hubBytes("rate_budget_bps"),
+            receiveRateBytesPerSec = common?.let { optLongOrNull(it, "receive_rate") } ?: hubBytes("receive_rate_budget_bps"),
             eventCursor = status?.optLong("event_cursor", 0L) ?: 0L,
             recovery = recovery,
         )
