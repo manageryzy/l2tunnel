@@ -304,6 +304,16 @@ impl SenderOwner {
 /// Explicit packed capability; no automatic detection or ordinary-wire fallback.
 pub struct Endpoint(super::Endpoint);
 impl Endpoint {
+    /// Move this configured Packed endpoint into the shared execution type.
+    ///
+    /// This only removes the constructor wrapper. It preserves the Packed
+    /// grammar, both policies, all reservations, pending output and deadlines.
+    /// There is no conversion to ordinary Aligned wire format. Keep this
+    /// wrapper when explicit partial-batch flushing is required.
+    pub fn into_endpoint(self) -> super::Endpoint {
+        self.0
+    }
+
     /// Select compact source and recovery encoding before any traffic is admitted.
     pub fn enable_compact_wire(&mut self, feedback_overhead: usize) -> Result<(), Error> {
         self.0.enable_compact_wire(feedback_overhead)

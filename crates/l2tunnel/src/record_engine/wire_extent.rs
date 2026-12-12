@@ -159,10 +159,7 @@ impl Engine {
                 }
                 None
             }
-            Owner::Aligned(owner) => {
-                Some(owner.inspect_output_extent(bytes).map_err(Error::Aligned)?)
-            }
-            Owner::Packed(owner) => {
+            Owner::Aligned(owner) | Owner::Packed(owner) => {
                 Some(owner.inspect_output_extent(bytes).map_err(Error::Aligned)?)
             }
             Owner::Rolling(owner) => {

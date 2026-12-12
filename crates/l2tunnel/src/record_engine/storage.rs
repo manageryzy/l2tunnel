@@ -276,7 +276,7 @@ impl RecordPlan {
                         },
                     )
                 },
-                Owner::Packed,
+                Owner::packed,
                 Error::Aligned,
             ),
             Self::AlignedCompact(plan) => selected(
@@ -302,7 +302,7 @@ impl RecordPlan {
                         },
                     )
                 },
-                Owner::Packed,
+                Owner::packed,
                 Error::Aligned,
             ),
             Self::Rolling(plan) => selected(

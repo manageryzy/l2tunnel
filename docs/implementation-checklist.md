@@ -354,6 +354,16 @@ Keep the following gates open.
   joining-deadline control. The revised fixture passed 20/20 repetitions
   across both appearances (40 loopback handshakes).
 
+* Phases 4 and 5, FIX-07. Common now executes shared Aligned and Packed
+  operations directly on the configured endpoint. The typed Packed constructor,
+  native identity, admission checks, compact selection and public wrapper remain.
+  Removed 24 identical match arms and the polling shim. A new move test checks
+  exact output, an outstanding physical send, pending native bytes and sticky
+  expiry. Linux `cargo test --locked --offline -p l2tunnel-aligned -p l2tunnel --lib`
+  passed 301 tests with loopback access (one ignored). The initial sandbox
+  refused the real UDP socket. Both crates passed all-target all-feature Clippy
+  with warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

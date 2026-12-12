@@ -1084,3 +1084,48 @@ fn diag_wide_cauchy_random_loss() -> TestResult {
     }
     Err(format!("incomplete after 60 s: {delivered:?} of {totals:?}").into())
 }
+#[test]
+fn moving_packed_owner_preserves_wire_output_and_pending_native_custody() -> TestResult {
+    let cfg = config(128);
+    let (mut left, mut right) = peers(cfg)?;
+    let (mut reference, _) = peers(cfg)?;
+    let payload = b"retained Packed input";
+    for endpoint in [&mut left, &mut reference] {
+        endpoint.enable_physical_send_confirmation()?;
+        endpoint.enqueue_admitted(ChannelId(0), payload, ms(0))?;
+        endpoint.flush(ms(0))?;
+        assert!(emissions(endpoint, 0)?.is_empty());
+    }
+    let mut allowance = budget(&reference);
+    let expected = emit(&mut reference, 5, false, &mut allowance)?.ok_or("reference")?;
+    let mut allowance = budget(&left);
+    let actual = emit(&mut left, 5, false, &mut allowance)?.ok_or("pending output")?;
+    let output = left.pending_output().ok_or("output token")?;
+    let mut left = left.into_endpoint();
+    assert_eq!(actual, expected);
+    assert_eq!(left.pending_output(), Some(output));
+    assert_eq!(
+        left.inspect_output(&actual)?,
+        reference.inspect_output(&expected)?
+    );
+    left.confirm_output(ms(6), output)?;
+    assert!(left.pending_output().is_none());
+
+    right.receive_authenticated(&actual, ms(6))?;
+    assert_eq!(right.prepare(ChannelId(0), ms(6), 8)?, Prepared::Ready);
+    let expiry = right.pending_deadline().ok_or("missing expiry")?;
+    let mut right = right.into_endpoint();
+    assert_eq!(right.pending_deadline(), Some(expiry));
+    assert!(!right.drained());
+    right.tick(expiry - ms(1))?;
+    assert_eq!(right.pending().ok_or("lost native")?.bytes, payload);
+    assert_eq!(
+        right.commit_delivery(expiry),
+        Err(Error::Receiver(receiver::Error::Expired))
+    );
+    assert_eq!(
+        right.tick(expiry + ms(1)),
+        Err(Error::Receiver(receiver::Error::Expired))
+    );
+    Ok(())
+}

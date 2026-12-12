@@ -711,12 +711,7 @@ impl Engine {
                             .pending_output()
                             .map(carrier::InlinePrepared::Swift),
                     ),
-                    Owner::Aligned(endpoint) => Some(
-                        endpoint
-                            .pending_output()
-                            .map(carrier::InlinePrepared::Reliable),
-                    ),
-                    Owner::Packed(endpoint) => Some(
+                    Owner::Aligned(endpoint) | Owner::Packed(endpoint) => Some(
                         endpoint
                             .pending_output()
                             .map(carrier::InlinePrepared::Reliable),
@@ -1249,8 +1244,7 @@ impl Engine {
         &self,
     ) -> Option<l2tunnel_recovery::CompactRetryFailureSnapshot> {
         match &self.owner {
-            Owner::Aligned(owner) => owner.compact_retry_failure_snapshot(),
-            Owner::Packed(owner) => owner.compact_retry_failure_snapshot(),
+            Owner::Aligned(owner) | Owner::Packed(owner) => owner.compact_retry_failure_snapshot(),
             _ => None,
         }
     }

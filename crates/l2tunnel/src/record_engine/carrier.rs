@@ -307,13 +307,8 @@ impl Engine {
             (Owner::Research(endpoint), Prepared::Research(p)) => endpoint
                 .confirm_output_at(now, accepted, p)
                 .map_err(Error::Rolling),
-            (Owner::Aligned(endpoint), Prepared::Aligned(p)) => {
-                self.inline_pending = None;
-                endpoint
-                    .confirm_output_at(duration(now), duration(accepted), p)
-                    .map_err(Error::Aligned)
-            }
-            (Owner::Packed(endpoint), Prepared::Packed(p)) => {
+            (Owner::Aligned(endpoint), Prepared::Aligned(p))
+            | (Owner::Packed(endpoint), Prepared::Packed(p)) => {
                 self.inline_pending = None;
                 endpoint
                     .confirm_output_at(duration(now), duration(accepted), p)

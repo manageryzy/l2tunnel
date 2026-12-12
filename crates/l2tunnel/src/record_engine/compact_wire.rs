@@ -120,10 +120,7 @@ impl Engine {
                     return Err(Error::Geometry);
                 }
             }
-            Owner::Aligned(endpoint) => endpoint
-                .enable_compact_wire(feedback_overhead)
-                .map_err(Error::Aligned)?,
-            Owner::Packed(endpoint) => endpoint
+            Owner::Aligned(endpoint) | Owner::Packed(endpoint) => endpoint
                 .enable_compact_wire(feedback_overhead)
                 .map_err(Error::Aligned)?,
             Owner::Connections(owner) => owner
@@ -181,11 +178,7 @@ impl Engine {
         match &self.owner {
             // The mixed shape octet overlaps the feedback discriminator.
             Owner::Striped(_) => Err(Error::Kind),
-            Owner::Aligned(endpoint) => endpoint
-                .inspect_peer(body)
-                .map(owner::emission_kind)
-                .map_err(Error::Aligned),
-            Owner::Packed(endpoint) => endpoint
+            Owner::Aligned(endpoint) | Owner::Packed(endpoint) => endpoint
                 .inspect_peer(body)
                 .map(owner::emission_kind)
                 .map_err(Error::Aligned),

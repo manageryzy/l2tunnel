@@ -12,7 +12,7 @@ use swift::records;
 pub(super) enum Owner {
     Swift(swift::storage::Owned),
     Aligned(aligned::Endpoint),
-    Packed(aligned::packed::Endpoint),
+    Packed(aligned::Endpoint),
     Rolling(rolling_records::Endpoint),
     Striped(crate::striped_records::Endpoint),
     Research(crate::research_records::Endpoint),
@@ -20,6 +20,12 @@ pub(super) enum Owner {
 }
 
 impl Owner {
+    // Only a validated Packed constructor establishes the Packed identity.
+    // Both variants retain the exact underlying endpoint and layout.
+    pub(super) fn packed(endpoint: aligned::packed::Endpoint) -> Self {
+        Self::Packed(endpoint.into_endpoint())
+    }
+
     pub(super) fn enable_carrier_confirmation(
         &mut self,
         configuration: &configuration::Configuration,
@@ -51,10 +57,7 @@ impl Owner {
             _ => {}
         }
         match self {
-            Self::Aligned(endpoint) => endpoint
-                .enable_physical_send_confirmation()
-                .map_err(Error::Aligned),
-            Self::Packed(endpoint) => endpoint
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint
                 .enable_physical_send_confirmation()
                 .map_err(Error::Aligned),
             Self::Rolling(endpoint) if endpoint.uses_targeted_sender() => {
@@ -78,10 +81,7 @@ impl Owner {
                 let usage = owned.usage();
                 Some((usage.heap_bytes, usage.allocations))
             }
-            Self::Aligned(endpoint) => endpoint
-                .storage_usage()
-                .map(|u| (u.capacity_bytes, u.allocations)),
-            Self::Packed(endpoint) => endpoint
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint
                 .storage_usage()
                 .map(|u| (u.capacity_bytes, u.allocations)),
             Self::Connections(owner) => {
@@ -176,7 +176,7 @@ impl Owner {
                 configuration::DirectionProfile::Packed(send),
                 configuration::DirectionProfile::Packed(receive),
             ) => aligned::packed::Endpoint::new_duplex(*send, *receive, recovery)
-                .map(Self::Packed)
+                .map(Self::packed)
                 .map_err(Error::Aligned),
             (
                 configuration::DirectionProfile::AlignedCompact(send),
@@ -209,7 +209,7 @@ impl Owner {
                         capacity_bytes: plan.capacity_bytes(),
                     },
                 )
-                .map(Self::Packed)
+                .map(Self::packed)
                 .map_err(Error::AlignedStorage)
             }
             _ => Err(Error::Configuration),
@@ -410,20 +410,7 @@ impl Owner {
                     witnesses: 0,
                 }))
             }
-            Self::Aligned(endpoint) => poll_endpoint(
-                endpoint,
-                Poll {
-                    now,
-                    number,
-                    allow_data,
-                    out,
-                    budget,
-                    witnesses,
-                    overhead,
-                    feedback_overhead,
-                },
-            ),
-            Self::Packed(endpoint) => poll_endpoint(
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => poll_endpoint(
                 endpoint,
                 Poll {
                     now,
@@ -503,15 +490,7 @@ impl Owner {
                     .accept(now.0, records::RecordNumber(number), body)
                     .map_err(Error::Swift)
             }
-            Self::Aligned(endpoint) => {
-                if emission_kind(endpoint.inspect_peer(body).map_err(Error::Aligned)?) != kind {
-                    return Err(Error::Kind);
-                }
-                endpoint
-                    .receive_authenticated_at(body, duration(received), duration(now))
-                    .map_err(Error::Aligned)
-            }
-            Self::Packed(endpoint) => {
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => {
                 if emission_kind(endpoint.inspect_peer(body).map_err(Error::Aligned)?) != kind {
                     return Err(Error::Kind);
                 }
@@ -641,10 +620,7 @@ impl Owner {
             Self::Striped(endpoint) => endpoint.commit_native(now),
             Self::Connections(owner) => owner.commit_native_at(now, now),
             Self::Swift(_) => Ok(()),
-            Self::Aligned(endpoint) => endpoint
-                .commit_delivery(duration(now))
-                .map_err(Error::Aligned),
-            Self::Packed(endpoint) => endpoint
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint
                 .commit_delivery(duration(now))
                 .map_err(Error::Aligned),
             Self::Rolling(endpoint) => {
@@ -663,8 +639,7 @@ impl Owner {
             Self::Striped(endpoint) => endpoint.pending_native_deadline().map(duration),
             Self::Connections(owner) => owner.pending_deadline(),
             Self::Swift(_) => None,
-            Self::Aligned(endpoint) => endpoint.pending_deadline(),
-            Self::Packed(endpoint) => endpoint.pending_deadline(),
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint.pending_deadline(),
             Self::Rolling(endpoint) => endpoint
                 .pending_native()
                 .map(|pending| duration(pending.deadline())),
@@ -679,8 +654,9 @@ impl Owner {
             Self::Striped(endpoint) => endpoint.tick(now),
             Self::Connections(owner) => owner.tick(now),
             Self::Swift(_) => Ok(()),
-            Self::Aligned(endpoint) => endpoint.tick(duration(now)).map_err(Error::Aligned),
-            Self::Packed(endpoint) => endpoint.tick(duration(now)).map_err(Error::Aligned),
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => {
+                endpoint.tick(duration(now)).map_err(Error::Aligned)
+            }
             Self::Rolling(endpoint) => endpoint.tick(now).map_err(Error::Rolling),
             Self::Research(endpoint) => endpoint.tick(now).map_err(Error::Rolling),
         }
@@ -705,14 +681,7 @@ impl Owner {
                     .feedback_opportunity()
                     .map(|(at, bytes)| (Tick(at), bytes)));
             }
-            Self::Aligned(endpoint) => {
-                let Some((at, bytes)) = endpoint.feedback_opportunity().map_err(Error::Aligned)?
-                else {
-                    return Ok(None);
-                };
-                (Some(at), bytes)
-            }
-            Self::Packed(endpoint) => {
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => {
                 let Some((at, bytes)) = endpoint.feedback_opportunity().map_err(Error::Aligned)?
                 else {
                     return Ok(None);
@@ -735,8 +704,7 @@ impl Owner {
             Self::Striped(endpoint) => return Ok(endpoint.expiry_deadline()),
             Self::Connections(owner) => owner.collection.custody_deadline(),
             Self::Swift(_) => return Ok(None),
-            Self::Aligned(endpoint) => endpoint.custody_deadline(),
-            Self::Packed(endpoint) => endpoint.custody_deadline(),
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint.custody_deadline(),
             // Rolling and Research expire their original coding/debt/output
             // ownership terminally. Their packing and feedback wakes are separate.
             Self::Rolling(endpoint) => return Ok(endpoint.deadline()),
@@ -755,8 +723,7 @@ impl Owner {
             Self::Striped(endpoint) => return Ok(endpoint.expiry_deadline()),
             Self::Connections(owner) => owner.collection.expiry_deadline(),
             Self::Swift(_) => return Ok(None),
-            Self::Aligned(endpoint) => endpoint.expiry_deadline(),
-            Self::Packed(endpoint) => endpoint.expiry_deadline(),
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint.expiry_deadline(),
             Self::Rolling(endpoint) => return Ok(endpoint.deadline()),
             Self::Research(endpoint) => return Ok(endpoint.deadline()),
         };
@@ -789,15 +756,7 @@ impl Owner {
                     .min()
                     .map(Tick))
             }
-            Self::Aligned(endpoint) => endpoint
-                .deadline()
-                .map(|at| {
-                    u64::try_from(at.as_micros())
-                        .map(Tick)
-                        .map_err(|_| Error::Arithmetic)
-                })
-                .transpose(),
-            Self::Packed(endpoint) => endpoint
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => endpoint
                 .deadline()
                 .map(|at| {
                     u64::try_from(at.as_micros())
@@ -818,8 +777,7 @@ impl Owner {
                 let engine = owned.engine();
                 Ok(engine.send_drained() && engine.receive_drained())
             }
-            Self::Aligned(endpoint) => Ok(endpoint.drained()),
-            Self::Packed(endpoint) => Ok(endpoint.drained()),
+            Self::Aligned(endpoint) | Self::Packed(endpoint) => Ok(endpoint.drained()),
             Self::Rolling(endpoint) => Ok(endpoint.drained()),
             Self::Research(endpoint) => Ok(endpoint.drained()),
         }
@@ -863,67 +821,6 @@ fn copy_delivery(
     }
 }
 
-// Dispatch shares accounting only; every algorithm operation stays with its actual owner.
-trait PollEndpoint {
-    fn send_max(&self) -> usize;
-    fn feedback(
-        &mut self,
-        now: std::time::Duration,
-        out: &mut [u8],
-        budget: &mut OutboundBudget,
-    ) -> Result<Option<usize>, aligned::Error>;
-    fn data(
-        &mut self,
-        now: std::time::Duration,
-        out: &mut [u8],
-        budget: &mut OutboundBudget,
-    ) -> Result<Option<usize>, aligned::Error>;
-    fn inspect(&self, packet: &[u8]) -> Result<RecordKind, aligned::Error>;
-    fn units(
-        &mut self,
-        packet: &[u8],
-        witnesses: &mut [receiver::UnitWitness],
-    ) -> Result<usize, aligned::Error>;
-}
-
-macro_rules! poll_endpoint {
-    ($endpoint:ty) => {
-        impl PollEndpoint for $endpoint {
-            fn send_max(&self) -> usize {
-                self.send_max_packet_bytes()
-            }
-            fn feedback(
-                &mut self,
-                now: std::time::Duration,
-                out: &mut [u8],
-                budget: &mut OutboundBudget,
-            ) -> Result<Option<usize>, aligned::Error> {
-                self.poll_feedback(now, out, budget)
-            }
-            fn data(
-                &mut self,
-                now: std::time::Duration,
-                out: &mut [u8],
-                budget: &mut OutboundBudget,
-            ) -> Result<Option<usize>, aligned::Error> {
-                self.poll_data(now, out, budget)
-            }
-            fn inspect(&self, packet: &[u8]) -> Result<RecordKind, aligned::Error> {
-                self.inspect_output(packet)
-            }
-            fn units(
-                &mut self,
-                packet: &[u8],
-                witnesses: &mut [receiver::UnitWitness],
-            ) -> Result<usize, aligned::Error> {
-                self.outgoing_units(packet, witnesses)
-            }
-        }
-    };
-}
-poll_endpoint!(aligned::Endpoint);
-poll_endpoint!(aligned::packed::Endpoint);
-
 struct Poll<'a> {
     now: Tick,
     number: u64,
@@ -936,7 +833,7 @@ struct Poll<'a> {
 }
 
 fn poll_endpoint(
-    endpoint: &mut impl PollEndpoint,
+    endpoint: &mut aligned::Endpoint,
     input: Poll<'_>,
 ) -> Result<Option<Emission>, Error> {
     let Poll {
@@ -949,19 +846,19 @@ fn poll_endpoint(
         overhead,
         feedback_overhead,
     } = input;
-    let maximum = endpoint.send_max();
+    let maximum = endpoint.send_max_packet_bytes();
     if out.len() < maximum {
         return Err(Error::Output { required: maximum });
     }
     maximum.checked_add(overhead).ok_or(Error::Arithmetic)?;
     let before = *budget;
     let feedback = endpoint
-        .feedback(duration(now), out, budget)
+        .poll_feedback(duration(now), out, budget)
         .map_err(Error::Aligned)?;
     let output = match feedback {
         Some(bytes) => Some(bytes),
         None if allow_data => endpoint
-            .data(duration(now), out, budget)
+            .poll_data(duration(now), out, budget)
             .map_err(Error::Aligned)?,
         None => None,
     };
@@ -972,7 +869,7 @@ fn poll_endpoint(
         return Ok(None);
     };
     let packet = out.get(..bytes).ok_or(Error::Invariant)?;
-    let kind = emission_kind(endpoint.inspect(packet).map_err(Error::Aligned)?);
+    let kind = emission_kind(endpoint.inspect_output(packet).map_err(Error::Aligned)?);
     let selected_overhead = if kind == EmissionKind::Feedback {
         feedback_overhead
     } else {
@@ -986,7 +883,9 @@ fn poll_endpoint(
     {
         return Err(Error::Invariant);
     }
-    let count = endpoint.units(packet, witnesses).map_err(Error::Aligned)?;
+    let count = endpoint
+        .outgoing_units(packet, witnesses)
+        .map_err(Error::Aligned)?;
     if matches!(kind, EmissionKind::Source(_)) == (count == 0) {
         return Err(Error::Invariant);
     }

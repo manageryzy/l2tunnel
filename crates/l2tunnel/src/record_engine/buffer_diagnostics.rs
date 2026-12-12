@@ -66,10 +66,7 @@ impl Engine {
     /// Receiver scans are bounded by configuration; callers choose sampling cadence.
     pub fn visit_codec_buffers(&self, mut visit: impl FnMut(CodecBufferSnapshot)) {
         match &self.owner {
-            Owner::Aligned(owner) => {
-                visit(CodecBufferSnapshot::Endpoint(owner.codec_buffer_snapshot()))
-            }
-            Owner::Packed(owner) => {
+            Owner::Aligned(owner) | Owner::Packed(owner) => {
                 visit(CodecBufferSnapshot::Endpoint(owner.codec_buffer_snapshot()))
             }
             Owner::Rolling(owner) => {
@@ -136,10 +133,7 @@ impl Engine {
     /// Other recovery families have distinct owners and are not represented here.
     pub fn visit_recovery_buffers(&self, mut visit: impl FnMut(RecoveryBufferSnapshot)) {
         match &self.owner {
-            Owner::Aligned(owner) => {
-                visit(RecoveryBufferSnapshot::Endpoint(owner.recovery_storage()))
-            }
-            Owner::Packed(owner) => {
+            Owner::Aligned(owner) | Owner::Packed(owner) => {
                 visit(RecoveryBufferSnapshot::Endpoint(owner.recovery_storage()))
             }
             Owner::Connections(owner) => {
@@ -182,12 +176,9 @@ impl Engine {
         mut visit: impl FnMut(StagedAdmissionSnapshot),
     ) {
         match &self.owner {
-            Owner::Aligned(owner) => visit(StagedAdmissionSnapshot::Endpoint(
-                owner.staged_admission_snapshot(observed),
-            )),
-            Owner::Packed(owner) => visit(StagedAdmissionSnapshot::Endpoint(
-                owner.staged_admission_snapshot(observed),
-            )),
+            Owner::Aligned(owner) | Owner::Packed(owner) => visit(
+                StagedAdmissionSnapshot::Endpoint(owner.staged_admission_snapshot(observed)),
+            ),
             Owner::Connections(owner) => {
                 owner
                     .collection
@@ -226,8 +217,7 @@ impl Engine {
         now: std::time::Duration,
     ) -> Option<l2tunnel_reliable::diagnostics::Snapshot> {
         match &self.owner {
-            Owner::Aligned(owner) => owner.recovery_output_wait(now),
-            Owner::Packed(owner) => owner.recovery_output_wait(now),
+            Owner::Aligned(owner) | Owner::Packed(owner) => owner.recovery_output_wait(now),
             _ => None,
         }
     }
@@ -241,8 +231,7 @@ impl Engine {
         now: std::time::Duration,
     ) -> Option<l2tunnel_aligned::receiver_handoff::Snapshot> {
         match &self.owner {
-            Owner::Aligned(owner) => owner.receiver_handoff_snapshot(now),
-            Owner::Packed(owner) => owner.receiver_handoff_snapshot(now),
+            Owner::Aligned(owner) | Owner::Packed(owner) => owner.receiver_handoff_snapshot(now),
             _ => None,
         }
     }
@@ -282,11 +271,7 @@ impl Engine {
                 }
                 RecoveryMetrics::Swift { channels }
             }
-            Owner::Aligned(endpoint) => RecoveryMetrics::Reliable {
-                arq: endpoint.arq_statistics(),
-                reliable: endpoint.statistics(),
-            },
-            Owner::Packed(endpoint) => RecoveryMetrics::Reliable {
+            Owner::Aligned(endpoint) | Owner::Packed(endpoint) => RecoveryMetrics::Reliable {
                 arq: endpoint.arq_statistics(),
                 reliable: endpoint.statistics(),
             },
