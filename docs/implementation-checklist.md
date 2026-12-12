@@ -303,6 +303,47 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   These paths have desktop consumers. No Android driver or Windows device
   qualification is implied. Linux workspace Clippy passed with warnings denied.
 
+### Migration verification and open work, 2026-12-12
+
+At `977f5b3`, Linux checks and release builds included the seven existing
+working-tree edits. The Hub pacing adjustment remains unstaged at the shared
+charge point. The separate clean-source checks above exclude those edits.
+The local evidence directory is `work/common-hub-migration-20261212/`.
+
+| Check | Result and limits |
+| --- | --- |
+| `python3 tools/check.py`, serial with optimized Rust tests | Passed on the unchanged second run, including strict Clippy, 3,160 passing Rust test executions across both configurations, six ignored executions, docs, the external CLI, Python harnesses and 1,895 simulator tests plus two subtests. See `check-optimized-repeat.log`. |
+| Default debug tests | Intermittent failures. Separate full runs hit a measured TLS handoff deadline or one of two raw proxy shutdown timeouts. Each raw case passed three isolated repeats. Across clean and shared trees, one-worker and two-worker TLS fixtures each passed 23 of 24 alternating trials. The original scheduling and deadlines remain in place. |
+| Membership diagnostics | The first optimized run returned `TimedOut` instead of `InvalidData` in `observed_pending_bootstrap_failure_during_membership_keeps_typed_cause`. Two of ten isolated repeats reproduced it. The cause remains open. See `membership-opt.log`. |
+| Release binaries | `cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl` succeeded. Both hashes verified against `release-verified.sha256`. Nothing was published. |
+| Isolated OpenGFW and speed regressions | Both commands exited 1 before the first cell. The host prevented sudo elevation with the no-new-privileges flag. Namespace lists were empty before and after. See `labs-current.log`. No throughput or classification result. |
+
+The passing command used a temporary Python environment with the simulator
+source and dependencies available to subprocesses that clear `PYTHONPATH`.
+
+```sh
+CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true \
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=8 CARGO_NET_OFFLINE=true python3 tools/check.py
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm12v2 \
+  --output-dir work/common-hub-migration-20261212/ogfw-current
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261212/speed-current
+```
+
+Keep the following gates open.
+
+1. Resolve the intermittent handoff, shutdown and membership failures.
+   The passing run establishes finite coverage only.
+2. Complete the platform and operation matrix beyond the carrier inventory,
+   including native lifecycle and mixed-version tests.
+3. Measure Aligned and Packed under delayed writes, expiry, slow peers and
+   concurrent peers. Record CPU, allocations, per-peer RSS and throughput
+   before replacing an owner. Swift requires a compatible framing adapter.
+4. Run both privileged regressions on a host with owned namespace support.
+   The full lossy matrix remains a separate pre-release gate.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
