@@ -3426,13 +3426,10 @@ async fn hub_udp_same_flow_recovery_after_transient_send_error() -> io::Result<(
     )
     .await?;
 
-    // Warm up baseline path before injecting fault.
-    let baseline = ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 7001);
-    assert!(alice.send_packet(baseline.clone()));
-    assert_eq!(
-        recv_mock_packet(&host_out, Duration::from_secs(3)).await?,
-        baseline
-    );
+    // Complete an authenticated round trip without leaving Swift's repeated
+    // feedback in flight. A delayed valid ACK would legitimately resume the
+    // path during the forged-input assertion below.
+    alice.request_remote_meters(Duration::from_secs(3)).await?;
 
     // Arm transient fault and send a packet.
     hook.lock()
@@ -3448,7 +3445,7 @@ async fn hub_udp_same_flow_recovery_after_transient_send_error() -> io::Result<(
             .map_err(|_| io::Error::other("hook poisoned"))?
             .captured
             .len();
-        if len >= 2 {
+        if len >= 2 && alice.flow_recovery().send_failures >= 2 {
             break;
         }
         if Instant::now() >= deadline {
