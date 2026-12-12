@@ -17,10 +17,12 @@ open. Priority blocking items are tracked at the top of
 The [two modes](architecture.md#common-and-hub-ownership) share carrier
 selection and client service code. Hub has its own peer registry, forwarding
 fabric, session control and wire framing. The [migration ledger](implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
-records the switch, admission, tuning and lifecycle fixes. Aligned and
-Packed owner comparisons are offline tests. Swift packing differs across
-the two modes. Live owner replacement and performance qualification remain
-open.
+records the switch, admission, tuning and lifecycle fixes. Both modes run
+Aligned and Packed through the same endpoint implementation. Each retains
+its own session and delivery adapter. [Offline tests](implementation-checklist.md#record-owner-costs)
+cover record bytes, loss, expiry and processing cost. Swift packing still
+differs. Live adapter replacement and native performance qualification
+remain open.
 
 ## Implemented subsystems
 

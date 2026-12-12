@@ -70,6 +70,65 @@ fn configuration(profile: &HubNegotiatedProfile) -> TestResult<config::Configura
     )?)
 }
 
+mod workload;
+
+fn hub_owner(profile: &HubNegotiatedProfile, role: Role, epoch: u32) -> TestResult<HubRecordOwner> {
+    let hub = HubRecordOwner::new(
+        profile.mode,
+        PacketLayer::Ethernet,
+        profile,
+        epoch,
+        role == Role::Client,
+    )?
+    .ok_or("missing Hub owner")?;
+    Ok(hub)
+}
+
+fn common_owner(
+    profile: &HubNegotiatedProfile,
+    role: Role,
+    epoch: u32,
+) -> TestResult<Box<common::Engine>> {
+    let candidate = Box::new(common::Engine::new_functional(
+        configuration(profile)?,
+        common::Context {
+            session: 0x4c32_5448,
+            epoch: u64::from(epoch),
+            role,
+        },
+        common::Geometry {
+            forward_overhead_bytes: 48,
+            reverse_overhead_bytes: 48,
+        },
+        common::NativeLimits {
+            stall_micros: 50_000,
+        },
+    )?);
+    Ok(candidate)
+}
+
+fn poll_common(
+    owner: &mut common::Engine,
+    tick: common::Tick,
+    number: u64,
+    out: &mut [u8],
+) -> TestResult<Option<common::Emission>> {
+    let mut witnesses = [aligned_receiver::UnitWitness {
+        identity: aligned_receiver::RecordIdentity {
+            channel: aligned_receiver::ChannelId(0),
+            record: aligned_receiver::RecordId(0),
+        },
+        index: 0,
+        count: 1,
+    }; 4];
+    let mut budget = OutboundBudget {
+        packets: 1,
+        wire_bytes: out.len() + 256,
+    };
+    let candidate = owner.poll(tick, number, true, out, &mut budget, &mut witnesses)?;
+    Ok(candidate)
+}
+
 struct Side {
     hub: HubRecordOwner,
     candidate: Box<common::Engine>,
@@ -79,29 +138,8 @@ struct Side {
 
 impl Side {
     fn new(profile: &HubNegotiatedProfile, role: Role, epoch: u32) -> TestResult<Self> {
-        let hub = HubRecordOwner::new(
-            profile.mode,
-            PacketLayer::Ethernet,
-            profile,
-            epoch,
-            role == Role::Client,
-        )?
-        .ok_or("missing Hub owner")?;
-        let candidate = Box::new(common::Engine::new_functional(
-            configuration(profile)?,
-            common::Context {
-                session: 0x4c32_5448,
-                epoch: u64::from(epoch),
-                role,
-            },
-            common::Geometry {
-                forward_overhead_bytes: 48,
-                reverse_overhead_bytes: 48,
-            },
-            common::NativeLimits {
-                stall_micros: 50_000,
-            },
-        )?);
+        let hub = hub_owner(profile, role, epoch)?;
+        let candidate = common_owner(profile, role, epoch)?;
         Ok(Self {
             hub,
             candidate,
@@ -145,31 +183,12 @@ impl Side {
         self.candidate.tick(tick)?;
         let mut old = [0; 2048];
         let mut new = [0; 2048];
-        let mut witnesses = [aligned_receiver::UnitWitness {
-            identity: aligned_receiver::RecordIdentity {
-                channel: aligned_receiver::ChannelId(0),
-                record: aligned_receiver::RecordId(0),
-            },
-            index: 0,
-            count: 1,
-        }; 4];
         let old_frame = if let Some(n) = self.hub.poll_feedback(now, &mut old)? {
             Some((true, n))
         } else {
             self.hub.poll_data(now, &mut old)?.map(|n| (false, n))
         };
-        let mut budget = OutboundBudget {
-            packets: 1,
-            wire_bytes: new.len() + 256,
-        };
-        let candidate = self.candidate.poll(
-            tick,
-            self.sequence,
-            true,
-            &mut new,
-            &mut budget,
-            &mut witnesses,
-        )?;
+        let candidate = poll_common(&mut self.candidate, tick, self.sequence, &mut new)?;
         assert_eq!(
             old_frame,
             candidate.map(|e| (e.kind == common::EmissionKind::Feedback, e.bytes)),

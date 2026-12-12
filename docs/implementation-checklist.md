@@ -332,7 +332,7 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261212/speed-current
 ```
 
-Keep the following gates open.
+The following gates were open at `977f5b3`. Follow-up evidence appears below.
 
 1. Resolve the intermittent handoff, shutdown and membership failures.
    The passing run establishes finite coverage only.
@@ -387,6 +387,55 @@ Keep the following gates open.
   commits its own write exactly once and remains healthy across the first
   epoch's exact expiry. All three Linux owner parity tests passed. These
   independent in-memory owners do not establish device or scheduler isolation.
+
+#### Record owner costs
+
+Phase 5, FIX-07. Keep the live Hub adapter. The [workload](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity/workload.rs)
+checks a 1,000-byte Ethernet frame, its return ACK and eventual drain on
+one channel. The repeated workload uses one or 16 independent pairs in
+round-robin order on one CPU. Each process handles 32,768 frames. Aligned
+produced 1,234 record bytes per frame including feedback and Packed produced
+1,178 in both adapters. These are CPU measurements with injected protocol
+time. No network, encryption, device or Hub MUX classification is included.
+Common includes pipeline admission and explicit native completion. The
+difference between adapters cannot be attributed to the codec alone.
+
+Linux x86-64 medians from five processes in each case on 2026-12-12. Each
+pair of numbers reports one pair then 16 pairs. Payload rate uses elapsed
+loop time. Process CPU time includes setup and cleanup. RSS is the sampled
+peak from `smaps_rollup` at 20 ms intervals, including code and harness.
+
+| Adapter and format | Payload Mbit/s | CPU µs/frame | Process RSS KiB | Allocation calls/frame | Requested bytes/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hub Aligned | 1,961 / 1,796 | 4.37 / 4.80 | 8,144 / 8,900 | 7 | 6,599 |
+| Common Aligned | 999 / 939 | 8.34 / 8.88 | 9,396 / 11,044 | 7 | 7,815 |
+| Hub Packed | 900 / 856 | 9.17 / 9.68 | 8,332 / 9,288 | 21 | 25,465 |
+| Common Packed | 592 / 567 | 13.79 / 14.55 | 9,364 / 11,232 | 21 | 26,681 |
+
+Subtracting the one-pair median RSS from the 16-pair median and dividing
+by 15 gives approximately 50, 110, 64 and 125 KiB per additional pair,
+respectively. This estimates incremental whole-process residency. Each
+pair includes both ends. Separate glibc `memusage --no-timer` runs at 1,024
+and 9,216 total frames measured the increase in malloc, calloc and realloc
+calls and heap bytes per additional frame. Both pair counts gave the same
+rounded results. Raw logs and timings are local under
+`work/common-hub-migration-20261212/metrics-02/`.
+
+To repeat, use the optimized test settings above and the runtime test binary
+printed by Cargo. Replace `hub_aligned` with `common_aligned`, `hub_packed`
+or `common_packed`. Use 32,768 rounds for one pair and 2,048 for 16.
+
+```sh
+cargo test --offline --locked --workspace --all-features --lib --bins -- hub::session_pipeline::owner_parity::
+L2TUNNEL_PROFILE_PAIRS=16 L2TUNNEL_PROFILE_ROUNDS=2048 \
+  taskset -c 0 "$runtime_test_binary" --nocapture --exact \
+  hub::session_pipeline::owner_parity::workload::hub_aligned
+```
+
+All seven comparison tests passed locally in debug and optimized builds.
+Simultaneous device writes, real blocked peers, mixed-version sessions and
+carrier throughput remain open. A direct owner substitution would change
+native completion semantics and adds CPU work in this workload.
 
 ## Handoff status
 

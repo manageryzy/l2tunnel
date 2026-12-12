@@ -256,11 +256,17 @@ track the current implementation and the limits of its evidence.
 | Swift packing | Ordered channels with per-channel header records | Swift sender and receiver with optional negotiated LZ4 framing |
 | Endpoint TCP window | Explicit TCP proxy can terminate TCP legs | Endpoint TCP stack retains ownership |
 
-The [offline comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity.rs)
-exercises a shared Aligned or Packed endpoint under Hub geometry. Sending
-Common Swift literals to an uncompressed Hub peer would expose the literal
-tag as part of the Ethernet address. Keep the wire adapter specific to
-each mode and authenticate each outgoing record once.
+Common and Hub use the same Aligned endpoint implementation. The Packed
+constructor binds its own wire grammar before transferring the endpoint
+to either adapter. A terminal endpoint failure requires fresh authentication
+in Hub. The [offline comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity.rs)
+shows why the adapters still differ. Hub can finish a delivery when the
+queue takes the packet. Common must retain the native write until completion
+or expiry. See the [workload and measurement limits](implementation-checklist.md#record-owner-costs).
+
+Sending Common Swift literals to an uncompressed Hub peer would expose
+the literal tag as part of the Ethernet address. Keep the wire adapter
+specific to each mode and authenticate each outgoing record once.
 
 **Historical measurements.** The earlier architecture review recorded
 single-stream Linux namespace results at 100/10 Mbit/s, 70 ms RTT and
