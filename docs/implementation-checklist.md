@@ -565,6 +565,46 @@ python3 tools/benchmark_protocol_matrix.py \
   No native device, loss, carrier throughput or external client qualification
   follows from these runs.
 
+#### Verification and cutover boundary at `67b2dad`
+
+* `python3 tools/check.py` passed in the optimized serial Linux environment
+  described above, with assertions and overflow checks enabled. The local
+  log `check-mixed3.log` records 3,178 passing Rust test executions, six
+  ignored and zero failures, plus 1,895 simulator tests and two subtests.
+  This run includes the existing seven file edits. Previous debug timing
+  failures remain separate from this result.
+* A clean archive of `ca6ee59` passed 109 focused Linux protocol, runtime
+  and client tests and 52 desktop library tests. The final mixed-version
+  experiment used `d62e9e2` and `67b2dad` production files. All crate and
+  app files except the instrumented Hub test module were checked against
+  the Git blobs. The final archived runtime also passed all 30 selected
+  pipeline cases. Local replay instructions and hashes are in
+  `work/common-hub-migration-20261212/mixed3/README.md` and `final.sha256`.
+* Offline `cargo check` for `l2tunnel-windows` on `x86_64-pc-windows-gnu`
+  and `l2tunnel-android` on `aarch64-linux-android` passed without warnings
+  on the archived and working sources. Separate target directories avoided
+  stale Swift artifacts. No Windows or Android device run was performed.
+* `cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+  passed on the working tree. Both hashes verified against
+  `release-mixed3.sha256`. Nothing was published. The two commands below
+  exited 1 before starting a single cell because the host prevented sudo
+  elevation with the no-new-privileges flag. Both namespace lists were
+  empty. Classification and throughput remain unmeasured.
+
+```sh
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm12v5 \
+  --output-dir work/common-hub-migration-20261212/ogfw-mixed3
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261212/speed-mixed3
+```
+
+Keep separate live delivery adapters pending the native completion,
+slow-peer isolation and performance checks. Keep the Swift framing boundary
+and public compatibility readers. The next cutover gate requires a Linux
+host able to run the isolated matrices. Recheck native lifecycle and
+mixed-version behavior before removing platform paths. The full lossy
+matrix remains a separate pre-release requirement.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
