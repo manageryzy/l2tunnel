@@ -97,6 +97,7 @@ impl HubSessionPipeline {
 
     fn record_drained(&self) -> bool {
         self.direct_out.is_empty()
+            && self.pending_probes == 0
             && self.reassembly.is_empty()
             && self
                 .mux_scheduler

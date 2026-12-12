@@ -102,3 +102,55 @@ fn direct_admission_is_bounded_and_never_queues_partial_fragments() -> io::Resul
     assert!(a.metrics().tx_packets > 1023);
     Ok(())
 }
+
+#[test]
+fn synthetic_load_shares_mux_budget_and_never_starves_management() -> io::Result<()> {
+    let (mut a, _) = pair(HubDataPlaneMode::Direct)?;
+    a.pacer.set_rate(8000, 0);
+    let msg = HubControlMsg::TunnelTest {
+        test_id: 12,
+        kind: 3,
+        seq: 1,
+        value: 0,
+        payload: vec![7; 1000],
+    };
+    for _ in 0..32 {
+        assert!(a.try_queue_control(&msg));
+    }
+    assert!(!a.try_queue_control(&msg));
+    assert!(!a.has_control_outbound());
+    assert_eq!(a.metrics().mux_admitted_packets, 32);
+    let mut n = 0;
+    while let Some(frame) = a.poll_outbound(1) {
+        assert!(frame.strong_control);
+        assert_eq!(HubControlMsg::decode(&frame.bytes[1..]), Some(msg.clone()));
+        n += 1;
+        assert!(n <= 32);
+    }
+    assert!((1..32).contains(&n));
+    assert!(a.try_queue_control(&HubControlMsg::MetersRequest { req_id: 17 }));
+    let frame = a
+        .poll_outbound(1)
+        .ok_or_else(|| io::Error::other("no management service"))?;
+    assert_eq!(
+        HubControlMsg::decode(&frame.bytes[1..]),
+        Some(HubControlMsg::MetersRequest { req_id: 17 })
+    );
+    assert!(a.poll_outbound(1).is_none());
+    assert!(a.poll_outbound(2_000_000).is_some());
+    Ok(())
+}
+
+#[test]
+fn user_payload_cannot_claim_probe_authentication_by_copying_bytes() -> io::Result<()> {
+    let (mut a, _) = pair(HubDataPlaneMode::Direct)?;
+    let mut fake = vec![1, TAG_CONTROL];
+    fake.extend(HubControlMsg::MetersRequest { req_id: 33 }.encode());
+    assert!(a.enqueue_inner_packet(0, &fake));
+    let frame = a
+        .poll_outbound(1)
+        .ok_or_else(|| io::Error::other("missing direct data"))?;
+    assert!(!frame.strong_control);
+    assert_eq!(&frame.bytes[1..], fake);
+    Ok(())
+}

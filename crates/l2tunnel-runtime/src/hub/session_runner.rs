@@ -382,7 +382,12 @@ pub(crate) struct ControlRpcState {
     responder_download: Option<ResponderDownload>,
 }
 
+fn control_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "Hub control admission full")
+}
+
 struct ActivePingTest {
+    seen: u32,
     test_id: u32,
     sent: u32,
     received: u32,
@@ -408,6 +413,31 @@ struct ResponderDownload {
     end_us: u64,
     seq: u64,
     sent_bytes: u64,
+}
+
+fn generate_chunks(
+    pipeline: &mut HubSessionPipeline,
+    now: u64,
+    size: usize,
+    test_id: u32,
+    kind: u8,
+    seq: &mut u64,
+    bytes: &mut u64,
+) {
+    for _ in 0..8 {
+        let next = seq.saturating_add(1);
+        if !pipeline.try_queue_control(&HubControlMsg::TunnelTest {
+            test_id,
+            kind,
+            seq: next,
+            value: now,
+            payload: vec![if kind == 3 { 0x5a } else { 0xa5 }; size],
+        }) {
+            break;
+        }
+        *seq = next;
+        *bytes = bytes.saturating_add(size as u64);
+    }
 }
 
 impl ControlRpcState {
@@ -586,7 +616,10 @@ impl ControlRpcState {
                     // Ping reply.
                     if let Some(ping) = &mut self.active_ping
                         && ping.test_id == test_id
+                        && (1..=u64::from(ping.sent)).contains(&seq)
+                        && ping.seen & (1u32 << (seq - 1)) == 0
                     {
+                        ping.seen |= 1u32 << (seq - 1);
                         let rtt = now_us.saturating_sub(value).max(1);
                         ping.received = ping.received.saturating_add(1);
                         ping.min_us = if ping.min_us == 0 {
@@ -622,6 +655,12 @@ impl ControlRpcState {
                             payload: Vec::new(),
                         });
                     } else {
+                        // Evict the oldest incomplete upload on resource pressure.
+                        if self.responder_upload_bytes.len() >= 16
+                            && !self.responder_upload_bytes.contains_key(&test_id)
+                        {
+                            self.responder_upload_bytes.pop_first();
+                        }
                         let entry = self.responder_upload_bytes.entry(test_id).or_insert(0);
                         *entry = entry.saturating_add(payload.len() as u64);
                     }
@@ -647,14 +686,17 @@ impl ControlRpcState {
                 }
                 6 => {
                     // Summary received (upload confirmed bytes or download EOF).
-                    if let Some(speed) = self.active_speed.take()
-                        && speed.test_id == test_id
+                    if self
+                        .active_speed
+                        .as_ref()
+                        .is_some_and(|s| s.test_id == test_id && (!s.upload || s.eof_sent))
+                        && let Some(speed) = self.active_speed.take()
                     {
                         let elapsed = now_us.saturating_sub(speed.started_us).max(1);
                         let bytes = if speed.upload {
-                            value.max(1)
+                            value.min(speed.local_bytes)
                         } else {
-                            speed.local_bytes.max(value)
+                            speed.local_bytes
                         };
                         let bps = ((bytes as u128) * 8 * 1_000_000 / (elapsed as u128)) as u64;
                         let _ = speed.reply.send(Ok(HubTunnelSpeedResult {
@@ -675,26 +717,23 @@ impl ControlRpcState {
         now_us: u64,
         pipeline: &mut HubSessionPipeline,
     ) {
-        // Client-side upload generator.
+        let chunk_size = pipeline.test_chunk_size();
         if let Some(speed) = &mut self.active_speed
             && speed.upload
             && !speed.eof_sent
         {
             if now_us < speed.end_us {
-                for _ in 0..8 {
-                    speed.seq = speed.seq.saturating_add(1);
-                    speed.local_bytes = speed.local_bytes.saturating_add(1024);
-                    pipeline.queue_control(&HubControlMsg::TunnelTest {
-                        test_id: speed.test_id,
-                        kind: 3,
-                        seq: speed.seq,
-                        value: now_us,
-                        payload: vec![0x5au8; 1024],
-                    });
-                }
+                generate_chunks(
+                    pipeline,
+                    now_us,
+                    chunk_size,
+                    speed.test_id,
+                    3,
+                    &mut speed.seq,
+                    &mut speed.local_bytes,
+                );
             } else {
-                speed.eof_sent = true;
-                pipeline.queue_control(&HubControlMsg::TunnelTest {
+                speed.eof_sent = pipeline.try_queue_control(&HubControlMsg::TunnelTest {
                     test_id: speed.test_id,
                     kind: 3,
                     seq: speed.seq.saturating_add(1),
@@ -703,28 +742,26 @@ impl ControlRpcState {
                 });
             }
         }
-        // Responder-side download generator.
         if let Some(dl) = &mut self.responder_download {
             if now_us < dl.end_us {
-                for _ in 0..8 {
-                    dl.seq = dl.seq.saturating_add(1);
-                    dl.sent_bytes = dl.sent_bytes.saturating_add(1024);
-                    pipeline.queue_control(&HubControlMsg::TunnelTest {
-                        test_id: dl.test_id,
-                        kind: 5,
-                        seq: dl.seq,
-                        value: now_us,
-                        payload: vec![0xa5u8; 1024],
-                    });
-                }
-            } else if let Some(done) = self.responder_download.take() {
-                pipeline.queue_control(&HubControlMsg::TunnelTest {
-                    test_id: done.test_id,
-                    kind: 6,
-                    seq: done.seq.saturating_add(1),
-                    value: done.sent_bytes,
-                    payload: Vec::new(),
-                });
+                generate_chunks(
+                    pipeline,
+                    now_us,
+                    chunk_size,
+                    dl.test_id,
+                    5,
+                    &mut dl.seq,
+                    &mut dl.sent_bytes,
+                );
+            } else if pipeline.try_queue_control(&HubControlMsg::TunnelTest {
+                test_id: dl.test_id,
+                kind: 6,
+                seq: dl.seq.saturating_add(1),
+                value: dl.sent_bytes,
+                payload: Vec::new(),
+            }) || now_us.saturating_sub(dl.end_us) >= 1_000_000
+            {
+                self.responder_download = None;
             }
         }
     }
@@ -798,8 +835,11 @@ impl ControlRpcState {
                     return;
                 }
                 let req_id = self.next_id();
-                self.pending_meters.insert(req_id, reply);
-                pipeline.queue_control(&HubControlMsg::MetersRequest { req_id });
+                if pipeline.try_queue_control(&HubControlMsg::MetersRequest { req_id }) {
+                    self.pending_meters.insert(req_id, reply);
+                } else {
+                    let _ = reply.send(Err(control_busy()));
+                }
             }
             HubClientCommand::SwitchUdpCover { appearance, reply } => {
                 if reply.is_closed() {
@@ -820,11 +860,14 @@ impl ControlRpcState {
                     return;
                 }
                 let req_id = self.next_id();
-                self.pending_cover.insert(req_id, (appearance, reply));
-                pipeline.queue_control(&HubControlMsg::CoverSwitchRequest {
+                if pipeline.try_queue_control(&HubControlMsg::CoverSwitchRequest {
                     req_id,
                     appearance: appearance_to_u8(appearance),
-                });
+                }) {
+                    self.pending_cover.insert(req_id, (appearance, reply));
+                } else {
+                    let _ = reply.send(Err(control_busy()));
+                }
             }
             HubClientCommand::TunnelPing { count, reply } => {
                 if reply.is_closed() {
@@ -847,15 +890,19 @@ impl ControlRpcState {
                 let test_id = self.next_id();
                 let sent = count.clamp(1, 32);
                 for seq in 1..=sent {
-                    pipeline.queue_control(&HubControlMsg::TunnelTest {
+                    if !pipeline.try_queue_control(&HubControlMsg::TunnelTest {
                         test_id,
                         kind: 1,
                         seq: u64::from(seq),
                         value: now_us,
                         payload: b"l2t-hub-ping".to_vec(),
-                    });
+                    }) {
+                        let _ = reply.send(Err(control_busy()));
+                        return;
+                    }
                 }
                 self.active_ping = Some(ActivePingTest {
+                    seen: 0,
                     test_id,
                     sent,
                     received: 0,
@@ -889,14 +936,17 @@ impl ControlRpcState {
                 }
                 let test_id = self.next_id();
                 let dur = duration_ms.clamp(100, 10_000);
-                if !upload {
-                    pipeline.queue_control(&HubControlMsg::TunnelTest {
+                if !upload
+                    && !pipeline.try_queue_control(&HubControlMsg::TunnelTest {
                         test_id,
                         kind: 4,
                         seq: 1,
                         value: dur,
                         payload: Vec::new(),
-                    });
+                    })
+                {
+                    let _ = reply.send(Err(control_busy()));
+                    return;
                 }
                 self.active_speed = Some(ActiveSpeedTest {
                     test_id,
@@ -3266,6 +3316,50 @@ mod rpc_tests {
             drop(rx);
             assert_eq!(rpc.check_session(3, &mut pipe).is_some(), sent);
             assert!(rpc.pending_rate_budget.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn summaries_use_receiver_bytes_and_unrelated_ids_do_not_cancel_tests() -> io::Result<()> {
+        let mut rpc = ControlRpcState::default();
+        let mut pipe = fixture()?;
+        for upload in [false, true] {
+            let (reply, mut rx) = oneshot::channel();
+            rpc.handle_client_cmd(
+                0,
+                HubClientCommand::TunnelSpeedTest {
+                    upload,
+                    duration_ms: 100,
+                    reply,
+                },
+                &mut pipe,
+                &mut |_| Ok(()),
+            );
+            rpc.drive_speed_generators(1, &mut pipe);
+            rpc.drive_speed_generators(100_001, &mut pipe);
+            let id = rpc
+                .active_speed
+                .as_ref()
+                .ok_or_else(|| io::Error::other("speed test inactive"))?
+                .test_id;
+            for (test_id, value) in [(id + 1, 9999), (id, if upload { 0 } else { 9999 })] {
+                rpc.handle_event(
+                    101_000,
+                    HubPipelineEvent::TunnelTest {
+                        test_id,
+                        kind: 6,
+                        seq: 100,
+                        value,
+                        payload: vec![],
+                    },
+                    &mut pipe,
+                    &mut |_| false,
+                );
+            }
+            let speed = rx
+                .try_recv()
+                .map_err(|_| io::Error::other("lost summary"))??;
+            assert_eq!((speed.bytes, speed.bps), (0, 0));
         }
         Ok(())
     }

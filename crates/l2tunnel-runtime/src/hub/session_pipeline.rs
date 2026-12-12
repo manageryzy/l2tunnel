@@ -1212,6 +1212,7 @@ struct LogicalMuxScheduler {
     mux: LogicalMux,
     parse_limits: ParseLimits,
     retry_at: u64,
+    queued_frames: usize,
 }
 
 impl LogicalMuxScheduler {
@@ -1243,6 +1244,7 @@ impl LogicalMuxScheduler {
                 ..ParseLimits::default()
             },
             retry_at: 0,
+            queued_frames: 0,
         })
     }
 
@@ -1267,7 +1269,20 @@ impl LogicalMuxScheduler {
 
     fn enqueue(&mut self, now_micros: u64, packet: &[u8]) -> bool {
         let ch = self.classify_channel(now_micros, packet);
-        self.mux.push_borrowed(ch, packet).is_ok()
+        self.admit(ch, packet, false)
+    }
+
+    fn admit(&mut self, ch: u16, packet: &[u8], probe: bool) -> bool {
+        // This discriminator is local metadata, always added after classification.
+        // Packet bytes can never select authenticated test framing.
+        let mut tagged = Vec::with_capacity(1 + packet.len());
+        tagged.push(u8::from(probe));
+        tagged.extend_from_slice(packet);
+        if self.mux.push(ch, tagged).is_err() {
+            return false;
+        }
+        self.queued_frames += 1;
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -1512,6 +1527,9 @@ pub struct HubSessionPipeline {
     reassembly: BTreeMap<u32, ReassemblyEntry>,
     direct_out: VecDeque<OutboundWireFrame>,
     ctrl_out: VecDeque<OutboundWireFrame>,
+    probe_out: VecDeque<OutboundWireFrame>,
+    pending_probes: usize,
+    probe_turn: bool,
     pacer: RatePacer,
     metrics: HubPeerMetrics,
     last_rx_micros: u64,
@@ -1632,6 +1650,9 @@ impl HubSessionPipeline {
             reassembly: BTreeMap::new(),
             direct_out: VecDeque::with_capacity(128),
             ctrl_out: VecDeque::with_capacity(32),
+            probe_out: VecDeque::new(),
+            pending_probes: 0,
+            probe_turn: true,
             pacer: RatePacer::new(rate_budget, now_micros),
             metrics,
             last_rx_micros: now_micros,
@@ -1761,29 +1782,70 @@ impl HubSessionPipeline {
         now_micros.saturating_sub(self.last_rx_micros) >= timeout_us
     }
 
-    /// Queue an authenticated in-band control message for transmission.
+    /// Queue authenticated management. Test messages keep their wire format
+    /// and strong protection but always enter paced MUX admission.
     pub fn queue_control(&mut self, msg: &HubControlMsg) {
-        if self.negotiated.is_none() {
-            return;
+        if !self.try_queue_control(msg) {
+            self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn test_chunk_size(&self) -> usize {
+        // Tag + kind + test id + sub-kind + sequence + timestamp + payload length.
+        self.negotiated.map_or(0, |p| {
+            usize::from(p.max_datagram_payload)
+                .saturating_sub(25)
+                .min(1024)
+        })
+    }
+
+    pub(crate) fn try_queue_control(&mut self, msg: &HubControlMsg) -> bool {
+        let Some(profile) = self.negotiated else {
+            return false;
+        };
+        if let HubControlMsg::TunnelTest {
+            test_id, payload, ..
+        } = msg
+        {
+            if self.pending_probes >= 32
+                || self.switching()
+                || self.requires_reconnect()
+                || profile.capabilities & capabilities::INBAND_CONTROL == 0
+                || payload.len() > 1200
+                || payload.len() + 25 > usize::from(profile.max_datagram_payload)
+            {
+                return false;
+            }
+            let Some(mux) = self.mux_scheduler.as_mut() else {
+                return false;
+            };
+            let ch = mux.classify_channel(0, &test_id.to_be_bytes());
+            let mut bytes = vec![TAG_CONTROL];
+            bytes.extend_from_slice(&msg.encode());
+            if !mux.admit(ch, &bytes, true) {
+                return false;
+            }
+            self.pending_probes += 1;
+            self.metrics.mux_admitted_packets = self.metrics.mux_admitted_packets.saturating_add(1);
+            return true;
         }
         if self.ctrl_out.len() >= 128 {
-            return;
+            return false;
         }
-        let encoded = msg.encode();
-        let mut frame = Vec::with_capacity(1 + encoded.len());
-        frame.push(TAG_CONTROL);
-        frame.extend_from_slice(&encoded);
+        let mut bytes = vec![TAG_CONTROL];
+        bytes.extend_from_slice(&msg.encode());
         self.ctrl_out.push_back(OutboundWireFrame {
-            bytes: frame,
+            bytes,
             strong_control: true,
         });
+        true
     }
 
     /// Bytes in the negotiated per-peer MUX that have not crossed to a record owner.
     pub fn queued_mux_bytes(&self) -> usize {
         self.mux_scheduler
             .as_ref()
-            .map_or(0, |m| m.mux.queued_bytes())
+            .map_or(0, |m| m.mux.queued_bytes().saturating_sub(m.queued_frames))
     }
 
     /// True transfers custody to bounded local storage. It does not prove wire transmission.
@@ -1837,11 +1899,24 @@ impl HubSessionPipeline {
                     break;
                 }
                 let offered = scheduler.mux.offer_front_borrowed(|channel, packet| {
-                    let status = self.enqueue_classified_packet(now, channel as u8, packet);
-                    Ok::<_, std::convert::Infallible>((status != Transfer::Retry).then_some(status))
+                    let status = match packet.split_first() {
+                        Some((0, frame)) => {
+                            self.enqueue_classified_packet(now, channel as u8, frame)
+                        }
+                        Some((1, bytes)) => {
+                            self.probe_out.push_back(OutboundWireFrame {
+                                bytes: bytes.to_vec(),
+                                strong_control: true,
+                            });
+                            Transfer::Accepted
+                        }
+                        _ => return Err(()),
+                    };
+                    Ok((status != Transfer::Retry).then_some(status))
                 });
                 match offered {
                     Ok(Some((_, status))) => {
+                        scheduler.queued_frames -= 1;
                         result = status;
                         scheduler.retry_at = 0;
                     }
@@ -2093,6 +2168,27 @@ impl HubSessionPipeline {
             return None;
         }
 
+        let frame = if self.probe_turn && !self.probe_out.is_empty() {
+            self.probe_out.pop_front()
+        } else {
+            self.poll_user_frame(now_micros)
+                .or_else(|| self.probe_out.pop_front())
+        }?;
+        // Only test traffic among paced frames uses strong control protection.
+        self.probe_turn = !frame.strong_control;
+        if frame.strong_control {
+            self.pending_probes = self.pending_probes.saturating_sub(1);
+        }
+        self.pacer.charge(now_micros, frame.bytes.len());
+        self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
+        self.metrics.wire_tx_bytes = self
+            .metrics
+            .wire_tx_bytes
+            .saturating_add(frame.bytes.len() as u64);
+        Some(frame)
+    }
+
+    fn poll_user_frame(&mut self, now_micros: u64) -> Option<OutboundWireFrame> {
         if let Some(owner) = &mut self.record_owner {
             let need = owner.max_packet_bytes().max(256);
             if self.record_scratch.len() < need {
@@ -2104,12 +2200,6 @@ impl HubSessionPipeline {
                 frame.push(TAG_RECORD_EPOCH_DATA);
                 frame.extend_from_slice(&self.record_epoch.to_be_bytes());
                 frame.extend_from_slice(&self.record_scratch[..n]);
-                self.pacer.charge(now_micros, frame.len());
-                self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
-                self.metrics.wire_tx_bytes = self
-                    .metrics
-                    .wire_tx_bytes
-                    .saturating_add(frame.len() as u64);
                 return Some(OutboundWireFrame {
                     bytes: frame,
                     strong_control: false,
@@ -2125,12 +2215,6 @@ impl HubSessionPipeline {
                 frame.push(TAG_SWIFT_DATA);
                 frame.extend_from_slice(&seed.to_be_bytes());
                 frame.extend_from_slice(&self.swift_scratch);
-                self.pacer.charge(now_micros, frame.len());
-                self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
-                self.metrics.wire_tx_bytes = self
-                    .metrics
-                    .wire_tx_bytes
-                    .saturating_add(frame.len() as u64);
                 return Some(OutboundWireFrame {
                     bytes: frame,
                     strong_control: false,
@@ -2138,17 +2222,7 @@ impl HubSessionPipeline {
             }
         }
 
-        if let Some(frame) = self.direct_out.pop_front() {
-            self.pacer.charge(now_micros, frame.bytes.len());
-            self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
-            self.metrics.wire_tx_bytes = self
-                .metrics
-                .wire_tx_bytes
-                .saturating_add(frame.bytes.len() as u64);
-            return Some(frame);
-        }
-
-        None
+        self.direct_out.pop_front()
     }
 
     /// Returns `true` when [`Self::poll_outbound`] has at least one ready frame right now.
@@ -2177,7 +2251,7 @@ impl HubSessionPipeline {
         {
             return true;
         }
-        if !self.direct_out.is_empty() {
+        if !self.direct_out.is_empty() || !self.probe_out.is_empty() {
             return true;
         }
         self.swift_sender

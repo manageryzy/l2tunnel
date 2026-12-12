@@ -100,6 +100,15 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   the Linux loopback lease/outage test passed five consecutive runs including
   both expiration paths. No recovery or setup deadline was extended.
 
+* Phase 1, TT and HUB-PAR-02 test traffic. [Hub test frames](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+  now use ordinary MUX admission and pacing while retaining authenticated
+  control encoding. The [generator](../crates/l2tunnel-runtime/src/hub/session_runner.rs)
+  charges admitted chunks, bounds unfinished uploads and uses receiver totals.
+  Linux passed 46 Hub runtime cases. The original review trace, adapted to
+  propose Swift explicitly after catalog filtering, retained 223,000 bytes at
+  pressure and delivered 256/256 after draining. The initial review lost 223.
+  Lost READY allowed a fresh request and lost COMMIT required reconnect.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
