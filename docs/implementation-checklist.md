@@ -540,6 +540,31 @@ python3 tools/benchmark_protocol_matrix.py \
   constructor matrix. Offline Windows GNU x64 and Android arm64 checks
   passed without warnings in a separate working-tree target directory.
 
+* Phases 1 and 5, HUB-PAR-03. Mixed-version loopback reproduced a Swift
+  compression mismatch with a `d62e9e2` client and `ca6ee59` server.
+  The baseline client installed LZ4 before confirmation and ignored a
+  refusal. The [pipeline test](../crates/l2tunnel-runtime/src/hub/session_pipeline/tuning.rs)
+  reproduced incorrect delivery. An authenticated in-place change of the
+  Swift stream prefix now requires fresh authentication. An unauthenticated
+  request cannot stop the session. All 32 pipeline tests passed locally.
+  [Rolling upgrade limits](modules/multi-client-hub.md#hub-v2-transition-limits)
+  apply to delayed or lost requests.
+* Two independent Linux test executables used temporary copies of the Hub
+  parity fixture in `git archive` trees. Only test setup shared temporary
+  identities and the listener address. Before and after the prefix fix,
+  72/72 cases passed on loopback against `d62e9e2` across old/old, old/new,
+  new/old and new/new client/server pairings. UDP QuicLike, TCP/TLS and QUIC
+  each exercised legacy no-offer, Direct, Swift ARQ/FEC, Aligned and Packed
+  requests. TCP/TLS resolved both Swift requests to Direct. Each case
+  checked 40- and 1,420-byte packets in both directions with a mock TUN.
+  Negotiated cases also checked asymmetric budgets and remote meters.
+  Swift FEC exercised repair changes after returning to equal rates.
+  Four extra baseline-to-current UDP/QUIC tests checked interruption,
+  reauthentication and subsequent delivery for both Swift profiles. Local
+  sources and receipts are under `work/common-hub-migration-20261212/mixed3/`.
+  No native device, loss, carrier throughput or external client qualification
+  follows from these runs.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

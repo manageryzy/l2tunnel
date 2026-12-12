@@ -16,6 +16,12 @@ fn allowed_rate(requested: u64, effective: u64) -> bool {
 
 impl HubSessionPipeline {
     fn update_base(&self) -> io::Result<HubNegotiatedProfile> {
+        if self.requires_reconnect() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Hub session requires fresh authentication",
+            ));
+        }
         if self.pending_update.is_some() || self.switching() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -216,6 +222,13 @@ impl HubSessionPipeline {
                 path_mtu,
                 rate_budget_bps,
             } => {
+                // Older senders installed the new Swift prefix before sending
+                // LiveTune and ignored refusals. Once the prefix is ambiguous,
+                // delivering another record could inject its tag as user data.
+                if self.swift_receiver.is_some() && compression != p.compression {
+                    self.update_uncertain = true;
+                    return;
+                }
                 let target = self.tune_target(
                     fec_num,
                     fec_den,
@@ -365,6 +378,71 @@ mod tests {
             .poll_outbound(1)
             .ok_or_else(|| io::Error::other("expected control"))?;
         HubControlMsg::decode(&frame.bytes[1..]).ok_or_else(|| io::Error::other("invalid control"))
+    }
+
+    #[test]
+    fn swift_prefix_conflict_fences_only_authenticated_changes() -> io::Result<()> {
+        for (old, new) in [
+            (HubCompression::None, HubCompression::Lz4),
+            (HubCompression::Lz4, HubCompression::None),
+        ] {
+            let (mut a, mut b) = pair()?;
+            let p = b
+                .negotiated
+                .as_mut()
+                .ok_or_else(|| io::Error::other("profile"))?;
+            p.compression = old;
+            p.capabilities &= !(capabilities::DIRECTIONAL_TUNING
+                | capabilities::RECORD_EPOCH_FRAMING
+                | capabilities::SWIFT_DEVICE_MTU);
+            let original = *p;
+            let mut request = vec![TAG_CONTROL];
+            request.extend(
+                HubControlMsg::LiveTuneRequest {
+                    req_id: 9,
+                    fec_num: 1,
+                    fec_den: 4,
+                    compression: new,
+                    device_mtu: p.device_mtu,
+                    path_mtu: p.path_mtu,
+                    rate_budget_bps: 0,
+                }
+                .encode(),
+            );
+            let mut delivered = Vec::new();
+            let mut events = Vec::new();
+            b.on_wire_payload(0, &request, false, &mut delivered, &mut events);
+            assert!(!b.requires_reconnect());
+            b.on_wire_payload(1, &request, true, &mut delivered, &mut events);
+            // The original LiveTune sender installed its new stream prefix
+            // before sending the request and ignored a negative acknowledgement.
+            a.install_tuning_local(
+                2,
+                HubNegotiatedProfile {
+                    compression: new,
+                    ..original
+                },
+            );
+            assert!(a.enqueue_inner_packet(3, &[0; 512]));
+            let data = a
+                .poll_outbound(1000)
+                .ok_or_else(|| io::Error::other("missing Swift data"))?;
+            assert_eq!(data.bytes.first(), Some(&TAG_SWIFT_DATA));
+            b.on_wire_payload(1000, &data.bytes, true, &mut delivered, &mut events);
+            assert!(
+                delivered.is_empty(),
+                "delivered with the wrong Swift prefix"
+            );
+            assert!(b.requires_reconnect());
+            assert_eq!(b.negotiated(), Some(original));
+            assert!(events.is_empty());
+            assert!(!b.enqueue_inner_packet(1001, &[1; 64]));
+            assert_eq!(
+                b.apply_rate_budget(1002, 10, 0, 0).err().map(|e| e.kind()),
+                Some(io::ErrorKind::ConnectionAborted)
+            );
+        }
+        Ok(())
     }
 
     #[test]

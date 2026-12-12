@@ -398,6 +398,14 @@ Changing Swift compression or Aligned/Packed repair requires a negotiated
 record transition. Changing outer path MTU requires a new connection.
 Local path reduction following a socket error is a separate operation.
 
+During a rolling upgrade, update clients first or keep Swift compression
+fixed until both ends support record transitions. The client at `d62e9e2`
+installs the new prefix before confirmation and ignores a refusal. A receiver
+that sees an authenticated in-place prefix change now ends the session.
+Reconnect with the desired setting. An older UDP client may report a
+timeout and a QUIC client may report a dropped reply. The receiver cannot
+retroactively protect records that arrived ahead of the change request.
+
 The [switch owner](../../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch.rs)
 holds new input on both sides and waits for local queues, reassembly and record
 engines to drain. Preparation expires after four seconds. Retries do not reset

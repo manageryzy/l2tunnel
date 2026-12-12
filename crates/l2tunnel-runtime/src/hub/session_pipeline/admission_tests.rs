@@ -277,16 +277,21 @@ fn live_tune_rejects_fixed_record_changes_in_both_directions() -> io::Result<()>
             );
             assert!(events.is_empty());
             assert_eq!(receiver.negotiated(), Some(p));
+            if compression != p.compression {
+                assert!(receiver.requires_reconnect());
+                continue;
+            }
+            assert!(!receiver.requires_reconnect());
             assert!(matches!(
                 receiver.last_update,
                 Some((
-                    _,
+                    id,
                     _,
                     HubControlMsg::LiveTuneAck {
                         accepted: false,
                         ..
                     }
-                ))
+                )) if id == req_id
             ));
         }
         sender.apply_live_tune(
