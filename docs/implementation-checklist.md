@@ -531,6 +531,15 @@ python3 tools/benchmark_protocol_matrix.py \
   daemon's immediate response. Six Hub library tests and workspace all-target
   Clippy passed. This covers protocol admission, without OS MTU resizing.
 
+* Phase 2, FIX-07 / FIX-12. The new [offer boundary test](../crates/l2tunnel-client-core/src/hub_config/tests.rs)
+  reproduced ten invalid acceptances across file validation, direct offer
+  construction, connection planning and server defaults. Each selected
+  lane now carries its protocol-validated offer through setup. Server
+  defaults use the protocol rate limit and shared file MTU ranges. All 14
+  focused client tests passed, including exact upper bounds and the paired
+  constructor matrix. Offline Windows GNU x64 and Android arm64 checks
+  passed without warnings in a separate working-tree target directory.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

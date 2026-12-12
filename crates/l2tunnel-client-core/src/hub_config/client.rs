@@ -38,12 +38,12 @@ pub(super) fn unsupported_socks() -> io::Error {
 struct Lane {
     carrier: ActiveCarrier,
     remote: SocketAddr,
+    transport_offer: Option<HubClientOffer>,
 }
 
 struct ClientSelection {
     layer: PacketLayer,
     noise: NoiseProfile,
-    engine: Option<HubDataPlaneMode>,
     primary: Lane,
     downlink: Option<Lane>,
 }
@@ -120,7 +120,6 @@ impl HubClientFileConfig {
                 return Err(invalid("obfs_key_hex must not be all-zero"));
             }
         }
-        let _ = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
         let _ = parse_quic_disguise(
             &self.quic_disguise,
             self.https_authority.as_deref(),
@@ -144,31 +143,12 @@ impl HubClientFileConfig {
             return Err(invalid("handshake_timeout_secs must be 1..=120"));
         }
         let engine = parse_hub_engine(&self.engine)?;
-        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.tx_mux_channels) {
-            return Err(invalid(format!(
-                "tx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
-            )));
-        }
-        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.rx_mux_channels) {
-            return Err(invalid(format!(
-                "rx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
-            )));
-        }
-        let _ = parse_hub_mux_mapping(&self.mux_mapping)?;
         if self.is_paired() && engine.is_none() {
             return Err(invalid(
                 "paired two-connection mode requires a Hub v2 engine (not legacy)",
             ));
         }
-        if let Some(fec) = &self.fec {
-            let _ = parse_fec_ratio(fec)?;
-        }
-        let _ = parse_hub_compression(&self.compression)?;
-        if let Some(prot) = &self.protection {
-            let _ = parse_hub_protection(prot)?;
-        }
         let _ = parse_quic_cc(&self.quic_cc)?;
-        validate_hub_mtu(Some(self.device_mtu), Some(self.path_mtu))?;
         if self.vxlan_bind.is_some() || self.vxlan_peer.is_some() || self.vni.is_some() {
             if layer != PacketLayer::Ethernet {
                 return Err(invalid("client VXLAN attachment requires layer=tap"));
@@ -183,18 +163,25 @@ impl HubClientFileConfig {
                     .map_err(|e| invalid(format!("invalid client VNI {raw_vni}: {e:?}")))?;
             }
         }
+        let lane = |carrier, remote| -> io::Result<Lane> {
+            Ok(Lane {
+                carrier,
+                remote,
+                transport_offer: self.offer_for(carrier, engine)?,
+            })
+        };
         Ok(ClientSelection {
             layer,
             noise: profile,
-            engine,
-            primary: Lane {
-                carrier: carrier.hub,
-                remote: self.remote,
+            primary: lane(carrier.hub, self.remote)?,
+            downlink: if self.is_paired() {
+                Some(lane(
+                    down.unwrap_or(carrier).hub,
+                    self.paired_downlink_remote.unwrap_or(self.remote),
+                )?)
+            } else {
+                None
             },
-            downlink: self.is_paired().then(|| Lane {
-                carrier: down.unwrap_or(carrier).hub,
-                remote: self.paired_downlink_remote.unwrap_or(self.remote),
-            }),
         })
     }
 
@@ -211,6 +198,27 @@ impl HubClientFileConfig {
         active_carrier: ActiveCarrier,
         engine: Option<HubDataPlaneMode>,
     ) -> io::Result<Option<HubClientOffer>> {
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.tx_mux_channels) {
+            return Err(invalid(format!(
+                "tx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.rx_mux_channels) {
+            return Err(invalid(format!(
+                "rx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
+            )));
+        }
+        validate_hub_mtu(Some(self.device_mtu), Some(self.path_mtu))?;
+        let mapping = parse_hub_mux_mapping(&self.mux_mapping)?;
+        let fec = self.fec.as_deref().map(parse_fec_ratio).transpose()?;
+        let compression = parse_hub_compression(&self.compression)?;
+        let protection = self
+            .protection
+            .as_deref()
+            .map(parse_hub_protection)
+            .transpose()?
+            .flatten();
+        let capsule = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
         let Some(engine) = engine else {
             return Ok(None);
         };
@@ -231,18 +239,15 @@ impl HubClientFileConfig {
             offer.fec_numerator = 0;
             offer.fec_denominator = 8;
         }
-        if let Some(fec_str) = &self.fec {
-            let (num, den) = parse_fec_ratio(fec_str)?;
+        if let Some((num, den)) = fec {
             offer.fec_numerator = num;
             offer.fec_denominator = den;
             if num == 0 && matches!(offer.preferred_mode, HubDataPlaneMode::SwiftFec) {
                 offer.preferred_mode = HubDataPlaneMode::SwiftArq;
             }
         }
-        offer.preferred_compression = parse_hub_compression(&self.compression)?;
-        if let Some(prot_str) = &self.protection
-            && let Some(suite) = parse_hub_protection(prot_str)?
-        {
+        offer.preferred_compression = compression;
+        if let Some(suite) = protection {
             offer.preferred_protection = suite;
         }
         offer.device_mtu = self.device_mtu;
@@ -252,15 +257,19 @@ impl HubClientFileConfig {
         offer.idle_timeout_secs = self.idle_timeout_secs;
         offer.tx_mux_channels = self.tx_mux_channels;
         offer.rx_mux_channels = self.rx_mux_channels;
-        offer.mux_mapping = parse_hub_mux_mapping(&self.mux_mapping)?;
+        offer.mux_mapping = mapping;
         if matches!(active_carrier, ActiveCarrier::Quic) && !self.quic_datagram {
             offer.capabilities &= !l2tunnel_hub::capabilities::QUIC_DATAGRAM;
         }
-        if matches!(active_carrier, ActiveCarrier::HttpsH2)
-            || parse_tcp_raw_capsule(&self.tcp_raw_capsule)? == TcpRawCapsuleMode::Off
-        {
+        if matches!(active_carrier, ActiveCarrier::HttpsH2) || capsule == TcpRawCapsuleMode::Off {
             offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
         }
+        offer.validate().map_err(|_| {
+            invalid(format!(
+                "invalid Hub offer (rate_budget_bps={}, keepalive_secs={}, idle_timeout_secs={})",
+                offer.rate_budget_bps, offer.keepalive_secs, offer.idle_timeout_secs,
+            ))
+        })?;
         Ok(Some(offer))
     }
 
@@ -298,7 +307,11 @@ impl HubClientFileConfig {
         selection: &ClientSelection,
         lane: Lane,
     ) -> io::Result<HubClientConfig> {
-        let Lane { carrier, remote } = lane;
+        let Lane {
+            carrier,
+            remote,
+            transport_offer,
+        } = lane;
         let client_noise_secret = Zeroizing::new(decode_hex_32(
             &self.client_noise_secret_hex,
             "client_noise_secret_hex",
@@ -313,7 +326,6 @@ impl HubClientFileConfig {
             .map(|h| decode_hex_32(h, "psk_hex").map(Zeroizing::new))
             .transpose()?;
         let member_pkcs8 = Zeroizing::new(decode_hex(&self.member_pkcs8_hex)?);
-        let transport_offer = self.offer_for(carrier, selection.engine)?;
 
         let load_tls_parts =
             || -> io::Result<(Vec<u8>, ClientSni, Option<ServerIdentity>, String)> {

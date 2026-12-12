@@ -1,9 +1,9 @@
 //! Server policy validation, registry construction and fabric setup.
 use super::files::{read_bounded, resolve_path};
 use super::parse::{
-    decode_hex_32, parse_c2c, parse_cidr, parse_fabric_mode, parse_mac, parse_noise_profile,
-    parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense, parse_stp_policy,
-    parse_tcp_raw_capsule,
+    HUB_DEVICE_MTU, HUB_PATH_MTU, decode_hex_32, parse_c2c, parse_cidr, parse_fabric_mode,
+    parse_mac, parse_noise_profile, parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense,
+    parse_stp_policy, parse_tcp_raw_capsule,
 };
 use super::schema::{HubPeerFileConfig, HubPeerPlacementConfig, HubServerFileConfig};
 use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
@@ -11,8 +11,8 @@ use l2tunnel_auth::ServerTls;
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::Profile as NoiseProfile;
 use l2tunnel_hub::{
-    HubPeerId, HubServerTransportPolicy, NoiseKey, PeerL2Policy, PeerL3Policy, PeerQuotas,
-    PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode,
+    HubPeerId, HubServerTransportPolicy, MAX_HUB_RATE_BUDGET_BPS, NoiseKey, PeerL2Policy,
+    PeerL3Policy, PeerQuotas, PeerRecord, PeerRegistry, PeerVxlanPlacement, StpPortMode,
 };
 use l2tunnel_identity::MemberPublicKey;
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
@@ -293,11 +293,18 @@ impl HubServerFileConfig {
             )
             .map_err(|e| invalid(format!("invalid https_authority/https_path: {e:?}")))?;
         }
-        if !(1280..=9000).contains(&self.max_device_mtu) {
-            return Err(invalid("max_device_mtu must be 1280..=9000"));
+        if !HUB_DEVICE_MTU.contains(&self.max_device_mtu) {
+            return Err(invalid(format!(
+                "max_device_mtu must be {HUB_DEVICE_MTU:?}"
+            )));
         }
-        if !(1200..=1500).contains(&self.max_path_mtu) {
-            return Err(invalid("max_path_mtu must be 1200..=1500"));
+        if !HUB_PATH_MTU.contains(&self.max_path_mtu) {
+            return Err(invalid(format!("max_path_mtu must be {HUB_PATH_MTU:?}")));
+        }
+        if self.default_rate_budget_bps > MAX_HUB_RATE_BUDGET_BPS {
+            return Err(invalid(format!(
+                "default_rate_budget_bps must be 0..={MAX_HUB_RATE_BUDGET_BPS}"
+            )));
         }
         if self.max_sessions == 0 || self.max_sessions > 1024 {
             return Err(invalid("max_sessions must be 1..=1024"));

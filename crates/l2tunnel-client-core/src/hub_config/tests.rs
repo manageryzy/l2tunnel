@@ -815,6 +815,65 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
 }
 
 #[test]
+fn hub_profile_refuses_out_of_range_offer_before_setup() -> io::Result<()> {
+    use l2tunnel_hub::MAX_HUB_RATE_BUDGET_BPS;
+    let (dir, alice) = client_fixture("offer-limits")?;
+    let mut file = HubClientFileConfig::load(&alice.client_config)?;
+    file.rate_budget_bps = MAX_HUB_RATE_BUDGET_BPS;
+    file.keepalive_secs = 300;
+    file.idle_timeout_secs = 3600;
+    file.validate()?;
+    let offer = file
+        .build_transport_offer()?
+        .ok_or_else(|| io::Error::other("missing offer"))?;
+    offer.validate().map_err(io::Error::other)?;
+    let mut accepted = vec![];
+    for (name, invalid) in [
+        (
+            "rate",
+            HubClientFileConfig {
+                rate_budget_bps: MAX_HUB_RATE_BUDGET_BPS + 1,
+                ..file.clone()
+            },
+        ),
+        (
+            "keepalive",
+            HubClientFileConfig {
+                keepalive_secs: 301,
+                ..file.clone()
+            },
+        ),
+        (
+            "idle",
+            HubClientFileConfig {
+                idle_timeout_secs: 3601,
+                ..file.clone()
+            },
+        ),
+    ] {
+        for (path, ok) in [
+            ("file", invalid.validate().is_ok()),
+            ("offer", invalid.build_transport_offer().is_ok()),
+            ("plan", invalid.connection_plan(&dir).is_ok()),
+        ] {
+            if ok {
+                accepted.push((name, path));
+            }
+        }
+    }
+    let mut server = HubServerFileConfig::load(&alice.server_config)?;
+    server.default_rate_budget_bps = MAX_HUB_RATE_BUDGET_BPS;
+    server.validate()?;
+    server.default_rate_budget_bps += 1;
+    if server.validate().is_ok() {
+        accepted.push(("rate", "server"));
+    }
+    fs::remove_dir_all(dir)?;
+    assert!(accepted.is_empty(), "{accepted:?}");
+    Ok(())
+}
+
+#[test]
 fn configured_engines_resolve_to_exact_carrier_offers() -> io::Result<()> {
     use l2tunnel_hub::HubDataPlaneMode;
     let (dir, alice) = client_fixture("engine-offers")?;
