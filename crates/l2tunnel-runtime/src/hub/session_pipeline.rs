@@ -1683,7 +1683,14 @@ impl HubSessionPipeline {
     /// True transfers custody to bounded local storage. It does not prove wire transmission.
     /// False reports a counted peer-local drop, including exhausted admission capacity.
     pub fn enqueue_inner_packet(&mut self, now_micros: u64, packet: &[u8]) -> bool {
-        if packet.is_empty() || packet.len() > MAX_HUB_INNER_PACKET {
+        if packet.is_empty()
+            || packet.len() > MAX_HUB_INNER_PACKET
+            || (self.swift_sender.is_some()
+                && self.negotiated.is_some_and(|p| {
+                    p.capabilities & capabilities::SWIFT_DEVICE_MTU != 0
+                        && packet.len() > swift_packet_bound(p.device_mtu)
+                }))
+        {
             self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
             return false;
         }
@@ -2893,14 +2900,24 @@ impl HubSessionPipeline {
     }
 }
 
+fn swift_packet_bound(device_mtu: u16) -> usize {
+    usize::from(device_mtu.max(1518))
+        .saturating_add(64)
+        .min(MAX_HUB_INNER_PACKET)
+}
+
 fn swift_config_for(prof: &HubNegotiatedProfile, epoch: u32) -> io::Result<SwiftConfig> {
     // Reserve 9 bytes inside outer max_datagram_payload for TAG_SWIFT_DATA(1) + seed(8).
     let datagram_bytes = usize::from(prof.max_datagram_payload)
         .saturating_sub(9 + epoch_overhead(epoch))
         .clamp(256, 8900);
-    let max_packet = usize::from(prof.device_mtu.max(1518))
-        .saturating_add(64)
-        .min(MAX_HUB_INNER_PACKET);
+    // Reserve once so an MTU change cannot discard queued bytes or invalidate
+    // a partial packet at the receiver. Admission follows the confirmed MTU.
+    let max_packet = if prof.capabilities & capabilities::SWIFT_DEVICE_MTU != 0 {
+        swift_packet_bound(l2tunnel_hub::MAX_HUB_DEVICE_MTU) + 1 // optional LZ4 tag
+    } else {
+        swift_packet_bound(prof.device_mtu)
+    };
     let (repair_numerator, repair_denominator) = match prof.mode {
         HubDataPlaneMode::SwiftFec => (
             u32::from(prof.fec_numerator),
@@ -3063,7 +3080,7 @@ mod tests {
         assert!(a.enqueue_inner_packet(2000, &compressible));
 
         // Request live tuning & remote meters & tunnel ping.
-        a.apply_live_tune(3000, 7, 1, 8, HubCompression::Lz4, 9000, 1280, 100_000_000)?;
+        a.apply_live_tune(3000, 7, 0, 8, HubCompression::Lz4, 9000, 1280, 100_000_000)?;
         a.queue_control(&HubControlMsg::MetersRequest { req_id: 99 });
         a.queue_control(&HubControlMsg::TunnelTest {
             test_id: 5,

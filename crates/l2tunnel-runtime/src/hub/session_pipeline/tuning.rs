@@ -131,20 +131,13 @@ impl HubSessionPipeline {
         rate: u64,
     ) -> io::Result<HubNegotiatedProfile> {
         let mut p = self.update_base()?;
-        if !p.allows_tuning_compression(compression) {
+        if !p.allows_live_tune(fec_num, fec_den, compression, device_mtu, path_mtu, rate) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "compression was not negotiated",
+                "live tuning unavailable for this negotiated profile",
             ));
         }
-        if p.rate_budget_bps != p.receive_rate_budget_bps {
-            if p.capabilities & capabilities::DIRECTIONAL_TUNING == 0 || rate != p.rate_budget_bps {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "use directional rate budgets before tuning",
-                ));
-            }
-        } else {
+        if p.rate_budget_bps == p.receive_rate_budget_bps {
             p.receive_rate_budget_bps = rate;
         }
         p.rate_budget_bps = rate;

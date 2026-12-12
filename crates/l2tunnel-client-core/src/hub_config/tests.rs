@@ -435,6 +435,15 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         })
         .await;
     assert!(tuned.ok, "live tuning failed: {tuned:?}");
+    let tuning = tuned
+        .tuning
+        .ok_or_else(|| io::Error::other("missing tuning view"))?;
+    let confirmed = tuning
+        .current
+        .ok_or_else(|| io::Error::other("missing confirmed setting"))?;
+    assert_eq!(confirmed.device_mtu, 4096);
+    assert!(tuning.entries.contains(&confirmed));
+    assert_eq!(tuning.path_mtu, [1400]);
 
     let rb = cli_handle
         .operations_request(OperationRequest {

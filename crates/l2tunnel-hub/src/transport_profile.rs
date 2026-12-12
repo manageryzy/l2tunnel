@@ -86,6 +86,9 @@ pub mod capabilities {
     /// after switching. The initial record wire format remains unchanged.
     pub const RECORD_EPOCH_FRAMING: u32 = 1 << 16;
 
+    /// Swift receivers reserve space for any permitted Hub device MTU.
+    pub const SWIFT_DEVICE_MTU: u32 = 1 << 17;
+
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
         | INNER_FRAGMENTATION
@@ -102,7 +105,8 @@ pub mod capabilities {
         | ASYMMETRIC_RATE_BUDGET
         | LOGICAL_MUX_CATALOG
         | DIRECTIONAL_TUNING
-        | RECORD_EPOCH_FRAMING;
+        | RECORD_EPOCH_FRAMING
+        | SWIFT_DEVICE_MTU;
 }
 
 /// Authenticated outer-connection lane role for one Hub peer.
@@ -771,7 +775,39 @@ pub struct HubNegotiatedProfile {
 impl HubNegotiatedProfile {
     /// Whether a live tune may enable this compression on the active record family.
     pub const fn allows_tuning_compression(&self, compression: HubCompression) -> bool {
+        // Swift compression changes the stream prefix, including for packets
+        // already in flight. Direct frames carry their own compression tag.
         self.mode.allows_compression(compression, self.capabilities)
+            && (matches!(self.mode, HubDataPlaneMode::Direct)
+                || self.compression as u8 == compression as u8)
+    }
+
+    /// Whether the current owners can install this change without replacing an
+    /// epoch. Scalar bounds are validated separately on the proposed profile.
+    pub fn allows_live_tune(
+        &self,
+        fec_num: u16,
+        fec_den: u16,
+        compression: HubCompression,
+        device_mtu: u16,
+        path_mtu: u16,
+        rate: u64,
+    ) -> bool {
+        let independent = self.rate_budget_bps != self.receive_rate_budget_bps;
+        let swift = matches!(
+            self.mode,
+            HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
+        );
+        self.capabilities & capabilities::INBAND_CONTROL != 0
+            && (!independent
+                || (self.capabilities & capabilities::DIRECTIONAL_TUNING != 0
+                    && rate == self.rate_budget_bps))
+            && self.allows_tuning_compression(compression)
+            && path_mtu == self.path_mtu
+            && (device_mtu == self.device_mtu
+                || (swift && self.capabilities & capabilities::SWIFT_DEVICE_MTU != 0))
+            && (self.mode == HubDataPlaneMode::SwiftFec
+                || (fec_num, fec_den) == (self.fec_numerator, self.fec_denominator))
     }
 
     /// Whether this session negotiated the control path and the target record features.
@@ -805,6 +841,11 @@ impl HubNegotiatedProfile {
             return None;
         }
         let mut caps = offer.capabilities & policy.allowed_capabilities & capabilities::ALL;
+        // No peer-specific MTU bound fits in LiveTune. A lower server cap
+        // therefore pins the device MTU to the authenticated assignment.
+        if policy.max_device_mtu < MAX_HUB_DEVICE_MTU {
+            caps &= !capabilities::SWIFT_DEVICE_MTU;
+        }
         if !policy.allow_quic_datagram || carrier != ActiveCarrier::Quic {
             caps &= !capabilities::QUIC_DATAGRAM;
         }
@@ -890,7 +931,9 @@ impl HubNegotiatedProfile {
 
         // The negotiated mask also governs future record transitions on this carrier.
         if !supports_swift_carrier || caps & capabilities::SWIFT_ENGINE == 0 {
-            caps &= !(capabilities::SWIFT_ENGINE | capabilities::ADAPTIVE_FEC);
+            caps &= !(capabilities::SWIFT_ENGINE
+                | capabilities::ADAPTIVE_FEC
+                | capabilities::SWIFT_DEVICE_MTU);
         }
         let mode = if offer.preferred_mode.allowed_by(caps) {
             offer.preferred_mode

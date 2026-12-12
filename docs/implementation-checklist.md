@@ -516,6 +516,21 @@ python3 tools/benchmark_protocol_matrix.py \
   passed 52 selected CLI, parser and native profile tests and all-target,
   all-feature workspace Clippy with warnings denied.
 
+* Phases 1, 2 and 4, HUB-PAR-03 / HUB-PAR-04. Before the fix, a stopped
+  client offered 36 tuning choices, a fixed owner accepted a profile-only
+  change and Swift rejected a 9,000-byte packet directly after confirming
+  jumbo admission. All three regression tests now pass.
+  [Profile policy](../crates/l2tunnel-hub/src/transport_profile.rs) gates
+  proposals and incoming requests. [Bit 17](modules/multi-client-hub.md#hub-v2-transition-limits)
+  reserves bounded Swift capacity when both peers and the server MTU cap
+  permit it. Path MTU stays fixed and Swift compression requires a record
+  transition. The service intersects both lanes and the runner publishes
+  telemetry before waking the caller, including the QUIC batch path.
+  Linux serial tests passed 69 runtime and 13 client cases, including the
+  mixed TCP/UDP refusal, exact jumbo delivery after acknowledgement and the
+  daemon's immediate response. Six Hub library tests and workspace all-target
+  Clippy passed. This covers protocol admission, without OS MTU resizing.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -4,7 +4,7 @@ use l2tunnel_client_core::hub_config::{
 };
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
-use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_tuning_view};
+use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_control_tuning_view};
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
@@ -1350,8 +1350,7 @@ async fn serve_hub_local_api(
                             })
                         }
                         "tuning_get" => {
-                            let neg = ctrl.as_ref().and_then(HubClientControl::negotiated_profile);
-                            serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_tuning_view(neg)})
+                            serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl.as_ref())})
                         }
                         "carrier_switch" | "tuning_switch" | "rate_budget_set" => {
                             let mut canonical = action.clone();
@@ -2208,6 +2207,7 @@ mod tests {
         let view = call(&sock_path, serde_json::json!({"command":"tuning_get"})).await?;
         let tuning: local::TuningView = serde_json::from_value(view["tuning"].clone())?;
         assert!(!tuning.live);
+        assert!(tuning.entries.is_empty());
         for (action, code) in [
             (
                 serde_json::json!({"command":"rate_budget_set","send_rate":125000}),

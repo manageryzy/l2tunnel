@@ -66,10 +66,12 @@ impl ControlRpcState {
         if events.is_empty() {
             return;
         }
+        // Another executor may resume the caller as soon as handle_event
+        // completes a oneshot. Publish the confirmed state before that reply.
+        telemetry.update(pipeline.metrics(), pipeline.negotiated());
         for event in events.drain(..) {
             self.handle_event(now, event, pipeline, switch);
         }
-        telemetry.update(pipeline.metrics(), pipeline.negotiated());
     }
 }
 

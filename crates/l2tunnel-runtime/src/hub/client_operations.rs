@@ -78,6 +78,14 @@ impl Drop for PendingDownlink<'_> {
     }
 }
 
+impl HubClientLaneMeta {
+    fn stopped(&self) -> bool {
+        self.telemetry.termination().is_some()
+            || *self.shutdown_tx.borrow()
+            || self.cmd_tx.is_closed()
+    }
+}
+
 impl HubClientControl {
     async fn update<T>(
         &self,
@@ -91,9 +99,11 @@ impl HubClientControl {
             .update_lock
             .try_lock()
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Hub update in progress"))?;
-        if self.secondary.as_ref().is_some_and(|s| {
-            s.telemetry.termination().is_some() || *s.shutdown_tx.borrow() || s.cmd_tx.is_closed()
-        }) {
+        if self
+            .secondary
+            .as_ref()
+            .is_some_and(HubClientLaneMeta::stopped)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "paired downlink unavailable",
@@ -118,6 +128,26 @@ impl HubClientControl {
         ))
     }
 
+    /// Snapshot all live negotiated lanes once for a catalog or a command.
+    /// A missing companion must never reduce a pair to a single-lane update.
+    pub fn live_tuning_lanes(
+        &self,
+    ) -> Option<(HubNegotiatedProfile, Option<HubNegotiatedProfile>)> {
+        let active = |lane: &HubClientLaneMeta| {
+            if lane.stopped() {
+                None
+            } else {
+                lane.telemetry.negotiated()
+            }
+        };
+        let primary = active(&self.primary)?;
+        let downlink = match &self.secondary {
+            None => None,
+            Some(lane) => Some(active(lane)?),
+        };
+        Some((primary, downlink))
+    }
+
     /// Apply tuning on every configured lane under one absolute deadline.
     /// An interrupted pair requires an explicit primary-only operation.
     #[allow(clippy::too_many_arguments)]
@@ -131,6 +161,24 @@ impl HubClientControl {
         rate_budget_bps: u64,
         timeout: Duration,
     ) -> io::Result<HubNegotiatedProfile> {
+        let supported = self.live_tuning_lanes().is_some_and(|(primary, downlink)| {
+            std::iter::once(primary).chain(downlink).all(|p| {
+                p.allows_live_tune(
+                    fec_num,
+                    fec_den,
+                    compression,
+                    device_mtu,
+                    path_mtu,
+                    rate_budget_bps,
+                )
+            })
+        });
+        if !supported {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "live tuning unavailable on a configured lane",
+            ));
+        }
         self.update(
             timeout,
             |reply| HubClientCommand::LiveTune {

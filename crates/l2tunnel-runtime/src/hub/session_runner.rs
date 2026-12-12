@@ -1324,9 +1324,13 @@ pub async fn run_quic_datagram_session<F>(
                     deliver_packet(pkt);
                 }
                 let mut reject_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now_rx, ev, &mut pipeline, &mut reject_cover);
-                }
+                rpc.publish_events(
+                    now_rx,
+                    &mut pipeline,
+                    &mut events,
+                    &telemetry,
+                    &mut reject_cover,
+                );
             }
             tokio::task::yield_now().await;
             continue;

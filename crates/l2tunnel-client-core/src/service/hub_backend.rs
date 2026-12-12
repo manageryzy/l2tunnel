@@ -3,7 +3,9 @@
 //! `rate_budget`, `carrier_switch`, `tests`, `sessions`), and Desktop/CLI frontends.
 
 use crate::carriers::CoverSession;
-use crate::hub_config::{HubClientFileConfig, HubServerFileConfig, parse_fec_ratio};
+use crate::hub_config::{
+    HUB_DEVICE_MTU, HUB_PATH_MTU, HubClientFileConfig, HubServerFileConfig, parse_fec_ratio,
+};
 use crate::local::tunnel_test::{Direction, PingResult, TestPhase, TestRequest, TestState};
 use crate::local::{
     CarrierSwitchView, Compression, DeviceCounters, HubStatusSnapshot, LaneMetrics, Metrics,
@@ -177,53 +179,74 @@ pub(crate) struct HubClientBackend {
     recorded_termination: Mutex<Option<HubSessionTermination>>,
 }
 
-/// Shared Local API v5 Hub tuning projection for host and Android clients.
+/// Project a standalone Hub assignment onto the Local API v5 tuning controls.
 pub fn hub_tuning_view(neg: Option<HubNegotiatedProfile>) -> TuningView {
-    let current = neg.map(|n| {
-        let repair = if n.fec_numerator == 0 || n.fec_denominator == 0 {
-            Repair::Off
-        } else {
-            Repair::Rate {
-                numerator: u32::from(n.fec_numerator),
-                denominator: u32::from(n.fec_denominator),
-            }
-        };
-        Setting {
-            repair,
-            device_mtu: n.device_mtu,
-            path_mtu: n.path_mtu,
+    tuning_choices(neg, None, true)
+}
+
+/// Host and Android inspect the same active lanes, including interrupted pairs.
+pub fn hub_control_tuning_view(control: Option<&HubClientControl>) -> TuningView {
+    match control.and_then(HubClientControl::live_tuning_lanes) {
+        Some((primary, secondary)) => tuning_choices(Some(primary), secondary, true),
+        None => tuning_choices(
+            control.and_then(HubClientControl::negotiated_profile),
+            None,
+            false,
+        ),
+    }
+}
+
+fn repair_ratio(num: u16, den: u16) -> Repair {
+    if num == 0 || den == 0 {
+        Repair::Off
+    } else {
+        Repair::Rate {
+            numerator: u32::from(num),
+            denominator: u32::from(den),
         }
+    }
+}
+
+fn tuning_choices(
+    neg: Option<HubNegotiatedProfile>,
+    downlink: Option<HubNegotiatedProfile>,
+    active: bool,
+) -> TuningView {
+    let current = neg.map(|n| Setting {
+        repair: repair_ratio(n.fec_numerator, n.fec_denominator),
+        device_mtu: n.device_mtu,
+        path_mtu: n.path_mtu,
     });
-    let repairs = [
-        Repair::Off,
-        Repair::Rate {
-            numerator: 1,
-            denominator: 8,
-        },
-        Repair::Rate {
-            numerator: 1,
-            denominator: 4,
-        },
-        Repair::Rate {
-            numerator: 1,
-            denominator: 3,
-        },
-    ];
-    let device_mtus = [1500u16, 4096, 9000];
-    let path_mtus = [1280u16, 1400, 1500];
     let mut choices = Vec::new();
-    for repair in repairs {
-        for device_mtu in device_mtus {
-            for path_mtu in path_mtus {
-                choices.push(Setting {
-                    repair,
-                    device_mtu,
-                    path_mtu,
-                });
+    if let Some(p) = neg.filter(|p| active && HUB_PATH_MTU.contains(&p.path_mtu)) {
+        for (num, den) in [(0, 8), (1, 8), (1, 4), (1, 3)] {
+            for device_mtu in [1500, 4096, 9000, p.device_mtu] {
+                if HUB_DEVICE_MTU.contains(&device_mtu)
+                    && std::iter::once(p).chain(downlink).all(|lane| {
+                        lane.allows_live_tune(
+                            num,
+                            den,
+                            p.compression,
+                            device_mtu,
+                            p.path_mtu,
+                            p.rate_budget_bps,
+                        )
+                    })
+                {
+                    choices.push(Setting {
+                        repair: repair_ratio(num, den),
+                        device_mtu,
+                        path_mtu: p.path_mtu,
+                    });
+                }
             }
         }
     }
-    TuningView::new(neg.is_some(), current, choices, None)
+    let live = choices.iter().any(|choice| Some(*choice) != current);
+    if !live {
+        choices.clear();
+    }
+    TuningView::new(live, current, choices, None)
 }
 
 /// Validated Hub operations shared by the daemon and Android control sockets.
@@ -262,7 +285,7 @@ impl<'a> HubCommands<'a> {
             return Err("unsupported");
         };
         let (fec_num, fec_den) = parse_fec_ratio(&wanted.repair).map_err(|_| "invalid_setting")?;
-        if !(1280..=9000).contains(&wanted.device_mtu) || !(1200..=1500).contains(&wanted.path_mtu)
+        if !HUB_DEVICE_MTU.contains(&wanted.device_mtu) || !HUB_PATH_MTU.contains(&wanted.path_mtu)
         {
             return Err("invalid_setting");
         }
@@ -280,6 +303,7 @@ impl<'a> HubCommands<'a> {
             .map_err(|e| match e.kind() {
                 io::ErrorKind::TimedOut => "peer_timeout",
                 io::ErrorKind::WouldBlock => "busy",
+                io::ErrorKind::Unsupported => "unsupported",
                 _ => "peer_refused",
             })
     }
@@ -555,7 +579,7 @@ impl HubClientBackend {
     }
 
     pub(crate) fn tuning_view(&self) -> TuningView {
-        hub_tuning_view(self.control.negotiated_profile())
+        hub_control_tuning_view(Some(&self.control))
     }
 
     pub(crate) fn test_start(
@@ -1038,5 +1062,84 @@ impl HubServerFrame {
             common: None,
             hub: Some(Box::new(self.status.clone())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+    use l2tunnel_hub::{
+        ActiveCarrier, HubClientOffer, HubDataPlaneMode, HubServerTransportPolicy, capabilities,
+    };
+
+    #[test]
+    fn live_tune_catalog_reflects_negotiated_record_support() -> io::Result<()> {
+        assert!(hub_tuning_view(None).entries.is_empty());
+        let swift = HubNegotiatedProfile::negotiate(
+            Some(&HubClientOffer::default()),
+            &HubServerTransportPolicy::default(),
+            0,
+            ActiveCarrier::QuicLike,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("profile"))?;
+        let catalog = hub_tuning_view(Some(swift));
+        let inactive = tuning_choices(Some(swift), None, false);
+        assert_eq!(inactive.current, catalog.current);
+        assert!(inactive.entries.is_empty());
+        for (caps, max_device_mtu) in [
+            (capabilities::ALL & !capabilities::SWIFT_DEVICE_MTU, 9000),
+            (capabilities::ALL, 4096),
+        ] {
+            let restricted = HubNegotiatedProfile::negotiate(
+                Some(&HubClientOffer {
+                    capabilities: caps,
+                    ..HubClientOffer::default()
+                }),
+                &HubServerTransportPolicy {
+                    max_device_mtu,
+                    ..HubServerTransportPolicy::default()
+                },
+                0,
+                ActiveCarrier::QuicLike,
+                None,
+            )
+            .ok_or_else(|| io::Error::other("restricted profile"))?;
+            let mixed = tuning_choices(Some(swift), Some(restricted), true);
+            assert_eq!(mixed.entries.len(), 4);
+            assert_eq!(mixed.device_mtu, [swift.device_mtu]);
+        }
+        assert!(catalog.live);
+        assert_eq!(catalog.entries.len(), 12);
+        assert_eq!(catalog.path_mtu, [swift.path_mtu]);
+        for profile in [
+            HubNegotiatedProfile {
+                capabilities: swift.capabilities & !capabilities::INBAND_CONTROL,
+                ..swift
+            },
+            HubNegotiatedProfile {
+                capabilities: swift.capabilities & !capabilities::DIRECTIONAL_TUNING,
+                receive_rate_budget_bps: 1_000_000,
+                ..swift
+            },
+            HubNegotiatedProfile {
+                mode: HubDataPlaneMode::Direct,
+                fec_numerator: 0,
+                ..swift
+            },
+            HubNegotiatedProfile {
+                mode: HubDataPlaneMode::Aligned,
+                ..swift
+            },
+            HubNegotiatedProfile {
+                mode: HubDataPlaneMode::Packed,
+                ..swift
+            },
+        ] {
+            let view = hub_tuning_view(Some(profile));
+            assert!(view.current.is_some());
+            assert!(!view.live && view.entries.is_empty());
+        }
+        Ok(())
     }
 }

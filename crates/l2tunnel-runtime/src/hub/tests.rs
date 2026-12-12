@@ -1294,7 +1294,10 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
         psk: None,
         member_pkcs8: bob_member,
         handshake_timeout: Duration::from_secs(5),
-        transport_offer: Some(HubClientOffer::for_carrier(ActiveCarrier::Quic)),
+        transport_offer: Some(HubClientOffer {
+            preferred_compression: HubCompression::Lz4,
+            ..HubClientOffer::for_carrier(ActiveCarrier::Quic)
+        }),
     })
     .await?;
 
@@ -1345,14 +1348,15 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
         .ok_or_else(|| io::Error::other("alice closed"))?;
     assert_eq!(got4, p4);
 
-    // 2. Live tuning (FEC 1/3 + LZ4 + jumbo 9000 MTU + 200 Mbps rate budget) on QUIC DATAGRAM!
+    // 2. Tune FEC, jumbo packet admission and the rate within the LZ4 epoch.
+    assert_eq!(bob_neg.compression, HubCompression::Lz4);
     let tuned = bob
         .live_tune(
             1,
             3,
             HubCompression::Lz4,
             9000,
-            1350,
+            bob_neg.path_mtu,
             200_000_000,
             Duration::from_secs(2),
         )
@@ -1361,6 +1365,7 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     assert_eq!(tuned.fec_denominator, 3);
     assert_eq!(tuned.device_mtu, 9000);
     assert_eq!(tuned.rate_budget_bps, 200_000_000);
+    assert_eq!(bob.negotiated_profile(), Some(tuned));
 
     // 3. Remote CSR meters & in-band tunnel ping + upload speed test on QUIC DATAGRAM!
     let remote_m = bob.request_remote_meters(Duration::from_secs(2)).await?;
@@ -3023,6 +3028,36 @@ async fn hub_paired_update_reports_downlink_refusal_and_retains_primary_control(
     .await?;
     // A lane that advertised support can still reject a specific command after preflight.
     let mut control = alice.control();
+    let before = control
+        .negotiated_profile()
+        .ok_or_else(|| io::Error::other("profile"))?;
+    // The TCP downlink cannot change its record geometry. Check before
+    // putting a valid Swift proposal on the UDP uplink.
+    assert!(before.allows_live_tune(
+        1,
+        8,
+        before.compression,
+        4096,
+        before.path_mtu,
+        before.rate_budget_bps
+    ));
+    let refused = control
+        .live_tune(
+            1,
+            8,
+            before.compression,
+            4096,
+            before.path_mtu,
+            before.rate_budget_bps,
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(
+        refused.err().map(|e| e.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert_eq!(control.negotiated_profile(), Some(before));
+    assert!(control.downlink_termination().is_none());
     let (tx, mut rx) = mpsc::channel(1);
     control
         .secondary

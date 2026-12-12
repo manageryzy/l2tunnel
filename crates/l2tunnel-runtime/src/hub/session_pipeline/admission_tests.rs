@@ -211,3 +211,121 @@ fn user_payload_cannot_claim_probe_authentication_by_copying_bytes() -> io::Resu
     assert_eq!(&frame.bytes[1..], fake);
     Ok(())
 }
+
+#[test]
+fn live_tune_rejects_fixed_record_changes_in_both_directions() -> io::Result<()> {
+    for mode in [
+        HubDataPlaneMode::Direct,
+        HubDataPlaneMode::Aligned,
+        HubDataPlaneMode::Packed,
+        HubDataPlaneMode::SwiftFec,
+    ] {
+        let (mut sender, mut receiver) = pair(mode)?;
+        let p = sender
+            .negotiated()
+            .ok_or_else(|| io::Error::other("profile"))?;
+        let mut targets = vec![(
+            p.fec_numerator,
+            p.fec_denominator,
+            p.compression,
+            p.device_mtu,
+            1280,
+        )];
+        if mode == HubDataPlaneMode::SwiftFec {
+            targets.push((1, 4, HubCompression::Lz4, p.device_mtu, p.path_mtu));
+        } else {
+            targets.push((1, 8, p.compression, p.device_mtu, p.path_mtu));
+            targets.push((
+                p.fec_numerator,
+                p.fec_denominator,
+                p.compression,
+                9000,
+                p.path_mtu,
+            ));
+        }
+        for (req_id, (fec_num, fec_den, compression, device_mtu, path_mtu)) in (1..).zip(targets) {
+            let rate_budget_bps = 5_000_000;
+            let result = sender.apply_live_tune(
+                1,
+                req_id,
+                fec_num,
+                fec_den,
+                compression,
+                device_mtu,
+                path_mtu,
+                rate_budget_bps,
+            );
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(io::ErrorKind::Unsupported),
+                "{mode:?}"
+            );
+            assert!(!sender.has_control_outbound());
+            let mut events = vec![];
+            receiver.handle_update(
+                2,
+                HubControlMsg::LiveTuneRequest {
+                    req_id,
+                    fec_num,
+                    fec_den,
+                    compression,
+                    device_mtu,
+                    path_mtu,
+                    rate_budget_bps,
+                },
+                &mut events,
+            );
+            assert!(events.is_empty());
+            assert_eq!(receiver.negotiated(), Some(p));
+            assert!(matches!(
+                receiver.last_update,
+                Some((
+                    _,
+                    _,
+                    HubControlMsg::LiveTuneAck {
+                        accepted: false,
+                        ..
+                    }
+                ))
+            ));
+        }
+        sender.apply_live_tune(
+            3,
+            10,
+            p.fec_numerator,
+            p.fec_denominator,
+            p.compression,
+            p.device_mtu,
+            p.path_mtu,
+            4_000_000,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn live_tune_swift_delivers_jumbo_only_after_confirmation() -> io::Result<()> {
+    let (mut a, mut b) = pair(HubDataPlaneMode::SwiftFec)?;
+    let packet = vec![42; 9000];
+    let target = a.apply_live_tune(0, 1, 1, 8, HubCompression::None, 9000, 1350, 0)?;
+    assert!(!a.enqueue_inner_packet(1, &packet));
+    let request = a.poll_update().ok_or_else(|| io::Error::other("request"))?;
+    b.handle_update(2, request, &mut vec![]);
+    let ack = b.poll_outbound(3).ok_or_else(|| io::Error::other("ack"))?;
+    a.on_wire_payload(3, &ack.bytes, true, &mut vec![], &mut vec![]);
+    assert_eq!(a.negotiated(), Some(target));
+    assert!(a.enqueue_inner_packet(4, &packet));
+    let mut delivered = vec![];
+    for step in 1..=50 {
+        let now = step * 1000;
+        if let Some(frame) = a.poll_outbound(now) {
+            b.on_wire_payload(now, &frame.bytes, true, &mut delivered, &mut vec![]);
+        }
+        if !delivered.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0], packet);
+    Ok(())
+}

@@ -107,8 +107,8 @@ listener. Use the Common proxy profile for that operation.
        `9000 B` jumbo frames, proportional + loss-driven adaptive Swift GF(2^8)
        FEC, per-peer wire rate budget (`PeerQuotas::max_bps`, 10 Gbps default
        with optional explicit cap), keepalive/RTT/dead-peer expiry, live
-       in-band tuning (`fec`, `compression`, `device_mtu`, `path_mtu`,
-       `rate_budget_bps`), live UDP cover switching (`quic-like` / `media-like`
+       in-band [tuning within the negotiated record limits](#hub-v2-transition-limits),
+       live UDP cover switching (`quic-like` / `media-like`
        / `tls-like` / `stun-like`), remote CSR meters, in-band tunnel
        ping/speed tests, bare-UDP bounded same-flow transient send-error
        recovery, typed exit reasons (`HubSessionExitReason` / single
@@ -366,7 +366,7 @@ out-of-scope or deferred design decisions:
 
 The [negotiated capability mask](../../crates/l2tunnel-hub/src/transport_profile.rs)
 controls live operations independently of the carrier name. Existing peers can
-continue using their original profile. Two additions use existing mask space
+continue using their original profile. Three additions use existing mask space
 without changing the offer or assignment length.
 
 * Bit 15 (`DIRECTIONAL_TUNING`) keeps an independent receive budget when
@@ -379,10 +379,24 @@ without changing the offer or assignment length.
   epoch before the body. The sender reserves the four additional bytes.
   Aligned and Packed retain their existing epoch tags. Management framing
   stays independent. Stale, untagged and out-of-family records are discarded.
+* Bit 17 (`SWIFT_DEVICE_MTU`) reserves receive space for the entire Swift
+  packet range. Both peers must offer the bit and server policy must allow
+  9,000 bytes. Sender admission follows the confirmed device MTU with framing
+  headroom. This changes the pipeline limit only. Hub does not resize an
+  existing OS interface through this command.
 * Bit 6 (`L2CR_CREDIT`) remains decodable. Hub omits it from offers and
   negotiated capabilities until a receiver actually produces processing
   credit and the sender enforces the outstanding window. Configured wire
   budgets remain available.
+
+The daemon and Android list live choices only when every configured lane
+can apply them. The current assignment stays visible on a read-only session.
+Swift FEC can change repair ratio in place. Swift ARQ keeps repair disabled.
+Direct, Aligned and Packed retain their assigned MTU and repair settings.
+Rate-only updates remain available. Direct frames tag compression individually.
+Changing Swift compression or Aligned/Packed repair requires a negotiated
+record transition. Changing outer path MTU requires a new connection.
+Local path reduction following a socket error is a separate operation.
 
 The [switch owner](../../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch.rs)
 holds new input on both sides and waits for local queues, reassembly and record
