@@ -200,7 +200,7 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   passed. Neither Windows nor Android driver execution was exercised.
 
 * Phase 3, FIX-12. Dropping a running Hub server retained its UDP socket
-  on the Linux baseline. [Server startup](../crates/l2tunnel-runtime/src/hub/mod.rs)
+  on the Linux baseline. [Server startup](../crates/l2tunnel-runtime/src/hub/server.rs)
   now arms a shutdown guard before spawning the first task. The 55 Hub
   runtime tests passed, including a second listener failing to bind, direct
   owner drop, cancelling paired setup and retaining a client control handle.
@@ -224,6 +224,15 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   binding checks remain explicit. Workspace Clippy and 326 client-core
   library tests passed on Linux, including the original carrier and
   maintained Common suites. The privileged device test stayed ignored.
+
+* Phase 4, FIX-07. The Hub [facade](../crates/l2tunnel-runtime/src/hub/mod.rs)
+  retains the existing public paths. [Server supervision](../crates/l2tunnel-runtime/src/hub/server.rs),
+  [peer registration and cleanup](../crates/l2tunnel-runtime/src/hub/peer_registry.rs)
+  and [client setup](../crates/l2tunnel-runtime/src/hub/client.rs) have separate
+  modules with carrier-specific implementations. The move accounted for
+  each original line once before visibility and import adjustments. The 55
+  existing Hub runtime cases passed locally, including lane cleanup, failed
+  setup, late handshakes, roaming, pairing and forwarding.
 
 ## Handoff status
 
