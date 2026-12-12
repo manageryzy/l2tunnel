@@ -13,9 +13,7 @@ use l2tunnel_raw_io::{
     ANDROID_RAW_MARK_VALUE, AndroidSocketProtector, PacketIo, RawSocket, android_iptables_binary,
     android_rst_rule_args, open_android_packet_marked,
 };
-use l2tunnel_runtime::hub::{
-    DEFAULT_HUB_RAW_MARK, HubClient, HubClientControl, HubSocketProtector,
-};
+use l2tunnel_runtime::hub::{HubClient, HubClientControl, HubSocketProtector};
 use rustix::net::{
     self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage,
 };
@@ -24,7 +22,7 @@ use std::{
     fs::File,
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
-    net::{IpAddr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddrV4},
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
         unix::net::UnixStream,
@@ -971,313 +969,119 @@ impl HubTelemetry {
 }
 
 fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig, Option<[u8; 6]>)> {
-    let raw = std::fs::read_to_string(directory.join("hub.json"))?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid hub.json: {e}"),
-        )
-    })?;
-    let layer = val
-        .get("layer")
-        .and_then(|v| v.as_str())
-        .unwrap_or("tun")
-        .trim()
-        .to_ascii_lowercase();
-    if layer != "tun" && layer != "tap" {
+    use serde_json::Value;
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+    fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid("Android Hub profile file exceeds size limit"));
+        }
+        Ok(bytes)
+    }
+    let raw = read_file(&directory.join("hub.json"), 2 * 1024 * 1024)?;
+    let Value::Object(mut fields) =
+        serde_json::from_slice(&raw).map_err(|_| invalid("invalid hub.json"))?
+    else {
+        return Err(invalid("expected a Hub profile object"));
+    };
+    // Translate Android aliases and defaults before shared typed deserialization.
+    // Reject ambiguous input instead of hiding a malformed value behind a default.
+    for (alias, name) in [("tun_mtu", "device_mtu"), ("vxlan_vni", "vni")] {
+        if let Some(value) = fields.remove(alias)
+            && !value.is_null()
+            && fields
+                .insert(name.into(), value.clone())
+                .is_some_and(|v| !v.is_null() && v != value)
+        {
+            return Err(invalid("conflicting Android Hub configuration aliases"));
+        }
+    }
+    fields.entry("version").or_insert(HUB_CONFIG_VERSION.into());
+    fields.entry("layer").or_insert("tun".into());
+    fields.entry("tcp_raw_capsule").or_insert("auto".into());
+    fields.insert("auto_reconnect".into(), true.into());
+    if let Some(Value::String(layer)) = fields.get_mut("layer") {
+        *layer = layer.trim().to_ascii_lowercase();
+    }
+    for field in [
+        "device",
+        "server_name",
+        "sni",
+        "server_pin_sha256",
+        "protection",
+        "fec",
+        "vxlan_bind",
+        "vxlan_peer",
+        "paired_downlink_carrier",
+        "paired_downlink_remote",
+        "obfs_key_hex",
+        "tap_mac",
+    ] {
+        if fields
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            fields.remove(field);
+        }
+    }
+    let tap_mac = match fields.remove("tap_mac") {
+        Some(Value::String(mac)) => Some(parse_hub_tap_mac(mac.trim())?),
+        None | Some(Value::Null) => None,
+        _ => return Err(invalid("invalid tap_mac")),
+    };
+    // Credentials and the trust root belong to the app's private staging
+    // directory. A manifest cannot redirect them to arbitrary file paths.
+    for (name, file, limit) in [
+        ("client_noise_secret_hex", "noise-private.key", 32),
+        ("member_pkcs8_hex", "member.pk8", 4096),
+    ] {
+        fields.insert(
+            name.into(),
+            encode_hex(&read_file(&directory.join(file), limit)?).into(),
+        );
+    }
+    if fields
+        .get("server_noise_public_hex")
+        .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+    {
+        fields.insert(
+            "server_noise_public_hex".into(),
+            encode_hex(&read_file(&directory.join("noise-peer.pub"), 32)?).into(),
+        );
+    }
+    fields.remove("psk_hex");
+    let psk = directory.join("noise-psk.key");
+    if psk.try_exists()? {
+        fields.insert("psk_hex".into(), encode_hex(&read_file(&psk, 32)?).into());
+    }
+    fields.remove("tls_ca_der");
+    if directory.join("server.cert.der").is_file() {
+        fields.insert("tls_ca_der".into(), "server.cert.der".into());
+    }
+    let key_path = directory.join("hub-obfs.key");
+    if key_path.try_exists()? {
+        let bytes = read_file(&key_path, 32)?;
+        if bytes.len() != 32 || fields.get("obfs_key_hex").is_some_and(|v| !v.is_null()) {
+            return Err(invalid("invalid or duplicate Android Hub obfuscation key"));
+        }
+        fields.insert("obfs_key_hex".into(), encode_hex(&bytes).into());
+    }
+    let cfg: HubClientFileConfig = serde_json::from_value(Value::Object(fields))
+        .map_err(|_| invalid("invalid or missing typed field in hub.json"))?;
+    if cfg.is_paired() || cfg.socks_bind.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("Android Hub client supports layer=\"tun\" or layer=\"tap\" (got \"{layer}\")"),
+            "Android Hub requires one protected connection without a SOCKS listener",
         ));
     }
-    let carrier = val
-        .get("carrier")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hub.json missing carrier"))?
-        .to_owned();
-    let remote_str = val
-        .get("remote")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hub.json missing remote"))?;
-    let remote: SocketAddr = remote_str.parse().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid hub remote IP:PORT '{remote_str}'"),
-        )
-    })?;
-    let noise_profile = val
-        .get("noise_profile")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ik")
-        .to_owned();
-    let server_noise_public_hex = match val.get("server_noise_public_hex").and_then(|v| v.as_str())
-    {
-        Some(hex) if !hex.is_empty() => hex.to_owned(),
-        _ => {
-            let bytes = std::fs::read(directory.join("noise-peer.pub"))?;
-            encode_hex(&bytes)
-        }
-    };
-    let noise_priv = std::fs::read(directory.join("noise-private.key"))?;
-    let member_pk8 = std::fs::read(directory.join("member.pk8"))?;
-    let psk_path = directory.join("noise-psk.key");
-    let psk_hex = if psk_path.is_file() {
-        Some(encode_hex(&std::fs::read(psk_path)?))
-    } else {
-        None
-    };
-    let ca_path = directory.join("server.cert.der");
-    let tls_ca_der = ca_path.is_file().then(|| PathBuf::from("server.cert.der"));
-    let server_name = val
-        .get("server_name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let sni = val
-        .get("sni")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let server_pin_sha256 = val
-        .get("server_pin_sha256")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let device = val
-        .get("device")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let tap_mac = match val
-        .get("tap_mac")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(text) => Some(parse_hub_tap_mac(text)?),
-        None => None,
-    };
-    let handshake_timeout_secs = val
-        .get("handshake_timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(15);
-    let engine = val
-        .get("engine")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("swift-fec")
-        .to_owned();
-    let fec = val
-        .get("fec")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let compression = val
-        .get("compression")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("none")
-        .to_owned();
-    let protection = val
-        .get("protection")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let device_mtu = val
-        .get("device_mtu")
-        .or_else(|| val.get("tun_mtu"))
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(1500);
-    let path_mtu = val
-        .get("path_mtu")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(1400);
-    let rate_budget_bps = val
-        .get("rate_budget_bps")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let keepalive_secs = val
-        .get("keepalive_secs")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(15);
-    let idle_timeout_secs = val
-        .get("idle_timeout_secs")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(90);
-    let quic_datagram = val
-        .get("quic_datagram")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let quic_cc = val
-        .get("quic_cc")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("bbr")
-        .to_owned();
-    let raw_tls_like_cover = val
-        .get("raw_tls_like_cover")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let raw_mark = val
-        .get("raw_mark")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(DEFAULT_HUB_RAW_MARK);
-    let vxlan_bind = val
-        .get("vxlan_bind")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| {
-            s.parse::<SocketAddr>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid vxlan_bind '{s}'"),
-                )
-            })
-        })
-        .transpose()?;
-    let vxlan_peer = val
-        .get("vxlan_peer")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| {
-            s.parse::<SocketAddr>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid vxlan_peer '{s}'"),
-                )
-            })
-        })
-        .transpose()?;
-    let vni = val
-        .get("vni")
-        .or_else(|| val.get("vxlan_vni"))
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-
-    let cfg = HubClientFileConfig {
-        version: HUB_CONFIG_VERSION,
-        layer,
-        carrier,
-        remote,
-        device,
-        noise_profile,
-        client_noise_secret_hex: encode_hex(&noise_priv),
-        server_noise_public_hex,
-        psk_hex,
-        member_pkcs8_hex: encode_hex(&member_pk8),
-        tls_ca_der,
-        server_name,
-        sni,
-        server_pin_sha256,
-        handshake_timeout_secs,
-        engine,
-        fec,
-        compression,
-        protection,
-        device_mtu,
-        path_mtu,
-        rate_budget_bps,
-        keepalive_secs,
-        idle_timeout_secs,
-        quic_datagram,
-        quic_cc,
-        raw_tls_like_cover,
-        raw_mark,
-        vxlan_bind,
-        vxlan_peer,
-        vni,
-        socks_bind: None,
-        auto_reconnect: true,
-        obfs_key_hex: val
-            .get("obfs_key_hex")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        https_authority: val
-            .get("https_authority")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        https_path: val
-            .get("https_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        tls_fragment_hello: val
-            .get("tls_fragment_hello")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        quic_disguise: val
-            .get("quic_disguise")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("legacy")
-            .to_owned(),
-        quic_wire_defense: val
-            .get("quic_wire_defense")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("standard")
-            .to_owned(),
-        quic_prefer_low_sport: val
-            .get("quic_prefer_low_sport")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        tcp_raw_capsule: val
-            .get("tcp_raw_capsule")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("auto")
-            .to_owned(),
-        tx_mux_channels: val
-            .get("tx_mux_channels")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(1),
-        rx_mux_channels: val
-            .get("rx_mux_channels")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(1),
-        mux_mapping: val
-            .get("mux_mapping")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("crc32")
-            .to_owned(),
-        paired_downlink_carrier: val
-            .get("paired_downlink_carrier")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        paired_downlink_remote: val
-            .get("paired_downlink_remote")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                s.parse::<SocketAddr>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid paired_downlink_remote '{s}'"),
-                    )
-                })
-            })
-            .transpose()?,
-    };
+    if tap_mac.is_some() && (cfg.layer != "tap" || cfg.vni.is_some()) {
+        return Err(invalid("tap_mac requires a kernel TAP device"));
+    }
     cfg.validate()?;
     Ok((cfg, tap_mac))
 }
@@ -2344,6 +2148,41 @@ mod tests {
         assert!(mac.is_none());
         let built = cfg.build_client_config(&dir)?;
         assert_eq!(built.layer, PacketLayer::Ip);
+
+        for (key, value) in [
+            ("tx_mux_channels", serde_json::json!(256)),
+            ("path_mtu", serde_json::json!(70000)),
+            ("paired_downlink_carrier", serde_json::json!("tcp")),
+            (
+                "paired_downlink_remote",
+                serde_json::json!("127.0.0.1:4444"),
+            ),
+            ("socks_bind", serde_json::json!("127.0.0.1:8800")),
+            ("version", serde_json::json!(2)),
+        ] {
+            let mut bad = hub_json.clone();
+            bad[key] = value;
+            std::fs::write(dir.join("hub.json"), serde_json::to_vec(&bad)?)?;
+            assert!(load_android_hub_config(&dir).is_err(), "{key}");
+        }
+        let mut conflict = hub_json.clone();
+        conflict["device_mtu"] = 1500.into();
+        conflict["tun_mtu"] = 1600.into();
+        std::fs::write(dir.join("hub.json"), serde_json::to_vec(&conflict)?)?;
+        assert!(load_android_hub_config(&dir).is_err());
+
+        let mut keyed = hub_json.clone();
+        keyed["carrier"] = "udp-obfs".into();
+        keyed["tx_mux_channels"] = 4.into();
+        keyed["rx_mux_channels"] = 2.into();
+        std::fs::write(dir.join("hub.json"), serde_json::to_vec(&keyed)?)?;
+        assert!(load_android_hub_config(&dir).is_err());
+        std::fs::write(dir.join("hub-obfs.key"), [0x55; 32])?;
+        let (masked, _) = load_android_hub_config(&dir)?;
+        assert_eq!((masked.tx_mux_channels, masked.rx_mux_channels), (4, 2));
+        assert!(masked.build_client_config(&dir).is_ok());
+        assert_eq!(masked.tcp_raw_capsule, "auto");
+        std::fs::remove_file(dir.join("hub-obfs.key"))?;
 
         let tap_json = serde_json::json!({
             "version": 1,

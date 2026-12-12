@@ -387,14 +387,16 @@ data class HubShareSecrets(
     val noisePrivate: ByteArray? = null,
     val memberPk8: ByteArray? = null,
     val noisePsk: ByteArray? = null,
+    val obfsKey: ByteArray? = null,
 ) {
     val isEmpty: Boolean
-        get() = noisePrivate == null && memberPk8 == null && noisePsk == null
+        get() = noisePrivate == null && memberPk8 == null && noisePsk == null && obfsKey == null
 
     fun zeroize() {
         noisePrivate?.fill(0)
         memberPk8?.fill(0)
         noisePsk?.fill(0)
+        obfsKey?.fill(0)
     }
 
     override fun toString(): String =
@@ -422,6 +424,9 @@ data class HubShareUri(
     val routes: List<String> = emptyList(),
     val dns: List<String> = emptyList(),
     val secrets: HubShareSecrets = HubShareSecrets(),
+    val transport: HubTransportOptions = HubTransportOptions(),
+    val deviceMtu: Int = 1500,
+    val pathMtu: Int = 1400,
 ) {
     /** Reject L2 TAP hub URIs when targeting Android `VpnService` (L3 TUN only). */
     fun requireAndroidTunLayer() {
@@ -454,8 +459,9 @@ data class HubShareUri(
             cover = carrier,
             udpBind = "0.0.0.0:0",
             udpPeer = remote,
-            pathMtu = 1500,
-            tunMtu = 1500,
+            pathMtu = pathMtu,
+            tunMtu = deviceMtu,
+            hubTransport = transport,
             noiseProfile = noise,
             handshakeSeconds = handshakeSeconds,
             tuneRepair = null,
@@ -481,6 +487,8 @@ data class HubShareUri(
             "remote must be a non-empty host:port"
         }
         require(noise in SUPPORTED_NOISE) { "Unsupported Noise profile: $noise" }
+        require(deviceMtu in 1280..9000 && pathMtu in 1200..1500) { "Invalid Hub MTU" }
+        secrets.obfsKey?.let { require(it.size == 32 && it.any { b -> b.toInt() != 0 }) { "Invalid Hub obfuscation key" } }
         require(serverPub.size == 32) { "server_pub must be 32 bytes" }
         if (device != null) {
             require(
@@ -538,6 +546,7 @@ data class HubShareUri(
         if (!tun.isNullOrBlank()) pairs.add("tun" to ShareProfileUri.percentEncode(tun))
         if (routes.isNotEmpty()) pairs.add("routes" to ShareProfileUri.percentEncode(routes.joinToString(",")))
         if (dns.isNotEmpty()) pairs.add("dns" to ShareProfileUri.percentEncode(dns.joinToString(",")))
+        transport.appendTo(pairs, deviceMtu, pathMtu, secrets.obfsKey)
         secrets.noisePrivate?.let { pairs.add("key" to ShareProfileUri.hexEncode(it)) }
         secrets.memberPk8?.let { pairs.add("member" to ShareProfileUri.base64UrlEncode(it)) }
         secrets.noisePsk?.let { pairs.add("psk" to ShareProfileUri.hexEncode(it)) }
@@ -617,12 +626,17 @@ data class HubShareUri(
                 ?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }
                 ?: emptyList()
+            val transport = HubTransportOptions.fromLink(map)
             val secrets = HubShareSecrets(
+                obfsKey = map["obfs_key"]?.let { ProfileStore.parseHex32(it) },
                 noisePrivate = map["key"]?.let { ProfileStore.parseHex32(it) },
                 memberPk8 = map["member"]?.let { ShareProfileUri.base64UrlDecode(it) },
                 noisePsk = map["psk"]?.let { ProfileStore.parseHex32(it) },
             )
             val parsed = HubShareUri(
+                transport = transport,
+                deviceMtu = map["mtu"]?.toInt() ?: 1500,
+                pathMtu = map["path_mtu"]?.toInt() ?: 1400,
                 name = name,
                 layer = layer,
                 carrier = carrier,

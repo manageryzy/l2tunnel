@@ -93,16 +93,7 @@ data class AndroidVpnProfile(
     val hubServerName: String? = null,
     /** Optional 64-hex SHA-256 leaf certificate pin (for `tcp`/`quic`/`raw-packet` hub carriers). */
     val hubServerPinSha256: String? = null,
-    /** Hub v2 data-plane engine (`swift-fec`, `swift-arq`, `direct`, `legacy`). */
-    val hubEngine: String = "swift-fec",
-    /** Optional Hub v2 FEC ratio (`off`, `1/8`, `1/4`, `1/3`). */
-    val hubFec: String? = null,
-    /** Optional Hub v2 payload compression (`none`, `lz4`). */
-    val hubCompression: String = "none",
-    /** Enable QUIC RFC 9221 DATAGRAM data plane on Hub `quic` carrier. */
-    val hubQuicDatagram: Boolean = true,
-    /** QUIC congestion controller on Hub `quic` carrier (`bbr` or `cubic`). */
-    val hubQuicCc: String = "bbr",
+    val hubTransport: HubTransportOptions = HubTransportOptions(capsule = "auto"),
 ) {
     val isTapLayer: Boolean
         get() = layer.equals("tap", ignoreCase = true)
@@ -146,15 +137,9 @@ data class AndroidVpnProfile(
             .put("remote", udpPeer)
             .put("noise_profile", noiseProfile)
             .put("handshake_timeout_secs", handshakeSeconds)
-            .put("engine", hubEngine)
-            .put("compression", hubCompression)
             .put("device_mtu", tunMtu)
             .put("path_mtu", pathMtu)
-            .put("quic_datagram", hubQuicDatagram)
-            .put("quic_cc", hubQuicCc)
-        if (!hubFec.isNullOrBlank()) {
-            obj.put("fec", hubFec.trim())
-        }
+        hubTransport.writeManifest(obj)
         if (isVxlanL2) {
             obj.put("vxlan_bind", vxlanBind!!.trim())
             obj.put("vxlan_peer", vxlanPeer!!.trim())
@@ -294,12 +279,12 @@ data class AndroidVpnProfile(
         val SUPPORTED_HUB_CARRIERS: List<String> = listOf(
             "quic-like", "media-like", "tls-like", "stun-like", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
         )
-        val SUPPORTED_HUB_ENGINES: List<String> = listOf("swift-fec", "swift-arq", "direct", "legacy")
+        val SUPPORTED_HUB_ENGINES: List<String> = listOf("swift-fec", "swift-arq", "direct", "aligned", "packed", "legacy")
         val SUPPORTED_NOISE: List<String> = listOf("ik", "ikpsk2")
         val REQUIRED_NON_SECRET_FILES: List<String> = listOf("client.json", "common.json", "noise-peer.pub")
         val REQUIRED_SECRET_FILES: List<String> = listOf("noise-private.key", "member.pk8", "admission.key")
         val REQUIRED_HUB_SECRET_FILES: List<String> = listOf("noise-private.key", "member.pk8")
-        val OPTIONAL_SECRET_FILES: List<String> = listOf("noise-psk.key")
+        val OPTIONAL_SECRET_FILES: List<String> = listOf("noise-psk.key", "hub-obfs.key")
 
         private data class VpnOptions(
             val tunAddress: String = DEFAULT_TUN_ADDRESS,
@@ -435,13 +420,10 @@ data class AndroidVpnProfile(
             if (serverPin != null) {
                 require(serverPin.length == 64) { "server_pin_sha256 must be 64 hex chars" }
             }
-            val deviceMtu = hub.optInt("device_mtu", hub.optInt("tun_mtu", 1500)).coerceIn(1280, 9000)
-            val pathMtu = hub.optInt("path_mtu", 1400).coerceIn(1200, 1500)
-            val hubEngine = hub.optString("engine", "swift-fec").trim().ifEmpty { "swift-fec" }
-            val hubFec = hub.optString("fec", "").trim().ifEmpty { null }
-            val hubCompression = hub.optString("compression", "none").trim().ifEmpty { "none" }
-            val hubQuicDatagram = hub.optBoolean("quic_datagram", true)
-            val hubQuicCc = hub.optString("quic_cc", "bbr").trim().ifEmpty { "bbr" }
+            val deviceMtu = hub.optInt("device_mtu", hub.optInt("tun_mtu", 1500))
+            val pathMtu = hub.optInt("path_mtu", 1400)
+            require(deviceMtu in 1280..9000 && pathMtu in 1200..1500) { "Invalid Hub MTU" }
+            val transport = HubTransportOptions.fromManifest(hub)
             val vxlanBind = hub.optString("vxlan_bind", "").trim().ifEmpty { null }
             val vxlanPeer = hub.optString("vxlan_peer", "").trim().ifEmpty { null }
             val vxlanVni = if (hub.has("vni") && !hub.isNull("vni")) {
@@ -496,11 +478,7 @@ data class AndroidVpnProfile(
                 hubSni = sni,
                 hubServerName = serverName,
                 hubServerPinSha256 = serverPin?.lowercase(),
-                hubEngine = hubEngine,
-                hubFec = hubFec,
-                hubCompression = hubCompression,
-                hubQuicDatagram = hubQuicDatagram,
-                hubQuicCc = hubQuicCc,
+                hubTransport = transport,
             )
         }
 
@@ -703,7 +681,12 @@ data class AndroidVpnProfile(
                     val hasPlain = File(profileDir, "noise-psk.key").isFile
                     require(hasEnc || hasPlain) { "Missing required Hub PSK file: noise-psk.key" }
                 }
-                if (parsed.cover == "tcp" || parsed.cover == "quic") {
+                if (parsed.hubTransport.requiresKey(parsed.cover)) {
+                    require(File(profileDir, "hub-obfs.key.enc").isFile || File(profileDir, "hub-obfs.key").isFile) {
+                        "Missing Hub obfuscation key"
+                    }
+                }
+                if (parsed.cover in setOf("tcp", "https", "raw-packet", "quic")) {
                     require(File(profileDir, "server.cert.der").isFile) {
                         "Hub carrier '${parsed.cover}' requires server.cert.der (from ca= in Share URI)"
                     }

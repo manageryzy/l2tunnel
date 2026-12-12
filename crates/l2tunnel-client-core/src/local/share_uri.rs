@@ -2362,6 +2362,10 @@ mod tests {
             "l2tunnel://v1/hub-connect?name=branch-a&layer=tap&carrier=quic-like&remote=203.0.113.10%3A4433&noise=ik&server_pub=1111111111111111111111111111111111111111111111111111111111111111&device=tap0"
         );
         assert_eq!(HubShareProfile::decode(&tap_uri)?, tap_public);
+        let advanced = format!(
+            "{tap_uri}&engine=packed&fec=1%2F8&comp=lz4&mtu=1600&path_mtu=1350&quic_dg=0&quic_cc=cubic&https_authority=example.test&https_path=%2Fdata&frag_hello=1&quic_disguise=h3&quic_defense=prelude&quic_low_sport=1&tcp_capsule=auto"
+        );
+        assert_eq!(HubShareProfile::decode(&advanced)?.encode()?, advanced);
         assert_eq!(
             AnyShareUri::decode(&tap_uri)?,
             AnyShareUri::Hub(Box::new(tap_public.clone()))

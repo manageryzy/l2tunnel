@@ -241,8 +241,13 @@ The Desktop GUI's **Import Share URI** bar accepts both
 permissions). Android's `ShareUri.kt` also includes byte-exact `HubShareUri` /
 `AnyShareUri` codecs (explicitly guarding `layer=tap` for `VpnService`) with a
 [Rust/Kotlin canonical-vector test](../../clients/android/app/src/test/java/dev/l2tunnel/android/AndroidUiCoreTest.kt).
-In v0.2.1, Android profile import and deep links use the Common URI decoder.
-Hub TUN profile import and VpnService connection still need qualification.
+Android profile import dispatches both v1 prefixes. JVM tests exercise Hub
+import, editing, encrypted storage, staging and re-export. Provisioning keys
+are stored separately from the manifest. Android supports a single protected
+Hub connection, and refuses paired profiles. Runtime manifests preserve the
+old TCP capsule default of `auto`. An omitted capsule setting in a v1 link
+means `off`, matching Rust. These tests do not establish native VpnService,
+root TAP or hardware-backed Keystore behavior.
 The four Linux hub runtime scenarios below qualify the hub fabric and carriers.
 Share URI provisioning is covered separately by the
 [Rust codec and materialization tests](../../crates/l2tunnel-client-core/src/local/share_uri.rs).

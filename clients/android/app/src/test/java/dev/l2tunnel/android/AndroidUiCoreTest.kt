@@ -481,6 +481,13 @@ class AndroidUiCoreTest {
         assertEquals(rustCanonicalHubTap, decodedHub.encode())
         assertTrue(AnyShareUri.decode(rustCanonicalHubTap) is AnyShareUri.Hub)
 
+        val advanced = rustCanonicalHubTap + "&engine=packed&fec=1%2F8&comp=lz4&mtu=1600&path_mtu=1350&quic_dg=0&quic_cc=cubic&https_authority=example.test&https_path=%2Fdata&frag_hello=1&quic_disguise=h3&quic_defense=prelude&quic_low_sport=1&tcp_capsule=auto"
+        assertEquals(advanced, HubShareUri.decode(advanced).encode())
+        assertEquals("off", decodedHub.transport.capsule)
+        for (bad in listOf("mtu=65536", "path_mtu=1100", "quic_dg=2", "quic_low_sport=x", "frag_hello=3")) {
+            assertTrue(runCatching { HubShareUri.decode("$rustCanonicalHubTap&$bad") }.isFailure)
+        }
+
         // TAP hub URI is explicitly rejected by Android VpnService guard
         try {
             decodedHub.requireAndroidTunLayer()
@@ -541,6 +548,42 @@ class AndroidUiCoreTest {
             assertEquals("tap", tapImported.editableProfile?.layer)
             assertEquals("tap0", tapImported.editableProfile?.tapDevice)
             assertTrue(tapImported.editableProfile?.requiresRoot == true)
+
+            val edited = profileStore.importShareUri(advanced).editableProfile ?: error("missing Hub editor")
+            assertEquals("packed", edited.hubTransport.engine)
+            assertEquals(1350, edited.pathMtu)
+            assertEquals(1600, edited.tunMtu)
+            profileStore.saveEditedProfile("branch-a", edited)
+            val afterEdit = HubShareUri.decode(profileStore.exportShareUri("branch-a"))
+            assertEquals(edited.hubTransport, afterEdit.transport)
+            assertEquals(edited.pathMtu, afterEdit.pathMtu)
+            assertEquals(edited.tunMtu, afterEdit.deviceMtu)
+            val legacy = org.json.JSONObject(edited.toHubJson()).apply { remove("tcp_raw_capsule") }
+            assertEquals("auto", HubTransportOptions.fromManifest(legacy).capsule)
+            for (bad in listOf("paired_downlink_carrier" to "tcp", "tx_mux_channels" to 257)) {
+                assertTrue(runCatching {
+                    AndroidVpnProfile.parseHub(tmpRoot, org.json.JSONObject(edited.toHubJson()).put(bad.first, bad.second).toString())
+                }.isFailure)
+            }
+            val mux = edited.copy(hubTransport = edited.hubTransport.copy(txChannels = 4, rxChannels = 2))
+            profileStore.saveEditedProfile("branch-a", mux)
+            assertTrue(runCatching { profileStore.exportShareUri("branch-a") }.isFailure)
+
+            val keyed = hubFull.copy(
+                name = "keyed",
+                carrier = "udp-obfs",
+                secrets = hubFull.secrets.copy(obfsKey = ByteArray(32) { 0x55 }),
+            )
+            val keyDir = profileStore.importShareUri(keyed.encode()).directory
+            assertTrue(File(keyDir, "hub-obfs.key.enc").isFile)
+            assertFalse(File(keyDir, "hub-obfs.key").exists())
+            assertFalse(File(keyDir, "hub.json").readText().contains("55555555"))
+            assertTrue(runCatching { profileStore.exportShareUri("keyed") }.isFailure)
+            val provisioned = HubShareUri.decode(profileStore.exportShareUri("keyed", includeSecrets = true))
+            assertArrayEquals(keyed.secrets.obfsKey, provisioned.secrets.obfsKey)
+            val keyedRuntime = secretStore.materializeRuntimeDirectory(keyDir, File(tmpRoot, "runtime/keyed"))
+            assertArrayEquals(keyed.secrets.obfsKey, File(keyedRuntime, "hub-obfs.key").readBytes())
+            KeystoreSecretStore.scrubDirectory(keyedRuntime)
 
             // TUN TCP/TLS + ikpsk2 Full Hub URI imports cleanly and seals secrets in Keystore
             val imported = profileStore.importShareUri(hubFullUri)

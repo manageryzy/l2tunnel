@@ -150,9 +150,6 @@ class ProfileStore(
             routes = listOf("0.0.0.0" to 0),
             dnsServers = emptyList(),
             isHub = isHub,
-            hubEngine = "swift-fec",
-            hubQuicDatagram = true,
-            hubQuicCc = "bbr",
         )
         saveEditedProfile(safeId, template)
         if (defaultCommonPlanBytes != null && defaultCommonPlanBytes.isNotEmpty()) {
@@ -235,6 +232,10 @@ class ProfileStore(
         val prof = summary.editableProfile
             ?: throw IOException("Profile '$id' has no valid manifest to share")
         if (prof.isHub) {
+            require(!prof.isVxlanL2 && prof.tapMac == null) { "Hub v1 links cannot represent VXLAN or a fixed TAP MAC" }
+            require(includeSecrets || !prof.hubTransport.requiresKey(prof.cover)) {
+                "Public Hub links cannot include the required obfuscation key"
+            }
             val serverPubHex = prof.hubServerPubHex
                 ?: throw IOException("Hub profile '$id' is missing server_noise_public_hex")
             val serverPub = parseHex32(serverPubHex)
@@ -243,6 +244,7 @@ class ProfileStore(
             val caDer = if (caFile.isFile) caFile.readBytes() else null
             val secrets = if (includeSecrets) {
                 HubShareSecrets(
+                    obfsKey = if (prof.hubTransport.requiresKey(prof.cover)) secretStore.readSecret(dir, "hub-obfs.key") else null,
                     noisePrivate = readOptionalSecret(dir, "noise-private.key"),
                     memberPk8 = readOptionalSecret(dir, "member.pk8"),
                     noisePsk = if (prof.noiseProfile == "ikpsk2") readOptionalSecret(dir, "noise-psk.key") else null,
@@ -252,6 +254,9 @@ class ProfileStore(
             }
             try {
                 return HubShareUri(
+                    transport = prof.hubTransport,
+                    deviceMtu = prof.tunMtu,
+                    pathMtu = prof.pathMtu,
                     name = id,
                     layer = prof.layer,
                     carrier = prof.cover,
@@ -403,6 +408,9 @@ class ProfileStore(
         nativeBinary: File?,
     ): StoredProfileSummary {
         try {
+            require(!parsed.transport.requiresKey(parsed.carrier) || parsed.secrets.obfsKey != null) {
+                "Hub link requires an obfuscation key"
+            }
             val safeId = sanitizeProfileId(overrideName?.takeIf { it.isNotBlank() } ?: parsed.name ?: "hub-client")
             val dir = profileDir(safeId)
             dir.mkdirs()
@@ -429,6 +437,7 @@ class ProfileStore(
                 secretStore.writeEncryptedSecret(dir, "member.pk8", it)
                 File(dir, "member.pub").delete()
             }
+            parsed.secrets.obfsKey?.let { secretStore.writeEncryptedSecret(dir, "hub-obfs.key", it) }
             parsed.secrets.noisePsk?.let { secretStore.writeEncryptedSecret(dir, "noise-psk.key", it) }
             setActiveProfile(safeId)
             return summarize(dir)
@@ -616,6 +625,7 @@ class ProfileStore(
             "member.pk8",
             "admission.key",
             "noise-psk.key",
+            "hub-obfs.key",
         )
 
         fun parseHex32(raw: String): ByteArray {

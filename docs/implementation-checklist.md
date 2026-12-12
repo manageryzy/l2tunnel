@@ -149,6 +149,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   before any cells because this environment prevents sudo elevation.
   `ip netns list` was empty before and after. No throughput conclusion.
 
+* Phase 2, CL-38 and FIX-12. Android and Rust now use the same
+  [Hub client schema](../crates/l2tunnel-client-core/src/hub_config.rs).
+  The [Android adapter](../apps/l2tunnel-android/src/android.rs) keeps staged
+  keys, aliases and platform defaults. Unsupported paired lanes and SOCKS
+  listeners fail before connect. The Kotlin [transport options](../clients/android/app/src/main/java/dev/l2tunnel/android/HubTransportOptions.kt)
+  preserve v1 engine, MTU, transport and FEC options through editing and
+  export. Keystore staging uses a distinct optional key file. The offline
+  Android JVM suite passed, as did the Linux-hosted Rust Android loader
+  fixture and Android Clippy. Native Android execution remains unqualified.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
@@ -156,7 +166,7 @@ starting behavior. Changes below have narrower evidence than the parent gates.
 | [Live tuning](modules/live-tuning.md#tasks) and [in-tunnel tests](modules/tunnel-tests.md#tasks) | LT-01 through LT-06 and TT-01 through TT-05 are closed. The real-TUN pair exercised live FEC and MTU changes and internal ping/upload/download. [Linux receipt](../work/quick-close-20261125/receipt.json). | Platform and installer qualification is tracked separately in the client ledger. |
 | [Research recovery](modules/research-recursive.md#tasks) | RRP-04 through RRP-06 and RRP-09 passed local contract tests. The selected Common configuration also passed finite UDP and raw shared-service tests. | Research status coverage, duplicate receipt semantics, Common qualification and 15% native UDP forwarding remain open under RRP-03, RRP-07, RRP-08 and RRP-10. |
 | [Meter CSR](modules/meter-csr.md#tasks) | Recovery and MUX meters are published. Common remote paging passed through an authenticated session, and local and remote CLI reads passed on real Linux TUN. | Full collector coverage/identity, the negotiated stream, TCP-proxy remote reads, GUI coverage of the remaining meter families, and comparative overhead. |
-| [Hub and Share URIs](modules/multi-client-hub.md#hub-share-uris-l2tunnelv1hub-connect) | Linux hub runtime, Rust CLI/Desktop provisioning and Android codec parity. | Hub profile import and connection through Android VpnService. |
+| [Hub and Share URIs](modules/multi-client-hub.md#hub-share-uris-l2tunnelv1hub-connect) | Linux Hub runtime, Rust CLI/Desktop provisioning, Android JVM import, editing, encrypted staging and export. | Android VpnService and root attachment qualification on a device. |
 
 The isolated v0.2.1 source passed the 2026-11-29 local Linux workspace check.
 The run used the release snapshot while other source edits were underway.
