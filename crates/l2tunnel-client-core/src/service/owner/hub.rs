@@ -19,8 +19,8 @@ pub(super) async fn establish_client(
     hub_plan: Arc<HubClientPlan>,
 ) -> io::Result<Active> {
     setup::stage(shared, accepted.operation, SetupStage::Configuration);
-    let (_layer, _) = hub_plan.config.validate()?;
     let connection = hub_plan.config.connection_plan(&hub_plan.base_dir)?;
+    let _layer = connection.layer();
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::Attachment);

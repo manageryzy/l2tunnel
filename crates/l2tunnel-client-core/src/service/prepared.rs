@@ -304,8 +304,7 @@ impl Prepared {
         plan: super::hub_backend::HubClientPlan,
         attachment: Attachment,
     ) -> io::Result<Self> {
-        let (layer, _) = plan.config.validate()?;
-        let _ = plan.config.build_client_config(&plan.base_dir)?;
+        let layer = plan.config.connection_plan(&plan.base_dir)?.layer();
         let connection = ConnectionConfig {
             layer,
             duplex: crate::Duplex::Full,

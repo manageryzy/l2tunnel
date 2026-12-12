@@ -222,6 +222,35 @@ fn hub_init_and_add_peer_mixed_carriers_and_forced_vni() -> io::Result<()> {
         assert_eq!(cfg.validate().is_err(), carrier.hub_requires_ca());
     }
 
+    // Every mixed pair must preserve the exact remote and offer for each
+    // direction. No sockets or native devices are opened by this matrix.
+    let mut cfg = loaded_bob.clone();
+    cfg.tx_mux_channels = 4;
+    cfg.rx_mux_channels = 2;
+    cfg.obfs_key_hex = Some("aa".repeat(32));
+    let other = "127.0.0.1:8199".parse().map_err(io::Error::other)?;
+    cfg.paired_downlink_remote = Some(other);
+    for up in crate::carriers::CARRIERS {
+        cfg.carrier = up.id.into();
+        for down in crate::carriers::CARRIERS {
+            cfg.paired_downlink_carrier = Some(down.id.into());
+            let (primary, secondary) = cfg.build_paired_client_configs(&dir)?;
+            for (lane, carrier, address) in [(primary, up, cfg.remote), (secondary, down, other)] {
+                assert_eq!(lane.carrier.active_carrier(), carrier.hub);
+                assert_eq!(lane.carrier.remote_addr(), address);
+                let offer = lane
+                    .transport_offer
+                    .ok_or_else(|| io::Error::other("no offer"))?;
+                assert_eq!((offer.tx_mux_channels, offer.rx_mux_channels), (4, 2));
+                let mut single = loaded_bob.clone();
+                single.carrier = carrier.id.into();
+                single.tx_mux_channels = 4;
+                single.rx_mux_channels = 2;
+                assert_eq!(Some(offer), single.build_transport_offer()?);
+            }
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -774,6 +803,59 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     })?;
 
     Ok((dir, alice))
+}
+
+#[test]
+fn paired_profile_validates_both_lanes_before_setup() -> io::Result<()> {
+    use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};
+    let (dir, alice) = client_fixture("paired-validation")?;
+    let base = HubClientFileConfig::load(&alice.client_config)?;
+    let doc = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubConnect,
+        options: BTreeMap::from([(
+            "--config".into(),
+            alice.client_config.to_string_lossy().into_owned(),
+        )]),
+    };
+    let mut accepted = Vec::new();
+    for (name, carrier) in [
+        ("missing key", "udp-obfs"),
+        ("zero key", "udp-obfs"),
+        ("invalid path", "https"),
+        ("unreadable CA", "tcp"),
+    ] {
+        let mut cfg = base.clone();
+        cfg.paired_downlink_carrier = Some(carrier.into());
+        cfg.tls_ca_der = Some("missing.der".into());
+        if name == "zero key" {
+            cfg.obfs_key_hex = Some("00".repeat(32));
+        }
+        if name == "invalid path" {
+            cfg.https_path = Some("not-a-path".into());
+        }
+        assert!(cfg.connection_plan(&dir).is_err());
+        if name != "unreadable CA" && cfg.validate().is_ok() {
+            accepted.push(("validate", name));
+        }
+        fs::write(&alice.client_config, serde_json::to_vec(&cfg)?)?;
+        if prepare_hub_profile(&doc).is_ok() {
+            accepted.push(("prepare", name));
+        }
+    }
+    let mut cfg = base;
+    cfg.paired_downlink_remote = Some("127.0.0.1:4567".parse().map_err(io::Error::other)?);
+    fs::write(&alice.client_config, serde_json::to_vec(&cfg)?)?;
+    prepare_hub_profile(&doc)?;
+    let (up, down) = cfg.build_paired_client_configs(&dir)?;
+    assert_eq!(up.carrier.active_carrier(), down.carrier.active_carrier());
+    assert_eq!(Some(down.carrier.remote_addr()), cfg.paired_downlink_remote);
+    fs::remove_dir_all(dir)?;
+    assert!(
+        accepted.is_empty(),
+        "accepted broken downlink: {accepted:?}"
+    );
+    Ok(())
 }
 
 #[test]

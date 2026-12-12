@@ -475,6 +475,17 @@ python3 tools/benchmark_protocol_matrix.py \
   validation. Common proxy support is unchanged. Both Linux client-core
   `hub_config::tests::profile_` regressions passed including valid controls.
 
+* Phases 2 and 3, FIX-07 / FIX-12. A paired profile could pass daemon
+  preparation with an absent or zero downlink key, bad HTTPS path or
+  unreadable trust root. Three also passed file validation. The client
+  now resolves both carrier and address selections once, without cloning
+  the full file or its secrets for the downlink. Both service preflight
+  and connection setup build the complete plan. All 14 Linux client-core
+  `hub_config::` and `carriers::` tests passed with loopback access,
+  including 100 ordered pairs of carrier constructors, 4/2 logical channels,
+  and an inherited-carrier control. This is constructor coverage. It does
+  not qualify 100 live connections.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -21,6 +21,7 @@ use l2tunnel_runtime::hub::{
 };
 use l2tunnel_vxlan::Vni;
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -30,6 +31,19 @@ pub(super) fn unsupported_socks() -> io::Error {
         io::ErrorKind::Unsupported,
         "Hub has no SOCKS listener for socks_bind (--socks-bind)",
     )
+}
+
+#[derive(Clone, Copy)]
+struct Lane {
+    carrier: ActiveCarrier,
+    remote: SocketAddr,
+}
+
+struct ClientSelection {
+    layer: PacketLayer,
+    noise: NoiseProfile,
+    primary: Lane,
+    downlink: Option<Lane>,
 }
 
 impl HubClientFileConfig {
@@ -44,6 +58,11 @@ impl HubClientFileConfig {
 
     /// Strictly validate client config fields without performing I/O.
     pub fn validate(&self) -> io::Result<(PacketLayer, NoiseProfile)> {
+        let selection = self.selection()?;
+        Ok((selection.layer, selection.noise))
+    }
+
+    fn selection(&self) -> io::Result<ClientSelection> {
         if self.version != HUB_CONFIG_VERSION {
             return Err(invalid(format!(
                 "unsupported hub client config version {} (expected {HUB_CONFIG_VERSION})",
@@ -63,6 +82,12 @@ impl HubClientFileConfig {
             }
         };
         let carrier = carrier_profile(&self.carrier)?;
+        let down = self
+            .paired_downlink_carrier
+            .as_deref()
+            .map(carrier_profile)
+            .transpose()?;
+        let uses = |kind| carrier.hub == kind || down.is_some_and(|other| other.hub == kind);
         let profile = parse_noise_profile(&self.noise_profile)?;
         let _ = decode_hex_32(&self.client_noise_secret_hex, "client_noise_secret_hex")?;
         let _ = decode_hex_32(&self.server_noise_public_hex, "server_noise_public_hex")?;
@@ -76,12 +101,14 @@ impl HubClientFileConfig {
         let pkcs8 = decode_hex(&self.member_pkcs8_hex)?;
         let _ = MemberKey::from_pkcs8(&pkcs8)
             .map_err(|e| invalid(format!("invalid member_pkcs8_hex: {e:?}")))?;
-        if carrier.hub_requires_ca() && self.tls_ca_der.is_none() {
+        if (carrier.hub_requires_ca() || down.is_some_and(|c| c.hub_requires_ca()))
+            && self.tls_ca_der.is_none()
+        {
             return Err(invalid(
                 "tcp, https, quic, and raw-packet carriers require tls_ca_der",
             ));
         }
-        if self.carrier == "udp-obfs" {
+        if uses(ActiveCarrier::UdpObfs) {
             let hex = self
                 .obfs_key_hex
                 .as_deref()
@@ -98,7 +125,7 @@ impl HubClientFileConfig {
             self.https_path.as_deref(),
         )?;
         let _ = parse_quic_wire_defense(&self.quic_wire_defense, self.obfs_key_hex.as_deref())?;
-        if self.carrier == "https" {
+        if uses(ActiveCarrier::HttpsH2) {
             let auth = self.https_authority.as_deref().unwrap_or("allowed.example");
             let path = self.https_path.as_deref().unwrap_or("/api/v1/stream");
             l2tunnel_auth::https_request::Request::new(
@@ -143,20 +170,10 @@ impl HubClientFileConfig {
             )));
         }
         let _ = parse_hub_mux_mapping(&self.mux_mapping)?;
-        if self.is_paired() {
-            if engine_lc == "legacy" {
-                return Err(invalid(
-                    "paired two-connection mode requires a Hub v2 engine (not legacy)",
-                ));
-            }
-            if let Some(dn_carrier) = &self.paired_downlink_carrier
-                && carrier_profile(dn_carrier)?.hub_requires_ca()
-                && self.tls_ca_der.is_none()
-            {
-                return Err(invalid(
-                    "paired_downlink_carrier tcp/https/quic/raw-packet requires tls_ca_der",
-                ));
-            }
+        if self.is_paired() && engine_lc == "legacy" {
+            return Err(invalid(
+                "paired two-connection mode requires a Hub v2 engine (not legacy)",
+            ));
         }
         if let Some(fec) = &self.fec {
             let _ = parse_fec_ratio(fec)?;
@@ -186,16 +203,30 @@ impl HubClientFileConfig {
                     .map_err(|e| invalid(format!("invalid client VNI {raw_vni}: {e:?}")))?;
             }
         }
-        Ok((layer, profile))
+        Ok(ClientSelection {
+            layer,
+            noise: profile,
+            primary: Lane {
+                carrier: carrier.hub,
+                remote: self.remote,
+            },
+            downlink: self.is_paired().then(|| Lane {
+                carrier: down.unwrap_or(carrier).hub,
+                remote: self.paired_downlink_remote.unwrap_or(self.remote),
+            }),
+        })
     }
 
     /// Build the Hub v2 [`HubClientOffer`] from this file config (`None` when `engine == "legacy"`).
     pub fn build_transport_offer(&self) -> io::Result<Option<HubClientOffer>> {
+        self.offer_for(parse_hub_carrier(&self.carrier)?)
+    }
+
+    fn offer_for(&self, active_carrier: ActiveCarrier) -> io::Result<Option<HubClientOffer>> {
         let engine_lc = self.engine.trim().to_ascii_lowercase();
         if engine_lc == "legacy" {
             return Ok(None);
         }
-        let active_carrier = parse_hub_carrier(&self.carrier)?;
         let mut offer = HubClientOffer::for_carrier(active_carrier);
         match engine_lc.as_str() {
             "" | "swift-fec" => {
@@ -274,23 +305,26 @@ impl HubClientFileConfig {
                 "paired client configs require paired_downlink_carrier or paired_downlink_remote",
             ));
         }
-        let uplink = self.build_client_config(base_dir)?;
-        let mut dn_file = self.clone();
-        if let Some(dn_carrier) = &self.paired_downlink_carrier {
-            dn_file.carrier = dn_carrier.clone();
-        }
-        if let Some(dn_remote) = self.paired_downlink_remote {
-            dn_file.remote = dn_remote;
-        }
-        dn_file.paired_downlink_carrier = None;
-        dn_file.paired_downlink_remote = None;
-        let downlink = dn_file.build_client_config(base_dir)?;
-        Ok((uplink, downlink))
+        let plan = self.connection_plan(base_dir)?;
+        let downlink = plan
+            .downlink
+            .ok_or_else(|| invalid("missing paired downlink"))?;
+        Ok((plan.primary, downlink))
     }
 
-    /// Build a live [`HubClientConfig`] ready for [`l2tunnel_runtime::hub::HubClient::connect`].
+    /// Build the primary lane. Use [Self::connection_plan] for the complete session.
     pub fn build_client_config(&self, base_dir: &Path) -> io::Result<HubClientConfig> {
-        let (layer, noise_profile) = self.validate()?;
+        let selection = self.selection()?;
+        self.build_lane(base_dir, &selection, selection.primary)
+    }
+
+    fn build_lane(
+        &self,
+        base_dir: &Path,
+        selection: &ClientSelection,
+        lane: Lane,
+    ) -> io::Result<HubClientConfig> {
+        let Lane { carrier, remote } = lane;
         let client_noise_secret = Zeroizing::new(decode_hex_32(
             &self.client_noise_secret_hex,
             "client_noise_secret_hex",
@@ -305,7 +339,7 @@ impl HubClientFileConfig {
             .map(|h| decode_hex_32(h, "psk_hex").map(Zeroizing::new))
             .transpose()?;
         let member_pkcs8 = Zeroizing::new(decode_hex(&self.member_pkcs8_hex)?);
-        let transport_offer = self.build_transport_offer()?;
+        let transport_offer = self.offer_for(carrier)?;
 
         let load_tls_parts =
             || -> io::Result<(Vec<u8>, ClientSni, Option<ServerIdentity>, String)> {
@@ -333,36 +367,31 @@ impl HubClientFileConfig {
                 Ok((ca_der, sni, pin, server_name))
             };
 
-        let carrier = match parse_hub_carrier(&self.carrier)? {
+        let carrier = match carrier {
             ActiveCarrier::QuicLike => HubClientCarrier::Udp {
-                remote: self.remote,
+                remote,
                 appearance: Appearance::QuicLike,
             },
             ActiveCarrier::MediaLike => HubClientCarrier::Udp {
-                remote: self.remote,
+                remote,
                 appearance: Appearance::MediaLike,
             },
             ActiveCarrier::TlsLike => HubClientCarrier::Udp {
-                remote: self.remote,
+                remote,
                 appearance: Appearance::TlsLike,
             },
             ActiveCarrier::StunLike => HubClientCarrier::Udp {
-                remote: self.remote,
+                remote,
                 appearance: Appearance::StunLike,
             },
-            ActiveCarrier::OpenVpnLike => HubClientCarrier::OpenVpnLike {
-                remote: self.remote,
-            },
+            ActiveCarrier::OpenVpnLike => HubClientCarrier::OpenVpnLike { remote },
             ActiveCarrier::UdpObfs => {
                 let hex = self
                     .obfs_key_hex
                     .as_deref()
                     .ok_or_else(|| invalid("missing obfs_key_hex for udp-obfs"))?;
                 let key = Zeroizing::new(decode_hex_32(hex, "obfs_key_hex")?);
-                HubClientCarrier::UdpObfs {
-                    remote: self.remote,
-                    key,
-                }
+                HubClientCarrier::UdpObfs { remote, key }
             }
             ActiveCarrier::TcpTls => {
                 let (ca_der, sni, pin, server_name) = load_tls_parts()?;
@@ -370,7 +399,7 @@ impl HubClientFileConfig {
                     .map_err(|e| invalid(format!("client TLS config: {e:?}")))?
                     .with_fragment_hello(self.tls_fragment_hello);
                 HubClientCarrier::TcpTls {
-                    remote: self.remote,
+                    remote,
                     tls,
                     server_name,
                 }
@@ -391,7 +420,7 @@ impl HubClientFileConfig {
                     .unwrap_or_else(default_https_authority);
                 let path = self.https_path.clone().unwrap_or_else(default_https_path);
                 HubClientCarrier::HttpsH2 {
-                    remote: self.remote,
+                    remote,
                     tls,
                     server_name,
                     authority,
@@ -425,7 +454,7 @@ impl HubClientFileConfig {
                 .map_err(|e| invalid(format!("client QUIC wire defense: {e}")))?
                 .with_prefer_low_sport(self.quic_prefer_low_sport);
                 HubClientCarrier::Quic {
-                    remote: self.remote,
+                    remote,
                     config: qcfg,
                     server_name,
                 }
@@ -435,7 +464,7 @@ impl HubClientFileConfig {
                 let tls = ClientTls::from_der_roots_with_policy(&[ca_der], sni, pin)
                     .map_err(|e| invalid(format!("client TLS config: {e:?}")))?;
                 HubClientCarrier::RawPacket {
-                    remote: self.remote,
+                    remote,
                     tls,
                     server_name,
                     tls_like_cover: self.raw_tls_like_cover,
@@ -445,9 +474,9 @@ impl HubClientFileConfig {
         };
 
         Ok(HubClientConfig {
-            layer,
+            layer: selection.layer,
             carrier,
-            noise_profile,
+            noise_profile: selection.noise,
             client_noise_secret,
             server_noise_public,
             psk,
@@ -468,17 +497,19 @@ pub struct HubConnectionPlan {
 impl HubClientFileConfig {
     /// Prepare both lanes together from the same validated profile.
     pub fn connection_plan(&self, base_dir: &Path) -> io::Result<HubConnectionPlan> {
-        let (primary, downlink) = if self.is_paired() {
-            let (up, down) = self.build_paired_client_configs(base_dir)?;
-            (up, Some(down))
-        } else {
-            (self.build_client_config(base_dir)?, None)
-        };
+        let selection = self.selection()?;
+        let build = |lane| self.build_lane(base_dir, &selection, lane);
+        let primary = build(selection.primary)?;
+        let downlink = selection.downlink.map(build).transpose()?;
         Ok(HubConnectionPlan { primary, downlink })
     }
 }
 
 impl HubConnectionPlan {
+    pub(crate) fn layer(&self) -> PacketLayer {
+        self.primary.layer
+    }
+
     /// Establish all configured lanes with the host's standard socket policy.
     pub async fn connect(self) -> io::Result<HubClient> {
         #[cfg(unix)]
