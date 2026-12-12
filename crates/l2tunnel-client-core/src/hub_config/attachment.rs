@@ -100,7 +100,7 @@ impl HubAttachment {
     pub async fn forward(
         &mut self,
         client: &mut HubClient,
-        mut report: impl FnMut(HubPacketCounts),
+        report: impl FnMut(HubPacketCounts),
     ) -> HubForwardExit {
         let mut packets = Vec::with_capacity(WRITE_BUDGET);
         match &mut self.0 {
@@ -112,6 +112,7 @@ impl HubAttachment {
             }
             #[cfg(unix)]
             Device::Ready(fd) => {
+                let mut report = report;
                 let mut input = vec![0; READ_BUFFER_BYTES];
                 loop {
                     tokio::select! {

@@ -89,10 +89,12 @@ struct LinuxRawCapsuleHandle {
 }
 
 /// Fixed IPv4 + TCP + TLS Application Data cover + capsule tag + framing byte overhead (`50 B`).
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 const RAW_CAPSULE_WIRE_OVERHEAD_BYTES: usize = 40 + 5 + 4 + 1;
 
 /// Returns `true` when `max_record_bytes` plus raw TCP capsule headers fits unfragmented inside
 /// `observed_ip_mtu` (or when no kernel `IP_MTU` estimate was available).
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 pub(crate) const fn raw_capsule_fits_ip_mtu(
     max_record_bytes: usize,
     observed_ip_mtu: Option<u16>,

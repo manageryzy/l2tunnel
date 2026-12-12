@@ -292,6 +292,17 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   authenticated input identical. Twelve consecutive Linux loopback runs
   passed the full byte comparison. Production time and deadlines are unchanged.
 
+* Phase 6, FIX-07 platform checks. Scoped the mutable packet reporter
+  to the [Unix readiness loop](../crates/l2tunnel-client-core/src/hub_config/attachment.rs),
+  the raw capsule MTU helper to supported systems and tests, and the
+  [Hub TLS offer adjustment](../crates/l2tunnel-runtime/src/hub/client/tls.rs)
+  to the active option. A clean source copy with these changes and the
+  manifest checks passed offline Cargo checks for Linux x86-64, Windows
+  x86-64 GNU and Android arm64. The five Windows warnings are resolved.
+  Android still reports 31 unused CLI and status definitions in client-core.
+  These paths have desktop consumers. No Android driver or Windows device
+  qualification is implied. Linux workspace Clippy passed with warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

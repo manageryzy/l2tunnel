@@ -84,13 +84,12 @@ pub(super) async fn connect_hub_tcp(
     }
 
     let mut effective_offer = transport_offer;
-    if raw_client.is_none()
-        && let Some(offer) = effective_offer.as_mut()
-    {
-        offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
-    } else if let Some(offer) = effective_offer.as_mut() {
+    if let Some(offer) = effective_offer.as_mut() {
+        if raw_client.is_none() {
+            offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
+        if raw_client.is_some() {
             use std::os::fd::AsFd;
             if let Ok(mtu) = l2tunnel_platform_linux::query_socket_ip_mtu(tcp.as_fd()) {
                 offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
