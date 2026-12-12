@@ -1,127 +1,12 @@
 //! Linux server and local administration socket.
 use super::diagnostics::snapshot_to_json;
-use super::invalid;
-use super::parse::{decode_hex_32, parse_cidr, parse_mac};
-use super::schema::{HubPeerFileConfig, HubPeerPlacementConfig, HubServerFileConfig};
-use l2tunnel_handshake::Profile as NoiseProfile;
-use l2tunnel_hub::{
-    HubPeerId, NoiseKey, PeerL2Policy, PeerL3Policy, PeerQuotas, PeerRecord, PeerVxlanPlacement,
-    StpPortMode,
-};
-use l2tunnel_identity::MemberPublicKey;
+use super::schema::{HubPeerFileConfig, HubServerFileConfig};
+use l2tunnel_hub::HubPeerId;
 use l2tunnel_runtime::hub::HubServer;
-use l2tunnel_vxlan::Vni;
 use l2tunnel_vxlan::vtep::DomainId;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use zeroize::Zeroizing;
-
-fn build_peer_record_from_file(
-    peer: &HubPeerFileConfig,
-    profile: NoiseProfile,
-) -> io::Result<(PeerRecord, Option<Zeroizing<[u8; 32]>>)> {
-    let noise_pub = decode_hex_32(&peer.noise_public_hex, "noise_public_hex")?;
-    let member_pub = decode_hex_32(&peer.member_public_hex, "member_public_hex")?;
-    let psk = if matches!(profile, NoiseProfile::IkPsk2) {
-        let psk_raw = peer
-            .psk_hex
-            .as_deref()
-            .ok_or_else(|| invalid(format!("peer '{}' missing psk_hex for ikpsk2", peer.name)))?;
-        Some(Zeroizing::new(decode_hex_32(psk_raw, "psk_hex")?))
-    } else if let Some(psk_raw) = &peer.psk_hex {
-        Some(Zeroizing::new(decode_hex_32(psk_raw, "psk_hex")?))
-    } else {
-        None
-    };
-
-    let l2 = match &peer.l2 {
-        Some(cfg) => {
-            let placement = match &cfg.placement {
-                HubPeerPlacementConfig::BridgeDomain { domain_id } => {
-                    PeerVxlanPlacement::BridgeDomain(DomainId(*domain_id))
-                }
-                HubPeerPlacementConfig::ForcedVni { domain_id, vni } => {
-                    let parsed_vni = Vni::new(*vni)
-                        .map_err(|e| invalid(format!("invalid forced_vni {vni}: {e:?}")))?;
-                    PeerVxlanPlacement::ForcedVni {
-                        domain: DomainId(*domain_id),
-                        vni: parsed_vni,
-                    }
-                }
-                HubPeerPlacementConfig::VlanTrunkToVni {
-                    vlan_map,
-                    strip_outer_vlan,
-                } => {
-                    let mut mapped = BTreeMap::new();
-                    for (&vid, &(dom_id, raw_vni)) in vlan_map {
-                        let v = Vni::new(raw_vni)
-                            .map_err(|e| invalid(format!("invalid trunk VNI {raw_vni}: {e:?}")))?;
-                        mapped.insert(vid, (DomainId(dom_id), v));
-                    }
-                    PeerVxlanPlacement::VlanTrunkToVni {
-                        vlan_map: mapped,
-                        strip_outer_vlan: *strip_outer_vlan,
-                    }
-                }
-            };
-            let allowed_macs = if cfg.allowed_macs.is_empty() {
-                None
-            } else {
-                let mut set = BTreeSet::new();
-                for m in &cfg.allowed_macs {
-                    set.insert(parse_mac(m)?);
-                }
-                Some(set)
-            };
-            Some(PeerL2Policy {
-                placement,
-                stp_mode: StpPortMode::BpduGuard,
-                client_isolation: cfg.client_isolation,
-                max_macs: cfg.max_macs,
-                allowed_macs,
-            })
-        }
-        None => None,
-    };
-
-    let l3 = match &peer.l3 {
-        Some(cfg) => {
-            let mut prefixes = Vec::with_capacity(cfg.allowed_ips.len());
-            for cidr in &cfg.allowed_ips {
-                prefixes.push(parse_cidr(cidr)?);
-            }
-            Some(PeerL3Policy {
-                allowed_ips: prefixes,
-                assigned_ipv4: cfg.assigned_ipv4,
-                assigned_ipv6: cfg.assigned_ipv6,
-                vrf_id: cfg.vrf_id,
-                routing_link_local_allow: cfg.routing_link_local_allow,
-            })
-        }
-        None => None,
-    };
-
-    let mut quotas = PeerQuotas::default();
-    if let Some(cap) = peer.max_bps
-        && cap > 0
-    {
-        quotas.max_bps = cap;
-    }
-    Ok((
-        PeerRecord {
-            id: HubPeerId(peer.id),
-            name: peer.name.clone(),
-            noise_key: NoiseKey(noise_pub),
-            member_key: MemberPublicKey(member_pub),
-            l2,
-            l3,
-            quotas,
-        },
-        psk,
-    ))
-}
 
 /// Run a live multi-client hub server from `config_path` (Linux), with optional Unix control socket.
 pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) -> io::Result<()> {
@@ -130,9 +15,9 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
     use tokio::net::UnixListener;
 
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_cfg = HubServerFileConfig::load(config_path)?;
-    let (_, noise_profile, _) = file_cfg.validate()?;
-    let (server_cfg, fabric) = file_cfg.build_runtime(base_dir)?;
+    let file_cfg = HubServerFileConfig::read_file(config_path)?;
+    let (server_cfg, fabric, policy) = file_cfg.build_with_policy(base_dir)?;
+    let policy = std::sync::Arc::new(policy);
     let server = std::sync::Arc::new(HubServer::start(server_cfg, fabric).await?);
 
     let ctrl_task = if let Some(sock_path) = control_socket {
@@ -148,6 +33,7 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
         Some(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let srv = std::sync::Arc::clone(&srv);
+                let policy = std::sync::Arc::clone(&policy);
                 tokio::spawn(async move {
                     let (r, mut w) = tokio::io::split(stream);
                     let mut reader = BufReader::new(r);
@@ -205,31 +91,26 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
                             Some("add_peer") => match val.get("peer").cloned() {
                                 Some(peer_val) => {
                                     match serde_json::from_value::<HubPeerFileConfig>(peer_val) {
-                                        Ok(peer_cfg) => {
-                                            match build_peer_record_from_file(
-                                                &peer_cfg,
-                                                noise_profile,
-                                            ) {
-                                                Ok((rec, psk)) => {
-                                                    let pid = rec.id.0;
-                                                    match srv.add_peer_live(rec, psk).await {
-                                                        Ok(()) => serde_json::json!({
-                                                            "ok": true,
-                                                            "peer_id": pid,
-                                                            "name": peer_cfg.name,
-                                                        }),
-                                                        Err(e) => serde_json::json!({
-                                                            "ok": false,
-                                                            "error": e.to_string(),
-                                                        }),
-                                                    }
+                                        Ok(peer_cfg) => match policy.prepare(&peer_cfg) {
+                                            Ok((rec, psk)) => {
+                                                let pid = rec.id.0;
+                                                match srv.add_peer_live(rec, psk).await {
+                                                    Ok(()) => serde_json::json!({
+                                                        "ok": true,
+                                                        "peer_id": pid,
+                                                        "name": peer_cfg.name,
+                                                    }),
+                                                    Err(e) => serde_json::json!({
+                                                        "ok": false,
+                                                        "error": e.to_string(),
+                                                    }),
                                                 }
-                                                Err(e) => serde_json::json!({
-                                                    "ok": false,
-                                                    "error": e.to_string(),
-                                                }),
                                             }
-                                        }
+                                            Err(e) => serde_json::json!({
+                                                "ok": false,
+                                                "error": e.to_string(),
+                                            }),
+                                        },
                                         Err(e) => serde_json::json!({
                                             "ok": false,
                                             "error": format!("invalid peer object: {e}"),

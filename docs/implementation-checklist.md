@@ -183,6 +183,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   with all targets and features, plus all five Hub configuration fixtures
   including paired control, provisioning and typed disconnects.
 
+* Phase 3, FIX-07. Startup and Linux live `add_peer` use one
+  [peer policy](../crates/l2tunnel-client-core/src/hub_config/server.rs)
+  captured from the running configuration. All six Hub configuration
+  fixtures passed on Linux. The policy test compares the constructed
+  record, PSK and quota and seven refusals for invalid domain, VNI,
+  trunk, layer or key settings. It also verifies that a later file edit
+  cannot change live admission. The test calls the policy directly.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
