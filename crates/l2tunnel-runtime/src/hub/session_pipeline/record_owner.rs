@@ -80,24 +80,36 @@ impl HubRecordOwner {
         self.0.enqueue_admitted(channel, frame, now)
     }
 
-    pub(super) fn tick(&mut self, now: Duration) {
-        let _ = self.0.tick(now);
+    pub(super) const fn failure(&self) -> Option<l2tunnel_aligned::Error> {
+        self.0.failure()
     }
 
-    pub(super) fn poll_feedback(&mut self, now: Duration, out: &mut [u8]) -> Option<usize> {
+    pub(super) fn tick(&mut self, now: Duration) -> Result<(), l2tunnel_aligned::Error> {
+        self.0.tick(now)
+    }
+
+    pub(super) fn poll_feedback(
+        &mut self,
+        now: Duration,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, l2tunnel_aligned::Error> {
         let mut budget = OutboundBudget {
             packets: 1,
             wire_bytes: out.len() + 256,
         };
-        self.0.poll_feedback(now, out, &mut budget).ok().flatten()
+        self.0.poll_feedback(now, out, &mut budget)
     }
 
-    pub(super) fn poll_data(&mut self, now: Duration, out: &mut [u8]) -> Option<usize> {
+    pub(super) fn poll_data(
+        &mut self,
+        now: Duration,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, l2tunnel_aligned::Error> {
         let mut budget = OutboundBudget {
             packets: 1,
             wire_bytes: out.len() + 256,
         };
-        self.0.poll_data(now, out, &mut budget).ok().flatten()
+        self.0.poll_data(now, out, &mut budget)
     }
 
     pub(super) fn receive_authenticated(
@@ -127,11 +139,16 @@ impl HubRecordOwner {
                         if let Some(pkt) = bytes {
                             delivered.push(pkt);
                         }
-                        let _ = self.0.commit_delivery(now);
+                        // The queue already owns this packet. Never pick it up
+                        // again if cleanup failed after the handoff.
+                        if self.0.commit_delivery(now).is_err() {
+                            return;
+                        }
                         progress = true;
                     }
                     Ok(AlignedPrepared::Progress) => progress = true,
-                    Ok(AlignedPrepared::Idle) | Err(_) => {}
+                    Ok(AlignedPrepared::Idle) => {}
+                    Err(_) => return,
                 }
             }
             if !progress {

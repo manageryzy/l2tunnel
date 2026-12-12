@@ -1727,7 +1727,7 @@ impl HubSessionPipeline {
         let mut result = Transfer::Retry;
         if now >= scheduler.retry_at {
             for _ in 0..64 {
-                if scheduler.is_empty() {
+                if scheduler.is_empty() || self.requires_reconnect() {
                     break;
                 }
                 let offered = scheduler.mux.offer_front_borrowed(|channel, packet| {
@@ -1975,8 +1975,13 @@ impl HubSessionPipeline {
                 self.record_scratch.resize(need, 0);
             }
             let now = Duration::from_micros(now_micros);
-            owner.tick(now);
-            if let Some(n) = owner.poll_feedback(now, &mut self.record_scratch[..need]) {
+            // Stop this turn on error. Sticky causes remain on the endpoint
+            // for requires_reconnect(), even when there is no frame to send.
+            owner.tick(now).ok()?;
+            if let Some(n) = owner
+                .poll_feedback(now, &mut self.record_scratch[..need])
+                .ok()?
+            {
                 let mut frame = Vec::with_capacity(5 + n);
                 frame.push(TAG_RECORD_EPOCH_FEEDBACK);
                 frame.extend_from_slice(&self.record_epoch.to_be_bytes());
@@ -2000,6 +2005,9 @@ impl HubSessionPipeline {
             .is_some_and(|m| !m.is_empty() && now_micros >= m.retry_at)
         {
             self.drain_mux_to_owner(now_micros);
+            if self.requires_reconnect() {
+                return None;
+            }
         }
 
         // 3. Paced user data (Aligned/Packed, Swift sources/repairs/retransmits, or Direct frames).
@@ -2010,8 +2018,11 @@ impl HubSessionPipeline {
         let frame = if self.probe_turn && !self.probe_out.is_empty() {
             self.probe_out.pop_front()
         } else {
-            self.poll_user_frame(now_micros)
-                .or_else(|| self.probe_out.pop_front())
+            match self.poll_user_frame(now_micros) {
+                None if self.requires_reconnect() => return None,
+                None => self.probe_out.pop_front(),
+                frame => frame,
+            }
         }?;
         // Only test traffic among paced frames uses strong control protection.
         self.probe_turn = !frame.strong_control;
@@ -2034,7 +2045,10 @@ impl HubSessionPipeline {
                 self.record_scratch.resize(need, 0);
             }
             let now = Duration::from_micros(now_micros);
-            if let Some(n) = owner.poll_data(now, &mut self.record_scratch[..need]) {
+            if let Some(n) = owner
+                .poll_data(now, &mut self.record_scratch[..need])
+                .ok()?
+            {
                 let mut frame = Vec::with_capacity(5 + n);
                 frame.push(TAG_RECORD_EPOCH_DATA);
                 frame.extend_from_slice(&self.record_epoch.to_be_bytes());

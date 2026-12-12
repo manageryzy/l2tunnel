@@ -372,6 +372,14 @@ Keep the following gates open.
   with and without loss. Two new retry experiments initially counted control
   frames and are tracked separately. This extraction retains Hub delivery custody.
 
+* Phase 1, HUB-PAR-03 / FIX-07. A silent peer previously left Aligned and
+  Packed stalled after ten record sends each, with no reconnect. Both failing
+  cases now check the exact ARQ retry-exhaustion cause. Hub consults sticky
+  endpoint failure directly, stops further admission and polling, and uses
+  the existing fresh-authentication path. Ordinary queue pressure still
+  recovers in order. Linux `cargo test --offline --locked -p l2tunnel-runtime
+  --lib hub::` passed 63/63 with loopback access.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

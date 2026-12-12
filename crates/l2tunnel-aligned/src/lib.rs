@@ -1185,6 +1185,10 @@ impl Endpoint {
     pub fn arq_statistics(&self) -> l2tunnel_recovery::Statistics {
         self.recovery.arq_statistics()
     }
+    /// Sticky terminal cause without collecting buffer and recovery statistics.
+    pub const fn failure(&self) -> Option<Error> {
+        self.failure
+    }
     /// Snapshot of retained local state without releasing any ownership.
     pub fn status(&self) -> Status {
         Status {

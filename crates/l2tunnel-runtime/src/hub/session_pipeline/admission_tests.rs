@@ -23,6 +23,60 @@ fn pair(mode: HubDataPlaneMode) -> io::Result<(HubSessionPipeline, HubSessionPip
     ))
 }
 
+fn exhaust_record_retries(mode: HubDataPlaneMode) -> io::Result<()> {
+    let (mut sender, _silent_peer) = pair(mode)?;
+    let packet = [1; 1000];
+    assert!(sender.enqueue_inner_packet(0, &packet));
+    let mut sent = 0;
+    for step in 0..=60 {
+        let now = step * 250_000;
+        for _ in 0..32 {
+            let Some(frame) = sender.poll_outbound(now) else {
+                break;
+            };
+            if frame.bytes.first() == Some(&TAG_RECORD_EPOCH_DATA) {
+                sent += 1;
+            }
+        }
+        if sender.requires_reconnect() {
+            break;
+        }
+    }
+    assert!(sent > 1, "must exercise retransmission");
+    let cause = sender
+        .record_owner
+        .as_ref()
+        .and_then(HubRecordOwner::failure);
+    assert!(
+        matches!(
+            cause,
+            Some(l2tunnel_aligned::Error::Recovery(
+                l2tunnel_reliable::Error::Arq(
+                    l2tunnel_recovery::RecoveryError::RetryExhausted { .. }
+                )
+            ))
+        ),
+        "{mode:?} unexpected terminal cause {cause:?}"
+    );
+    assert!(
+        sender.requires_reconnect(),
+        "{mode:?} stalled after {sent} sends"
+    );
+    assert!(!sender.enqueue_inner_packet(16_000_000, &packet));
+    assert!(sender.poll_outbound(16_000_000).is_none());
+    Ok(())
+}
+
+#[test]
+fn aligned_retry_exhaustion_requires_reconnect() -> io::Result<()> {
+    exhaust_record_retries(HubDataPlaneMode::Aligned)
+}
+
+#[test]
+fn packed_retry_exhaustion_requires_reconnect() -> io::Result<()> {
+    exhaust_record_retries(HubDataPlaneMode::Packed)
+}
+
 #[test]
 fn record_pressure_retains_exact_packet_order_and_allows_control() -> io::Result<()> {
     for mode in [HubDataPlaneMode::Aligned, HubDataPlaneMode::Packed] {

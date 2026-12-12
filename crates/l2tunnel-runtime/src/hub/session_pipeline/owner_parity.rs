@@ -141,7 +141,7 @@ impl Side {
     ) -> TestResult {
         let now = Duration::from_micros(micros);
         let tick = common::Tick(micros);
-        self.hub.tick(now);
+        self.hub.tick(now)?;
         self.candidate.tick(tick)?;
         let mut old = [0; 2048];
         let mut new = [0; 2048];
@@ -153,10 +153,10 @@ impl Side {
             index: 0,
             count: 1,
         }; 4];
-        let old_frame = if let Some(n) = self.hub.poll_feedback(now, &mut old) {
+        let old_frame = if let Some(n) = self.hub.poll_feedback(now, &mut old)? {
             Some((true, n))
         } else {
-            self.hub.poll_data(now, &mut old).map(|n| (false, n))
+            self.hub.poll_data(now, &mut old)?.map(|n| (false, n))
         };
         let mut budget = OutboundBudget {
             packets: 1,

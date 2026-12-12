@@ -43,9 +43,12 @@ impl HubSessionPipeline {
         self.switch.pending.is_some()
     }
 
-    /// A state change may have reached the peer. Only fresh authentication may resume data.
+    /// Ambiguous negotiation or a terminal owner requires fresh authentication.
     pub const fn requires_reconnect(&self) -> bool {
-        self.switch.uncertain || self.update_uncertain || self.mux_failed
+        self.switch.uncertain
+            || self.update_uncertain
+            || self.mux_failed
+            || matches!(&self.record_owner, Some(owner) if owner.failure().is_some())
     }
 
     pub(crate) fn take_switch_timeout(&mut self) -> Option<u32> {
