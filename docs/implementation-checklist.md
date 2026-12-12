@@ -364,6 +364,14 @@ Keep the following gates open.
   refused the real UDP socket. Both crates passed all-target all-feature Clippy
   with warnings denied.
 
+* Phases 4 and 5, FIX-07. Moved Hub record configuration and execution
+  into [record_owner.rs](../crates/l2tunnel-runtime/src/hub/session_pipeline/record_owner.rs).
+  One endpoint per epoch now handles both modes. Directional channels, roles,
+  ordinary versus Packed construction, send budgets and Hub framing are unchanged.
+  All 61 existing Linux Hub tests passed, including cross-fed record traces
+  with and without loss. Two new retry experiments initially counted control
+  frames and are tracked separately. This extraction retains Hub delivery custody.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

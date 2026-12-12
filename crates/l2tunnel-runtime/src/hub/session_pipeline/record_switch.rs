@@ -120,10 +120,10 @@ impl HubSessionPipeline {
                 .as_ref()
                 .is_none_or(|s| s.queued() == 0 && s.unconfirmed() == 0)
             && self.swift_receiver.as_ref().is_none_or(|r| r.drained())
-            && self.record_owner.as_ref().is_none_or(|owner| match owner {
-                HubRecordOwner::Aligned(ep) => ep.drained(),
-                HubRecordOwner::Packed(ep) => ep.drained(),
-            })
+            && self
+                .record_owner
+                .as_ref()
+                .is_none_or(HubRecordOwner::drained)
     }
 
     pub(super) fn switch_deadline(&self, now: u64) -> Option<u64> {

@@ -1,6 +1,7 @@
 //! Test-only comparison at the Hub UDP record boundary, before covering or
 //! sealing. Each side owns independent state. The test never shares a live
 //! socket, packet number space, or encryption key between the implementations.
+use super::record_owner::{build_aligned_config, build_packed_config};
 use super::*;
 use l2tunnel::{record_configuration as config, record_engine as common};
 use l2tunnel_core::{Duplex, traffic::TrafficPolicy};
@@ -308,10 +309,7 @@ fn compare(mode: HubDataPlaneMode, loss: bool) -> TestResult {
     assert_eq!(stats.retries, usize::from(mode == HubDataPlaneMode::Packed));
     assert!(client.candidate.drained()? && server.candidate.drained()?);
     for side in [&client, &server] {
-        let drained = match &side.hub {
-            HubRecordOwner::Aligned(ep) => ep.drained(),
-            HubRecordOwner::Packed(ep) => ep.drained(),
-        };
+        let drained = side.hub.drained();
         assert_eq!(drained, side.candidate.drained()?);
     }
     eprintln!("Hub {mode:?} parity {stats:?}");
