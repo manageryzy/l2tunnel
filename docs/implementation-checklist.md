@@ -344,6 +344,16 @@ Keep the following gates open.
 4. Run both privileged regressions on a host with owned namespace support.
    The full lossy matrix remains a separate pre-release gate.
 
+### 2026-12-12 Common and Hub follow-up
+
+* Phase 0, FIX-07. Tracing 40 handshakes reproduced seven original-deadline
+  outcomes when the responder's queued final ACK cleared outstanding debt.
+  Require outstanding bytes and inject receive loss after establishment in
+  the retry-exhaustion fixture. Production timers and receive logic are unchanged.
+  Seven focused optimized workspace tests passed including the adjacent
+  joining-deadline control. The revised fixture passed 20/20 repetitions
+  across both appearances (40 loopback handshakes).
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

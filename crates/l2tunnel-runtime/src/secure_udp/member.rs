@@ -1164,7 +1164,7 @@ async fn send_acceptance(socket: &establish::UdpBacking, packet: &[u8]) -> io::R
 tokio::task_local! {
     static DROP_FIRST_ACCEPTANCE: std::cell::Cell<bool>;
     static SEND_PATH_ERRORS: std::cell::Cell<u32>;
-    static RECEIVE_PATH_ERRORS: std::cell::Cell<u32>;
+    pub(super) static RECEIVE_PATH_ERRORS: std::cell::Cell<u32>;
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

@@ -408,15 +408,24 @@ async fn observed_pending_bootstrap_failure_during_membership_keeps_typed_cause(
     for appearance in [cover::Appearance::QuicLike, cover::Appearance::MediaLike] {
         let (a, _peer_root_and_original_socket) = pair_with_retry_limit(appearance, 0).await?;
         assert!(
-            !a.tail.drained(),
+            a.tail
+                .control_statistics()
+                .is_some_and(|s| s.send_bytes > 0),
             "actual final-flight debt is required for this regression"
         );
         let deadline = a.deadline;
-        let policy = settings(&a, 128);
+        let mut policy = settings(&a, 128);
+        policy.receive_packets_per_interval = 1;
         let key = member_key()?;
         let mut observations = Vec::new();
-        let result =
-            member::connect_observed(a, &key, policy, &mut |value| observations.push(value)).await;
+        // The responder can enqueue its last ACK before returning the root.
+        // A silent responder alone would still let that ACK clear the debt.
+        let result = member::RECEIVE_PATH_ERRORS
+            .scope(
+                std::cell::Cell::new(u32::MAX),
+                member::connect_observed(a, &key, policy, &mut |value| observations.push(value)),
+            )
+            .await;
         assert_eq!(
             result
                 .err()
