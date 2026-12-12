@@ -25,6 +25,13 @@ use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+pub(super) fn unsupported_socks() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Hub has no SOCKS listener for socks_bind (--socks-bind)",
+    )
+}
+
 impl HubClientFileConfig {
     /// Load and validate a `client-<name>.json` file.
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -42,6 +49,9 @@ impl HubClientFileConfig {
                 "unsupported hub client config version {} (expected {HUB_CONFIG_VERSION})",
                 self.version
             )));
+        }
+        if self.socks_bind.is_some() {
+            return Err(unsupported_socks());
         }
         let layer = match self.layer.as_str() {
             "tap" => PacketLayer::Ethernet,

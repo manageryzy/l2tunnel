@@ -738,10 +738,9 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
     Ok(())
 }
 
-#[tokio::test]
-async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> io::Result<()> {
-    let dir = temp_dir("exit-reasons")?;
-    let init = init_hub_bundle(&HubInitRequest {
+fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
+    let dir = temp_dir(tag)?;
+    init_hub_bundle(&HubInitRequest {
         output_dir: dir.clone(),
         mode: "l3-shared-tun".to_owned(),
         client_to_client: "hairpin".to_owned(),
@@ -774,6 +773,86 @@ async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> i
         sni: None,
     })?;
 
+    Ok((dir, alice))
+}
+
+#[test]
+fn profile_flags_preserve_defaults_and_parse_explicit_values() -> io::Result<()> {
+    use crate::local::bool_option;
+    let mut flags = BTreeMap::new();
+    for default in [true, false] {
+        assert_eq!(bool_option(&flags, "--flag", default)?, default);
+    }
+    for (expected, values) in [
+        (true, ["1", " true ", "YES", "on"]),
+        (false, ["0", "FALSE", "no", "off"]),
+    ] {
+        for value in values {
+            flags.insert("--flag".into(), value.into());
+            assert_eq!(bool_option(&flags, "--flag", !expected)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_refuses_unapplied_options() -> io::Result<()> {
+    use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};
+    let (dir, alice) = client_fixture("profile-validation")?;
+    let client = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubConnect,
+        options: BTreeMap::from([(
+            "--config".into(),
+            alice.client_config.to_string_lossy().into_owned(),
+        )]),
+    };
+    let server = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubServe,
+        options: BTreeMap::from([(
+            "--config".into(),
+            alice.server_config.to_string_lossy().into_owned(),
+        )]),
+    };
+    let mut accepted = Vec::new();
+    for (doc, key, value) in [
+        (&client, "--quic-datagram", "tru"),
+        (&client, "--raw-tls-like-cover", "maybe"),
+        (&client, "--tls-fragment-hello", "2"),
+        (&client, "--quic-prefer-low-sport", "unspecified"),
+        (&client, "--socks-bind", "127.0.0.1:1080"),
+        (&server, "--mode", "l2-switch"),
+    ] {
+        let mut requested = doc.clone();
+        requested.options.insert(key.into(), value.into());
+        match prepare_hub_profile(&requested) {
+            Ok(_) => accepted.push(key),
+            Err(err) => assert!(err.to_string().contains(key), "{key}: {err}"),
+        }
+    }
+    let mut matching = server;
+    matching
+        .options
+        .insert("--mode".into(), "l3-shared-tun".into());
+    prepare_hub_profile(&matching)?;
+    prepare_hub_profile(&client)?;
+    let mut cfg = HubClientFileConfig::load(&alice.client_config)?;
+    cfg.socks_bind = Some("127.0.0.1:1080".parse().map_err(io::Error::other)?);
+    if cfg.validate().is_ok() {
+        accepted.push("socks_bind");
+    }
+    fs::remove_dir_all(dir)?;
+    assert!(
+        accepted.is_empty(),
+        "accepted without applying: {accepted:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> io::Result<()> {
+    let (dir, alice) = client_fixture("exit-reasons")?;
     // 1. Validate TCP-proxy record-profile scope rejection and catalog engine acceptance.
     let base_cli = HubClientFileConfig::load(&alice.client_config)?;
     for rejected in ["proxy", "tcp-proxy", "measured-proxy", "new_proxy"] {
@@ -798,7 +877,7 @@ async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> i
     }
 
     // 2. Start HubServer with fast idle timeout for deterministic exit-reason verification.
-    let srv_file = HubServerFileConfig::load(&init.server_config)?;
+    let srv_file = HubServerFileConfig::load(&alice.server_config)?;
     let (mut srv_cfg, fabric) = srv_file.build_runtime(&dir)?;
     srv_cfg.transport_policy.default_keepalive_secs = 0;
     srv_cfg.transport_policy.default_idle_timeout_secs = 1;

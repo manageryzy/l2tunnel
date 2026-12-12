@@ -465,6 +465,16 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261212/speed-owners2
 ```
 
+#### Profile preparation follow-up
+
+* Phase 2, FIX-07. The same valid files reproduced seven silent acceptances.
+  Shared Common and Hub Boolean parsing rejects misspelled values on four
+  Hub overrides and retains the underlying defaults when absent. A Hub
+  server profile's optional `--mode` must agree with the configured fabric.
+  A requested Hub SOCKS listener now returns Unsupported in file and profile
+  validation. Common proxy support is unchanged. Both Linux client-core
+  `hub_config::tests::profile_` regressions passed including valid controls.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

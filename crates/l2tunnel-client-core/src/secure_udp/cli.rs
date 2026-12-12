@@ -1119,7 +1119,11 @@ pub(super) fn prepare(
                             }
                             secure_udp::maintained::Transport::Https(_) => {
                                 let ca = bounded_file(required(options, "--ca")?, 65536)?;
-                                let fragment = parse_bool_option(options, "--tls-fragment-hello")?;
+                                let fragment = crate::local::bool_option(
+                                    options,
+                                    "--tls-fragment-hello",
+                                    false,
+                                )?;
                                 let tls = l2tunnel_https::ClientTls::from_der_roots_with_policy(
                                     &[ca],
                                     tls_frontend::policy(options)?,
@@ -1348,19 +1352,6 @@ pub(super) fn prepare(
 }
 
 #[cfg(target_os = "linux")]
-fn parse_bool_option(options: &BTreeMap<String, String>, key: &str) -> io::Result<bool> {
-    match options
-        .get(key)
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("0" | "false" | "no" | "off") => Ok(false),
-        Some("1" | "true" | "yes" | "on") => Ok(true),
-        Some(_) => Err(input(format!("invalid boolean value for {key}"))),
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn parse_obfs_key_option(options: &BTreeMap<String, String>) -> io::Result<Option<[u8; 32]>> {
     if let Some(hex) = options.get("--obfs-key") {
         let key = crate::hub_config::decode_hex_32(hex, "--obfs-key")?;
@@ -1480,7 +1471,8 @@ fn parse_carrier_hardening(
             }
         };
     }
-    hardening.quic_prefer_low_sport = parse_bool_option(options, "--quic-prefer-low-sport")?;
+    hardening.quic_prefer_low_sport =
+        crate::local::bool_option(options, "--quic-prefer-low-sport", false)?;
     Ok(hardening)
 }
 

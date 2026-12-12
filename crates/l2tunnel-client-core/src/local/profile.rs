@@ -5,6 +5,25 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Read a profile flag without overriding a file default when the key is absent.
+pub(crate) fn bool_option(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    default: bool,
+) -> std::io::Result<bool> {
+    let Some(value) = options.get(key) else {
+        return Ok(default);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid boolean value for {key}"),
+        )),
+    }
+}
+
 /// Profile document version this service writes and edits.
 pub const PROFILE_VERSION: u16 = 1;
 /// Longest profile name.

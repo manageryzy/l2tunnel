@@ -56,17 +56,17 @@ pub fn prepare_hub_profile_with_attachment(
     document: &crate::local::ProfileDocument,
     custom_attachment: Option<crate::service::Attachment>,
 ) -> io::Result<crate::service::Prepared> {
-    use crate::local::{ProfileRole, SERVICE_OPTIONS};
+    use crate::local::{ProfileRole, bool_option};
     use crate::service::hub_backend::{HubClientPlan, HubServerPlan};
 
     document.validate().map_err(invalid)?;
     let options = &document.options;
     match document.role {
         ProfileRole::HubConnect => {
-            if let Some(key) = options.keys().find(|k| {
-                SERVICE_OPTIONS.contains(&k.as_str())
-                    || !HUB_CONNECT_PROFILE_OPTIONS.contains(&k.as_str())
-            }) {
+            if let Some(key) = options
+                .keys()
+                .find(|k| !HUB_CONNECT_PROFILE_OPTIONS.contains(&k.as_str()))
+            {
                 return Err(invalid(format!(
                     "{key} is not a hub-connect profile option"
                 )));
@@ -120,12 +120,9 @@ pub fn prepare_hub_profile_with_attachment(
             if let Some(cc) = options.get("--quic-cc") {
                 cfg.quic_cc = cc.clone();
             }
-            if let Some(dg) = options.get("--quic-datagram") {
-                cfg.quic_datagram = matches!(dg.as_str(), "1" | "true" | "yes" | "on");
-            }
-            if let Some(tls_cover) = options.get("--raw-tls-like-cover") {
-                cfg.raw_tls_like_cover = matches!(tls_cover.as_str(), "1" | "true" | "yes" | "on");
-            }
+            cfg.quic_datagram = bool_option(options, "--quic-datagram", cfg.quic_datagram)?;
+            cfg.raw_tls_like_cover =
+                bool_option(options, "--raw-tls-like-cover", cfg.raw_tls_like_cover)?;
             if let Some(bind) = options.get("--vxlan-bind") {
                 cfg.vxlan_bind = Some(
                     bind.parse()
@@ -141,12 +138,8 @@ pub fn prepare_hub_profile_with_attachment(
             if let Some(vni) = options.get("--vni") {
                 cfg.vni = Some(vni.parse().map_err(|_| invalid("invalid --vni"))?);
             }
-            if let Some(socks) = options.get("--socks-bind") {
-                cfg.socks_bind = Some(
-                    socks
-                        .parse()
-                        .map_err(|_| invalid("invalid --socks-bind IP:PORT"))?,
-                );
+            if options.contains_key("--socks-bind") {
+                return Err(super::client::unsupported_socks());
             }
             if let Some(key) = options.get("--obfs-key-hex") {
                 cfg.obfs_key_hex = Some(key.clone());
@@ -157,18 +150,19 @@ pub fn prepare_hub_profile_with_attachment(
             if let Some(p) = options.get("--https-path") {
                 cfg.https_path = Some(p.clone());
             }
-            if let Some(frag) = options.get("--tls-fragment-hello") {
-                cfg.tls_fragment_hello = matches!(frag.as_str(), "1" | "true" | "yes" | "on");
-            }
+            cfg.tls_fragment_hello =
+                bool_option(options, "--tls-fragment-hello", cfg.tls_fragment_hello)?;
             if let Some(d) = options.get("--quic-disguise") {
                 cfg.quic_disguise = d.clone();
             }
             if let Some(def) = options.get("--quic-wire-defense") {
                 cfg.quic_wire_defense = def.clone();
             }
-            if let Some(ls) = options.get("--quic-prefer-low-sport") {
-                cfg.quic_prefer_low_sport = matches!(ls.as_str(), "1" | "true" | "yes" | "on");
-            }
+            cfg.quic_prefer_low_sport = bool_option(
+                options,
+                "--quic-prefer-low-sport",
+                cfg.quic_prefer_low_sport,
+            )?;
             if let Some(cap) = options.get("--tcp-raw-capsule") {
                 cfg.tcp_raw_capsule = cap.clone();
             }
@@ -212,10 +206,10 @@ pub fn prepare_hub_profile_with_attachment(
             )
         }
         ProfileRole::HubServe => {
-            if let Some(key) = options.keys().find(|k| {
-                SERVICE_OPTIONS.contains(&k.as_str())
-                    || !HUB_SERVE_PROFILE_OPTIONS.contains(&k.as_str())
-            }) {
+            if let Some(key) = options
+                .keys()
+                .find(|k| !HUB_SERVE_PROFILE_OPTIONS.contains(&k.as_str()))
+            {
                 return Err(invalid(format!("{key} is not a hub-serve profile option")));
             }
             let cfg_path = options
@@ -227,6 +221,9 @@ pub fn prepare_hub_profile_with_attachment(
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
             let cfg = HubServerFileConfig::load(path)?;
+            if options.get("--mode").is_some_and(|mode| mode != &cfg.mode) {
+                return Err(invalid("--mode must match the server fabric in --config"));
+            }
             let control_socket = options.get("--hub-control-socket").map(PathBuf::from);
             crate::service::Prepared::hub_server(HubServerPlan {
                 base_dir,

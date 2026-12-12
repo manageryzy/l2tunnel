@@ -499,7 +499,7 @@ pub struct HubClientFileConfig {
     /// Optional driverless client VXLAN 24-bit VNI (`0..=16_777_215`, paired with `vxlan_bind`).
     #[serde(default)]
     pub vni: Option<u32>,
-    /// Optional local SOCKS5 bind address when bridged via daemon/runner (L3 TUN).
+    /// Reserved for compatibility. Hub rejects a requested SOCKS listener.
     #[serde(default)]
     pub socks_bind: Option<SocketAddr>,
     /// Enable bounded exponential auto-reconnect in standalone `hub-connect` (default `false`).
