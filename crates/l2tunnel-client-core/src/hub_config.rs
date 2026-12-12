@@ -13,6 +13,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
+mod attachment;
 mod client;
 #[cfg(target_os = "linux")]
 mod connect;
@@ -29,6 +30,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
+pub use attachment::{HubAttachment, HubForwardExit, HubPacketCounts};
 #[cfg(target_os = "linux")]
 pub use connect::{run_hub_connect, run_hub_connect_with_shutdown};
 pub use diagnostics::{

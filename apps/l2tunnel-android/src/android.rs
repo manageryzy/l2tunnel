@@ -1,5 +1,7 @@
 use l2tunnel_client_core::carriers::CoverSession;
-use l2tunnel_client_core::hub_config::{HUB_CONFIG_VERSION, HubClientFileConfig, encode_hex};
+use l2tunnel_client_core::hub_config::{
+    HUB_CONFIG_VERSION, HubAttachment, HubClientFileConfig, HubForwardExit, encode_hex,
+};
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
 use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_tuning_view};
@@ -245,40 +247,6 @@ impl PacketDevice for Tun {
             Ok(())
         } else {
             Err(io::ErrorKind::WriteZero.into())
-        }
-    }
-}
-
-enum HubDevice {
-    Tun(Tun),
-    Tap(TunTap),
-}
-impl AsRawFd for HubDevice {
-    fn as_raw_fd(&self) -> RawFd {
-        match self {
-            Self::Tun(d) => d.as_raw_fd(),
-            Self::Tap(d) => d.as_raw_fd(),
-        }
-    }
-}
-impl PacketDevice for HubDevice {
-    type Error = io::Error;
-    fn layer(&self) -> PacketLayer {
-        match self {
-            Self::Tun(_) => PacketLayer::Ip,
-            Self::Tap(_) => PacketLayer::Ethernet,
-        }
-    }
-    fn receive(&mut self, data: &mut [u8]) -> io::Result<Option<usize>> {
-        match self {
-            Self::Tun(d) => d.receive(data),
-            Self::Tap(d) => d.receive(data),
-        }
-    }
-    fn transmit(&mut self, data: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Tun(d) => d.transmit(data),
-            Self::Tap(d) => d.transmit(data),
         }
     }
 }
@@ -1604,27 +1572,8 @@ async fn run_hub(
     };
 
     let tap_route_guard = TapRouteGuard::new();
-    enum AndroidHubAttach {
-        AsyncDev(tokio::io::unix::AsyncFd<HubDevice>),
-        Vxlan(VxlanDevice),
-    }
-
-    let mut attached = if let (Some(bind), Some(peer), Some(raw_vni)) =
-        (file_cfg.vxlan_bind, file_cfg.vxlan_peer, file_cfg.vni)
-    {
-        let vni = l2tunnel_vxlan::Vni::new(raw_vni)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vni: {e:?}")))?;
-        let max_frame = usize::from(file_cfg.device_mtu.saturating_add(18)).clamp(1518, 9216);
-        let vxlan = VxlanDevice::bind(
-            bind,
-            VxlanConfig {
-                peer,
-                vni,
-                max_frame_bytes: max_frame,
-                receive_budget: 256,
-            },
-        )?;
-        AndroidHubAttach::Vxlan(vxlan)
+    let mut attached = if let Some((device, _)) = HubAttachment::vxlan(&file_cfg)? {
+        device
     } else if is_tap {
         let tap_name = file_cfg
             .device
@@ -1643,28 +1592,19 @@ async fn run_hub(
             &tap_route_guard,
         )
         .await?;
-        AndroidHubAttach::AsyncDev(tokio::io::unix::AsyncFd::with_interest(
-            HubDevice::Tap(tap),
-            tokio::io::Interest::READABLE,
-        )?)
+        HubAttachment::native(Native::new(tap))?
     } else {
         let tun_name = name.clone();
         let tun =
             tokio::task::spawn_blocking(move || open_tun_device_with_uid(&tun_name, broker_uid))
                 .await
                 .map_err(io::Error::other)??;
-        AndroidHubAttach::AsyncDev(tokio::io::unix::AsyncFd::with_interest(
-            HubDevice::Tun(tun),
-            tokio::io::Interest::READABLE,
-        )?)
+        HubAttachment::native(Native::new(tun))?
     };
 
     let mut signaled_ready = false;
     let mut backoff = Duration::from_secs(1);
     let mut parent_byte = [0u8; 1];
-    let mut rx_buf = vec![0u8; l2tunnel_device::READ_BUFFER_BYTES];
-    let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-
     'reconnect: loop {
         if *shutdown_rx.borrow() {
             break;
@@ -1722,132 +1662,22 @@ async fn run_hub(
             .await;
         }
 
-        let mut stop_all = false;
-        let mut want_reconnect = false;
-        match &mut attached {
-            AndroidHubAttach::AsyncDev(dev_async) => loop {
-                tokio::select! {
-                    _ = parent.read(&mut parent_byte) => { stop_all = true; break; }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            stop_all = true;
-                            break;
-                        }
-                    }
-                    Some(()) = reconnect_rx.recv() => { want_reconnect = true; break; }
-                    n = client.recv_many_packets(&mut pkt_batch, 64) => {
-                        if n == 0 {
-                            want_reconnect = true;
-                            break;
-                        }
-                        let dev_mut = dev_async.get_mut();
-                        let mut rx_cnt = 0u64;
-                        let mut written = 0u64;
-                        for pkt in pkt_batch.drain(..) {
-                            rx_cnt += 1;
-                            if dev_mut.transmit(&pkt).is_ok() {
-                                written += 1;
-                            }
-                        }
-                        telemetry.rx_packets.fetch_add(rx_cnt, Ordering::Relaxed);
-                        telemetry.tun_written.fetch_add(written, Ordering::Relaxed);
-                    }
-                    ready = dev_async.readable_mut() => {
-                        let Ok(mut guard) = ready else {
-                            stop_all = true;
-                            break;
-                        };
-                        let mut eof = false;
-                        let mut read_cnt = 0u64;
-                        let mut tx_cnt = 0u64;
-                        let mut tx_b = 0u64;
-                        for _ in 0..256 {
-                            match guard.get_inner_mut().receive(&mut rx_buf) {
-                                Ok(Some(n)) => {
-                                    read_cnt += 1;
-                                    if client.send_packet(rx_buf[..n].to_vec()) {
-                                        tx_cnt += 1;
-                                        tx_b += n as u64;
-                                    }
-                                }
-                                Ok(None) => {
-                                    guard.clear_ready();
-                                    break;
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                                    eof = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    guard.clear_ready();
-                                    break;
-                                }
-                            }
-                        }
-                        telemetry.tun_read.fetch_add(read_cnt, Ordering::Relaxed);
-                        telemetry.tx_packets.fetch_add(tx_cnt, Ordering::Relaxed);
-                        telemetry.tx_bytes.fetch_add(tx_b, Ordering::Relaxed);
-                        if eof {
-                            stop_all = true;
-                            break;
-                        }
-                    }
+        let want_reconnect = tokio::select! {
+            _ = parent.read(&mut parent_byte) => false,
+            _ = shutdown_rx.wait_for(|stop| *stop) => false,
+            Some(()) = reconnect_rx.recv() => true,
+            end = attached.forward(&mut client, |counts| {
+                if counts.device_read != 0 {
+                    telemetry.tun_read.fetch_add(counts.device_read, Ordering::Relaxed);
+                    telemetry.tx_packets.fetch_add(counts.admitted, Ordering::Relaxed);
+                    telemetry.tx_bytes.fetch_add(counts.admitted_bytes, Ordering::Relaxed);
                 }
-            },
-            AndroidHubAttach::Vxlan(vxlan) => {
-                let mut poll = tokio::time::interval(Duration::from_micros(250));
-                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = parent.read(&mut parent_byte) => { stop_all = true; break; }
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                stop_all = true;
-                                break;
-                            }
-                        }
-                        Some(()) = reconnect_rx.recv() => { want_reconnect = true; break; }
-                        n = client.recv_many_packets(&mut pkt_batch, 64) => {
-                            if n == 0 {
-                                want_reconnect = true;
-                                break;
-                            }
-                            let mut rx_cnt = 0u64;
-                            let mut written = 0u64;
-                            for pkt in pkt_batch.drain(..) {
-                                rx_cnt += 1;
-                                if vxlan.transmit(&pkt).is_ok() {
-                                    written += 1;
-                                }
-                            }
-                            telemetry.rx_packets.fetch_add(rx_cnt, Ordering::Relaxed);
-                            telemetry.tun_written.fetch_add(written, Ordering::Relaxed);
-                        }
-                        _ = poll.tick() => {
-                            let mut read_cnt = 0u64;
-                            let mut tx_cnt = 0u64;
-                            let mut tx_b = 0u64;
-                            for _ in 0..256 {
-                                match vxlan.receive(&mut rx_buf) {
-                                    Ok(Some(n)) => {
-                                        read_cnt += 1;
-                                        if client.send_packet(rx_buf[..n].to_vec()) {
-                                            tx_cnt += 1;
-                                            tx_b += n as u64;
-                                        }
-                                    }
-                                    Ok(None) => break,
-                                    Err(_) => break,
-                                }
-                            }
-                            telemetry.tun_read.fetch_add(read_cnt, Ordering::Relaxed);
-                            telemetry.tx_packets.fetch_add(tx_cnt, Ordering::Relaxed);
-                            telemetry.tx_bytes.fetch_add(tx_b, Ordering::Relaxed);
-                        }
-                    }
+                if counts.received != 0 {
+                    telemetry.rx_packets.fetch_add(counts.received, Ordering::Relaxed);
+                    telemetry.tun_written.fetch_add(counts.device_written, Ordering::Relaxed);
                 }
-            }
-        }
+            }) => end == HubForwardExit::SessionEnded,
+        };
 
         telemetry.connected.store(false, Ordering::Relaxed);
         *telemetry
@@ -1855,7 +1685,7 @@ async fn run_hub(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         client.close().await;
-        if stop_all || !want_reconnect {
+        if !want_reconnect {
             break 'reconnect;
         }
         telemetry.record_event("reconnecting", "re-establishing Hub v2 session");

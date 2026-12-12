@@ -1,0 +1,297 @@
+//! One packet loop per Hub attachment. The lifecycle owner supplies shutdown,
+//! reconnect, and reporting without spawning a second device or session task.
+use super::{HubClientFileConfig, invalid};
+use crate::native::Native;
+use l2tunnel_device::{PacketDevice, READ_BUFFER_BYTES};
+use l2tunnel_platform_vxlan::{VxlanConfig, VxlanDevice};
+use l2tunnel_runtime::hub::HubClient;
+use l2tunnel_vxlan::Vni;
+use std::io;
+use std::time::Duration;
+
+const READ_BUDGET: usize = 256;
+const WRITE_BUDGET: usize = 64;
+
+/// Device and virtual-port observations for one bounded turn. A rejected
+/// enqueue or write counts only as a read from the corresponding source.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct HubPacketCounts {
+    /// Packets read from the attachment.
+    pub device_read: u64,
+    /// Packets accepted by the bounded Hub virtual port.
+    pub admitted: u64,
+    /// Bytes in the accepted packets.
+    pub admitted_bytes: u64,
+    /// Packets read from the Hub virtual port.
+    pub received: u64,
+    /// Successful writes to the attachment.
+    pub device_written: u64,
+}
+
+/// Why packet forwarding stopped, before the owner collects the final reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubForwardExit {
+    /// The authenticated session closed its delivery channel.
+    SessionEnded,
+    /// Device EOF, invalid packet length, or loss of its readiness descriptor.
+    DeviceClosed,
+}
+
+/// An attachment stays with the owner across reconnects.
+pub struct HubAttachment(Device);
+
+enum Device {
+    Headless,
+    #[cfg(unix)]
+    Ready(tokio::io::unix::AsyncFd<Native>),
+    #[cfg(not(unix))]
+    Native(Native),
+    Vxlan(VxlanDevice),
+}
+
+impl HubAttachment {
+    pub(crate) fn headless() -> Self {
+        Self(Device::Headless)
+    }
+
+    /// Register a platform-owned native device once before the first connect.
+    pub fn native(device: Native) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let fd =
+                tokio::io::unix::AsyncFd::with_interest(device, tokio::io::Interest::READABLE)?;
+            Ok(Self(Device::Ready(fd)))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self(Device::Native(device)))
+        }
+    }
+
+    /// Bind the validated driverless VXLAN configuration if requested.
+    pub fn vxlan(config: &HubClientFileConfig) -> io::Result<Option<(Self, String)>> {
+        let (bind, peer, raw_vni) = match (config.vxlan_bind, config.vxlan_peer, config.vni) {
+            (None, None, None) => return Ok(None),
+            (Some(bind), Some(peer), Some(vni)) => (bind, peer, vni),
+            _ => return Err(invalid("VXLAN requires vxlan_bind, vxlan_peer and vni")),
+        };
+        let vni =
+            Vni::new(raw_vni).map_err(|e| invalid(format!("invalid vni {raw_vni}: {e:?}")))?;
+        let max_frame_bytes = usize::from(config.device_mtu.saturating_add(18)).clamp(1518, 9216);
+        let device = VxlanDevice::bind(
+            bind,
+            VxlanConfig {
+                peer,
+                vni,
+                max_frame_bytes,
+                receive_budget: READ_BUDGET,
+            },
+        )?;
+        Ok(Some((
+            Self(Device::Vxlan(device)),
+            format!("vxlan:{bind}/vni:{raw_vni}"),
+        )))
+    }
+
+    /// Forward packets until the session or device closes. The owner can
+    /// cancel this future between turns without leaving an I/O task behind.
+    pub async fn forward(
+        &mut self,
+        client: &mut HubClient,
+        mut report: impl FnMut(HubPacketCounts),
+    ) -> HubForwardExit {
+        let mut packets = Vec::with_capacity(WRITE_BUDGET);
+        match &mut self.0 {
+            Device::Headless => {
+                while client.recv_many_packets(&mut packets, WRITE_BUDGET).await != 0 {
+                    packets.clear();
+                }
+                HubForwardExit::SessionEnded
+            }
+            #[cfg(unix)]
+            Device::Ready(fd) => {
+                let mut input = vec![0; READ_BUFFER_BYTES];
+                loop {
+                    tokio::select! {
+                        n = client.recv_many_packets(&mut packets, WRITE_BUDGET) => {
+                            if n == 0 { return HubForwardExit::SessionEnded; }
+                            report(write_batch(fd.get_mut(), &mut packets));
+                        }
+                        ready = fd.readable_mut() => {
+                            let Ok(mut guard) = ready else { return HubForwardExit::DeviceClosed; };
+                            let (counts, state) = read_batch(guard.get_inner_mut(), &mut input, |pkt| client.send_packet(pkt));
+                            if counts.device_read != 0 { report(counts); }
+                            match state {
+                                ReadState::Closed => return HubForwardExit::DeviceClosed,
+                                ReadState::Idle => guard.clear_ready(),
+                                ReadState::Budget => {}
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            Device::Native(dev) => forward_polled(client, dev, &mut packets, report).await,
+            Device::Vxlan(dev) => forward_polled(client, dev, &mut packets, report).await,
+        }
+    }
+}
+
+async fn forward_polled(
+    client: &mut HubClient,
+    dev: &mut impl PacketDevice<Error = io::Error>,
+    packets: &mut Vec<Vec<u8>>,
+    mut report: impl FnMut(HubPacketCounts),
+) -> HubForwardExit {
+    let mut input = vec![0; READ_BUFFER_BYTES];
+    let mut poll = tokio::time::interval(Duration::from_micros(250));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            n = client.recv_many_packets(packets, WRITE_BUDGET) => {
+                if n == 0 { return HubForwardExit::SessionEnded; }
+                report(write_batch(dev, packets));
+            }
+            _ = poll.tick() => {
+                let (counts, state) = read_batch(dev, &mut input, |pkt| client.send_packet(pkt));
+                if counts.device_read != 0 { report(counts); }
+                if state == ReadState::Closed { return HubForwardExit::DeviceClosed; }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadState {
+    Idle,
+    Budget,
+    Closed,
+}
+
+fn read_batch(
+    dev: &mut impl PacketDevice<Error = io::Error>,
+    input: &mut [u8],
+    mut send: impl FnMut(Vec<u8>) -> bool,
+) -> (HubPacketCounts, ReadState) {
+    let mut counts = HubPacketCounts::default();
+    for _ in 0..READ_BUDGET {
+        let n = match dev.receive(input) {
+            Ok(Some(n)) => n,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return (counts, ReadState::Closed);
+            }
+            Ok(None) | Err(_) => return (counts, ReadState::Idle),
+        };
+        let Some(packet) = input.get(..n) else {
+            return (counts, ReadState::Closed);
+        };
+        counts.device_read += 1;
+        if send(packet.to_vec()) {
+            counts.admitted += 1;
+            counts.admitted_bytes += n as u64;
+        }
+    }
+    (counts, ReadState::Budget)
+}
+
+fn write_batch(
+    dev: &mut impl PacketDevice<Error = io::Error>,
+    packets: &mut Vec<Vec<u8>>,
+) -> HubPacketCounts {
+    let mut counts = HubPacketCounts::default();
+    for packet in packets.drain(..) {
+        counts.received += 1;
+        if dev.transmit(&packet).is_ok() {
+            counts.device_written += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use l2tunnel_device::PacketLayer;
+
+    struct DeviceFixture {
+        remaining: usize,
+        end: Option<io::ErrorKind>,
+        writes: Vec<u8>,
+    }
+
+    impl PacketDevice for DeviceFixture {
+        type Error = io::Error;
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
+            if self.remaining == 0 {
+                return match self.end {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok(None),
+                };
+            }
+            self.remaining -= 1;
+            if let Some(first) = output.first_mut() {
+                *first = u8::from(self.remaining.is_multiple_of(2));
+            }
+            Ok(Some(1))
+        }
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+            let &[id] = packet else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            self.writes.push(id);
+            if id == 2 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_budget_preserves_readiness_and_distinguishes_refused_packets() {
+        let mut dev = DeviceFixture {
+            remaining: READ_BUDGET + 1,
+            end: Some(io::ErrorKind::UnexpectedEof),
+            writes: Vec::new(),
+        };
+        let mut input = [0; 8];
+        let (counts, state) = read_batch(&mut dev, &mut input, |packet| packet == [1]);
+        assert_eq!(state, ReadState::Budget);
+        assert_eq!(counts.device_read, 256);
+        assert_eq!(counts.admitted, 128);
+        assert_eq!(counts.admitted_bytes, 128);
+        let (last, state) = read_batch(&mut dev, &mut input, |_| false);
+        assert_eq!(state, ReadState::Closed);
+        assert_eq!(last.device_read, 1);
+        assert_eq!(last.admitted, 0);
+        for end in [None, Some(io::ErrorKind::WouldBlock)] {
+            dev.end = end;
+            assert_eq!(
+                read_batch(&mut dev, &mut input, |_| false),
+                (HubPacketCounts::default(), ReadState::Idle)
+            );
+        }
+        dev.remaining = 1;
+        assert_eq!(
+            read_batch(&mut dev, &mut [], |_| true),
+            (HubPacketCounts::default(), ReadState::Closed)
+        );
+    }
+
+    #[test]
+    fn write_backpressure_accounts_only_accepted_packets_and_retains_order() {
+        let mut dev = DeviceFixture {
+            remaining: 0,
+            end: None,
+            writes: Vec::new(),
+        };
+        let mut packets = vec![vec![1], vec![2], vec![3]];
+        let counts = write_batch(&mut dev, &mut packets);
+        assert_eq!(dev.writes, [1, 2, 3]);
+        assert_eq!(counts.received, 3);
+        assert_eq!(counts.device_written, 2);
+        assert!(packets.is_empty());
+    }
+}

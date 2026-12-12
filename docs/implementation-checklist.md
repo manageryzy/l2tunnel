@@ -191,6 +191,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   trunk, layer or key settings. It also verifies that a later file edit
   cannot change live admission. The test calls the policy directly.
 
+* Phase 3, FIX-12 and CL-38. The [Hub attachment](../crates/l2tunnel-client-core/src/hub_config/attachment.rs)
+  owns readiness, polling and bounded packet transfer for standalone,
+  daemon and Android sessions. The three owners retain their own shutdown
+  and reconnect signals. The transfer tests cover 256-read turns, admission
+  refusal, partial write failures, idle readiness, EOF and invalid lengths.
+  Eight Hub library tests and eight Linux-hosted Android service tests
+  passed. Neither Windows nor Android driver execution was exercised.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
