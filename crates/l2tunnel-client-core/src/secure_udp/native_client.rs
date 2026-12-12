@@ -64,6 +64,55 @@ struct Manifest {
     server_pin_sha256: Option<String>,
 }
 
+impl Manifest {
+    fn vxlan_count(&self) -> usize {
+        [
+            self.vxlan_bind
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            self.vxlan_peer
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            self.vxlan_vni.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+    }
+
+    // A shared JSON schema must not silently discard settings when a
+    // narrower attachment or carrier is selected.
+    fn validate_options(&self, layer: PacketLayer) -> io::Result<()> {
+        let specified = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let vxlan = self.vxlan_count() != 0;
+        if vxlan && layer != PacketLayer::Ethernet {
+            return Err(invalid("VXLAN L2 attachment requires layer=\"tap\""));
+        }
+        if (specified(&self.tap_device) || specified(&self.tap_mac))
+            && (layer != PacketLayer::Ethernet || vxlan)
+        {
+            return Err(invalid(
+                "tap_device and tap_mac require kernel TAP without VXLAN",
+            ));
+        }
+        if !self.carrier.trim().eq_ignore_ascii_case("raw-packet")
+            && [
+                &self.raw_suite,
+                &self.sni,
+                &self.server_name,
+                &self.server_pin_sha256,
+            ]
+            .into_iter()
+            .any(specified)
+        {
+            return Err(invalid(
+                "raw_suite, sni, server_name and server_pin_sha256 require raw-packet",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One validated local profile. Credentials are read with the platform file
 /// policy while preparing each new service plan. Reconnects use that same plan.
 pub struct UdpClientProfile {
@@ -97,6 +146,7 @@ impl UdpClientProfile {
                 "native L3 client only supports layer tun (TAP/VXLAN L2 is unsupported)",
             ));
         }
+        manifest.validate_options(PacketLayer::Ip)?;
         // `udp_bind` may be unspecified (`0.0.0.0:0` / `[::]:0`) for dynamic mobile
         // interfaces (e.g., Android Wi-Fi/5G); `udp_peer` must always be a concrete endpoint.
         if manifest.udp_bind.is_ipv4() != manifest.udp_peer.is_ipv4()
@@ -326,8 +376,6 @@ impl AndroidClientProfile {
 
     fn load_inner(directory: &Path, expected_owner_uid: Option<u32>) -> io::Result<Self> {
         use std::io::Read;
-        #[cfg(not(unix))]
-        let _ = expected_owner_uid;
         let manifest: Manifest = serde_json::from_slice(&common_runtime_cli::read_document(
             &directory.join("client.json"),
         )?)
@@ -368,20 +416,8 @@ impl AndroidClientProfile {
                 "invalid native endpoints, MTU or handshake deadline",
             ));
         }
-        let vxlan_count = [
-            manifest
-                .vxlan_bind
-                .as_ref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            manifest
-                .vxlan_peer
-                .as_ref()
-                .is_some_and(|s| !s.trim().is_empty()),
-            manifest.vxlan_vni.is_some(),
-        ]
-        .into_iter()
-        .filter(|present| *present)
-        .count();
+        manifest.validate_options(layer)?;
+        let vxlan_count = manifest.vxlan_count();
         let vxlan = if vxlan_count == 0 {
             None
         } else {
@@ -389,9 +425,6 @@ impl AndroidClientProfile {
                 return Err(invalid(
                     "VXLAN L2 requires all of vxlan_bind, vxlan_peer, and vxlan_vni",
                 ));
-            }
-            if layer != PacketLayer::Ethernet {
-                return Err(invalid("VXLAN L2 attachment requires layer=\"tap\""));
             }
             let bind: SocketAddr = manifest
                 .vxlan_bind
@@ -434,12 +467,7 @@ impl AndroidClientProfile {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(text) => {
-                if layer != PacketLayer::Ethernet || vxlan.is_some() {
-                    return Err(invalid("tap_mac is only valid for kernel TAP L2"));
-                }
-                Some(parse_tap_mac(text)?)
-            }
+            Some(text) => Some(parse_tap_mac(text)?),
             None => None,
         };
         let tap_device = if layer == PacketLayer::Ethernet && vxlan.is_none() {
@@ -1393,6 +1421,60 @@ mod tests {
             Some(io::ErrorKind::Unsupported),
             "TAP layer must be explicitly refused on native L3 client"
         );
+    }
+
+    #[test]
+    fn native_manifest_refuses_inapplicable_settings_before_reading_credentials() -> io::Result<()>
+    {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!(
+            "l2t-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("client.json");
+        let mut failures = Vec::new();
+        for (key, value) in [
+            ("tap_device", json!("tap0")),
+            ("tap_mac", json!("02:00:00:00:00:01")),
+            ("vxlan_bind", json!("127.0.0.1:4789")),
+            ("vxlan_peer", json!("127.0.0.1:4790")),
+            ("vxlan_vni", json!(0)),
+            ("raw_suite", json!("aead")),
+            ("sni", json!("example.test")),
+            ("server_name", json!("example.test")),
+            ("server_pin_sha256", json!("12".repeat(32))),
+        ] {
+            let mut manifest = json!({
+                "version":1,"carrier":"udp","cover":"quic-like","layer":"tun",
+                "udp_bind":"0.0.0.0:0","udp_peer":"198.51.100.10:24461",
+                "path_mtu":1400,"tun_mtu":1340,"noise_profile":"ik","handshake_seconds":10
+            });
+            manifest[key] = value;
+            std::fs::write(&path, manifest.to_string())?;
+            let udp = UdpClientProfile::load(&dir).err().map(|e| e.kind());
+            if udp != Some(io::ErrorKind::InvalidInput) {
+                failures.push(("udp", key, udp));
+            }
+            #[cfg(unix)]
+            {
+                let android = AndroidClientProfile::load(&dir).err().map(|e| e.kind());
+                if android != Some(io::ErrorKind::InvalidInput) {
+                    failures.push(("android", key, android));
+                }
+            }
+        }
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        assert!(
+            failures.is_empty(),
+            "unexpected manifest outcomes {failures:?}"
+        );
+        Ok(())
     }
 
     #[test]

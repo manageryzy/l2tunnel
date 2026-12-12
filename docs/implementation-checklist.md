@@ -272,6 +272,16 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   baseline line numbers and observations. Historical benchmark values remain
   distinct from this revision's test evidence.
 
+* Phase 2 follow-up, FIX-07. The shared [native manifest](../crates/l2tunnel-client-core/src/secure_udp/native_client.rs)
+  checks attachment and carrier options before reading the plan and keys.
+  A negative fixture exposed nine ignored settings in the TUN-only UDP
+  loader and five in Android's TUN/UDP selection. Both reject a nonblank
+  raw-only option on UDP or an incompatible TAP or VXLAN attachment.
+  The fixture passed all 18 loader and option combinations. All eight
+  Linux-hosted Android tests passed, including the positive TAP, VXLAN and
+  raw selections. The separate Hub service speed assertion failed once
+  during concurrent checks and passed three unchanged isolated replays.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
