@@ -2,8 +2,9 @@
 use super::files::{read_bounded, resolve_path};
 use super::parse::{
     carrier_profile, decode_hex, decode_hex_32, parse_fec_ratio, parse_hub_carrier,
-    parse_hub_compression, parse_hub_mux_mapping, parse_hub_protection, parse_noise_profile,
-    parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense, parse_tcp_raw_capsule,
+    parse_hub_compression, parse_hub_engine, parse_hub_mux_mapping, parse_hub_protection,
+    parse_noise_profile, parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense,
+    parse_tcp_raw_capsule, validate_hub_mtu,
 };
 use super::schema::{HubClientFileConfig, default_https_authority, default_https_path};
 use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
@@ -42,6 +43,7 @@ struct Lane {
 struct ClientSelection {
     layer: PacketLayer,
     noise: NoiseProfile,
+    engine: Option<HubDataPlaneMode>,
     primary: Lane,
     downlink: Option<Lane>,
 }
@@ -141,24 +143,7 @@ impl HubClientFileConfig {
         if self.handshake_timeout_secs == 0 || self.handshake_timeout_secs > 120 {
             return Err(invalid("handshake_timeout_secs must be 1..=120"));
         }
-        let engine_lc = self.engine.trim().to_ascii_lowercase();
-        if matches!(
-            engine_lc.as_str(),
-            "proxy" | "tcp-proxy" | "measured-proxy" | "new_proxy"
-        ) {
-            return Err(invalid(
-                "Common TCP-proxy record profiles are intentionally out of scope for Multi-Client Hub; use swift-fec|swift-arq|direct|aligned|packed|legacy",
-            ));
-        }
-        if !matches!(
-            engine_lc.as_str(),
-            "" | "swift-fec" | "swift-arq" | "direct" | "aligned" | "packed" | "legacy"
-        ) {
-            return Err(invalid(format!(
-                "invalid engine '{}' (expected swift-fec|swift-arq|direct|aligned|packed|legacy)",
-                self.engine
-            )));
-        }
+        let engine = parse_hub_engine(&self.engine)?;
         if !(1..=MAX_HUB_MUX_CHANNELS).contains(&self.tx_mux_channels) {
             return Err(invalid(format!(
                 "tx_mux_channels must be 1..={MAX_HUB_MUX_CHANNELS}"
@@ -170,7 +155,7 @@ impl HubClientFileConfig {
             )));
         }
         let _ = parse_hub_mux_mapping(&self.mux_mapping)?;
-        if self.is_paired() && engine_lc == "legacy" {
+        if self.is_paired() && engine.is_none() {
             return Err(invalid(
                 "paired two-connection mode requires a Hub v2 engine (not legacy)",
             ));
@@ -183,12 +168,7 @@ impl HubClientFileConfig {
             let _ = parse_hub_protection(prot)?;
         }
         let _ = parse_quic_cc(&self.quic_cc)?;
-        if !(1280..=9000).contains(&self.device_mtu) {
-            return Err(invalid("device_mtu must be 1280..=9000"));
-        }
-        if !(1200..=1500).contains(&self.path_mtu) {
-            return Err(invalid("path_mtu must be 1200..=1500"));
-        }
+        validate_hub_mtu(Some(self.device_mtu), Some(self.path_mtu))?;
         if self.vxlan_bind.is_some() || self.vxlan_peer.is_some() || self.vni.is_some() {
             if layer != PacketLayer::Ethernet {
                 return Err(invalid("client VXLAN attachment requires layer=tap"));
@@ -206,6 +186,7 @@ impl HubClientFileConfig {
         Ok(ClientSelection {
             layer,
             noise: profile,
+            engine,
             primary: Lane {
                 carrier: carrier.hub,
                 remote: self.remote,
@@ -219,43 +200,36 @@ impl HubClientFileConfig {
 
     /// Build the Hub v2 [`HubClientOffer`] from this file config (`None` when `engine == "legacy"`).
     pub fn build_transport_offer(&self) -> io::Result<Option<HubClientOffer>> {
-        self.offer_for(parse_hub_carrier(&self.carrier)?)
+        self.offer_for(
+            parse_hub_carrier(&self.carrier)?,
+            parse_hub_engine(&self.engine)?,
+        )
     }
 
-    fn offer_for(&self, active_carrier: ActiveCarrier) -> io::Result<Option<HubClientOffer>> {
-        let engine_lc = self.engine.trim().to_ascii_lowercase();
-        if engine_lc == "legacy" {
+    fn offer_for(
+        &self,
+        active_carrier: ActiveCarrier,
+        engine: Option<HubDataPlaneMode>,
+    ) -> io::Result<Option<HubClientOffer>> {
+        let Some(engine) = engine else {
             return Ok(None);
-        }
+        };
         let mut offer = HubClientOffer::for_carrier(active_carrier);
-        match engine_lc.as_str() {
-            "" | "swift-fec" => {
-                if !matches!(
-                    active_carrier,
-                    ActiveCarrier::TcpTls | ActiveCarrier::HttpsH2
-                ) {
-                    offer.preferred_mode = HubDataPlaneMode::SwiftFec;
-                }
-            }
-            "swift-arq" => {
-                offer.preferred_mode = HubDataPlaneMode::SwiftArq;
-                offer.fec_numerator = 0;
-                offer.fec_denominator = 8;
-            }
-            "direct" => {
-                offer.preferred_mode = HubDataPlaneMode::Direct;
-                offer.fec_numerator = 0;
-                offer.fec_denominator = 8;
-            }
-            "aligned" => {
-                offer.preferred_mode = HubDataPlaneMode::Aligned;
-            }
-            "packed" => {
-                offer.preferred_mode = HubDataPlaneMode::Packed;
-            }
-            other => {
-                return Err(invalid(format!("invalid engine '{other}'")));
-            }
+        // The v1 default follows the carrier preset on stream transports.
+        if engine != HubDataPlaneMode::SwiftFec
+            || !matches!(
+                active_carrier,
+                ActiveCarrier::TcpTls | ActiveCarrier::HttpsH2
+            )
+        {
+            offer.preferred_mode = engine;
+        }
+        if matches!(
+            engine,
+            HubDataPlaneMode::SwiftArq | HubDataPlaneMode::Direct
+        ) {
+            offer.fec_numerator = 0;
+            offer.fec_denominator = 8;
         }
         if let Some(fec_str) = &self.fec {
             let (num, den) = parse_fec_ratio(fec_str)?;
@@ -339,7 +313,7 @@ impl HubClientFileConfig {
             .map(|h| decode_hex_32(h, "psk_hex").map(Zeroizing::new))
             .transpose()?;
         let member_pkcs8 = Zeroizing::new(decode_hex(&self.member_pkcs8_hex)?);
-        let transport_offer = self.offer_for(carrier)?;
+        let transport_offer = self.offer_for(carrier, selection.engine)?;
 
         let load_tls_parts =
             || -> io::Result<(Vec<u8>, ClientSni, Option<ServerIdentity>, String)> {

@@ -1,0 +1,13 @@
+engine=proxy
+engine=other
+fec=9%2F8
+fec=1%2F65
+comp=zstd
+mtu=1279
+mtu=9001
+path_mtu=1199
+path_mtu=1501
+quic_cc=other
+tcp_capsule=other
+quic_disguise=other
+quic_defense=other

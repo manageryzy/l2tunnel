@@ -54,7 +54,7 @@ pub(super) fn default_max_path_mtu() -> u16 {
 }
 
 pub(super) fn default_engine() -> String {
-    "swift-fec".to_owned()
+    l2tunnel_hub::HubDataPlaneMode::SwiftFec.as_str().to_owned()
 }
 
 pub(super) fn default_compression() -> String {
@@ -416,7 +416,7 @@ pub struct HubClientFileConfig {
     pub version: u32,
     /// Inner packet layer: `"tap"` (Ethernet) or `"tun"` (IP).
     pub layer: String,
-    /// Carrier: `"quic-like"`, `"media-like"`, `"tls-like"`, `"openvpn-like"`, `"tcp"`, `"quic"`, or `"raw-packet"`.
+    /// Canonical client carrier from [crate::carriers::CARRIERS].
     pub carrier: String,
     /// Server UDP, TCP/TLS, QUIC, or Fake TCP endpoint.
     pub remote: SocketAddr,
@@ -435,7 +435,7 @@ pub struct HubClientFileConfig {
     pub psk_hex: Option<String>,
     /// Client Ed25519 PKCS#8 private identity key (hex).
     pub member_pkcs8_hex: String,
-    /// DER-encoded server CA/self-signed certificate (required for `"tcp"`, `"quic"`, `"raw-packet"`).
+    /// DER-encoded server CA/self-signed certificate for TCP, HTTPS, QUIC or raw packets.
     #[serde(default)]
     pub tls_ca_der: Option<PathBuf>,
     /// Expected TLS server name for certificate verification (default `"hub.l2tunnel.internal"`).
@@ -450,7 +450,7 @@ pub struct HubClientFileConfig {
     /// Handshake timeout in seconds (`1..=120`).
     #[serde(default = "default_timeout_secs")]
     pub handshake_timeout_secs: u64,
-    /// Hub v2 data-plane engine: `"swift-fec"` (default), `"swift-arq"`, `"direct"`, or `"legacy"` (exact v0.3.0 wire).
+    /// Requested engine from [super::HUB_ENGINES]. Legacy sends no offer.
     #[serde(default = "default_engine")]
     pub engine: String,
     /// Optional FEC repair ratio (e.g. `"1/8"`, `"1/4"`, `"1/3"`, `"off"`). `None` uses carrier default.

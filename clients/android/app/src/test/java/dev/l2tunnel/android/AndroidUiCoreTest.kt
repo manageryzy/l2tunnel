@@ -19,6 +19,22 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
 class AndroidUiCoreTest {
+    @Test
+    fun invalidHubTransportFieldsAreNotSilentlyReplaced() {
+        val link = "l2tunnel://v1/hub-connect?layer=tap&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub=" +
+            "11".repeat(32)
+        HubShareUri.decode(link)
+        val invalid = checkNotNull(javaClass.getResourceAsStream("/hub-invalid-options.txt"))
+            .bufferedReader().use { it.readLines() }
+        assertEquals(13, invalid.size)
+        val accepted = invalid.filter { runCatching { HubShareUri.decode("$link&$it") }.isSuccess }.toMutableList()
+        for (field in listOf("socks_bind", "tls_fragment_hello", "quic_prefer_low_sport", "quic_datagram")) {
+            val obj = org.json.JSONObject().put(field, if (field == "socks_bind") "127.0.0.1:1080" else "maybe")
+            if (runCatching { HubTransportOptions.fromManifest(obj) }.isSuccess) accepted.add(field)
+        }
+        assertTrue("Unexpectedly accepted $accepted", accepted.isEmpty())
+    }
+
     private class InMemoryAesKeyProvider : SecretKeyProvider {
         private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         override fun getOrCreateMasterKey(): SecretKey = key

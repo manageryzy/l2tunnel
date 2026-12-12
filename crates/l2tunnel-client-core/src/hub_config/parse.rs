@@ -3,7 +3,8 @@ use super::invalid;
 use crate::carriers::{CARRIER_IDS, Carrier};
 use l2tunnel_handshake::Profile as NoiseProfile;
 use l2tunnel_hub::{
-    ActiveCarrier, HubCompression, HubMuxMapping, HubProtectionSuite, IpPrefix, TcpRawCapsuleMode,
+    ActiveCarrier, HubCompression, HubDataPlaneMode, HubMuxMapping, HubProtectionSuite, IpPrefix,
+    TcpRawCapsuleMode,
 };
 use l2tunnel_quic::CongestionControl as QuicCongestionControl;
 use l2tunnel_router::ClientToClientMode;
@@ -145,6 +146,54 @@ pub fn parse_quic_cc(cc: &str) -> io::Result<QuicCongestionControl> {
             "invalid quic_cc '{other}' (expected bbr|cubic)"
         ))),
     }
+}
+
+/// Canonical Hub engine identifiers in editor order. Legacy sends no v2 offer.
+pub const HUB_ENGINES: [&str; 6] = [
+    HubDataPlaneMode::SwiftFec.as_str(),
+    HubDataPlaneMode::SwiftArq.as_str(),
+    HubDataPlaneMode::Direct.as_str(),
+    HubDataPlaneMode::Aligned.as_str(),
+    HubDataPlaneMode::Packed.as_str(),
+    "legacy",
+];
+
+/// Parse a file, share or editor engine. Keep protocol-only aliases out of
+/// the persisted profile vocabulary. Empty v1 fields use the original default.
+pub fn parse_hub_engine(text: &str) -> io::Result<Option<HubDataPlaneMode>> {
+    let id = text.trim().to_ascii_lowercase();
+    match id.as_str() {
+        "legacy" => Ok(None),
+        "" => Ok(Some(HubDataPlaneMode::SwiftFec)),
+        "proxy" | "tcp-proxy" | "measured-proxy" | "new_proxy" => Err(invalid(
+            "Common TCP-proxy record profiles are intentionally out of scope for Multi-Client Hub",
+        )),
+        name => HubDataPlaneMode::parse_str(name)
+            .ok()
+            .filter(|mode| mode.as_str() == name)
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "invalid engine '{text}' (expected {})",
+                    HUB_ENGINES.join("|")
+                ))
+            }),
+    }
+}
+
+/// Inclusive device MTU range for Hub v1 client files and links.
+pub const HUB_DEVICE_MTU: std::ops::RangeInclusive<u16> = 1280..=9000;
+/// Inclusive path MTU range for Hub v1 client files and links.
+pub const HUB_PATH_MTU: std::ops::RangeInclusive<u16> = 1200..=1500;
+
+pub(crate) fn validate_hub_mtu(device: Option<u16>, path: Option<u16>) -> io::Result<()> {
+    if device.is_some_and(|mtu| !HUB_DEVICE_MTU.contains(&mtu)) {
+        return Err(invalid(format!("device_mtu must be {HUB_DEVICE_MTU:?}")));
+    }
+    if path.is_some_and(|mtu| !HUB_PATH_MTU.contains(&mtu)) {
+        return Err(invalid(format!("path_mtu must be {HUB_PATH_MTU:?}")));
+    }
+    Ok(())
 }
 
 /// Parse a Hub carrier string into [`ActiveCarrier`].

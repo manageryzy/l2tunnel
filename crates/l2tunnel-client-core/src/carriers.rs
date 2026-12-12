@@ -222,18 +222,26 @@ mod tests {
         let manifest = include_str!(
             "../../../clients/android/app/src/main/java/dev/l2tunnel/android/ProfileManifest.kt"
         );
-        let ids = manifest
-            .split_once("val SUPPORTED_HUB_CARRIERS: List<String> = listOf(")
-            .and_then(|(_, tail)| tail.split_once(')'))
-            .ok_or_else(|| std::io::Error::other("missing Kotlin Hub choices"))?
-            .0;
-        let values: Vec<_> = ids
-            .split(',')
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| id.trim_matches('"'))
-            .collect();
-        assert_eq!(values, CARRIER_IDS);
+        for (field, expected) in [
+            ("SUPPORTED_HUB_CARRIERS", CARRIER_IDS.as_slice()),
+            (
+                "SUPPORTED_HUB_ENGINES",
+                crate::hub_config::HUB_ENGINES.as_slice(),
+            ),
+        ] {
+            let ids = manifest
+                .split_once(&format!("val {field}: List<String> = listOf("))
+                .and_then(|(_, tail)| tail.split_once(')'))
+                .ok_or_else(|| std::io::Error::other(format!("missing Kotlin {field}")))?
+                .0;
+            let values: Vec<_> = ids
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| id.trim_matches('"'))
+                .collect();
+            assert_eq!(values, expected);
+        }
         Ok(())
     }
 

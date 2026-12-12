@@ -806,6 +806,42 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
 }
 
 #[test]
+fn configured_engines_resolve_to_exact_carrier_offers() -> io::Result<()> {
+    use l2tunnel_hub::HubDataPlaneMode;
+    let (dir, alice) = client_fixture("engine-offers")?;
+    let mut file = HubClientFileConfig::load(&alice.client_config)?;
+    for carrier in crate::carriers::CARRIERS {
+        file.carrier = carrier.id.into();
+        for id in super::HUB_ENGINES {
+            file.engine = id.into();
+            let offered = file
+                .build_transport_offer()?
+                .map(|offer| offer.preferred_mode);
+            let expected = match (carrier.hub, id) {
+                (_, "legacy") => None,
+                (ActiveCarrier::HttpsH2, "swift-fec") => Some(HubDataPlaneMode::Direct),
+                _ => Some(
+                    HubDataPlaneMode::parse_str(id)
+                        .map_err(|_| io::Error::other("unknown engine"))?,
+                ),
+            };
+            assert_eq!(offered, expected, "{} {id}", carrier.id);
+        }
+    }
+    for id in ["arq", "aligned-fec", "proxy", "future"] {
+        assert!(super::parse_hub_engine(id).is_err());
+    }
+    for id in ["", " SWIFT-FEC "] {
+        assert_eq!(
+            super::parse_hub_engine(id)?,
+            Some(HubDataPlaneMode::SwiftFec)
+        );
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn paired_profile_validates_both_lanes_before_setup() -> io::Result<()> {
     use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};
     let (dir, alice) = client_fixture("paired-validation")?;

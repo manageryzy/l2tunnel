@@ -37,12 +37,13 @@ pub use connect::{run_hub_connect, run_hub_connect_with_shutdown};
 pub use diagnostics::{
     assigned_debug_json, hub_termination_json, hub_termination_to_io_result, snapshot_to_json,
 };
-pub(crate) use parse::parse_hub_mux_mapping;
 pub use parse::{
-    decode_hex, decode_hex_32, encode_hex, parse_cidr, parse_fec_ratio, parse_hub_carrier,
-    parse_hub_compression, parse_hub_protection, parse_mac, parse_quic_cc, parse_quic_disguise,
-    parse_quic_wire_defense, parse_tcp_raw_capsule,
+    HUB_DEVICE_MTU, HUB_ENGINES, HUB_PATH_MTU, decode_hex, decode_hex_32, encode_hex, parse_cidr,
+    parse_fec_ratio, parse_hub_carrier, parse_hub_compression, parse_hub_engine,
+    parse_hub_protection, parse_mac, parse_quic_cc, parse_quic_disguise, parse_quic_wire_defense,
+    parse_tcp_raw_capsule,
 };
+pub(crate) use parse::{parse_hub_mux_mapping, validate_hub_mtu};
 pub use profile::{prepare_hub_profile, prepare_hub_profile_with_attachment};
 pub(crate) use provision::prepare_hub_peer;
 pub use provision::{

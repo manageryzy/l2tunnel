@@ -1000,6 +1000,8 @@ impl HubShareProfile {
                 crate::carriers::CARRIER_IDS.join("|")
             )));
         }
+        self.validate_transport()
+            .map_err(|error| err(error.to_string()))?;
         if self.remote.trim().is_empty()
             || self.remote.contains(char::is_whitespace)
             || !self.remote.contains(':')
@@ -1054,6 +1056,37 @@ impl HubShareProfile {
         }
         if self.secrets.noise_psk.is_some() && self.noise != "ikpsk2" {
             return Err(err("psk requires noise=ikpsk2"));
+        }
+        Ok(())
+    }
+
+    // Public links can omit the certificate and private identity. Validate
+    // the transport fields before import creates any credential files.
+    fn validate_transport(&self) -> std::io::Result<()> {
+        use crate::hub_config as hub;
+        hub::validate_hub_mtu(self.device_mtu, self.path_mtu)?;
+        hub::parse_hub_engine(self.engine.as_deref().unwrap_or_default())?;
+        hub::parse_fec_ratio(self.fec.as_deref().unwrap_or_default())?;
+        hub::parse_hub_compression(self.compression.as_deref().unwrap_or_default())?;
+        hub::parse_quic_cc(self.quic_cc.as_deref().unwrap_or_default())?;
+        hub::parse_tcp_raw_capsule(self.tcp_raw_capsule.as_deref().unwrap_or_default())?;
+        hub::parse_quic_disguise(
+            self.quic_disguise.as_deref().unwrap_or_default(),
+            self.https_authority.as_deref(),
+            self.https_path.as_deref(),
+        )?;
+        if self.obfs_key == Some([0; 32]) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid Hub obfuscation key",
+            ));
+        }
+        // A public link can name a keyed mode without disclosing its key.
+        // The materialized client must provide one before it can connect.
+        if let Some(value) = &self.quic_wire_defense
+            && !value.trim().eq_ignore_ascii_case("obfs")
+        {
+            hub::parse_quic_wire_defense(value, None)?;
         }
         Ok(())
     }
@@ -2577,6 +2610,27 @@ mod tests {
         }
         std::fs::remove_dir_all(&base)?;
         Ok(())
+    }
+
+    #[test]
+    fn hub_link_rejects_unbuildable_offers() {
+        let base = format!(
+            "l2tunnel://v1/hub-connect?layer=tap&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub={}",
+            "11".repeat(32)
+        );
+        let options = include_str!(
+            "../../../../clients/android/app/src/test/resources/hub-invalid-options.txt"
+        );
+        assert_eq!(options.lines().count(), 13);
+        assert!(HubShareProfile::decode(&base).is_ok());
+        let accepted: Vec<_> = options
+            .lines()
+            .filter(|option| HubShareProfile::decode(&format!("{base}&{option}")).is_ok())
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted unbuildable links: {accepted:?}"
+        );
     }
 
     #[test]

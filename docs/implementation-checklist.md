@@ -486,6 +486,17 @@ python3 tools/benchmark_protocol_matrix.py \
   and an inherited-carrier control. This is constructor coverage. It does
   not qualify 100 live connections.
 
+* Phase 2, DGUI-14 / CL-38. The typed Hub engine list and protocol labels
+  feed configuration, offers and service status. All 60 carrier and engine
+  cases checked the exact offer or legacy absence. HTTPS retains its v1
+  Direct preset for the default Swift FEC setting. Rust accepted all 13
+  [invalid link cases](../clients/android/app/src/test/resources/hub-invalid-options.txt)
+  before correction. Kotlin accepted seven and also defaulted three
+  malformed switches or ignored a SOCKS listener in manifests. Both now
+  reject the bad inputs. Linux passed 24 client-core profile, carrier and
+  share tests. All 38 Android JVM tests passed with the offline Gradle
+  runner. The original canonical URI vectors still pass.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

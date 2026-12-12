@@ -11,8 +11,7 @@ use crate::local::{
 };
 use l2tunnel::live_tuning::{Repair, Setting};
 use l2tunnel_hub::{
-    HubCompression, HubDataPlaneMode, HubLaneState, HubMuxMapping, HubNegotiatedProfile,
-    HubProtectionSuite,
+    HubCompression, HubLaneState, HubMuxMapping, HubNegotiatedProfile, HubProtectionSuite,
 };
 use l2tunnel_meters::{Limits as MeterLimits, Table as MeterTable};
 use l2tunnel_runtime::hub::{
@@ -139,16 +138,6 @@ fn format_fec(num: u16, den: u16) -> String {
         "off".to_owned()
     } else {
         format!("{num}/{den}")
-    }
-}
-
-fn format_engine(mode: HubDataPlaneMode) -> &'static str {
-    match mode {
-        HubDataPlaneMode::Direct => "direct",
-        HubDataPlaneMode::SwiftArq => "swift-arq",
-        HubDataPlaneMode::SwiftFec => "swift-fec",
-        HubDataPlaneMode::Aligned => "aligned",
-        HubDataPlaneMode::Packed => "packed",
     }
 }
 
@@ -415,7 +404,7 @@ impl HubClientBackend {
             domain_id: info.domain_id.map(|d| d.0),
             vrf_id: Some(info.vrf_id),
             isolated: info.isolated,
-            engine: Some(neg.map_or("legacy", |n| format_engine(n.mode)).to_owned()),
+            engine: Some(neg.map_or("legacy", |n| n.mode.as_str()).to_owned()),
             protection: Some(
                 neg.map_or("chacha20-poly1305", |n| format_protection(n.protection))
                     .to_owned(),
