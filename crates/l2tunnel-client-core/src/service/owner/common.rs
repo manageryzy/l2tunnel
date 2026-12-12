@@ -1,6 +1,12 @@
 //! Common backend using the original service actor and UDP factory.
 
 use super::*;
+use crate::secure_udp::common_transaction_profile::Profile as CommonProfile;
+#[cfg(any(unix, windows))]
+use l2tunnel_runtime::secure_udp::establish as authentication;
+use l2tunnel_runtime::secure_udp::member;
+use l2tunnel_security::Role;
+
 use l2tunnel::record_configuration::Configuration;
 use l2tunnel_runtime::secure_udp::transport;
 
@@ -11,26 +17,143 @@ pub(super) mod maintained;
 #[cfg(unix)]
 pub(super) mod raw;
 
+#[cfg(any(unix, windows))]
+fn member_settings(
+    effective: &CommonProfile,
+    binding: l2tunnel_security::SessionBinding,
+    authenticated: l2tunnel_handshake::Binding,
+    peers: authentication::Peers,
+) -> member::Settings {
+    let policy = effective.settings().membership;
+    member::Settings {
+        context: l2tunnel_identity::Context {
+            session: binding.session,
+            transcript: binding.transcript,
+            configuration: authenticated.configuration,
+            carrier: authenticated.carrier,
+            outer: authenticated.outer,
+            initiator_noise: l2tunnel_identity::NoisePublicKey(peers.initiator.0),
+            responder_noise: l2tunnel_identity::NoisePublicKey(peers.responder.0),
+        },
+        retry_interval: policy.retry_interval,
+        max_attempts: policy.max_attempts,
+        receive_interval: policy.receive_interval,
+        receive_packets_per_interval: policy.receive_packets_per_interval,
+    }
+}
+
+// Validate the actual authenticated identity against the effective catalog
+// before opening a Unix device or making the generation visible.
+fn checked_contract(
+    effective: &CommonProfile,
+    role: Role,
+    info: &member::Info,
+    message: &'static str,
+) -> io::Result<transport::CommonTransactionContract> {
+    let contract = effective.runtime_contract(role)?;
+    if info.role != role
+        || info.peers != effective.peers()
+        || info.authenticated.configuration != contract.expected_configuration().0
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+    }
+    Ok(contract)
+}
+
+fn backend_and_controls(
+    plan: &Prepared,
+    accepted: Accepted,
+    effective: Arc<CommonProfile>,
+    info: member::Info,
+) -> (
+    Arc<SecureUdpCommonBackend>,
+    transport::CommonControlRequests,
+) {
+    let (switcher, requests) = transport::common_channel();
+    let requests = crate::service::device_mtu::tune(&plan.data.attachment, &effective, requests);
+    let backend = Arc::new(SecureUdpCommonBackend {
+        requested: effective,
+        info,
+        counters: Mutex::new(None),
+        observed: Mutex::new(None),
+        switcher,
+        generation: accepted.operation.value(),
+    });
+    (backend, requests)
+}
+
+#[cfg(any(unix, windows))]
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+#[cfg(any(unix, windows))]
+fn authentication_error(error: authentication::Error) -> io::Error {
+    let kind = match &error {
+        authentication::Error::Deadline => io::ErrorKind::TimedOut,
+        authentication::Error::Configuration(_) => io::ErrorKind::InvalidInput,
+        authentication::Error::Io(error) => error.kind(),
+        _ => io::ErrorKind::PermissionDenied,
+    };
+    io::Error::new(kind, error)
+}
+
+async fn attach_device(
+    shared: &Shared,
+    plan: &Prepared,
+    accepted: Accepted,
+    deadline: Instant,
+) -> io::Result<crate::native::Native> {
+    setup::stage(shared, accepted.operation, SetupStage::Attachment);
+    let device = plan.open_common_native().await.inspect_err(|_| {
+        setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+    })?;
+    check(deadline)?;
+    Ok(device)
+}
+
+fn publish_to(
+    sink: Arc<SecureUdpCommonBackend>,
+    changed: Arc<Shared>,
+) -> impl Fn(&transport::CommonSnapshot) {
+    move |snapshot| {
+        sink.store(snapshot);
+        changed.changed();
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn carrier_contract(
+    effective: Arc<CommonProfile>,
+    catalog: Option<l2tunnel::record_configuration::Catalog>,
+    role: Role,
+    info: &member::Info,
+) -> io::Result<(Arc<CommonProfile>, transport::CommonTransactionContract)> {
+    let effective = match catalog {
+        Some(catalog) => Arc::new(effective.with_live_catalog(catalog)?),
+        None => effective,
+    };
+    let contract = checked_contract(
+        &effective,
+        role,
+        info,
+        "actual carrier authentication differs from effective common plan",
+    )?;
+    Ok((effective, contract))
+}
+
 pub(super) async fn establish(
     shared: &Arc<Shared>,
     plan: &Prepared,
     accepted: Accepted,
     deadline: Instant,
-    profile: Arc<crate::secure_udp::common_transaction_profile::Profile>,
+    profile: Arc<CommonProfile>,
 ) -> io::Result<Active> {
     // On Windows, creating a Wintun adapter (PnP driver init + IPv4 setup) can
     // take several seconds. Open it before starting the handshake so the remote
     // peer never exhausts its ~4.85 s initial control-stream retries while
     // waiting for local Wintun setup; if authentication fails, `device` drops cleanly.
     #[cfg(windows)]
-    let device = {
-        setup::stage(shared, accepted.operation, SetupStage::Attachment);
-        let dev = plan.open_common_native().await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?;
-        check(deadline)?;
-        dev
-    };
+    let device = attach_device(shared, plan, accepted, deadline).await?;
     let session = authenticate_selected_secure_udp(
         shared,
         plan,
@@ -47,38 +170,22 @@ pub(super) async fn establish(
         Some(catalog) => Arc::new(profile.with_live_catalog(catalog.clone())?),
         None => profile,
     };
-    let contract = profile.runtime_contract(info.role)?;
-    if info.peers != profile.peers()
-        || info.authenticated.configuration != contract.expected_configuration().0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "actual authentication differs from the complete Common plan",
-        ));
-    }
+    let contract = checked_contract(
+        &profile,
+        info.role,
+        &info,
+        "actual authentication differs from the complete Common plan",
+    )?;
     let parts = session.into_parts();
     #[cfg(not(windows))]
-    let device = {
-        setup::stage(shared, accepted.operation, SetupStage::Attachment);
-        plan.open_common_native().await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?
-    };
+    let device = attach_device(shared, plan, accepted, deadline).await?;
+    #[cfg(windows)]
     check(deadline)?;
-    let (switcher, requests) = transport::common_channel();
-    let requests = crate::service::device_mtu::tune(&plan.data.attachment, &profile, requests);
+    let (backend, requests) = backend_and_controls(plan, accepted, profile, info);
     let requests = match &plan.udp_socket_protector {
         Some(protector) => requests.with_udp_socket_protector(protector.clone()),
         None => requests,
     };
-    let backend = Arc::new(SecureUdpCommonBackend {
-        requested: profile,
-        info,
-        counters: Mutex::new(None),
-        observed: Mutex::new(None),
-        switcher,
-        generation: accepted.operation.value(),
-    });
     let sink = backend.clone();
     let changed = shared.clone();
     let runtime = make_runtime(device, parts, contract, requests, sink, changed);
@@ -159,10 +266,7 @@ fn make_runtime(
         contract,
         Some(requests),
         std::future::pending::<()>(),
-        move |snapshot| {
-            sink.store(snapshot);
-            changed.changed();
-        },
+        publish_to(sink, changed),
     );
     Box::pin(async move {
         let stopped = runtime.await?;

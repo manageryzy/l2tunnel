@@ -1,8 +1,6 @@
 //! Actual original OpenVPN owner through the shared Common service lifecycle.
 use super::*;
 use l2tunnel_openvpn::wire_carrier::{self, common as opaque};
-use l2tunnel_runtime::secure_udp::{establish as authentication, member};
-use l2tunnel_security::Role;
 
 pub(in crate::service::owner) async fn establish(
     shared: &Arc<Shared>,
@@ -13,14 +11,7 @@ pub(in crate::service::owner) async fn establish(
     outer_config: opaque::Config,
 ) -> io::Result<Active> {
     #[cfg(windows)]
-    let device = {
-        setup::stage(shared, accepted.operation, SetupStage::Attachment);
-        let dev = plan.open_common_native().await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?;
-        check(deadline)?;
-        dev
-    };
+    let device = attach_device(shared, plan, accepted, deadline).await?;
     let Authenticated {
         effective,
         parts,
@@ -28,23 +19,10 @@ pub(in crate::service::owner) async fn establish(
     } = authenticate(shared, plan, accepted, deadline, requested, outer_config).await?;
     let info = parts.info;
     #[cfg(not(windows))]
-    let device = {
-        setup::stage(shared, accepted.operation, SetupStage::Attachment);
-        plan.open_common_native().await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?
-    };
+    let device = attach_device(shared, plan, accepted, deadline).await?;
+    #[cfg(windows)]
     check(deadline)?;
-    let (switcher, requests) = transport::common_channel();
-    let requests = crate::service::device_mtu::tune(&plan.data.attachment, &effective, requests);
-    let backend = Arc::new(SecureUdpCommonBackend {
-        requested: effective,
-        info,
-        counters: Mutex::new(None),
-        observed: Mutex::new(None),
-        switcher,
-        generation: accepted.operation.value(),
-    });
+    let (backend, requests) = backend_and_controls(plan, accepted, effective, info);
     let runtime = make_runtime_on_carrier(
         device,
         parts,
@@ -197,25 +175,12 @@ fn authenticate<'a>(
             _ => return Err(invalid("prepared inner endpoint/backend mismatch")),
         }
         .map_err(authentication_error)?;
-        let binding = established.binding();
-        let authenticated = established.authenticated();
-        let peers = established.peers();
-        let policy = effective.settings().membership;
-        let settings = member::Settings {
-            context: l2tunnel_identity::Context {
-                session: binding.session,
-                transcript: binding.transcript,
-                configuration: authenticated.configuration,
-                carrier: authenticated.carrier,
-                outer: authenticated.outer,
-                initiator_noise: l2tunnel_identity::NoisePublicKey(peers.initiator.0),
-                responder_noise: l2tunnel_identity::NoisePublicKey(peers.responder.0),
-            },
-            retry_interval: policy.retry_interval,
-            max_attempts: policy.max_attempts,
-            receive_interval: policy.receive_interval,
-            receive_packets_per_interval: policy.receive_packets_per_interval,
-        };
+        let settings = member_settings(
+            &effective,
+            established.binding(),
+            established.authenticated(),
+            established.peers(),
+        );
         let session = match &plan.data.endpoint {
             Endpoint::CommonCarrierClient { inner, .. } => {
                 member::carrier::connect_initial(
@@ -237,21 +202,7 @@ fn authenticate<'a>(
         check(deadline)?;
         let info = session.info();
         setup::stage(shared, accepted.operation, SetupStage::Configuration);
-        // A tuned session switches within the catalog both ends generated.
-        let effective = match live_catalog {
-            Some(catalog) => Arc::new(effective.with_live_catalog(catalog)?),
-            None => effective,
-        };
-        let contract = effective.runtime_contract(role)?;
-        if info.role != role
-            || info.peers != effective.peers()
-            || info.authenticated.configuration != contract.expected_configuration().0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "actual carrier authentication differs from effective common plan",
-            ));
-        }
+        let (effective, contract) = carrier_contract(effective, live_catalog, role, &info)?;
         let parts = session.into_parts();
         Ok(Authenticated {
             effective,
@@ -278,26 +229,10 @@ fn make_runtime_on_carrier(
         contract,
         Some(requests),
         std::future::pending::<()>(),
-        move |snapshot| {
-            sink.store(snapshot);
-            changed.changed();
-        },
+        publish_to(sink, changed),
     );
     Box::pin(async move {
         let stopped = runtime.await?;
         Err(secure_udp_termination(stopped.reason))
     })
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-fn authentication_error(error: authentication::Error) -> io::Error {
-    let kind = match &error {
-        authentication::Error::Deadline => io::ErrorKind::TimedOut,
-        authentication::Error::Configuration(_) => io::ErrorKind::InvalidInput,
-        authentication::Error::Io(error) => error.kind(),
-        _ => io::ErrorKind::PermissionDenied,
-    };
-    io::Error::new(kind, error)
 }

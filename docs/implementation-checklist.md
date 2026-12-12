@@ -217,6 +217,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   downlink, checking final events, outcome and lane termination. Android
   still rejects paired profiles before attachment.
 
+* Phase 4, FIX-07. The [Common service owner](../crates/l2tunnel-client-core/src/service/owner/common.rs)
+  now shares member context, effective contract validation, setup errors,
+  attachment checks, controls and snapshot publication. Windows attachment
+  remains before authentication. The UDP socket protector and proxy-specific
+  binding checks remain explicit. Workspace Clippy and 326 client-core
+  library tests passed on Linux, including the original carrier and
+  maintained Common suites. The privileged device test stayed ignored.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
