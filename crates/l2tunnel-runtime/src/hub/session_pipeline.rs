@@ -1599,33 +1599,8 @@ struct DrainingEpochState {
     swift_receiver: Option<SwiftReceiver>,
 }
 
-enum PendingRecordSwitch {
-    InitiatorPreparing {
-        req_id: u32,
-        next_epoch: u32,
-        spec: HubRecordProfileSpec,
-        config_digest: [u8; 32],
-        staged: Box<StagedEpochState>,
-        started_micros: u64,
-        last_tx_micros: u64,
-    },
-    InitiatorCommitting {
-        req_id: u32,
-        next_epoch: u32,
-        config_digest: [u8; 32],
-        started_micros: u64,
-        last_tx_micros: u64,
-    },
-    ResponderPrepared {
-        req_id: u32,
-        next_epoch: u32,
-        config_digest: [u8; 32],
-        staged: Box<StagedEpochState>,
-    },
-}
+mod record_switch;
 
-const RECORD_SWITCH_RETRY_MICROS: u64 = 100_000;
-const RECORD_SWITCH_TIMEOUT_MICROS: u64 = 4_000_000;
 const DRAINING_EPOCH_TTL_MICROS: u64 = 2_000_000;
 const MAX_SWITCH_HOLD_PACKETS: usize = 256;
 
@@ -1640,7 +1615,6 @@ pub struct HubSessionPipeline {
     peer_max_bps: u64,
     negotiated: Option<HubNegotiatedProfile>,
     record_epoch: u32,
-    last_committed_digest: Option<[u8; 32]>,
     swift_sender: Option<SwiftSender>,
     swift_receiver: Option<SwiftReceiver>,
     swift_seed: u64,
@@ -1649,7 +1623,7 @@ pub struct HubSessionPipeline {
     record_scratch: Vec<u8>,
     mux_scheduler: Option<LogicalMuxScheduler>,
     draining: Option<DrainingEpochState>,
-    pending_switch: Option<PendingRecordSwitch>,
+    switch: record_switch::SwitchState,
     switch_hold_queue: VecDeque<Vec<u8>>,
     codec_lz4: FrameCodec,
     codec_scratch: Vec<u8>,
@@ -1757,7 +1731,6 @@ impl HubSessionPipeline {
             peer_max_bps,
             negotiated,
             record_epoch,
-            last_committed_digest: None,
             swift_sender,
             swift_receiver,
             swift_seed: 1,
@@ -1766,7 +1739,7 @@ impl HubSessionPipeline {
             record_scratch: vec![0u8; 4096],
             mux_scheduler,
             draining: None,
-            pending_switch: None,
+            switch: record_switch::SwitchState::default(),
             switch_hold_queue: VecDeque::with_capacity(32),
             codec_lz4,
             codec_scratch: vec![0u8; MAX_HUB_INNER_PACKET + 32],
@@ -1934,11 +1907,12 @@ impl HubSessionPipeline {
             self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
             return false;
         }
-        // Hold new admissions cleanly while a record-profile switch drain barrier is preparing.
-        if matches!(
-            self.pending_switch,
-            Some(PendingRecordSwitch::InitiatorPreparing { .. })
-        ) {
+        if self.requires_reconnect() {
+            self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+            return false;
+        }
+        // Both sides fence new input until the peer confirms the switch.
+        if self.switching() {
             if self.switch_hold_queue.len() >= MAX_SWITCH_HOLD_PACKETS {
                 self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
                 return false;
@@ -2108,7 +2082,24 @@ impl HubSessionPipeline {
     /// Drive periodic timers (keepalive ping, adaptive FEC ratio check, stale reassembly cleanup)
     /// and poll the next outbound wire frame (prioritizing control -> recovery feedback -> data).
     pub fn poll_outbound(&mut self, now_micros: u64) -> Option<OutboundWireFrame> {
+        self.expire_switch(now_micros);
+        if self.requires_reconnect() {
+            return None;
+        }
         self.maintenance_tick(now_micros);
+        if let Some(msg) = self.poll_switch(now_micros) {
+            let mut bytes = vec![TAG_CONTROL];
+            bytes.extend_from_slice(&msg.encode());
+            self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
+            self.metrics.wire_tx_bytes = self
+                .metrics
+                .wire_tx_bytes
+                .saturating_add(bytes.len() as u64);
+            return Some(OutboundWireFrame {
+                bytes,
+                strong_control: true,
+            });
+        }
 
         // 1. Control frames always bypass data pacing so keepalives/tuning/acks/switches stay responsive.
         if let Some(ctrl) = self.ctrl_out.pop_front() {
@@ -2287,14 +2278,8 @@ impl HubSessionPipeline {
             // Packed/Aligned flush & ARQ polling cadence.
             consider(now_micros.saturating_add(1_000));
         }
-        if matches!(
-            self.pending_switch,
-            Some(
-                PendingRecordSwitch::InitiatorPreparing { .. }
-                    | PendingRecordSwitch::InitiatorCommitting { .. }
-            )
-        ) {
-            consider(now_micros.saturating_add(25_000));
+        if let Some(at) = self.switch_deadline(now_micros) {
+            consider(at);
         }
         if let Some(t) = self.pacer.next_ready_micros() {
             consider(t);
@@ -2328,7 +2313,8 @@ impl HubSessionPipeline {
         delivered_packets: &mut Vec<Vec<u8>>,
         events: &mut Vec<HubPipelineEvent>,
     ) {
-        if payload.is_empty() {
+        self.expire_switch(now_micros);
+        if self.requires_reconnect() || payload.is_empty() {
             self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
             return;
         }
@@ -2564,73 +2550,6 @@ impl HubSessionPipeline {
         Ok(())
     }
 
-    /// Begin an authenticated, digest-bound live record-profile / logical-MUX epoch transition.
-    pub fn begin_record_switch(
-        &mut self,
-        now_micros: u64,
-        req_id: u32,
-        spec: HubRecordProfileSpec,
-    ) -> io::Result<()> {
-        let Some(prof) = self.negotiated else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "record-profile switching requires a negotiated Hub v2 session",
-            ));
-        };
-        if (prof.capabilities & capabilities::LOGICAL_MUX_CATALOG) == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "peer does not advertise LOGICAL_MUX_CATALOG capability",
-            ));
-        }
-        if self.pending_switch.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "a record-profile switch is already in progress",
-            ));
-        }
-        spec.validate()?;
-        let next_epoch = self
-            .record_epoch
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("record epoch exhausted"))?;
-        let target_profile = profile_with_record_spec(prof, spec);
-        let staged = Box::new(build_epoch_state(
-            self.layer,
-            &target_profile,
-            next_epoch,
-            self.is_client,
-        )?);
-        let config_digest = spec.config_digest(
-            self.layer,
-            prof.device_mtu,
-            prof.path_mtu,
-            prof.max_datagram_payload,
-        );
-        self.queue_control(&HubControlMsg::RecordSwitchPrepare {
-            req_id,
-            next_epoch,
-            mode: spec.mode,
-            tx_mux_channels: spec.tx_mux_channels,
-            rx_mux_channels: spec.rx_mux_channels,
-            mux_mapping: spec.mux_mapping,
-            fec_num: spec.fec_numerator,
-            fec_den: spec.fec_denominator,
-            compression: spec.compression,
-            config_digest,
-        });
-        self.pending_switch = Some(PendingRecordSwitch::InitiatorPreparing {
-            req_id,
-            next_epoch,
-            spec,
-            config_digest,
-            staged,
-            started_micros: now_micros,
-            last_tx_micros: now_micros,
-        });
-        Ok(())
-    }
-
     /// Synchronize local rate budgets when the paired control lane (lane 0) updates budgets
     /// for a companion downlink lane (lane 1).
     pub fn apply_paired_lane_rates(
@@ -2682,13 +2601,7 @@ impl HubSessionPipeline {
         self.pacer.set_rate(local_tx, now_micros);
     }
 
-    fn install_staged_epoch(
-        &mut self,
-        now_micros: u64,
-        next_epoch: u32,
-        config_digest: [u8; 32],
-        staged: StagedEpochState,
-    ) {
+    fn install_staged_epoch(&mut self, now_micros: u64, next_epoch: u32, staged: StagedEpochState) {
         let old_epoch = self.record_epoch;
         let old_recv_ch = self.local_rx_channels();
         let old_owner = self.record_owner.take();
@@ -2703,7 +2616,6 @@ impl HubSessionPipeline {
             });
         }
         self.record_epoch = next_epoch;
-        self.last_committed_digest = Some(config_digest);
         self.swift_sender = staged.swift_sender;
         self.swift_receiver = staged.swift_receiver;
         self.record_owner = staged.record_owner;
@@ -3138,226 +3050,11 @@ impl HubSessionPipeline {
                     }
                 }
             }
-            HubControlMsg::RecordSwitchPrepare {
-                req_id,
-                next_epoch,
-                mode,
-                tx_mux_channels,
-                rx_mux_channels,
-                mux_mapping,
-                fec_num,
-                fec_den,
-                compression,
-                config_digest,
-            } => {
-                let Some(prof) = self.negotiated else {
-                    return;
-                };
-                // Idempotent duplicate PREPARE while already staged for the exact same transaction.
-                if let Some(PendingRecordSwitch::ResponderPrepared {
-                    req_id: cur_req,
-                    next_epoch: cur_next,
-                    config_digest: cur_dig,
-                    ..
-                }) = &self.pending_switch
-                    && *cur_req == req_id
-                    && *cur_next == next_epoch
-                    && *cur_dig == config_digest
-                {
-                    self.queue_control(&HubControlMsg::RecordSwitchReady {
-                        req_id,
-                        next_epoch,
-                        accepted: true,
-                        config_digest,
-                    });
-                    return;
-                }
-                let spec = HubRecordProfileSpec {
-                    mode,
-                    tx_mux_channels,
-                    rx_mux_channels,
-                    mux_mapping,
-                    fec_numerator: fec_num,
-                    fec_denominator: fec_den,
-                    compression,
-                };
-                let expected_digest = spec.config_digest(
-                    self.layer,
-                    prof.device_mtu,
-                    prof.path_mtu,
-                    prof.max_datagram_payload,
-                );
-                let ok = (prof.capabilities & capabilities::LOGICAL_MUX_CATALOG) != 0
-                    && self.pending_switch.is_none()
-                    && next_epoch == self.record_epoch.saturating_add(1)
-                    && config_digest == expected_digest
-                    && spec.validate().is_ok();
-                if ok {
-                    let target_profile = profile_with_record_spec(prof, spec);
-                    if let Ok(staged) =
-                        build_epoch_state(self.layer, &target_profile, next_epoch, self.is_client)
-                    {
-                        self.pending_switch = Some(PendingRecordSwitch::ResponderPrepared {
-                            req_id,
-                            next_epoch,
-                            config_digest,
-                            staged: Box::new(staged),
-                        });
-                        self.queue_control(&HubControlMsg::RecordSwitchReady {
-                            req_id,
-                            next_epoch,
-                            accepted: true,
-                            config_digest,
-                        });
-                        return;
-                    }
-                }
-                self.queue_control(&HubControlMsg::RecordSwitchReady {
-                    req_id,
-                    next_epoch,
-                    accepted: false,
-                    config_digest,
-                });
-            }
-            HubControlMsg::RecordSwitchReady {
-                req_id,
-                next_epoch,
-                accepted,
-                config_digest,
-            } => {
-                let matches_pending = matches!(
-                    &self.pending_switch,
-                    Some(PendingRecordSwitch::InitiatorPreparing {
-                        req_id: r,
-                        next_epoch: e,
-                        config_digest: d,
-                        ..
-                    }) if *r == req_id && *e == next_epoch && *d == config_digest
-                );
-                if !matches_pending {
-                    return;
-                }
-                let Some(PendingRecordSwitch::InitiatorPreparing {
-                    staged,
-                    started_micros,
-                    ..
-                }) = self.pending_switch.take()
-                else {
-                    return;
-                };
-                if !accepted {
-                    let held = std::mem::take(&mut self.switch_hold_queue);
-                    for pkt in held {
-                        let _ = self.enqueue_inner_packet(now_micros, &pkt);
-                    }
-                    if let Some(prof) = self.negotiated {
-                        events.push(HubPipelineEvent::RecordSwitched {
-                            req_id,
-                            accepted: false,
-                            epoch: self.record_epoch,
-                            profile: prof,
-                        });
-                    }
-                    return;
-                }
-                self.install_staged_epoch(now_micros, next_epoch, config_digest, *staged);
-                self.pending_switch = Some(PendingRecordSwitch::InitiatorCommitting {
-                    req_id,
-                    next_epoch,
-                    config_digest,
-                    started_micros,
-                    last_tx_micros: now_micros,
-                });
-                self.queue_control(&HubControlMsg::RecordSwitchCommit {
-                    req_id,
-                    next_epoch,
-                    config_digest,
-                });
-                let held = std::mem::take(&mut self.switch_hold_queue);
-                for pkt in held {
-                    let _ = self.enqueue_inner_packet(now_micros, &pkt);
-                }
-            }
-            HubControlMsg::RecordSwitchCommit {
-                req_id,
-                next_epoch,
-                config_digest,
-            } => {
-                // Idempotent COMMIT retry when already installed at `next_epoch`.
-                if self.record_epoch == next_epoch
-                    && self.last_committed_digest == Some(config_digest)
-                {
-                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
-                        req_id,
-                        next_epoch,
-                        applied: true,
-                        config_digest,
-                    });
-                    return;
-                }
-                let matches_prepared = matches!(
-                    &self.pending_switch,
-                    Some(PendingRecordSwitch::ResponderPrepared {
-                        req_id: r,
-                        next_epoch: e,
-                        config_digest: d,
-                        ..
-                    }) if *r == req_id && *e == next_epoch && *d == config_digest
-                );
-                if !matches_prepared {
-                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
-                        req_id,
-                        next_epoch,
-                        applied: false,
-                        config_digest,
-                    });
-                    return;
-                }
-                if let Some(PendingRecordSwitch::ResponderPrepared { staged, .. }) =
-                    self.pending_switch.take()
-                {
-                    let installed_prof = staged.profile;
-                    self.install_staged_epoch(now_micros, next_epoch, config_digest, *staged);
-                    events.push(HubPipelineEvent::RecordSwitched {
-                        req_id,
-                        accepted: true,
-                        epoch: next_epoch,
-                        profile: installed_prof,
-                    });
-                    self.queue_control(&HubControlMsg::RecordSwitchCommitAck {
-                        req_id,
-                        next_epoch,
-                        applied: true,
-                        config_digest,
-                    });
-                }
-            }
-            HubControlMsg::RecordSwitchCommitAck {
-                req_id,
-                next_epoch,
-                applied,
-                config_digest,
-            } => {
-                let matches_commit = matches!(
-                    &self.pending_switch,
-                    Some(PendingRecordSwitch::InitiatorCommitting {
-                        req_id: r,
-                        next_epoch: e,
-                        config_digest: d,
-                        ..
-                    }) if *r == req_id && *e == next_epoch && *d == config_digest
-                );
-                if matches_commit {
-                    self.pending_switch = None;
-                    if let Some(prof) = self.negotiated {
-                        events.push(HubPipelineEvent::RecordSwitched {
-                            req_id,
-                            accepted: applied,
-                            epoch: self.record_epoch,
-                            profile: prof,
-                        });
-                    }
-                }
+            msg @ (HubControlMsg::RecordSwitchPrepare { .. }
+            | HubControlMsg::RecordSwitchReady { .. }
+            | HubControlMsg::RecordSwitchCommit { .. }
+            | HubControlMsg::RecordSwitchCommitAck { .. }) => {
+                self.handle_switch(now_micros, msg, events);
             }
         }
     }
@@ -3370,73 +3067,6 @@ impl HubSessionPipeline {
             .is_some_and(|d| now_micros >= d.expires_micros)
         {
             self.draining = None;
-        }
-
-        // Drive bounded idempotent retries for in-flight record-profile switch control messages.
-        let mut retry_msg: Option<HubControlMsg> = None;
-        let mut abort_preparing = false;
-        if let Some(pending) = self.pending_switch.as_mut() {
-            match pending {
-                PendingRecordSwitch::InitiatorPreparing {
-                    req_id,
-                    next_epoch,
-                    spec,
-                    config_digest,
-                    started_micros,
-                    last_tx_micros,
-                    ..
-                } => {
-                    if now_micros.saturating_sub(*started_micros) >= RECORD_SWITCH_TIMEOUT_MICROS {
-                        abort_preparing = true;
-                    } else if now_micros.saturating_sub(*last_tx_micros)
-                        >= RECORD_SWITCH_RETRY_MICROS
-                    {
-                        *last_tx_micros = now_micros;
-                        retry_msg = Some(HubControlMsg::RecordSwitchPrepare {
-                            req_id: *req_id,
-                            next_epoch: *next_epoch,
-                            mode: spec.mode,
-                            tx_mux_channels: spec.tx_mux_channels,
-                            rx_mux_channels: spec.rx_mux_channels,
-                            mux_mapping: spec.mux_mapping,
-                            fec_num: spec.fec_numerator,
-                            fec_den: spec.fec_denominator,
-                            compression: spec.compression,
-                            config_digest: *config_digest,
-                        });
-                    }
-                }
-                PendingRecordSwitch::InitiatorCommitting {
-                    req_id,
-                    next_epoch,
-                    config_digest,
-                    started_micros,
-                    last_tx_micros,
-                } => {
-                    if now_micros.saturating_sub(*started_micros) >= RECORD_SWITCH_TIMEOUT_MICROS {
-                        self.pending_switch = None;
-                    } else if now_micros.saturating_sub(*last_tx_micros)
-                        >= RECORD_SWITCH_RETRY_MICROS
-                    {
-                        *last_tx_micros = now_micros;
-                        retry_msg = Some(HubControlMsg::RecordSwitchCommit {
-                            req_id: *req_id,
-                            next_epoch: *next_epoch,
-                            config_digest: *config_digest,
-                        });
-                    }
-                }
-                PendingRecordSwitch::ResponderPrepared { .. } => {}
-            }
-        }
-        if abort_preparing {
-            self.pending_switch = None;
-            let held = std::mem::take(&mut self.switch_hold_queue);
-            for pkt in held {
-                let _ = self.enqueue_inner_packet(now_micros, &pkt);
-            }
-        } else if let Some(msg) = retry_msg {
-            self.queue_control(&msg);
         }
 
         // Expire stale direct-mode reassembly entries.

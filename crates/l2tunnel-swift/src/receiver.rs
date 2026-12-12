@@ -406,7 +406,7 @@ impl Receiver {
         (self.end - self.base) as u32
     }
     /// No unadvanced source debt or undelivered native bytes remain.
-    pub(crate) fn drained(&self) -> bool {
+    pub fn drained(&self) -> bool {
         self.base == self.end && self.stream.is_empty()
     }
     fn slot(&self, sequence: u64) -> Option<&Vec<u8>> {

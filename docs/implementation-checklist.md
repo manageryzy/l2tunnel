@@ -44,6 +44,15 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   `work/common-hub-migration-20261212/baseline/` preserves the starting patch,
   source hashes, installed targets, plan, share fixtures, pipeline observations
   and existing release binaries. Binary provenance was not inferred from HEAD.
+* Phase 1, HUB-PAR-03 switch deadlines. The
+  [record switch owner](../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch.rs)
+  expires both preparations, gates both endpoints on local record drain, defers
+  initiator installation until COMMIT acknowledgement, and requires fresh
+  authentication after an uncertain commit. All nine Hub runner loops check
+  deadlines even under output backpressure. The
+  [loss and drain regressions](../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch_tests.rs)
+  and Hub loopback suite passed (33 tests on Linux). This does not yet prove
+  native delivery fences, late Swift isolation or paired atomicity.
 
 ## Handoff status
 

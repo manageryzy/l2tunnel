@@ -411,6 +411,35 @@ struct ResponderDownload {
 }
 
 impl ControlRpcState {
+    fn check_session(
+        &mut self,
+        now: u64,
+        pipeline: &mut HubSessionPipeline,
+    ) -> Option<HubSessionExitReason> {
+        pipeline.expire_switch(now);
+        if let Some(req_id) = pipeline.take_switch_timeout()
+            && let Some(reply) = self.pending_record_switch.remove(&req_id)
+        {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "record switch deadline expired",
+            )));
+        }
+        if pipeline.requires_reconnect() {
+            return Some(HubSessionExitReason::Io {
+                kind: io::ErrorKind::ConnectionAborted,
+                detail: "record switch commit unconfirmed; fresh authentication required",
+            });
+        }
+        pipeline
+            .is_idle_expired(now)
+            .then(|| HubSessionExitReason::IdleTimeout {
+                idle_timeout_secs: pipeline.idle_timeout_secs(),
+                since_last_authenticated_rx_micros: pipeline
+                    .since_last_authenticated_rx_micros(now),
+            })
+    }
+
     fn next_id(&mut self) -> u32 {
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         self.next_req_id
@@ -1011,12 +1040,8 @@ pub async fn run_quic_datagram_session<F>(
 
     loop {
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1348,12 +1373,8 @@ pub async fn run_stream_session<R, W, F>(
             break;
         }
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1597,12 +1618,8 @@ where
 
     loop {
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -1862,12 +1879,8 @@ where
         }
 
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         if !recovery.path_unavailable {
@@ -2169,12 +2182,8 @@ where
 
     loop {
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2347,12 +2356,8 @@ pub async fn run_openvpn_client_session<P>(
         }
 
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2520,12 +2525,8 @@ pub async fn run_fake_tcp_packet_session<S, F>(
 
     loop {
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2766,12 +2767,8 @@ where
 
     loop {
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
@@ -2940,12 +2937,8 @@ pub async fn run_udp_obfs_client_session<P>(
         }
 
         let now = now_us();
-        if pipeline.is_idle_expired(now) {
-            exit_reason = HubSessionExitReason::IdleTimeout {
-                idle_timeout_secs: pipeline.idle_timeout_secs(),
-                since_last_authenticated_rx_micros: pipeline
-                    .since_last_authenticated_rx_micros(now),
-            };
+        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+            exit_reason = reason;
             break;
         }
         rpc.drive_speed_generators(now, &mut pipeline);
