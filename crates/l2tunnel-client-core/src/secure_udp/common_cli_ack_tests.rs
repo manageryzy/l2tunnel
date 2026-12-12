@@ -16,7 +16,7 @@ fn profile(value: &Value) -> io::Result<secure_udp::common_transaction_profile::
         compression: crate::Compression::None,
         handshake_timeout: Duration::from_secs(3),
     };
-    let common = super::super::super::Common {
+    let common = Common {
         appearance: l2tunnel_cover::Appearance::QuicLike,
         role: Role::Initiator,
         local: "127.0.0.1:41921".parse().map_err(io::Error::other)?,
@@ -39,7 +39,7 @@ fn optional_ack_policy_is_strict_and_binds_both_actual_role_resources_without_ch
     let old = document(1)?;
     let original = profile(&old)?;
     assert_eq!(original.ack_coalescing(), [None, None]);
-    let old_lines = super::super::super::common_cli_output::inspection(&original, Role::Initiator)?;
+    let old_lines = common_cli_output::inspection(&original, Role::Initiator)?;
     assert!(old_lines[0].get("ack_coalescing").is_none());
     let mut selected_value = old.clone();
     selected_value["ack_coalescing"] = selected();
@@ -67,7 +67,7 @@ fn optional_ack_policy_is_strict_and_binds_both_actual_role_resources_without_ch
             .ack_coalescing,
         None
     );
-    let lines = super::super::super::common_cli_output::inspection(&current, Role::Initiator)?;
+    let lines = common_cli_output::inspection(&current, Role::Initiator)?;
     assert_eq!(lines[0]["ack_coalescing"]["requested"], selected());
     assert!(lines[0]["ack_coalescing"]["effective"].is_null());
     assert_eq!(lines[0]["authenticated"], false);
@@ -126,7 +126,7 @@ fn optional_rolling_ingress_is_strict_paired_and_bound_without_changing_descript
     let old = document(1)?;
     let original = profile(&old)?;
     assert_eq!(original.rolling_ingress(), [None, None]);
-    let lines = super::super::super::common_cli_output::inspection(&original, Role::Initiator)?;
+    let lines = common_cli_output::inspection(&original, Role::Initiator)?;
     assert!(lines[0].get("rolling_ingress").is_none());
     let selected = json!({"initiator":{"slots":2,"capacity_bytes":100000},"responder":null});
     let mut value = old.clone();
@@ -155,7 +155,7 @@ fn optional_rolling_ingress_is_strict_paired_and_bound_without_changing_descript
             .rolling_ingress,
         None
     );
-    let lines = super::super::super::common_cli_output::inspection(&current, Role::Initiator)?;
+    let lines = common_cli_output::inspection(&current, Role::Initiator)?;
     assert_eq!(lines[0]["rolling_ingress"]["requested"], selected);
     assert!(lines[0]["rolling_ingress"]["effective"].is_null());
     assert_eq!(lines[0]["authenticated"], false);
@@ -220,7 +220,7 @@ fn raw_ack_ingress_requires_explicit_paired_limits_and_binds_actual_profile() ->
             .connection_ingress,
         None
     );
-    let lines = super::super::super::common_cli_output::inspection(&current, Role::Initiator)?;
+    let lines = common_cli_output::inspection(&current, Role::Initiator)?;
     assert_eq!(
         lines[0]["connection_ingress"]["requested"],
         value["connection_ingress"]

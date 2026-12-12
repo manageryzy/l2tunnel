@@ -1,4 +1,5 @@
 //! Explicit same-socket carrier presentation through the shared lifecycle service.
+use super::secure_udp_options::OPTIONS;
 use super::*;
 use crate::secure_udp;
 #[cfg(test)]
@@ -7,6 +8,7 @@ use crate::secure_udp::common_fixture::Resources;
 use crate::secure_udp::credentials;
 #[cfg(test)]
 use crate::secure_udp::datagram_profile::public_digest;
+use crate::secure_udp::{common_cli, maintained_cli};
 use l2tunnel_handshake as hs;
 use l2tunnel_runtime::secure_udp::establish;
 #[cfg(test)]
@@ -14,14 +16,10 @@ use l2tunnel_runtime::secure_udp::transport;
 use l2tunnel_security as security;
 #[cfg(test)]
 use l2tunnel_swift::{policy, records};
-#[path = "common_cli.rs"]
-pub(crate) mod common_cli;
 #[path = "common_cli_output.rs"]
-mod common_cli_output;
+pub(crate) mod common_cli_output;
 #[path = "common_proxy_cli.rs"]
 mod common_proxy_cli;
-#[path = "maintained_cli.rs"]
-pub(crate) mod maintained_cli;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use common_proxy_cli::event as proxy_event_for_test;
 #[cfg(all(test, target_os = "linux"))]
@@ -33,39 +31,9 @@ pub(crate) fn proxy_inspection_for_test(
 }
 #[cfg(test)]
 #[path = "common_plan_fixture.rs"]
-mod common_plan_fixture;
-#[path = "common_runtime_cli.rs"]
-pub(crate) mod common_runtime_cli;
+pub(crate) mod common_plan_fixture;
 #[path = "setup_output.rs"]
 mod setup_output;
-
-pub(super) const OPTIONS: &[&str] = &[
-    "--noise-profile",
-    "--noise-private-key-file",
-    "--noise-peer-key-file",
-    "--noise-psk-file",
-    "--session-admission-key-file",
-    "--session-cookie-key-file",
-    "--max-path-mtu",
-    "--swift-transaction-plan",
-    "--common-transaction-plan",
-    "--proxy-close",
-    "--maintained-policy",
-    "--obfs-key",
-    "--obfs-key-file",
-    "--udp-replay-window-secs",
-    "--tcp-raw-capsule",
-    "--tls-fragment-hello",
-    "--quic-disguise",
-    "--quic-wire-defense",
-    "--quic-prefer-low-sport",
-    "--https-authority",
-    "--https-path",
-    "--https-decoy-upstream",
-    "--https-decoy-status",
-    "--https-decoy-body",
-];
-pub(super) const HELP: &str = "Common tunnel: --record-profile common --common-transaction-plan PATH selects the complete authenticated catalog and local API4. Select --carrier quic-like|media-like for one UDP socket, openvpn-like for the actual original UDP handshake, raw-packet for original raw TCP, or tcp|quic for retained TLS/QUIC. Carrier-specific plans, pinned own server trust, member credentials and Noise credentials remain explicit. Swift is a catalog algorithm and has no standalone connection mode. Appearance is limited to bootstrap; all data, recovery feedback and management use final compact Records. Omitting compact_wire selects full-tag ChaCha20-Poly1305; explicit aes-ccm-4 or chacha20-crc32c retain their documented data guarantees. inspect-common-transaction-plan validates the entire requested plan without starting a device. common-catalog and switch-common-configuration use API4 and exact complete configurations. Explicit fixed/measured proxy uses the shared proxy service and API1; unsupported carrier/duplex/channel combinations are refused before startup. Native and platform qualification remain separate from plan inspection.";
 
 #[cfg(test)]
 #[derive(Clone, Copy)]

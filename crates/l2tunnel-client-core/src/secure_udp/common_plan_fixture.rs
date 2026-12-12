@@ -21,7 +21,7 @@ fn direction(forward: bool) -> Value {
 }
 
 /// Complete test witness only; this is not a product default or sample fallback.
-pub(super) fn template() -> Value {
+pub(crate) fn template() -> Value {
     let initial = json!({"path_mtu":1500,"forward":direction(true),"reverse":direction(false)});
     let mut target = initial.clone();
     target["path_mtu"] = json!(1600);

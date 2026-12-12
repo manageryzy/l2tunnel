@@ -1,6 +1,8 @@
 //! Finite parser and actual Profile construction; no socket/device startup.
 use super::*;
+use crate::cli::secure_udp_frontend::{common_cli_output, common_plan_fixture};
 use crate::secure_udp::common_status::tests::descriptor;
+use crate::secure_udp::datagram_profile::Common;
 use l2tunnel_handshake as hs;
 use l2tunnel_security::Role;
 use serde_json::{Value, json};
@@ -18,7 +20,7 @@ fn hex(descriptor: Descriptor) -> io::Result<String> {
     Ok(bytes.iter().map(|value| format!("{value:02x}")).collect())
 }
 fn document(count: usize) -> io::Result<Value> {
-    let old = super::super::common_plan_fixture::template();
+    let old = common_plan_fixture::template();
     let mut catalog = Vec::new();
     for i in 0..count {
         catalog.push(hex(descriptor(1_250_001 + i as u64)?)?);
@@ -115,7 +117,7 @@ fn carrier_plan_inspection_derives_exact_cover_capacity_and_keeps_requested_full
         l2tunnel_cover::Appearance::MediaLike,
     ] {
         for role in [Role::Initiator, Role::Responder] {
-            let common = super::super::Common {
+            let common = Common {
                 appearance,
                 role,
                 local: if role == Role::Initiator {
@@ -169,7 +171,7 @@ fn carrier_plan_inspection_derives_exact_cover_capacity_and_keeps_requested_full
                     .control_arq
                     .build()
             );
-            let lines = super::super::common_cli_output::carrier_inspection(&profile, role, outer)?;
+            let lines = common_cli_output::carrier_inspection(&profile, role, outer)?;
             assert_eq!(lines.len(), 17);
             assert_eq!(lines[0]["carrier"], "openvpn-like");
             assert_eq!(lines[0]["configuration_scope"], "requested_base_E0");
@@ -255,7 +257,7 @@ fn actual_common_profile_inspection_keeps64_full_members_in_bounded_pages() -> i
         handshake_timeout: Duration::from_secs(3),
     };
     for role in [Role::Initiator, Role::Responder] {
-        let common = super::super::Common {
+        let common = Common {
             appearance: l2tunnel_cover::Appearance::QuicLike,
             role,
             local: if role == Role::Initiator {
@@ -283,7 +285,7 @@ fn actual_common_profile_inspection_keeps64_full_members_in_bounded_pages() -> i
             l2tunnel_identity::MemberPublicKey([7; 32]),
         )?;
         let profile = plan.build(connection, settings, peers, body, overhead)?;
-        let lines = super::super::common_cli_output::inspection(&profile, role)?;
+        let lines = common_cli_output::inspection(&profile, role)?;
         assert_eq!(lines.len(), 17);
         assert_eq!(lines[0]["catalog_members"], 64);
         let mut all = Vec::new();
@@ -295,7 +297,7 @@ fn actual_common_profile_inspection_keeps64_full_members_in_bounded_pages() -> i
             all.extend(values.iter().cloned());
             assert!(
                 serde_json::to_vec(line).map_err(io::Error::other)?.len()
-                    < super::super::common_cli_output::MAX_VALUE_BYTES
+                    < common_cli_output::MAX_VALUE_BYTES
             );
         }
         let expected = profile

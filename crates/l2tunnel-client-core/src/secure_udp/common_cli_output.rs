@@ -1,6 +1,6 @@
 //! Bounded full Common plan pages and actual shared-service events.
 /// Leave bounded logger-health and newline space inside the existing128KiB line.
-pub(super) const MAX_VALUE_BYTES: usize = 128 * 1024 - 2048;
+pub(crate) const MAX_VALUE_BYTES: usize = 128 * 1024 - 2048;
 
 fn output_invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -51,7 +51,7 @@ pub(super) fn requested_tls(
     Ok(values)
 }
 
-pub(super) fn inspection(profile: &Profile, role: Role) -> io::Result<Vec<Value>> {
+pub(crate) fn inspection(profile: &Profile, role: Role) -> io::Result<Vec<Value>> {
     let resources = if profile.maintained_settings().is_some() {
         profile.maintained_session()?;
         profile.requested_resources(role)
@@ -211,7 +211,7 @@ pub(super) fn inspection(profile: &Profile, role: Role) -> io::Result<Vec<Value>
 }
 
 /// Explicit requested raw policy only; no TLS proof, syscall or effective E1.
-pub(super) fn raw_inspection(
+pub(crate) fn raw_inspection(
     profile: &Profile,
     role: Role,
     raw: &crate::raw_packet::common::Settings,
@@ -311,7 +311,7 @@ pub(super) fn raw_inspection(
     Ok(output)
 }
 
-pub(super) fn carrier_inspection(
+pub(crate) fn carrier_inspection(
     profile: &Profile,
     role: Role,
     outer: l2tunnel_openvpn::wire_carrier::common::Config,

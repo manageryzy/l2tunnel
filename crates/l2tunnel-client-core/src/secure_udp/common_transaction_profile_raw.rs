@@ -13,7 +13,7 @@ pub(super) struct RawSelection {
     pub(super) outer: Option<AuthenticatedRaw>,
 }
 impl Profile {
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(crate) fn requested_resources(&self, role: security::Role) -> transport::Config {
         if role == security::Role::Initiator {
             self.initiator

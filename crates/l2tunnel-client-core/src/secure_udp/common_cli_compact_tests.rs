@@ -64,7 +64,7 @@ fn compact_plan_is_mandatory_with_strict_optional_protection_selection() -> io::
         l2tunnel_cover::Appearance::QuicLike,
         l2tunnel_cover::Appearance::MediaLike,
     ] {
-        let common = crate::cli::secure_udp_frontend::Common {
+        let common = Common {
             appearance,
             role: Role::Initiator,
             local: "127.0.0.1:41921".parse().map_err(io::Error::other)?,
@@ -80,10 +80,7 @@ fn compact_plan_is_mandatory_with_strict_optional_protection_selection() -> io::
         )?;
         let (overhead, body) = common.final_geometry()?;
         let legacy = decode(&base)?.build(connection, settings, peers, body, overhead)?;
-        let lines = crate::cli::secure_udp_frontend::common_cli_output::inspection(
-            &legacy,
-            Role::Initiator,
-        )?;
+        let lines = common_cli_output::inspection(&legacy, Role::Initiator)?;
         assert_eq!(
             legacy.compact_wire().protection,
             l2tunnel_security::compact::Protection::ChaCha20Poly1305
@@ -100,10 +97,7 @@ fn compact_plan_is_mandatory_with_strict_optional_protection_selection() -> io::
             value["compact_wire"] = selected.clone();
             value["compact_wire"]["max_forward_packets"] = json!(forward);
             let profile = decode(&value)?.build(connection, settings, peers, body, overhead)?;
-            let lines = crate::cli::secure_udp_frontend::common_cli_output::inspection(
-                &profile,
-                Role::Initiator,
-            )?;
+            let lines = common_cli_output::inspection(&profile, Role::Initiator)?;
             let credit = &lines[0]["credit"];
             assert_eq!(credit["record_receive_range"], forward, "{credit}");
             assert_eq!(credit["requested_datagrams"][1], 2048, "{credit}");
@@ -132,8 +126,7 @@ fn compact_plan_is_mandatory_with_strict_optional_protection_selection() -> io::
                     28 + l2tunnel::secure_record::compact::AUTHENTICATED_OVERHEAD
                 );
                 assert_eq!(contract.compact_wire(), profile.compact_wire());
-                let lines =
-                    crate::cli::secure_udp_frontend::common_cli_output::inspection(&profile, role)?;
+                let lines = common_cli_output::inspection(&profile, role)?;
                 assert_eq!(
                     lines[0]["compact_wire"]["requested"]["data_protection"],
                     protection
@@ -172,11 +165,8 @@ fn compact_plan_is_mandatory_with_strict_optional_protection_selection() -> io::
                     .wire_overhead,
                 49
             );
-            let lines = crate::cli::secure_udp_frontend::common_cli_output::carrier_inspection(
-                &carrier_profile,
-                Role::Initiator,
-                outer,
-            )?;
+            let lines =
+                common_cli_output::carrier_inspection(&carrier_profile, Role::Initiator, outer)?;
             assert_eq!(lines[0]["carrier"], "openvpn-like");
             assert_eq!(
                 lines[0]["compact_wire"]["requested"]["data_protection"],
@@ -243,7 +233,7 @@ fn compact_wire_proxy_cli_binds_complete_policy_and_retirement_before_authentica
         compression: crate::Compression::None,
         handshake_timeout: Duration::from_secs(3),
     };
-    let frontend = crate::cli::secure_udp_frontend::Common {
+    let frontend = Common {
         appearance: l2tunnel_cover::Appearance::QuicLike,
         role: Role::Initiator,
         local: "127.0.0.1:41921".parse().map_err(io::Error::other)?,
@@ -340,11 +330,8 @@ fn compact_wire_proxy_cli_binds_complete_policy_and_retirement_before_authentica
             None,
             None,
         )?;
-        let lines = crate::cli::secure_udp_frontend::common_cli_output::raw_inspection(
-            &raw_profile,
-            Role::Initiator,
-            &raw_selection,
-        )?;
+        let lines =
+            common_cli_output::raw_inspection(&raw_profile, Role::Initiator, &raw_selection)?;
         assert!(raw_profile.raw_binding().is_none());
         assert_eq!(
             lines[0]["requested_final_framing"]["data_overhead_bytes"],

@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -22,9 +22,12 @@ mod daemon;
 mod groups;
 #[path = "host_runtime_cli.rs"]
 mod host_runtime;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 #[path = "secure_udp/cli.rs"]
 pub(crate) mod secure_udp_frontend;
+#[cfg(unix)]
+#[path = "secure_udp/cli_options.rs"]
+mod secure_udp_options;
 #[cfg(target_os = "linux")]
 #[path = "cli_system_service.rs"]
 mod system_service;
@@ -59,7 +62,7 @@ fn required<'a>(options: &'a BTreeMap<String, String>, key: &str) -> io::Result<
         .map(String::as_str)
         .ok_or_else(|| input(format!("missing {key}")))
 }
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn bounded_file(path: &str, maximum: usize) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let mut contents = Vec::new();
@@ -177,7 +180,7 @@ fn run_options(command: &str) -> Vec<&'static str> {
         "--raw-mark",
     ]);
     #[cfg(unix)]
-    allowed.extend_from_slice(secure_udp_frontend::OPTIONS);
+    allowed.extend_from_slice(secure_udp_options::OPTIONS);
     // Live tuning (docs/modules/live-tuning.md): choices on connect, limits on serve.
     allowed.extend_from_slice(if command == "serve" {
         &crate::secure_udp::live_tuning::SERVER_OPTIONS[..]
@@ -331,7 +334,7 @@ pub fn main_entry(args: impl IntoIterator<Item = String>) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
         println!("{HELP}");
         #[cfg(unix)]
-        println!("\n{}", secure_udp_frontend::HELP);
+        println!("\n{}", secure_udp_options::HELP);
         #[cfg(any(unix, windows))]
         println!("\n{}", groups::HELP);
         #[cfg(target_os = "linux")]

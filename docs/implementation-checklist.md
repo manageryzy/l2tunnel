@@ -506,6 +506,16 @@ python3 tools/benchmark_protocol_matrix.py \
   25 selected client-core and three editor tests. The regression checks
   serialized documents and restoration, without native UI automation.
 
+* Phase 6, FIX-07. The portable Common plan, resource and maintained
+  policy parsers now live under `secure_udp` on every platform. Unix
+  help and option names remain available independently of Linux CLI
+  execution. The Android cross-check's 31 unused-code warnings are gone.
+  The first Windows check exposed one Unix-only raw builder. Scoping it
+  to both Unix consumers cleared that warning. Repeat offline Cargo checks
+  passed without warnings for Android arm64 and Windows x86-64 GNU. Linux
+  passed 52 selected CLI, parser and native profile tests and all-target,
+  all-feature workspace Clippy with warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

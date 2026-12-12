@@ -57,7 +57,7 @@ impl Plan {
     pub(crate) fn initial(&self) -> Descriptor {
         self.catalog.initial()
     }
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(crate) fn report_interval(&self) -> Option<Duration> {
         self.runtime.report_interval()
     }
@@ -159,7 +159,7 @@ impl Plan {
             None,
         )
     }
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_raw(
         &self,
