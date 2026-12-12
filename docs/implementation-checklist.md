@@ -208,6 +208,15 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   These tests check local socket reuse and task completion, not remote
   expiration or native device teardown.
 
+* Phase 3, FIX-12 and CL-38. A [single or paired connection plan](../crates/l2tunnel-client-core/src/hub_config/client.rs)
+  now feeds the daemon, standalone client and Android socket protector.
+  The daemon keeps its original deadline. The [shared exit handler](../crates/l2tunnel-client-core/src/hub_config/runner.rs)
+  joins both lanes and retains the downlink reason when its receive
+  channel ends first. Eight Hub and eight hosted Android tests passed
+  on Linux. A loopback test lost its controller and interrupted a paired
+  downlink, checking final events, outcome and lane termination. Android
+  still rejects paired profiles before attachment.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

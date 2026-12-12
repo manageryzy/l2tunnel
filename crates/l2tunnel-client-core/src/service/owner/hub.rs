@@ -2,11 +2,11 @@
 //! `l2tunneld daemon` (`service::owner`).
 
 use super::*;
-use crate::hub_config::{HubAttachment, HubForwardExit};
+use crate::hub_config::{HubAttachment, finish_session};
 use crate::service::hub_backend::{
     HubClientBackend, HubClientPlan, HubServerBackend, HubServerPlan,
 };
-use l2tunnel_runtime::hub::{HubClient, HubServer, HubSessionExitReason};
+use l2tunnel_runtime::hub::{HubClient, HubServer};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,20 +20,7 @@ pub(super) async fn establish_client(
 ) -> io::Result<Active> {
     setup::stage(shared, accepted.operation, SetupStage::Configuration);
     let (_layer, _) = hub_plan.config.validate()?;
-    let paired_configs = if hub_plan.config.is_paired() {
-        Some(
-            hub_plan
-                .config
-                .build_paired_client_configs(&hub_plan.base_dir)?,
-        )
-    } else {
-        None
-    };
-    let single_cfg = if paired_configs.is_none() {
-        Some(hub_plan.config.build_client_config(&hub_plan.base_dir)?)
-    } else {
-        None
-    };
+    let connection = hub_plan.config.connection_plan(&hub_plan.base_dir)?;
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::Attachment);
@@ -73,19 +60,13 @@ pub(super) async fn establish_client(
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-    let client = if let Some((uplink_cfg, downlink_cfg)) = paired_configs {
-        HubClient::connect_pair(uplink_cfg, downlink_cfg)
-            .await
-            .inspect_err(|_| {
-                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-            })?
-    } else {
-        let cfg = single_cfg.ok_or_else(|| io::Error::other("missing hub client config"))?;
-        HubClient::connect(cfg).await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?
-    };
-    check(deadline)?;
+    let client = connection.connect().await.inspect_err(|_| {
+        setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+    })?;
+    if let Err(error) = check(deadline) {
+        client.close().await;
+        return Err(error);
+    }
 
     let control = client.control();
     let neg_capsule = control
@@ -131,7 +112,7 @@ async fn run_hub_client_loop(
 ) -> io::Result<()> {
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let local_dev_closed = {
+    let end = {
         let forward = local_dev.forward(&mut client, |counts| {
             if counts.device_read > 0 {
                 backend.record_device_read(counts.device_read);
@@ -143,22 +124,13 @@ async fn run_hub_client_loop(
         tokio::pin!(forward);
         loop {
             tokio::select! {
-                end = &mut forward => break end == HubForwardExit::DeviceClosed,
+                end = &mut forward => break end,
                 _ = ui_tick.tick() => {shared.changed();}
             }
         }
     };
 
-    let term = if local_dev_closed {
-        let mut closed = client.close_with_reason().await;
-        closed.reason = HubSessionExitReason::DeviceClosed;
-        closed
-    } else if let Some(existing) = client.termination() {
-        let _ = client.close_with_reason().await;
-        existing
-    } else {
-        client.close_with_reason().await
-    };
+    let term = finish_session(client, end).await;
     backend.record_termination(term.clone());
     shared.changed();
     crate::hub_config::hub_termination_to_io_result(&term)

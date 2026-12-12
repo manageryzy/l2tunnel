@@ -33,6 +33,8 @@ pub struct HubPacketCounts {
 pub enum HubForwardExit {
     /// The authenticated session closed its delivery channel.
     SessionEnded,
+    /// A local shutdown signal or loss of the controlling caller.
+    Shutdown,
     /// Device EOF, invalid packet length, or loss of its readiness descriptor.
     DeviceClosed,
 }

@@ -872,6 +872,42 @@ async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> i
     assert_eq!(ev_c["reason"], "shutdown");
     assert!(res_c.is_ok(), "intentional shutdown must return Ok(())");
 
+    // Losing the controlling watch must not spin on a permanently ready receiver.
+    let mut owner_file = base_cli.clone();
+    owner_file.remote = udp_addr;
+    let client = owner_file.connection_plan(&dir)?.connect().await?;
+    let (owner, commands) = tokio::sync::watch::channel(false);
+    drop(owner);
+    let (term, event, result) = tokio::time::timeout(
+        Duration::from_secs(2),
+        drive_hub_client_session(client, None, None, commands),
+    )
+    .await?;
+    assert_eq!(term.reason, HubSessionExitReason::Shutdown);
+    assert_eq!(event["reason"], term.reason.code());
+    result?;
+
+    // A stopped downlink cannot leave the driver waiting for the primary.
+    owner_file.paired_downlink_remote = Some(udp_addr);
+    owner_file.engine = "direct".to_owned();
+    let pair = owner_file.connection_plan(&dir)?.connect().await?;
+    let control = pair.control();
+    assert!(control.is_paired());
+    pair.interrupt_downlink()?;
+    let (_owner, commands) = tokio::sync::watch::channel(false);
+    let (term, event, result) = tokio::time::timeout(
+        Duration::from_secs(2),
+        drive_hub_client_session(pair, None, None, commands),
+    )
+    .await?;
+    assert!(control.termination().is_some());
+    assert_eq!(
+        control.downlink_termination().as_ref().map(|t| &t.reason),
+        Some(&term.reason)
+    );
+    assert_eq!(event["reason"], term.reason.code());
+    assert_eq!(result.is_ok(), term.reason.is_intentional());
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
     Ok(())

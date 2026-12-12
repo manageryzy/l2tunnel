@@ -31,6 +31,7 @@ mod server;
 mod tests;
 
 pub use attachment::{HubAttachment, HubForwardExit, HubPacketCounts};
+pub use client::HubConnectionPlan;
 #[cfg(target_os = "linux")]
 pub use connect::{run_hub_connect, run_hub_connect_with_shutdown};
 pub use diagnostics::{
@@ -49,6 +50,7 @@ pub use provision::{
     add_hub_peer, init_hub_bundle, remove_hub_peer,
 };
 pub use runner::drive_hub_client_session;
+pub(crate) use runner::finish_session;
 #[cfg(unix)]
 pub use runner::hub_control_request;
 pub use schema::{

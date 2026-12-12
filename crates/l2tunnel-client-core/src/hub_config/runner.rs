@@ -1,4 +1,5 @@
 //! Standalone session ownership, shutdown and reconnect policy.
+use super::HubForwardExit;
 use super::diagnostics::{hub_termination_json, hub_termination_to_io_result};
 #[cfg(unix)]
 use super::invalid;
@@ -37,6 +38,35 @@ pub fn hub_control_request(
     serde_json::from_str(&reply).map_err(|e| invalid(format!("invalid hub control reply: {e}")))
 }
 
+/// Reap both lanes and preserve the cause observed before requesting shutdown.
+/// A paired delivery channel can close while the primary is still alive.
+pub(crate) async fn finish_session(
+    client: HubClient,
+    end: HubForwardExit,
+) -> HubSessionTermination {
+    if end == HubForwardExit::SessionEnded {
+        if let Some(existing) = client.termination() {
+            client.close().await;
+            return existing;
+        }
+        let control = client.control();
+        if !control.is_paired() {
+            return client.wait_for_termination().await;
+        }
+        // The paired receive channel belongs to the downlink. Reap the
+        // surviving primary and read the downlink reason after both joins.
+        let primary = client.close_with_reason().await;
+        return control.downlink_termination().unwrap_or(primary);
+    }
+    let mut closed = client.close_with_reason().await;
+    closed.reason = if end == HubForwardExit::Shutdown {
+        HubSessionExitReason::Shutdown
+    } else {
+        HubSessionExitReason::DeviceClosed
+    };
+    closed
+}
+
 /// Drive a connected [`HubClient`] session with an optional local packet channel and
 /// explicit shutdown watch, returning the exact typed [`HubSessionTermination`], its
 /// single structured JSON disconnect event, and the mapped `io::Result<()>` (`Ok(())`
@@ -48,24 +78,12 @@ pub async fn drive_hub_client_session(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> (HubSessionTermination, serde_json::Value, io::Result<()>) {
     let mut pkt_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-    let mut local_dev_closed = false;
-    let mut intentional_shutdown = false;
-
-    loop {
-        if *shutdown.borrow() {
-            intentional_shutdown = true;
-            break;
-        }
+    let end = loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    intentional_shutdown = true;
-                    break;
-                }
-            }
+            _ = shutdown.wait_for(|stop| *stop) => break HubForwardExit::Shutdown,
             n = client.recv_many_packets(&mut pkt_batch, 64) => {
                 if n == 0 {
-                    break;
+                    break HubForwardExit::SessionEnded;
                 }
                 if let Some(tx) = &device_tx {
                     for pkt in pkt_batch.drain(..) {
@@ -86,29 +104,13 @@ pub async fn drive_hub_client_session(
                     Some(pkt) => {
                         let _ = client.send_packet(pkt);
                     }
-                    None => {
-                        local_dev_closed = true;
-                        break;
-                    }
+                    None => break HubForwardExit::DeviceClosed,
                 }
             }
         }
-    }
-
-    let term = if intentional_shutdown {
-        let mut closed = client.close_with_reason().await;
-        closed.reason = HubSessionExitReason::Shutdown;
-        closed
-    } else if local_dev_closed {
-        let mut closed = client.close_with_reason().await;
-        closed.reason = HubSessionExitReason::DeviceClosed;
-        closed
-    } else if let Some(existing) = client.termination() {
-        let _ = client.close_with_reason().await;
-        existing
-    } else {
-        client.wait_for_termination().await
     };
+
+    let term = finish_session(client, end).await;
     let event = hub_termination_json(&term);
     let outcome = hub_termination_to_io_result(&term);
     (term, event, outcome)

@@ -16,7 +16,8 @@ use l2tunnel_hub::{
 };
 use l2tunnel_quic::ClientConfig as QuicClientConfig;
 use l2tunnel_runtime::hub::{
-    HubClientCarrier, HubClientConfig, hub_quic_limits, hub_quic_profile, hub_quic_transport_tuning,
+    HubClient, HubClientCarrier, HubClientConfig, hub_quic_limits, hub_quic_profile,
+    hub_quic_transport_tuning,
 };
 use l2tunnel_vxlan::Vni;
 use std::io;
@@ -444,5 +445,57 @@ impl HubClientFileConfig {
             handshake_timeout: Duration::from_secs(self.handshake_timeout_secs),
             transport_offer,
         })
+    }
+}
+
+/// One complete single or paired configuration, built before acquiring
+/// transport sockets. The optional lane always has an authoritative uplink.
+pub struct HubConnectionPlan {
+    primary: HubClientConfig,
+    downlink: Option<HubClientConfig>,
+}
+
+impl HubClientFileConfig {
+    /// Prepare both lanes together from the same validated profile.
+    pub fn connection_plan(&self, base_dir: &Path) -> io::Result<HubConnectionPlan> {
+        let (primary, downlink) = if self.is_paired() {
+            let (up, down) = self.build_paired_client_configs(base_dir)?;
+            (up, Some(down))
+        } else {
+            (self.build_client_config(base_dir)?, None)
+        };
+        Ok(HubConnectionPlan { primary, downlink })
+    }
+}
+
+impl HubConnectionPlan {
+    /// Establish all configured lanes with the host's standard socket policy.
+    pub async fn connect(self) -> io::Result<HubClient> {
+        #[cfg(unix)]
+        {
+            self.connect_with_socket_protector(None).await
+        }
+        #[cfg(not(unix))]
+        {
+            match self.downlink {
+                Some(downlink) => HubClient::connect_pair(self.primary, downlink).await,
+                None => HubClient::connect(self.primary).await,
+            }
+        }
+    }
+
+    /// Apply socket protection before any outer socket sends or connects.
+    #[cfg(unix)]
+    pub async fn connect_with_socket_protector(
+        self,
+        protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+    ) -> io::Result<HubClient> {
+        match self.downlink {
+            Some(downlink) => {
+                HubClient::connect_pair_with_socket_protector(self.primary, downlink, protector)
+                    .await
+            }
+            None => HubClient::connect_with_socket_protector(self.primary, protector).await,
+        }
     }
 }

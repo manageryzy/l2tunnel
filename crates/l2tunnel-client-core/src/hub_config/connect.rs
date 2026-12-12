@@ -2,7 +2,6 @@
 use super::diagnostics::{assigned_debug_json, hub_termination_json, hub_termination_to_io_result};
 use super::schema::HubClientFileConfig;
 use super::{HubAttachment, HubForwardExit};
-use l2tunnel_runtime::hub::{HubClient, HubSessionExitReason};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -60,13 +59,7 @@ pub async fn run_hub_connect_with_shutdown(
         });
         eprintln!("{connecting}");
         let _ = io::stderr().flush();
-        let connect_res = if file_cfg.is_paired() {
-            let (up_cfg, dn_cfg) = file_cfg.build_paired_client_configs(base_dir)?;
-            HubClient::connect_pair(up_cfg, dn_cfg).await
-        } else {
-            let client_cfg = file_cfg.build_client_config(base_dir)?;
-            HubClient::connect(client_cfg).await
-        };
+        let connect_res = file_cfg.connection_plan(base_dir)?.connect().await;
         let mut client = match connect_res {
             Ok(c) => {
                 backoff = Duration::from_secs(1);
@@ -85,11 +78,7 @@ pub async fn run_hub_connect_with_shutdown(
                     return Err(e);
                 }
                 tokio::select! {
-                    _ = sig_rx.changed() => {
-                        if *sig_rx.borrow() || sig_rx.has_changed().is_err() {
-                            return Ok(());
-                        }
-                    }
+                    _ = sig_rx.wait_for(|stop| *stop) => return Ok(()),
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
@@ -102,42 +91,22 @@ pub async fn run_hub_connect_with_shutdown(
         let _ = io::stdout().flush();
 
         let end = tokio::select! {
-            _ = sig_rx.wait_for(|stop| *stop) => None,
-            exit = local_dev.forward(&mut client, |_| {}) => Some(exit),
+            _ = sig_rx.wait_for(|stop| *stop) => HubForwardExit::Shutdown,
+            exit = local_dev.forward(&mut client, |_| {}) => exit,
         };
-        let dev_eof = end == Some(HubForwardExit::DeviceClosed);
-        let intentional_shutdown = end.is_none();
-        let term = if intentional_shutdown {
-            let mut closed = client.close_with_reason().await;
-            closed.reason = HubSessionExitReason::Shutdown;
-            closed
-        } else if dev_eof {
-            let mut closed = client.close_with_reason().await;
-            closed.reason = HubSessionExitReason::DeviceClosed;
-            closed
-        } else if let Some(existing) = client.termination() {
-            let _ = client.close_with_reason().await;
-            existing
-        } else {
-            client.wait_for_termination().await
-        };
-
+        let term = super::runner::finish_session(client, end).await;
         let disconnected = hub_termination_json(&term);
         eprintln!("{disconnected}");
         let _ = io::stderr().flush();
 
-        if intentional_shutdown {
+        if end == HubForwardExit::Shutdown {
             return Ok(());
         }
-        if dev_eof || !file_cfg.auto_reconnect {
+        if end == HubForwardExit::DeviceClosed || !file_cfg.auto_reconnect {
             return hub_termination_to_io_result(&term);
         }
         tokio::select! {
-            _ = sig_rx.changed() => {
-                if *sig_rx.borrow() || sig_rx.has_changed().is_err() {
-                    return Ok(());
-                }
-            }
+            _ = sig_rx.wait_for(|stop| *stop) => return Ok(()),
             _ = tokio::time::sleep(backoff) => {}
         }
         backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));

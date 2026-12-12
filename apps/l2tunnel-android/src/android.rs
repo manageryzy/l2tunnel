@@ -14,7 +14,7 @@ use l2tunnel_raw_io::{
     ANDROID_RAW_MARK_VALUE, AndroidSocketProtector, PacketIo, RawSocket, android_iptables_binary,
     android_rst_rule_args, open_android_packet_marked,
 };
-use l2tunnel_runtime::hub::{HubClient, HubClientControl, HubSocketProtector};
+use l2tunnel_runtime::hub::{HubClientControl, HubSocketProtector};
 use rustix::net::{
     self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage,
 };
@@ -1609,12 +1609,10 @@ async fn run_hub(
         if *shutdown_rx.borrow() {
             break;
         }
-        let client_cfg = file_cfg.build_client_config(&directory)?;
-        let mut client = match HubClient::connect_with_socket_protector(
-            client_cfg,
-            protector.clone(),
-        )
-        .await
+        let mut client = match file_cfg
+            .connection_plan(&directory)?
+            .connect_with_socket_protector(protector.clone())
+            .await
         {
             Ok(c) => {
                 backoff = Duration::from_secs(1);
