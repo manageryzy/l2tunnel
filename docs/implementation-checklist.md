@@ -242,6 +242,19 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   All 55 existing Hub tests and three new turn tests passed on Linux,
   including closed channels, UDP-only roaming and telemetry boundaries.
 
+* Phase 5, FIX-07. The [offline owner comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity.rs)
+  uses the negotiated Hub UDP geometry, one TAP channel, simulated carrier
+  completion and independent state. Clean and first-source-loss traces match
+  Aligned and Packed admission, per-turn record and feedback bytes, delivery
+  and final drain. Packed retried the same queued head once in each trace.
+  All 61 Hub tests passed locally on Linux. This covers the record boundary
+  before Hub wrapping and sealing. It does not model delayed native writes.
+  For Swift ARQ and FEC, a Common literal carries an additional header byte
+  which an uncompressed Hub receiver delivers as Ethernet data. Both matched
+  controls delivered the original frame. Keep the existing Swift wire path.
+  No production owner was replaced. Reservation, native completion, expiry,
+  multi-peer isolation, resource cost and live mixed-version gates remain open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

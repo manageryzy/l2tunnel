@@ -1482,6 +1482,8 @@ struct StagedEpochState {
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod owner_parity;
 mod record_switch;
 mod tuning;
 
