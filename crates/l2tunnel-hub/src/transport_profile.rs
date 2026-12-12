@@ -268,6 +268,24 @@ pub enum HubDataPlaneMode {
 }
 
 impl HubDataPlaneMode {
+    const fn allowed_by(self, caps: u32) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::SwiftArq | Self::SwiftFec => caps & capabilities::SWIFT_ENGINE != 0,
+            Self::Aligned | Self::Packed => caps & capabilities::LOGICAL_MUX_CATALOG != 0,
+        }
+    }
+
+    const fn allows_compression(self, compression: HubCompression, caps: u32) -> bool {
+        match compression {
+            HubCompression::None => true,
+            HubCompression::Lz4 => {
+                !matches!(self, Self::Aligned | Self::Packed)
+                    && caps & capabilities::LZ4_COMPRESSION != 0
+            }
+        }
+    }
+
     /// Decode wire tag byte.
     pub fn from_wire(byte: u8) -> Result<Self, HubError> {
         match byte {
@@ -743,6 +761,19 @@ pub struct HubNegotiatedProfile {
 }
 
 impl HubNegotiatedProfile {
+    /// Whether this session negotiated the control path and the target record features.
+    pub const fn allows_record_switch(
+        &self,
+        mode: HubDataPlaneMode,
+        compression: HubCompression,
+    ) -> bool {
+        let required = capabilities::LOGICAL_MUX_CATALOG | capabilities::INBAND_CONTROL;
+        self.capabilities & required == required
+            && mode.allowed_by(self.capabilities)
+            && mode.allows_compression(compression, self.capabilities)
+            && (!self.lane_role.is_paired() || self.capabilities & capabilities::PAIRED_LANES != 0)
+    }
+
     /// Deterministically negotiate an authoritative session profile from an optional
     /// client offer, server policy, peer quota cap, and active carrier.
     ///
@@ -842,18 +873,14 @@ impl HubNegotiatedProfile {
             | ActiveCarrier::RawPacket => true,
         };
 
-        let mode = match offer.preferred_mode {
-            HubDataPlaneMode::Aligned | HubDataPlaneMode::Packed
-                if (caps & capabilities::LOGICAL_MUX_CATALOG) != 0 =>
-            {
-                offer.preferred_mode
-            }
-            HubDataPlaneMode::SwiftArq | HubDataPlaneMode::SwiftFec
-                if supports_swift_carrier && (caps & capabilities::SWIFT_ENGINE) != 0 =>
-            {
-                offer.preferred_mode
-            }
-            _ => HubDataPlaneMode::Direct,
+        // The negotiated mask also governs future record transitions on this carrier.
+        if !supports_swift_carrier || caps & capabilities::SWIFT_ENGINE == 0 {
+            caps &= !(capabilities::SWIFT_ENGINE | capabilities::ADAPTIVE_FEC);
+        }
+        let mode = if offer.preferred_mode.allowed_by(caps) {
+            offer.preferred_mode
+        } else {
+            HubDataPlaneMode::Direct
         };
 
         let (tx_mux_channels, rx_mux_channels, mux_mapping) =
@@ -867,7 +894,7 @@ impl HubNegotiatedProfile {
                 (1, 1, HubMuxMapping::Crc32)
             };
 
-        let compression = if (caps & capabilities::LZ4_COMPRESSION) != 0 {
+        let compression = if mode.allows_compression(offer.preferred_compression, caps) {
             offer.preferred_compression
         } else {
             HubCompression::None

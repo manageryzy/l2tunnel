@@ -173,3 +173,142 @@ fn outstanding_swift_data_blocks_prepare_until_confirmed() -> io::Result<()> {
     assert_eq!((a.record_epoch(), b.record_epoch()), (2, 2));
     Ok(())
 }
+
+#[test]
+fn switch_policy_applies_to_catalog_initiator_and_authenticated_prepare() -> io::Result<()> {
+    use HubDataPlaneMode::{Direct, SwiftFec};
+    let swift = HubRecordProfileSpec {
+        mode: SwiftFec,
+        fec_numerator: 1,
+        fec_denominator: 4,
+        ..pair()?.2
+    };
+    let direct = HubRecordProfileSpec {
+        mode: Direct,
+        fec_numerator: 0,
+        ..swift
+    };
+    let policy = HubServerTransportPolicy::default();
+    for (carrier, policy, spec) in [
+        (
+            ActiveCarrier::QuicLike,
+            HubServerTransportPolicy {
+                allow_swift: false,
+                ..policy
+            },
+            swift,
+        ),
+        (ActiveCarrier::HttpsH2, policy, swift),
+        (ActiveCarrier::TcpTls, policy, swift),
+        (
+            ActiveCarrier::Quic,
+            HubServerTransportPolicy {
+                allow_quic_datagram: false,
+                ..policy
+            },
+            swift,
+        ),
+        (
+            ActiveCarrier::QuicLike,
+            HubServerTransportPolicy {
+                allow_lz4: false,
+                ..policy
+            },
+            HubRecordProfileSpec {
+                compression: HubCompression::Lz4,
+                ..direct
+            },
+        ),
+        (
+            ActiveCarrier::QuicLike,
+            HubServerTransportPolicy {
+                allow_record_catalog: false,
+                ..policy
+            },
+            direct,
+        ),
+        (
+            ActiveCarrier::QuicLike,
+            HubServerTransportPolicy {
+                allowed_capabilities: policy.allowed_capabilities & !capabilities::INBAND_CONTROL,
+                ..policy
+            },
+            direct,
+        ),
+    ] {
+        let offer = HubClientOffer {
+            preferred_mode: Direct,
+            ..HubClientOffer::default()
+        };
+        let profile = HubNegotiatedProfile::negotiate(Some(&offer), &policy, 0, carrier, None)
+            .ok_or_else(|| io::Error::other("direct session"))?;
+        let mut a = Pipe::new_with_role(PacketLayer::Ip, Some(profile), 0, true, 0)?;
+        let mut b = Pipe::new_with_role(PacketLayer::Ip, Some(profile), 0, false, 0)?;
+        assert_eq!(
+            a.begin_record_switch(0, 1, spec).err().map(|e| e.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
+        if spec.compression == HubCompression::None {
+            assert!(
+                !HubRecordProfileSpec::default_catalog(&profile)
+                    .iter()
+                    .any(|s| s.mode == spec.mode)
+            );
+        }
+        // Supply an exact digest even for a forbidden target.
+        let mut prepare = vec![TAG_CONTROL];
+        prepare.extend(
+            HubControlMsg::RecordSwitchPrepare {
+                req_id: 1,
+                next_epoch: 2,
+                mode: spec.mode,
+                tx_mux_channels: spec.tx_mux_channels,
+                rx_mux_channels: spec.rx_mux_channels,
+                mux_mapping: spec.mux_mapping,
+                fec_num: spec.fec_numerator,
+                fec_den: spec.fec_denominator,
+                compression: spec.compression,
+                config_digest: spec.config_digest(
+                    PacketLayer::Ip,
+                    profile.device_mtu,
+                    profile.path_mtu,
+                    profile.max_datagram_payload,
+                ),
+            }
+            .encode(),
+        );
+        input(&mut b, 1, &prepare);
+        assert!(!b.switching());
+        assert_eq!(b.record_epoch(), 1);
+        assert!(matches!(
+            HubControlMsg::decode(&control(&mut b, 1)?[1..]),
+            Some(HubControlMsg::RecordSwitchReady {
+                accepted: false,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_target_is_never_silently_rewritten() -> io::Result<()> {
+    let (_, _, aligned) = pair()?;
+    for target in [
+        HubRecordProfileSpec {
+            compression: HubCompression::Lz4,
+            ..aligned
+        },
+        HubRecordProfileSpec {
+            mode: HubDataPlaneMode::Direct,
+            ..aligned
+        },
+        HubRecordProfileSpec {
+            mode: HubDataPlaneMode::SwiftArq,
+            ..aligned
+        },
+    ] {
+        assert!(target.validate().is_err());
+    }
+    Ok(())
+}

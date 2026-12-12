@@ -54,6 +54,13 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   and Hub loopback suite passed (33 tests on Linux). This does not yet prove
   native delivery fences, late Swift isolation or paired atomicity.
 
+* Phase 1, HUB-PAR-03 target policy. [Negotiation](../crates/l2tunnel-hub/src/transport_profile.rs)
+  masks Swift on stream-only carriers. Catalog projection and both switch roles
+  enforce negotiated record and compression capabilities before staging.
+  [Negative cases](../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch_tests.rs)
+  failed before the fix. Linux passed six Hub protocol and 35 Hub runtime tests,
+  including the corrected UDP recovery fixture (also three isolated runs).
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

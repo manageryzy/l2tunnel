@@ -133,19 +133,12 @@ impl HubSessionPipeline {
                 "record switch requires Hub v2",
             ));
         };
-        if prof.capabilities & capabilities::LOGICAL_MUX_CATALOG == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "peer lacks record catalog",
-            ));
-        }
         if self.switching() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "record switch busy",
             ));
         }
-        spec.validate()?;
         let next_epoch = self
             .record_epoch
             .checked_add(1)
@@ -171,7 +164,7 @@ impl HubSessionPipeline {
         prof: HubNegotiatedProfile,
         phase: Phase,
     ) -> io::Result<()> {
-        let target = profile_with_record_spec(prof, spec);
+        let target = spec.checked_target(prof)?;
         let staged = Box::new(build_epoch_state(
             self.layer,
             &target,
@@ -302,8 +295,6 @@ impl HubSessionPipeline {
                 if fresh
                     && !self.switching()
                     && self.record_epoch.checked_add(1) == Some(next_epoch)
-                    && prof.capabilities & capabilities::LOGICAL_MUX_CATALOG != 0
-                    && spec.validate().is_ok()
                     && config_digest
                         == spec.config_digest(
                             self.layer,
