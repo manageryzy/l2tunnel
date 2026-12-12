@@ -2,6 +2,9 @@
 //! onto Hub QUIC (`DATAGRAM` + lock-free control stream), Hub TCP/TLS (coalesced batched
 //! framing), and Hub UDP (sharded workers + live cover switching).
 
+mod turn;
+use turn::{next_command, signaled};
+
 use crate::hub::session_pipeline::{
     HubControlMsg, HubDataCrypto, HubPeerMetrics, HubPipelineEvent, HubRecordProfileSpec,
     HubSessionPipeline, tune_udp_socket_buffers,
@@ -368,6 +371,7 @@ impl SharedPeerTelemetry {
 /// Per-session state tracking active in-band ping / speed tests and pending control RPCs.
 #[derive(Default)]
 pub(crate) struct ControlRpcState {
+    last_telemetry_us: u64,
     next_req_id: u32,
     pending_meters: BTreeMap<u32, oneshot::Sender<io::Result<HubPeerMetrics>>>,
     pending_tune: BTreeMap<u32, oneshot::Sender<io::Result<HubNegotiatedProfile>>>,
@@ -1168,7 +1172,6 @@ pub async fn run_quic_datagram_session<F>(
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
     let mut ctrl_eof_buf = [0u8; 16];
-    let mut last_telemetry_us = 0u64;
     let exit_reason;
     let write_err: Arc<Mutex<Option<io::ErrorKind>>> = Arc::new(Mutex::new(None));
 
@@ -1215,11 +1218,10 @@ pub async fn run_quic_datagram_session<F>(
 
     loop {
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         let mut tx_closed = false;
@@ -1269,8 +1271,7 @@ pub async fn run_quic_datagram_session<F>(
             break;
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             let mut m = pipeline.metrics();
             let q_rtt = quic_rtt_us.load(std::sync::atomic::Ordering::Relaxed);
             if q_rtt > 0 && (m.rtt_micros == 0 || q_rtt < m.rtt_micros) {
@@ -1331,35 +1332,18 @@ pub async fn run_quic_datagram_session<F>(
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = async {
-                if let Some(c) = &mut cancel {
-                    let _ = c.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if cancel.as_ref().is_some_and(|c| *c.borrow()) {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(cancel.as_mut()) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
             eof = ctrl_r.read(&mut ctrl_eof_buf) => {
                 match eof {
@@ -1377,18 +1361,8 @@ pub async fn run_quic_datagram_session<F>(
                     Ok(_) => {}
                 }
             }
-            maybe_cmd = async {
-                if let Some(rx) = &mut cmd_rx {
-                    rx.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut no_roam = |_| Err(io::Error::new(io::ErrorKind::Unsupported, "roam is UDP-only"));
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut no_roam);
-                }
+            cmd = next_command(cmd_rx.as_mut()) => {
+                rpc.command(now_us(), cmd, &mut pipeline, None);
             }
             res = dg_out_tx.reserve(), if tx_backpressured => {
                 if res.is_err() {
@@ -1432,14 +1406,8 @@ pub async fn run_quic_datagram_session<F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut reject_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut reject_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut reject_cover);
             }
             _ = &mut sleep_fut => {}
         }
@@ -1533,7 +1501,6 @@ pub async fn run_stream_session<R, W, F>(
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
-    let mut last_telemetry_us = 0u64;
     let exit_reason;
 
     loop {
@@ -1548,11 +1515,10 @@ pub async fn run_stream_session<R, W, F>(
             break;
         }
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         // Coalesce ready outbound frames into a pooled write buffer without blocking reads.
         // Stage up to 64 frames when the writer queue is empty (clean-link throughput), or
@@ -1604,8 +1570,7 @@ pub async fn run_stream_session<R, W, F>(
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -1624,48 +1589,21 @@ pub async fn run_stream_session<R, W, F>(
             16
         };
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = async {
-                if let Some(c) = &mut cancel {
-                    let _ = c.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if cancel.as_ref().is_some_and(|c| *c.borrow()) {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(cancel.as_mut()) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
-            maybe_cmd = async {
-                if let Some(rx) = &mut cmd_rx {
-                    rx.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut no_roam = |_| Err(io::Error::new(io::ErrorKind::Unsupported, "roam is UDP-only"));
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut no_roam);
-                }
+            cmd = next_command(cmd_rx.as_mut()) => {
+                rpc.command(now_us(), cmd, &mut pipeline, None);
             }
             reserve_res = out_tx.reserve(), if out_tx.capacity() == 0 => {
                 if reserve_res.is_err() {
@@ -1727,14 +1665,8 @@ pub async fn run_stream_session<R, W, F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut reject_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut reject_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut reject_cover);
             }
             _ = &mut sleep_fut => {}
         }
@@ -1785,7 +1717,6 @@ where
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
     let mut tx_pkt_num = 1u32;
-    let mut last_telemetry_us = 0u64;
     let mut cover_decode_errs = 0u64;
     let mut aead_open_errs = 0u64;
     let mut prev_cover: Option<CoverConfig> = None;
@@ -1793,11 +1724,10 @@ where
 
     loop {
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         // Drain ready outbound frames (Swift sources/repairs/feedback + Direct + Control).
         let mut sent = 0usize;
@@ -1829,8 +1759,7 @@ where
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -1839,30 +1768,19 @@ where
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(Some(&mut cancel)) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
@@ -1907,7 +1825,6 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut switch_cb = |new_app: Appearance| -> bool {
                     if let Some(new_cover) = rebuild_cover(new_app, cid.0, client_cid, ssrc.0) {
                         prev_cover = Some(cover);
@@ -1917,12 +1834,7 @@ where
                         false
                     }
                 };
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut switch_cb);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut switch_cb);
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -2029,7 +1941,6 @@ where
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
     let mut pkt_num = 1u32;
-    let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
     let mut prev_cover: Option<CoverConfig> = None;
     let mut retained: Option<RetainedUdpSend> = None;
@@ -2053,12 +1964,9 @@ where
         }
 
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, !recovery.path_unavailable) {
             exit_reason = reason;
             break;
-        }
-        if !recovery.path_unavailable {
-            rpc.drive_speed_generators(now, &mut pipeline);
         }
 
         // 1. Service any retained immutable sealed wire datagram first (never repoll/reseal/extend deadline!).
@@ -2177,8 +2085,7 @@ where
             break;
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
             telemetry.update_flow_recovery(recovery);
         }
@@ -2191,13 +2098,8 @@ where
         let mut wait_dur = if let Some(held) = &retained {
             let target = held.next_retry_us.min(held.deadline_us);
             Duration::from_micros(target.saturating_sub(now).max(500))
-        } else if rpc.has_active_generator() {
-            Duration::from_micros(500)
         } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
+            rpc.wait_duration(now, &pipeline)
         };
         if pipeline.idle_timeout_secs() > 0 {
             wait_dur = wait_dur.min(Duration::from_millis(100));
@@ -2209,21 +2111,12 @@ where
             && retained.is_none();
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            maybe_cmd = cmd_rx.recv() => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut roam_cb = |bind: SocketAddr| {
-                        pending_roam_bind = Some(bind);
-                        Ok(())
-                    };
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
-                }
+            cmd = next_command(Some(&mut cmd_rx)) => {
+                rpc.command(now_us(), cmd, &mut pipeline, Some(&mut pending_roam_bind));
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if admit_native => {
                 if n == 0 {
@@ -2283,7 +2176,6 @@ where
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut switch_cb = |new_app: Appearance| -> bool {
                     if let Some(new_cover) = rebuild_cover(new_app, client_cid, server_cid, server_ssrc) {
                         prev_cover = Some(cover);
@@ -2293,12 +2185,7 @@ where
                         false
                     }
                 };
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut switch_cb);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut switch_cb);
             }
             _ = &mut sleep_fut => {}
         }
@@ -2344,18 +2231,16 @@ where
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
-    let mut last_telemetry_us = 0u64;
     let mut cover_decode_errs = 0u64;
     let mut aead_open_errs = 0u64;
     let exit_reason;
 
     loop {
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         while sent < 128 {
@@ -2380,8 +2265,7 @@ where
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -2390,30 +2274,19 @@ where
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(Some(&mut cancel)) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
@@ -2452,14 +2325,8 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -2506,7 +2373,6 @@ pub async fn run_openvpn_client_session<P>(
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
-    let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
     let exit_reason;
 
@@ -2525,11 +2391,10 @@ pub async fn run_openvpn_client_session<P>(
         }
 
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         while sent < 128 {
@@ -2553,8 +2418,7 @@ pub async fn run_openvpn_client_session<P>(
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -2563,33 +2427,17 @@ pub async fn run_openvpn_client_session<P>(
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            maybe_cmd = cmd_rx.recv() => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut roam_cb = |bind: SocketAddr| {
-                        pending_roam_bind = Some(bind);
-                        Ok(())
-                    };
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
-                }
+            cmd = next_command(Some(&mut cmd_rx)) => {
+                rpc.command(now_us(), cmd, &mut pipeline, Some(&mut pending_roam_bind));
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -2628,14 +2476,8 @@ pub async fn run_openvpn_client_session<P>(
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);
             }
             _ = &mut sleep_fut => {}
         }
@@ -2686,7 +2528,6 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
     let mut ip_id = 1u16;
-    let mut last_telemetry_us = 0u64;
     let mut last_sent_ack = ack;
     let mut last_ack_tx_us = 0u64;
     let mut saw_valid_rx_since_ack = false;
@@ -2694,11 +2535,10 @@ pub async fn run_fake_tcp_packet_session<S, F>(
 
     loop {
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         // When `on_first_valid_rx` is still armed (Hub `--carrier tcp` server waiting for
@@ -2771,8 +2611,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             saw_valid_rx_since_ack = false;
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -2781,14 +2620,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             continue;
         }
 
-        let mut wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let mut wait_dur = rpc.wait_duration(now, &pipeline);
         if on_first_valid_rx.is_none() && saw_valid_rx_since_ack && ack != last_sent_ack {
             wait_dur = wait_dur.min(Duration::from_micros(FAKE_TCP_ACK_INTERVAL_US));
         }
@@ -2796,36 +2628,16 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         tokio::pin!(sleep_fut);
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = async {
-                if let Some(c) = &mut cancel {
-                    let _ = c.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if cancel.as_ref().is_some_and(|c| *c.borrow()) {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(cancel.as_mut()) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
-            maybe_cmd = async {
-                if let Some(rx) = &mut cmd_rx {
-                    rx.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            } => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut no_roam = |_| Err(io::Error::new(io::ErrorKind::Unsupported, "roam is UDP-only"));
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut no_roam);
-                }
+            cmd = next_command(cmd_rx.as_mut()) => {
+                rpc.command(now_us(), cmd, &mut pipeline, None);
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -2873,14 +2685,8 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);
             }
             _ = &mut sleep_fut => {}
         }
@@ -2930,17 +2736,15 @@ where
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
-    let mut last_telemetry_us = 0u64;
     let mut aead_open_errs = 0u64;
     let exit_reason;
 
     loop {
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         while sent < 128 {
@@ -2962,8 +2766,7 @@ where
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -2972,30 +2775,19 @@ where
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            _ = cancel.changed() => {
-                if *cancel.borrow() {
-                    exit_reason = HubSessionExitReason::Cancelled;
-                    break;
-                }
+            _ = signaled(Some(&mut cancel)) => {
+                exit_reason = HubSessionExitReason::Cancelled;
+                break;
             }
             n = ingress_rx.recv_many(&mut rx_batch, 64) => {
                 if n == 0 {
@@ -3030,14 +2822,8 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -3087,7 +2873,6 @@ pub async fn run_udp_obfs_client_session<P>(
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
-    let mut last_telemetry_us = 0u64;
     let mut pending_roam_bind: Option<SocketAddr> = None;
     let exit_reason;
 
@@ -3106,11 +2891,10 @@ pub async fn run_udp_obfs_client_session<P>(
         }
 
         let now = now_us();
-        if let Some(reason) = rpc.check_session(now, &mut pipeline) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
             exit_reason = reason;
             break;
         }
-        rpc.drive_speed_generators(now, &mut pipeline);
 
         let mut sent = 0usize;
         while sent < 128 {
@@ -3136,8 +2920,7 @@ pub async fn run_udp_obfs_client_session<P>(
             }
         }
 
-        if now.saturating_sub(last_telemetry_us) >= 50_000 {
-            last_telemetry_us = now;
+        if rpc.telemetry_due(now) {
             telemetry.update(pipeline.metrics(), pipeline.negotiated());
         }
 
@@ -3146,33 +2929,17 @@ pub async fn run_udp_obfs_client_session<P>(
             continue;
         }
 
-        let wait_dur = if rpc.has_active_generator() {
-            Duration::from_micros(500)
-        } else {
-            pipeline
-                .next_wait_duration(now)
-                .unwrap_or(Duration::from_millis(250))
-                .min(Duration::from_millis(250))
-        };
+        let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    exit_reason = HubSessionExitReason::Shutdown;
-                    break;
-                }
+            _ = signaled(Some(&mut shutdown)) => {
+                exit_reason = HubSessionExitReason::Shutdown;
+                break;
             }
-            maybe_cmd = cmd_rx.recv() => {
-                if let Some(cmd) = maybe_cmd {
-                    let now = now_us();
-                    let mut roam_cb = |bind: SocketAddr| {
-                        pending_roam_bind = Some(bind);
-                        Ok(())
-                    };
-                    rpc.handle_client_cmd(now, cmd, &mut pipeline, &mut roam_cb);
-                }
+            cmd = next_command(Some(&mut cmd_rx)) => {
+                rpc.command(now_us(), cmd, &mut pipeline, Some(&mut pending_roam_bind));
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
@@ -3214,14 +2981,8 @@ pub async fn run_udp_obfs_client_session<P>(
                 for pkt in delivered.drain(..) {
                     let _ = vport.try_send_to_fabric(pkt);
                 }
-                let had_events = !events.is_empty();
                 let mut no_cover = |_| false;
-                for ev in events.drain(..) {
-                    rpc.handle_event(now, ev, &mut pipeline, &mut no_cover);
-                }
-                if had_events {
-                    telemetry.update(pipeline.metrics(), pipeline.negotiated());
-                }
+                rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);
             }
             _ = &mut sleep_fut => {}
         }
@@ -3244,6 +3005,82 @@ mod rpc_tests {
             None,
         );
         HubSessionPipeline::new_with_role(PacketLayer::Ip, prof, 0, true, 0)
+    }
+
+    #[tokio::test]
+    async fn closed_commands_do_not_spin_and_only_true_watches_interrupt() -> io::Result<()> {
+        let (tx, mut rx) = mpsc::channel(1);
+        drop(tx);
+        let (stop, mut shutdown) = watch::channel(false);
+        drop(stop);
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        cancel_tx.send(true).map_err(io::Error::other)?;
+        tokio::select! {
+            biased;
+            _ = next_command(Some(&mut rx)) => return Err(io::Error::other("command EOF selected")),
+            _ = signaled(Some(&mut shutdown)) => return Err(io::Error::other("false shutdown selected")),
+            _ = signaled(None) => return Err(io::Error::other("absent cancellation selected")),
+            _ = signaled(Some(&mut cancel)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => return Err(io::Error::other("cancel starved")),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_turn_accepts_roaming_only_with_udp_socket_owner() -> io::Result<()> {
+        let mut pipe = fixture()?;
+        let mut rpc = ControlRpcState::default();
+        let new_bind = "127.0.0.1:0".parse().map_err(io::Error::other)?;
+        for udp in [false, true] {
+            let mut pending = None;
+            let (reply, rx) = oneshot::channel();
+            rpc.command(
+                0,
+                HubClientCommand::RoamUdp { new_bind, reply },
+                &mut pipe,
+                udp.then_some(&mut pending),
+            );
+            let result = rx.await.map_err(io::Error::other)?;
+            assert_eq!(pending, udp.then_some(new_bind));
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                (!udp).then_some(io::ErrorKind::Unsupported)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn turn_wait_and_telemetry_keep_boundaries_during_recovery() -> io::Result<()> {
+        let mut pipe = fixture()?;
+        let mut rpc = ControlRpcState::default();
+        let idle = Duration::from_millis(250);
+        assert_eq!(
+            rpc.wait_duration(0, &pipe),
+            pipe.next_wait_duration(0).unwrap_or(idle).min(idle)
+        );
+        assert!(!rpc.telemetry_due(49_999));
+        assert!(rpc.telemetry_due(50_000));
+        assert!(!rpc.telemetry_due(50_001));
+        assert!(!rpc.telemetry_due(49_000));
+        assert!(rpc.telemetry_due(100_000));
+        let (reply, _rx) = oneshot::channel();
+        rpc.command(
+            0,
+            HubClientCommand::TunnelSpeedTest {
+                upload: true,
+                duration_ms: 100,
+                reply,
+            },
+            &mut pipe,
+            None,
+        );
+        assert_eq!(rpc.wait_duration(1, &pipe), Duration::from_micros(500));
+        assert!(rpc.begin_turn(1, &mut pipe, false).is_none());
+        assert_eq!(rpc.active_speed.as_ref().map(|s| s.local_bytes), Some(0));
+        assert!(rpc.begin_turn(2, &mut pipe, true).is_none());
+        assert!(rpc.active_speed.as_ref().is_some_and(|s| s.local_bytes > 0));
+        Ok(())
     }
 
     #[test]

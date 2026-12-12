@@ -234,6 +234,14 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   existing Hub runtime cases passed locally, including lane cleanup, failed
   setup, late handshakes, roaming, pairing and forwarding.
 
+* Phase 4, FIX-07. Nine Hub runners now share [turn scheduling](../crates/l2tunnel-runtime/src/hub/session_runner/turn.rs)
+  for liveness, generation, wait bounds, telemetry and event dispatch.
+  Optional command and watch channels stop polling on closure, while a true
+  stop signal terminates the session. UDP retains roam and pending sends.
+  Carrier-specific batching, readiness, ACK and recovery rules remain local.
+  All 55 existing Hub tests and three new turn tests passed on Linux,
+  including closed channels, UDP-only roaming and telemetry boundaries.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
