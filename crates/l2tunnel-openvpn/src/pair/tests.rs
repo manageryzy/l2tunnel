@@ -224,21 +224,10 @@ async fn actual_paired_udp_ipv4_loss_and_ipv6_integrity_transfer_both_bulk_direc
         // Quiesce only these paths, then prove prior USER/held ownership drained
         // plus control ARQ/bridge/output ownership, within the original transfer
         // deadline before starting the unchanged close.
-        for path in &paths {
-            path.quiesce();
-        }
-        tokio::time::timeout_at(transfer_deadline, async {
-            loop {
-                let mut drained = paths.iter().all(crate::test_wire::Observer::drained);
-                for lane in &lanes {
-                    drained &= lane.modify(|s| Ok(s.data_drained))?;
-                }
-                if drained {
-                    return Ok::<_, Error>(());
-                }
-                tokio::time::sleep(configs[0].poll_interval).await;
-            }
-        })
+        tokio::time::timeout_at(
+            transfer_deadline,
+            crate::test_wire::quiesce_and_drain(&paths, &lanes, configs[0].poll_interval),
+        )
         .await??;
         eprintln!(
             "PAIR_TRANSFER_QUIESCED host={host} dropped={} dropped_user_sources={} held_control_bridge_outputs_released={} recovery_drained=true",

@@ -50,6 +50,29 @@ impl Observer {
             && !self.0.held.load(Ordering::Acquire)
     }
 }
+
+/// End faults on these test sockets only. The caller retains the original
+/// transfer deadline, including recovery of already delayed or lost packets.
+pub(crate) async fn quiesce_and_drain(
+    paths: &[Observer],
+    lanes: &[Arc<crate::runtime::Shared>],
+    poll_interval: Duration,
+) -> Result<(), crate::Error> {
+    for path in paths {
+        path.quiesce();
+    }
+    loop {
+        let mut drained = paths.iter().all(Observer::drained);
+        for lane in lanes {
+            drained &= lane.modify(|s| Ok(s.data_drained))?;
+        }
+        if drained {
+            return Ok(());
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
 static PLANS: OnceLock<Mutex<BTreeMap<SocketAddr, Plan>>> = OnceLock::new();
 static DROPPED: OnceLock<Mutex<BTreeMap<SocketAddr, usize>>> = OnceLock::new();
 pub(crate) fn dropped(address: SocketAddr) -> io::Result<usize> {

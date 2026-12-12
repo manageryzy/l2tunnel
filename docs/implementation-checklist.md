@@ -169,6 +169,13 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   is preserved in `work/common-hub-migration-20261212/check-inventory.log`.
   Native Android lifecycle qualification remains open.
 
+* Phase 0 follow-up, FIX-07. The [single and paired OpenVPN recovery fixtures](modules/standalone-openvpn-runtime.md#snapshot15-close-investigation)
+  now share the same drain witness. Both test paths stop injecting new
+  faults after exact transfer, while the separate final-ACK loss tests
+  retain the original close bounds. Linux passed strict package Clippy and
+  65 OpenVPN library tests. This does not qualify clean close under arbitrary
+  ongoing loss.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

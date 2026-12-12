@@ -272,19 +272,19 @@ async fn small_output_retry_delivers_same_packet_and_owner_drop_revokes_handles(
 #[tokio::test]
 async fn actual_runtime_recovers_independent_packets_under_bounded_path_impairments() -> TestResult
 {
-    let (a, b, _) = pair(Protection::ChaCha20Poly1305, |cfg| {
-        assert!(
-            crate::test_wire::install(cfg.bootstrap.path.client, crate::test_wire::Mode::Impaired)
-                .is_ok()
-        );
-        assert!(
-            crate::test_wire::install(cfg.bootstrap.path.server, crate::test_wire::Mode::Impaired)
-                .is_ok()
-        );
+    let mut paths = Vec::new();
+    let (a, b, cfg) = pair(Protection::ChaCha20Poly1305, |cfg| {
+        for addr in [cfg.bootstrap.path.client, cfg.bootstrap.path.server] {
+            paths.push(crate::test_wire::install_observed(
+                addr,
+                crate::test_wire::Mode::Impaired,
+            ));
+        }
         cfg.inactivity_timeout = Duration::from_secs(5);
         cfg.heartbeat_interval = Duration::from_millis(200);
     })
     .await?;
+    let paths = paths.into_iter().collect::<Result<Vec<_>, _>>()?;
     let (ac, at, mut ar) = a.split();
     let (bc, bt, mut br) = b.split();
     timeout(Duration::from_secs(10), async {
@@ -317,7 +317,17 @@ async fn actual_runtime_recovers_independent_packets_under_bounded_path_impairme
                 }
                 Ok::<_, Error>(())
             },
+        )?;
+        // Qualify exact impaired transfer and witnessed recovery before
+        // clean close. Final-ACK loss has its own bounded close tests.
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|path| path.dropped_user() > 0));
+        crate::test_wire::quiesce_and_drain(
+            &paths,
+            &[ac.shared.clone(), bc.shared.clone()],
+            cfg.poll_interval,
         )
+        .await
     })
     .await??;
     assert!(ac.status()?.discarded_datagrams > 0 && bc.status()?.discarded_datagrams > 0);

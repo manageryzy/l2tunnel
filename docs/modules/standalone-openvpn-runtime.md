@@ -353,3 +353,13 @@ loss table retains its 160ms profile and additionally requires explicit failure 
 the default five-second bound. Neither the positive fixture nor isolated passing
 runs explain away the historical failures or promise clean shutdown under arbitrary
 continuing loss.
+
+The 2026-12-12 Common and Hub migration check reproduced finite exhaustion in
+the single-lane impaired transfer fixture. Both receivers verified all 112
+payloads. Final control activity at 2.219 seconds of close age left less than
+3.009 seconds before the five-second deadline. Five isolated replays of the
+same binary passed. Both positive fixtures now use the same test-only drain
+observer. The single-lane test requires drops on both paths, exact transfer
+and witnessed recovery within its original ten seconds before clean close.
+The production deadline and the separate final-ACK loss cases are unchanged.
+All 65 OpenVPN library tests passed locally on Linux after this change.
