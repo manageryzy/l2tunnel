@@ -12,6 +12,41 @@ import java.io.IOException
 
 class LocalApiV5CodecTest {
     @Test
+    fun tuningRequiresExplicitSettingsAndBoundsTheCatalog() {
+        val row = JSONObject("""{"repair":"off","device_mtu":1500,"path_mtu":1500}""")
+        val rows = org.json.JSONArray().put(row)
+        val tuning = JSONObject().put("entries", rows)
+        val reply = JSONObject().put("ok", true).put("tuning", tuning)
+        assertEquals(null, LocalApiV5Codec.parseTuning(reply))
+        tuning.put("current", row)
+        assertEquals(1, LocalApiV5Codec.parseTuning(reply)?.entries?.size)
+        rows.put(JSONObject("""{"repair":"off","device_mtu":1500}"""))
+        assertEquals(null, LocalApiV5Codec.parseTuning(reply))
+        rows.put(1, row)
+        repeat(62) { rows.put(row) }
+        assertEquals(64, LocalApiV5Codec.parseTuning(reply)?.entries?.size)
+        rows.put(row)
+        assertEquals(null, LocalApiV5Codec.parseTuning(reply))
+    }
+
+    @Test
+    fun changeRefusalsAndIncompleteRepliesAreErrors() {
+        val reply = JSONObject().put("code", "peer_refused").put("ok", false)
+        assertEquals("peer_refused", runCatching { LocalApiV5Codec.requireChangeReply(reply) }.exceptionOrNull()?.message)
+        assertTrue(runCatching { LocalApiV5Codec.requireChangeReply(JSONObject().put("ok", true)) }.isFailure)
+        reply.put("code", "accepted").put("ok", true)
+        assertEquals("accepted", LocalApiV5Codec.requireChangeReply(reply))
+    }
+
+    @Test
+    fun hubRateWithFractionalBytesCannotBecomeAnImplicitBudget() {
+        val hub = JSONObject().put("rate_budget_bps", 1_000_001)
+        val status = JSONObject().put("observation", JSONObject().put("hub", hub))
+        val view = LocalApiV5Codec.parseStatus(JSONObject().put("status", status).put("ok", true))
+        assertEquals(null, view.sendRateBytesPerSec)
+    }
+
+    @Test
     fun noLiveUdpChoiceMeansNoSwitch() {
         val reply = JSONObject(
             """{"ok":true,"carrier_switch":{"current_carrier":"tcp","choices":[

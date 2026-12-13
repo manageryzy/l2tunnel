@@ -257,7 +257,7 @@ class AndroidUiCoreTest {
         val tuning = LocalApiV5Codec.parseTuning(tuningReply)
         assertNotNull(tuning)
         assertEquals("1/4", tuning?.current?.repair)
-        assertEquals(listOf("off", "1/8", "1/4"), tuning?.repairChoices)
+        assertEquals(listOf("off", "1/4"), tuning?.entries?.map { it.repair })
 
         val testReply = JSONObject(
             """

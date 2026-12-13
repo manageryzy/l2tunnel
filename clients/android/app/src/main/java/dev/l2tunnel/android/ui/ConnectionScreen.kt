@@ -25,7 +25,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,10 +34,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.l2tunnel.android.AndroidVpnProfile
+import dev.l2tunnel.android.LIVE_RATE_RANGE
 import dev.l2tunnel.android.TuningSettingSnapshot
 import dev.l2tunnel.android.VpnUiState
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionScreen(
     state: VpnUiState,
@@ -51,10 +51,13 @@ fun ConnectionScreen(
 ) {
     val scroll = rememberScrollState()
     val connected = state.running && state.phase == "connected"
-    val ratePresetsMbps = listOf(10, 50, 100, 200, 500, 1000)
-    var selectedRateMbps by remember(state.sendRateBytesPerSec) {
-        val currentMbps = ((state.sendRateBytesPerSec ?: 12_500_000L) * 8L / 1_000_000L).toInt()
-        mutableIntStateOf(ratePresetsMbps.minByOrNull { kotlin.math.abs(it - currentMbps) } ?: 100)
+    val protocol: @Composable () -> Unit = {
+        UdpCoverSwitchCard(state, connected, onSwitchCover)
+        LiveTuningCard(state, connected, onTuningSwitch)
+    }
+    val speed: @Composable () -> Unit = {
+        SpeedBudgetCard(state, connected, onRateBudgetSet)
+        TunnelTestCard(state, connected, onTestPing, onTestSpeed, onTestCancel)
     }
 
     Column(
@@ -81,58 +84,13 @@ fun ConnectionScreen(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Top,
             ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    UdpCoverSwitchCard(state = state, connected = connected, onSwitchCover = onSwitchCover)
-                    LiveTuningCard(state = state, connected = connected, onTuningSwitch = onTuningSwitch)
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    SpeedBudgetCard(
-                        state = state,
-                        connected = connected,
-                        ratePresetsMbps = ratePresetsMbps,
-                        selectedRateMbps = selectedRateMbps,
-                        onSelectRate = { mbps ->
-                            selectedRateMbps = mbps
-                            val bps = mbps.toLong() * 1_000_000L / 8L
-                            onRateBudgetSet(bps, bps)
-                        },
-                    )
-                    TunnelTestCard(
-                        state = state,
-                        connected = connected,
-                        onTestPing = onTestPing,
-                        onTestSpeed = onTestSpeed,
-                        onTestCancel = onTestCancel,
-                    )
-                }
+                val spacing = Arrangement.spacedBy(12.dp)
+                Column(Modifier.weight(1f), verticalArrangement = spacing) { protocol() }
+                Column(Modifier.weight(1f), verticalArrangement = spacing) { speed() }
             }
         } else {
-            UdpCoverSwitchCard(state = state, connected = connected, onSwitchCover = onSwitchCover)
-            LiveTuningCard(state = state, connected = connected, onTuningSwitch = onTuningSwitch)
-            SpeedBudgetCard(
-                state = state,
-                connected = connected,
-                ratePresetsMbps = ratePresetsMbps,
-                selectedRateMbps = selectedRateMbps,
-                onSelectRate = { mbps ->
-                    selectedRateMbps = mbps
-                    val bps = mbps.toLong() * 1_000_000L / 8L
-                    onRateBudgetSet(bps, bps)
-                },
-            )
-            TunnelTestCard(
-                state = state,
-                connected = connected,
-                onTestPing = onTestPing,
-                onTestSpeed = onTestSpeed,
-                onTestCancel = onTestCancel,
-            )
+            protocol()
+            speed()
         }
     }
 }
@@ -189,7 +147,6 @@ private fun UdpCoverSwitchCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LiveTuningCard(
     state: VpnUiState,
@@ -207,79 +164,40 @@ private fun LiveTuningCard(
                 fontWeight = FontWeight.SemiBold,
             )
             val tuning = state.tuning
-            if (tuning == null || tuning.entries.isEmpty()) {
-                Text(
-                    text = if (connected) {
-                        "No live-tuning catalog entries reported for this session (add tune_repair in the profile)."
-                    } else {
-                        "Available while connected to a tunable Swift profile."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                val cur = tuning.current ?: tuning.entries.first()
-                Text(
-                    text = "Current: repair=${cur.repair} · Internal MTU=${cur.deviceMtu} B · Capsule MTU=${cur.pathMtu} B" +
-                        if (cur.deviceMtu > cur.pathMtu) " (Segmented: Internal > Capsule)" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (cur.deviceMtu > cur.pathMtu) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text("FEC repair ratio", style = MaterialTheme.typography.labelMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    tuning.repairChoices.forEach { repair ->
-                        val target = tuning.entries.firstOrNull {
-                            it.repair == repair && it.deviceMtu == cur.deviceMtu && it.pathMtu == cur.pathMtu
-                        } ?: tuning.entries.firstOrNull {
-                            it.repair == repair && it.deviceMtu == cur.deviceMtu
-                        } ?: tuning.entries.firstOrNull { it.repair == repair }
-                        FilterChip(
-                            modifier = Modifier.testTag(UiTestTags.repairChip(repair)),
-                            selected = cur.repair == repair,
-                            enabled = connected && target != null,
-                            onClick = { if (target != null) onTuningSwitch(target) },
-                            label = { Text(repair) },
-                        )
-                    }
-                }
-                if (tuning.deviceMtuChoices.size > 1) {
-                    Text("Internal TUN MTU", style = MaterialTheme.typography.labelMedium)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        tuning.deviceMtuChoices.forEach { mtu ->
-                            val target = tuning.entries.firstOrNull {
-                                it.repair == cur.repair && it.deviceMtu == mtu && it.pathMtu == cur.pathMtu
-                            } ?: tuning.entries.firstOrNull {
-                                it.repair == cur.repair && it.deviceMtu == mtu
-                            } ?: tuning.entries.firstOrNull { it.deviceMtu == mtu }
-                            FilterChip(
-                                modifier = Modifier.testTag(UiTestTags.deviceMtuChip(mtu)),
-                                selected = cur.deviceMtu == mtu,
-                                enabled = connected && target != null,
-                                onClick = { if (target != null) onTuningSwitch(target) },
-                                label = { Text("$mtu B") },
-                            )
-                        }
-                    }
-                }
-                if (tuning.pathMtuChoices.size > 1) {
-                    Text("Capsule / Path MTU (outer wire cap)", style = MaterialTheme.typography.labelMedium)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        tuning.pathMtuChoices.forEach { pmtu ->
-                            val target = tuning.entries.firstOrNull {
-                                it.repair == cur.repair && it.deviceMtu == cur.deviceMtu && it.pathMtu == pmtu
-                            } ?: tuning.entries.firstOrNull {
-                                it.repair == cur.repair && it.pathMtu == pmtu
-                            } ?: tuning.entries.firstOrNull { it.pathMtu == pmtu }
-                            FilterChip(
-                                modifier = Modifier.testTag(UiTestTags.pathMtuChip(pmtu)),
-                                selected = cur.pathMtu == pmtu,
-                                enabled = connected && target != null,
-                                onClick = { if (target != null) onTuningSwitch(target) },
-                                label = { Text("$pmtu B") },
-                            )
-                        }
-                    }
-                }
+            val current = tuning?.current
+            if (!connected || current == null || tuning.entries.none { it != current }) {
+                Text(if (connected) "No live tuning changes available." else "Connect to see tuning choices.")
+                return@Column
+            }
+            var pending by remember(tuning) { mutableStateOf<TuningSettingSnapshot>(current) }
+            Text(
+                "Active repair ${current.repair} · Internal MTU ${current.deviceMtu} B · Path MTU ${current.pathMtu} B",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (current.deviceMtu > current.pathMtu) {
+                Text("Segmented · Internal MTU exceeds path MTU", style = MaterialTheme.typography.bodySmall)
+            }
+            val choices = tuning.entries + current
+            ChoiceChips("FEC repair ratio", choices.map { it.repair }, pending.repair, UiTestTags::repairChip) {
+                pending = pending.copy(repair = it)
+            }
+            ChoiceChips("Internal MTU (bytes)", choices.map { it.deviceMtu }.sorted(), pending.deviceMtu, UiTestTags::deviceMtuChip) {
+                pending = pending.copy(deviceMtu = it)
+            }
+            ChoiceChips("Capsule / path MTU (bytes)", choices.map { it.pathMtu }.sorted(), pending.pathMtu, UiTestTags::pathMtuChip) {
+                pending = pending.copy(pathMtu = it)
+            }
+            val valid = pending in tuning.entries
+            if (pending != current && !valid) {
+                Text("This combination is unavailable. Choose another setting or reset.")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    modifier = Modifier.testTag(UiTestTags.TUNING_APPLY),
+                    enabled = pending != current && valid,
+                    onClick = { onTuningSwitch(pending) },
+                ) { Text("Apply tuning") }
+                OutlinedButton(enabled = pending != current, onClick = { pending = current }) { Text("Reset") }
             }
         }
     }
@@ -287,40 +205,72 @@ private fun LiveTuningCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun <T> ChoiceChips(
+    heading: String,
+    choices: List<T>,
+    selected: T?,
+    tag: (T) -> String,
+    onSelect: (T) -> Unit,
+) {
+    val unique = choices.distinct()
+    if (unique.size < 2) return
+    Text(heading, style = MaterialTheme.typography.labelMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        unique.forEach { value ->
+            FilterChip(
+                modifier = Modifier.testTag(tag(value)),
+                selected = selected == value,
+                onClick = { onSelect(value) },
+                label = { Text(value.toString()) },
+            )
+        }
+    }
+}
+
+@Composable
 private fun SpeedBudgetCard(
     state: VpnUiState,
     connected: Boolean,
-    ratePresetsMbps: List<Int>,
-    selectedRateMbps: Int,
-    onSelectRate: (Int) -> Unit,
+    onRateBudgetSet: (Long, Long) -> Unit,
 ) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "Live Wire Speed Budget",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            val curSend = state.sendRateBytesPerSec?.let { Formatters.rateBits(it * 8.0) } ?: "—"
-            val curRecv = state.receiveRateBytesPerSec?.let { Formatters.rateBits(it * 8.0) } ?: "—"
-            Text(
-                text = "Effective TX / RX budget: $curSend / $curRecv",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ratePresetsMbps.forEach { mbps ->
-                    FilterChip(
-                        modifier = Modifier.testTag(UiTestTags.ratePresetChip(mbps)),
-                        selected = selectedRateMbps == mbps,
-                        enabled = connected,
-                        onClick = { onSelectRate(mbps) },
-                        label = { Text("$mbps Mbps") },
-                    )
-                }
+            Text("Live Wire Speed Budget", style = MaterialTheme.typography.titleMedium)
+            if (!connected) {
+                Text("Connect to adjust speed budgets.")
+                return@Column
+            }
+            val send = state.sendRateBytesPerSec
+            val receive = state.receiveRateBytesPerSec
+            var up by remember(send, receive) { mutableStateOf(send) }
+            var down by remember(send, receive) { mutableStateOf(receive) }
+            fun rate(bytes: Long?) = bytes?.let { Formatters.rateBits(it * 8.0) } ?: "—"
+            Text("Effective TX / RX budget ${rate(send)} / ${rate(receive)}", style = MaterialTheme.typography.bodySmall)
+            val presets = listOf(10L, 50L, 100L, 200L, 500L, 1000L)
+            fun preset(bytes: Long?) = presets.firstOrNull { it * 125_000L == bytes }
+            ChoiceChips("Upload (Mbit/s)", presets, preset(up), UiTestTags::uploadChip) { up = it * 125_000L }
+            ChoiceChips("Download (Mbit/s)", presets, preset(down), UiTestTags::downloadChip) { down = it * 125_000L }
+            val changed = up != send || down != receive
+            val tx = up
+            val rx = down
+            val valid = tx != null && rx != null && tx in LIVE_RATE_RANGE && rx in LIVE_RATE_RANGE
+            if (!valid) Text("Select a budget for each direction without a usable rate.")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    modifier = Modifier.testTag(UiTestTags.BUDGET_APPLY),
+                    enabled = changed && valid,
+                    onClick = { if (tx != null && rx != null) onRateBudgetSet(tx, rx) },
+                ) { Text("Apply budget") }
+                OutlinedButton(
+                    enabled = changed,
+                    onClick = {
+                        up = send
+                        down = receive
+                    },
+                ) { Text("Reset") }
             }
         }
     }

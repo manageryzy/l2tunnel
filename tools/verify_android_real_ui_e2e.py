@@ -210,6 +210,29 @@ def wait_ui_text(dev: str, needle: str, timeout_s: float = 15.0, *, exact: bool 
     return False
 
 
+def tap_connection_control(dev: str, tag: str) -> None:
+    """Reach a lower control on a narrow or landscape Connection screen."""
+    for attempt in range(4):
+        if tap_tag(dev, tag, retries=2):
+            return
+        if attempt == 3:
+            break
+        bounds = [node["bounds"] for node in dump_ui_nodes(dev)]
+        if not bounds:
+            break
+        x = max(box[2] for box in bounds) // 2
+        height = max(box[3] for box in bounds)
+        adb(dev, "shell", "input", "swipe", str(x), str(height * 3 // 4), str(x), str(height // 2), "300")
+    raise AssertionError(f"Connection control unavailable ({tag})")
+
+
+def apply_capsule_mtu(dev: str) -> None:
+    tap_connection_control(dev, "l2t_path_mtu_1300")
+    tap_connection_control(dev, "l2t_tuning_apply")
+    if not wait_ui_text(dev, "Internal MTU 1500 B · Path MTU 1300 B", timeout_s=8.0):
+        raise AssertionError("The active session did not confirm the 1500/1300 MTUs")
+
+
 def wait_server_phase(sock: Path, wanted: str, timeout_s: float = 20.0) -> tuple[bool, dict]:
     deadline = time.monotonic() + timeout_s
     last = {}
@@ -630,16 +653,11 @@ def main() -> int:
         time.sleep(1.0)
         screencap(dev, shots / "05_connection_tab.png")
 
-        cover_labels = [
-            ("quic-like", "QUIC-like"),
-            ("media-like", "Media-like"),
-            ("tls-like", "TLS-like"),
-        ]
-        for cover_id, btn_label in cover_labels:
-            if cover_id != "quic-like":
-                tapped = tap_text(dev, btn_label, exact=True)
-                time.sleep(2.2)
-                assert tapped, f"Failed to tap cover {btn_label}"
+        for cover_id in ("quic-like", "media-like", "tls-like"):
+            if cover_id != "quic-like" and not tap_tag(dev, f"l2t_cover_{cover_id}"):
+                raise AssertionError(f"Failed to tap cover {cover_id}")
+            if not wait_ui_text(dev, f"Active {cover_id} ·"):
+                raise AssertionError(f"Cover {cover_id} was not confirmed")
             p = android_ping(dev, SRV_IP, count=6, size=56)
             dl_mbps = run_tunnel_speed(srv_sock, "download", streams=4, seconds=3)
             ul_mbps = run_tunnel_speed(srv_sock, "upload", streams=4, seconds=3)
@@ -658,12 +676,10 @@ def main() -> int:
             assert p["ok"] and p["loss_pct"] == 0.0 and dl_mbps and dl_mbps > 0, f"Cover {cover_id} failed: {row}"
 
         # Switch back to quic-like, then live-switch Capsule MTU to 1300 B (Internal 1500 > Capsule 1300!) in real UI!
-        tap_text(dev, "QUIC-like", exact=True)
-        time.sleep(2.0)
-        cap_1300_tap = tap_text(dev, "1300 B", exact=True)
-        time.sleep(2.5)
-        seg_badge = wait_ui_text(dev, "Segmented: Internal > Capsule", timeout_s=8.0)
-        time.sleep(1.0)
+        if not tap_tag(dev, "l2t_cover_quic-like") or not wait_ui_text(dev, "Active quic-like ·"):
+            raise AssertionError("Could not restore quic-like before tuning")
+        apply_capsule_mtu(dev)
+        seg_badge = wait_ui_text(dev, "Segmented · Internal MTU exceeds path MTU", timeout_s=8.0)
         screencap(dev, shots / "06_connection_internal_gt_capsule.png")
         p_seg = android_ping(dev, SRV_IP, count=6, size=1472, df=True)
         dl_seg = run_tunnel_speed(srv_sock, "download", streams=4, seconds=3)
@@ -680,17 +696,18 @@ def main() -> int:
             "tunnel_ul_mbps": ul_seg,
         })
         receipt["steps"]["live_capsule_mtu_1300"] = {
-            "chip_tapped": cap_1300_tap,
+            "chip_tapped": True,
+            "active_mtu_confirmed": True,
             "segmented_badge_visible": seg_badge,
             "ping_1500b_df_ok": p_seg["ok"],
             "tunnel_dl_mbps": dl_seg,
             "tunnel_ul_mbps": ul_seg,
         }
         print(f"    [live 1500>1300] badge={seg_badge} 1500B_DF_ping={p_seg['ok']} DL={dl_seg} Mbps UL={ul_seg} Mbps", flush=True)
-        assert cap_1300_tap and seg_badge and p_seg["ok"] and dl_seg and dl_seg > 0, "Live 1500>1300 switch failed"
+        assert seg_badge and p_seg["ok"] and dl_seg and dl_seg > 0, "Live 1500>1300 switch failed"
 
         # Run in-process Ping Test button in real UI
-        tap_text(dev, "Ping Test", exact=True)
+        tap_connection_control(dev, "l2t_test_ping_btn")
         time.sleep(2.5)
         screencap(dev, shots / "07_connection_ping_test.png")
 

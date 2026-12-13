@@ -149,8 +149,8 @@ class L2TunnelVpnService : VpnService() {
             }
             ACTION_TUNE_SWITCH -> {
                 val repair = intent.getStringExtra(EXTRA_TUNE_REPAIR) ?: return START_STICKY
-                val devMtu = intent.getIntExtra(EXTRA_TUNE_DEV_MTU, 1500)
-                val pathMtu = intent.getIntExtra(EXTRA_TUNE_PATH_MTU, 1500)
+                val devMtu = intent.getIntExtra(EXTRA_TUNE_DEV_MTU, 0)
+                val pathMtu = intent.getIntExtra(EXTRA_TUNE_PATH_MTU, 0)
                 triggerTuningSwitch(TuningSettingSnapshot(repair, devMtu, pathMtu))
                 return START_STICKY
             }
@@ -504,10 +504,12 @@ class L2TunnelVpnService : VpnService() {
                         val st = client.status()
                         val m = try { client.metrics() } catch (_: Exception) { null }
                         val c = try { client.carrierShow() } catch (_: Exception) { null }
-                        val tuning = if (st.phase == "connected" && (pollTick % 3 == 0 || _uiState.value.tuning == null)) {
-                            try { client.tuningGet() } catch (_: Exception) { _uiState.value.tuning }
-                        } else {
-                            _uiState.value.tuning
+                        val connected = st.ok && st.phase == "connected"
+                        val tuning = when {
+                            !connected -> null
+                            pollTick % 3 == 0 || _uiState.value.tuning == null ->
+                                try { client.tuningGet() } catch (_: Exception) { null }
+                            else -> _uiState.value.tuning
                         }
                         val testState = if (_uiState.value.tunnelTest?.state == "running" || pollTick % 4 == 0) {
                             try { client.testGet() } catch (_: Exception) { _uiState.value.tunnelTest }
@@ -562,7 +564,7 @@ class L2TunnelVpnService : VpnService() {
                         )
                         val updatedHistory = (_uiState.value.history + sample).takeLast(MAX_HISTORY_SAMPLES)
                         val headline = formatHeadline(st)
-                        val connected = st.ok && st.phase == "connected"
+                        if (sessionToken.get() != token || !active.get()) return@launch
                         val effectiveCover = when {
                             !connected -> null
                             c != null -> c.currentCover
@@ -600,8 +602,8 @@ class L2TunnelVpnService : VpnService() {
                                 txBytesPerSec = txBps,
                                 rxPacketsPerSec = rxPps,
                                 rttMicros = m?.rttMicros ?: currentState.rttMicros,
-                                sendRateBytesPerSec = st.sendRateBytesPerSec ?: currentState.sendRateBytesPerSec,
-                                receiveRateBytesPerSec = st.receiveRateBytesPerSec ?: currentState.receiveRateBytesPerSec,
+                                sendRateBytesPerSec = if (connected) st.sendRateBytesPerSec else null,
+                                receiveRateBytesPerSec = if (connected) st.receiveRateBytesPerSec else null,
                                 profileName = profile.profileDir.name,
                                 recoveryAttempt = st.recovery?.attempt ?: 0,
                                 recoveryMaxAttempts = st.recovery?.maxAttempts ?: 0,
@@ -614,8 +616,16 @@ class L2TunnelVpnService : VpnService() {
                         )
                         updateNotification(listOfNotNull(headline, effectiveCover ?: effectiveCarrier).joinToString(" · "))
                     } catch (e: Exception) {
-                        if (sessionToken.get() == token && _uiState.value.availableCovers.isNotEmpty()) {
-                            publishState(_uiState.value.copy(availableCovers = emptySet(), coverRefusal = null))
+                        if (sessionToken.get() == token && active.get()) {
+                            publishState(
+                                _uiState.value.copy(
+                                    availableCovers = emptySet(),
+                                    coverRefusal = null,
+                                    tuning = null,
+                                    sendRateBytesPerSec = null,
+                                    receiveRateBytesPerSec = null,
+                                ),
+                            )
                         }
                         pollFailures += 1
                         if (pollFailures <= 3 || pollFailures % 10 == 0) {
@@ -662,31 +672,30 @@ class L2TunnelVpnService : VpnService() {
     }
 
     private fun triggerTuningSwitch(setting: TuningSettingSnapshot) {
-        val client = apiClient ?: return
-        serviceScope.launch {
-            try {
-                val reply = client.tuningSwitch(setting)
-                val code = reply.optString("code", "ok")
-                appendEvent("android", "Live tuning ${setting.repair} MTU=${setting.deviceMtu}: $code")
-            } catch (e: Exception) {
-                appendEvent("android", "Live tuning switch failed: ${e.message}")
-            }
+        val tuning = _uiState.value.tuning ?: return
+        if (setting == tuning.current || setting !in tuning.entries) return
+        requestChange("Tuning ${setting.repair} MTU ${setting.deviceMtu}/${setting.pathMtu}") {
+            it.tuningSwitch(setting)
         }
     }
 
-    private fun triggerRateBudget(sendBps: Long, recvBps: Long) {
+    private fun triggerRateBudget(sendBytes: Long, receiveBytes: Long) {
+        if (sendBytes !in LIVE_RATE_RANGE || receiveBytes !in LIVE_RATE_RANGE) return
+        requestChange("Budget $sendBytes/$receiveBytes B/s") { it.rateBudgetSet(sendBytes, receiveBytes) }
+    }
+
+    private fun requestChange(label: String, change: (LocalApiV5Client) -> String) {
+        val token = sessionToken.get()
         val client = apiClient ?: return
+        fun current() = sessionToken.get() == token && active.get() && apiClient === client
         serviceScope.launch {
-            try {
-                val reply = client.rateBudgetSet(sendBps, recvBps)
-                val code = reply.optString("code", "ok")
-                appendEvent(
-                    "android",
-                    "Speed budget ${sendBps * 8 / 1_000_000}/${recvBps * 8 / 1_000_000} Mbit/s: $code",
-                )
+            if (!current() || _uiState.value.phase != "connected") return@launch
+            val message = try {
+                "$label request returned ${change(client)}"
             } catch (e: Exception) {
-                appendEvent("android", "Speed budget update failed: ${e.message}")
+                "$label request failed (${e.message})"
             }
+            if (current()) appendEvent("android", message)
         }
     }
 

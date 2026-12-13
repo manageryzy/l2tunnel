@@ -220,6 +220,31 @@ class ComposeUiFlowsTest {
     }
 
     @Test
+    fun wideHubBudgetPreservesExactDownloadAndTracksOnlyEffectiveRates() {
+        val budgets = mutableListOf<Pair<Long, Long>>()
+        composeRule.setContent {
+            L2TunnelTheme {
+                ConnectionScreen(
+                    state = VpnUiState(
+                        running = true, phase = "connected", hubSession = true,
+                        sendRateBytesPerSec = 12_500_000L, receiveRateBytesPerSec = 7_543_210L,
+                    ),
+                    isWideLayout = true,
+                    onSwitchCover = {}, onTuningSwitch = {},
+                    onRateBudgetSet = { tx, rx -> budgets += tx to rx },
+                    onTestPing = {}, onTestSpeed = { _, _, _ -> }, onTestCancel = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag(UiTestTags.BUDGET_APPLY).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.uploadChip(200)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.BUDGET_APPLY).performScrollTo().performClick()
+        assertEquals(listOf(25_000_000L to 7_543_210L), budgets)
+        composeRule.onNodeWithTag(UiTestTags.uploadChip(100)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.BUDGET_APPLY).assertIsNotEnabled()
+    }
+
+    @Test
     fun connectionScreenSwitchesCoverCapsuleMtuAndRateBudgetWhenConnected() {
         val switchedCovers = mutableListOf<String>()
         val switchedTuning = mutableListOf<TuningSettingSnapshot>()
@@ -242,9 +267,6 @@ class ComposeUiFlowsTest {
                         tuning = TuningViewSnapshot(
                             live = true,
                             current = e1500,
-                            repairChoices = listOf("off", "1/8"),
-                            deviceMtuChoices = listOf(1500),
-                            pathMtuChoices = listOf(1300, 1500),
                             entries = listOf(e1500, e1300, eFec),
                         ),
                     ),
@@ -263,8 +285,16 @@ class ComposeUiFlowsTest {
         composeRule.onNodeWithTag(UiTestTags.coverButton("tls-like")).assertIsNotEnabled()
         composeRule.onNodeWithTag(UiTestTags.coverButton("media-like")).performScrollTo().assertIsEnabled().performClick()
         composeRule.onNodeWithTag(UiTestTags.pathMtuChip(1300)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.TUNING_APPLY).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.repairChip("1/8")).performScrollTo().performClick()
-        composeRule.onNodeWithTag(UiTestTags.ratePresetChip(200)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.TUNING_APPLY).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.pathMtuChip(1500)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.TUNING_APPLY).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.uploadChip(200)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.BUDGET_APPLY).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.downloadChip(200)).performScrollTo().performClick()
+        assertTrue(rateBudgets.isEmpty())
+        composeRule.onNodeWithTag(UiTestTags.BUDGET_APPLY).performScrollTo().performClick()
 
         assertEquals(listOf("media-like"), switchedCovers)
         assertEquals(listOf(e1300, eFec), switchedTuning)
@@ -480,9 +510,6 @@ class ComposeUiFlowsTest {
                         tuning = TuningViewSnapshot(
                             live = true,
                             current = e1500,
-                            repairChoices = listOf("off"),
-                            deviceMtuChoices = listOf(1500, 4096),
-                            pathMtuChoices = listOf(1400, 1500),
                             entries = listOf(e1500, e4096),
                         ),
                     ),
@@ -498,6 +525,10 @@ class ComposeUiFlowsTest {
         }
 
         composeRule.onNodeWithTag(UiTestTags.deviceMtuChip(4096)).performScrollTo().performClick()
+        assertTrue(tuningSwitched.isEmpty())
+        composeRule.onNodeWithTag(UiTestTags.TUNING_APPLY).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.pathMtuChip(1400)).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.TUNING_APPLY).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.TEST_PING_BTN).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.TEST_DOWNLOAD_BTN).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.TEST_UPLOAD_BTN).performScrollTo().performClick()

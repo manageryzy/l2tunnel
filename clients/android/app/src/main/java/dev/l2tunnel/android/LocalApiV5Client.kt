@@ -11,6 +11,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 
+internal val LIVE_RATE_RANGE = 125_000L..1_250_000_000L
+
 /**
  * Pure length-delimited JSON framing matching `crates/l2tunnel-client-core/src/local/framing.rs`:
  * big-endian `u32` byte length followed by UTF-8 JSON (`version: 5`).
@@ -67,7 +69,9 @@ object LocalApiV5Codec {
             "udp", "udp-obfs", null -> lane?.text("udp_cover")
             else -> carrier
         }?.takeIf { it in AndroidVpnProfile.SUPPORTED_COVERS }
-        fun hubBytes(field: String) = hub?.let { optLongOrNull(it, field) }?.takeIf { it > 0L }?.div(8L)
+        // Preserve only exact values that rate_budget_set can send back.
+        fun hubBytes(field: String) = hub?.let { optLongOrNull(it, field) }
+            ?.takeIf { it > 0L && it % 8L == 0L }?.div(8L)
         val recoveryObj = status?.optJSONObject("recovery")
         val recovery = recoveryObj?.let {
             RecoverySnapshot(
@@ -169,41 +173,29 @@ object LocalApiV5Codec {
     fun parseTuning(reply: JSONObject): TuningViewSnapshot? {
         if (!reply.optBoolean("ok", false)) return null
         val t = reply.optJSONObject("tuning") ?: return null
-        val current = t.optJSONObject("current")?.let { parseTuningSetting(it) }
-        val repairs = mutableListOf<String>()
-        t.optJSONArray("repair")?.let { arr ->
-            for (i in 0 until arr.length()) repairs.add(arr.getString(i))
+        val current = t.optJSONObject("current")?.let(::parseTuningSetting) ?: return null
+        val rows = t.optJSONArray("entries") ?: return null
+        if (rows.length() > 64) return null // l2tunnel::live_tuning::MAX_ENTRIES
+        val entries = (0 until rows.length()).map { index ->
+            rows.optJSONObject(index)?.let(::parseTuningSetting) ?: return null
         }
-        val devMtus = mutableListOf<Int>()
-        t.optJSONArray("device_mtu")?.let { arr ->
-            for (i in 0 until arr.length()) devMtus.add(arr.getInt(i))
-        }
-        val pathMtus = mutableListOf<Int>()
-        t.optJSONArray("path_mtu")?.let { arr ->
-            for (i in 0 until arr.length()) pathMtus.add(arr.getInt(i))
-        }
-        val entries = mutableListOf<TuningSettingSnapshot>()
-        t.optJSONArray("entries")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                entries.add(parseTuningSetting(arr.getJSONObject(i)))
-            }
-        }
-        return TuningViewSnapshot(
-            live = t.optBoolean("live", false),
-            current = current,
-            repairChoices = repairs,
-            deviceMtuChoices = devMtus,
-            pathMtuChoices = pathMtus,
-            entries = entries,
+        return TuningViewSnapshot(t.optBoolean("live", false), current, entries)
+    }
+
+    private fun parseTuningSetting(obj: JSONObject): TuningSettingSnapshot? {
+        fun mtu(name: String): Int? = (obj.opt(name) as? Int)?.takeIf { it in 1..65535 }
+        return TuningSettingSnapshot(
+            repair = (obj.opt("repair") as? String)?.takeIf { it.isNotBlank() } ?: return null,
+            deviceMtu = mtu("device_mtu") ?: return null,
+            pathMtu = mtu("path_mtu") ?: return null,
         )
     }
 
-    private fun parseTuningSetting(obj: JSONObject): TuningSettingSnapshot =
-        TuningSettingSnapshot(
-            repair = obj.optString("repair", "off"),
-            deviceMtu = obj.optInt("device_mtu", 1500),
-            pathMtu = obj.optInt("path_mtu", 1500),
-        )
+    fun requireChangeReply(reply: JSONObject): String {
+        val code = reply.text("code") ?: throw IOException("Missing change result")
+        if (reply.opt("ok") != true) throw IOException(code)
+        return code
+    }
 
     fun requireTestReply(reply: JSONObject): TunnelTestSnapshot =
         parseTunnelTest(reply) ?: throw IOException(reply.optString("code", "Missing tunnel test result"))
@@ -338,10 +330,7 @@ data class TuningSettingSnapshot(
 
 data class TuningViewSnapshot(
     val live: Boolean,
-    val current: TuningSettingSnapshot?,
-    val repairChoices: List<String>,
-    val deviceMtuChoices: List<Int>,
-    val pathMtuChoices: List<Int>,
+    val current: TuningSettingSnapshot,
     val entries: List<TuningSettingSnapshot>,
 )
 
@@ -415,7 +404,7 @@ class LocalApiV5Client(
     fun tuningGet(): TuningViewSnapshot? =
         LocalApiV5Codec.parseTuning(request(JSONObject().put("command", "tuning_get")))
 
-    fun tuningSwitch(setting: TuningSettingSnapshot): JSONObject {
+    fun tuningSwitch(setting: TuningSettingSnapshot): String {
         val key = status().nextRequestKey
             ?: throw IOException("Local API v5 status did not supply next_request_key")
         return request(
@@ -429,16 +418,16 @@ class LocalApiV5Client(
                         .put("device_mtu", setting.deviceMtu)
                         .put("path_mtu", setting.pathMtu),
                 ),
-        )
+        ).let(LocalApiV5Codec::requireChangeReply)
     }
 
-    fun rateBudgetSet(sendBytesPerSec: Long, receiveBytesPerSec: Long): JSONObject =
+    fun rateBudgetSet(sendBytesPerSec: Long, receiveBytesPerSec: Long): String =
         request(
             JSONObject()
                 .put("command", "rate_budget_set")
                 .put("send_rate", sendBytesPerSec)
                 .put("receive_rate", receiveBytesPerSec),
-        )
+        ).let(LocalApiV5Codec::requireChangeReply)
 
     fun testStartPing(count: Int = 5, intervalMs: Int = 150): TunnelTestSnapshot =
         LocalApiV5Codec.requireTestReply(

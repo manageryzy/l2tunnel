@@ -1624,9 +1624,22 @@ only the relevant regression added to each client.
   queries Hub client tuning, discards superseded reads and allows a
   single alternative outside the current setting. The Hub server has
   no single peer to edit.
+* [Android](../clients/android/app/src/test/java/dev/l2tunnel/android/ComposeUiFlowsTest.kt).
+  Selecting internal MTU 4096 previously sent a path MTU change to 1400
+  immediately. Both layouts now share the same cards, stage choices and
+  require Apply. Unavailable settings, missing rates and refused replies
+  have separate checks. The [device harness](../tools/verify_android_real_ui_e2e.py)
+  now waits for observed MTUs before recording measurements. Its Python
+  tests use mocked UI responses.
 
 The focused Linux runs passed four client-core tests and all 56 headless
 desktop tests. Windows GNU x86-64 with the GUI enabled and Android
 ARM64 passed offline Rust cross-checks. Neither target was executed.
 Local logs in `work/common-hub-migration-20261213/` include `clired14.log`,
 `deskred14.log`, `focused14run.log` and `cross14run.log`.
+
+Offline Gradle  `:app:testDebugUnitTest` with JDK 21 passed
+48 JVM tests. `python3 -m unittest tools.test_verify_android_real_ui_e2e`
+passed four tests. Those four tests are now in `tools/check.py`.
+See `red14.log` and `jvm14b.log` in the same directory. This check did
+not run an emulator, physical Android device or native speed test.
