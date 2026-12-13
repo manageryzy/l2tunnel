@@ -692,6 +692,21 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-ports4
 ```
 
+#### Hub control and datagram routing, 2026-12-13
+
+* Phases 1 and 4, FIX-07 / FIX-11 / HUB-PAR-02. The portable
+  [control codec](../crates/l2tunnel-hub/src/control.rs) owns the 16
+  message layouts, the two meter formats and the size limit for a tagged
+  test frame. Runtime re-exports preserve the original paths. One buffer
+  now holds the tag, header and payload. A 512-byte budget previously
+  produced a 514-byte probe. The runtime now admits 485 payload bytes
+  and rejects 486 before MUX classification. The untagged compatibility
+  encoder retains its original 1,200-byte cap.
+  [Five wire-vector tests](../crates/l2tunnel-hub/src/control/tests.rs)
+  passed against the extracted `c558f5d` codec before the move.
+  The moved codec passed the same vectors and tagged boundary checks.
+  All 12 Hub library tests and 84 selected Linux Hub runtime tests passed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

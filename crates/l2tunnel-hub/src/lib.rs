@@ -4,6 +4,7 @@
 //! No sockets, Tokio, OS handles, or real clocks live here. All tables enforce
 //! explicit finite bounds and return typed errors instead of panicking.
 
+pub mod control;
 pub mod transport_profile;
 
 pub use transport_profile::{

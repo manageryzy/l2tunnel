@@ -334,3 +334,32 @@ fn live_tune_swift_delivers_jumbo_only_after_confirmation() -> io::Result<()> {
     assert_eq!(delivered[0], packet);
     Ok(())
 }
+
+#[test]
+fn probe_admission_counts_every_byte_of_the_control_frame() -> io::Result<()> {
+    let (mut sender, _) = pair(HubDataPlaneMode::Direct)?;
+    sender.clamp_path_mtu_on_emsgsize(576, 64);
+    assert_eq!(
+        sender.negotiated().map(|p| p.max_datagram_payload),
+        Some(512)
+    );
+    let chunk = |len| HubControlMsg::TunnelTest {
+        test_id: 3,
+        kind: 3,
+        seq: 42,
+        value: 0,
+        payload: vec![0xff; len],
+    };
+    let exact = chunk(sender.test_chunk_size());
+    assert!(sender.try_queue_control(&exact));
+    let frame = sender
+        .poll_outbound(1)
+        .ok_or_else(|| io::Error::other("missing probe"))?;
+    assert_eq!(frame.bytes.len(), 512);
+    assert!(frame.strong_control);
+    assert_eq!(HubControlMsg::decode(&frame.bytes[1..]), Some(exact));
+    assert!(!sender.try_queue_control(&chunk(486)));
+    assert_eq!(sender.metrics().mux_admitted_packets, 1);
+    assert_eq!(sender.queued_mux_bytes(), 0);
+    Ok(())
+}

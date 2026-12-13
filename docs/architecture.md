@@ -256,6 +256,12 @@ track the current implementation and the limits of its evidence.
 | Swift packing | Ordered channels with per-channel header records | Swift sender and receiver with optional negotiated LZ4 framing |
 | Endpoint TCP window | Explicit TCP proxy can terminate TCP legs | Endpoint TCP stack retains ownership |
 
+The [Hub control codec](../crates/l2tunnel-hub/src/control.rs) owns the
+message tags, meter layouts and frame sizes. The runtime authenticates
+messages, performs session transitions and admits tunnel tests through
+the user MUX. A tagged test frame consumes 27 bytes before the payload.
+Protection and carrier overhead sit outside this frame.
+
 Common and Hub use the same Aligned endpoint implementation. The Packed
 constructor binds its own wire grammar before transferring the endpoint
 to either adapter. A terminal endpoint failure requires fresh authentication
