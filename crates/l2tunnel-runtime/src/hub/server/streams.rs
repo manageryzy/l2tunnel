@@ -18,26 +18,29 @@ pub(super) async fn handle_tcp_client(
     tcp_capsule_demux: Option<tcp_capsule::TcpCapsuleServerDemux>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+    mut setup: Setup,
 ) -> io::Result<()> {
     let session_cfg = SessionConfig {
         layer: mode.packet_layer(),
         digest: ConfigDigest([0x42; 32]),
     };
-    let mut tls_io = server_accept_io(
-        stream,
-        &server_tls,
-        &allowlist,
-        session_cfg,
-        handshake_timeout,
-    )
-    .await
-    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+    let mut tls_io = setup
+        .wait(server_accept_io(
+            stream,
+            &server_tls,
+            &allowlist,
+            session_cfg,
+            handshake_timeout,
+        ))
+        .await?
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
     let _ = tls_io.configure_tcp_notsent_lowat(HUB_TCP_NOTSENT_LOWAT);
     let tls_member = tls_io.info().member;
     let session_id = SessionId(tls_io.info().session_id);
 
-    let m1 = read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64).await?;
+    let m1 = setup
+        .wait(read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64))
+        .await??;
     let now_micros = 100u64;
     let deadline = Time(
         now_micros
@@ -135,9 +138,11 @@ pub(super) async fn handle_tcp_client(
     let f2 = responder
         .write_response(Time(now_micros + 2), &mut m2_buf)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut tls_io, &m2_buf[..f2.bytes]).await?;
+    setup
+        .wait(write_framed(&mut tls_io, &m2_buf[..f2.bytes]))
+        .await??;
 
-    let c_conf = read_framed(&mut tls_io, 256).await?;
+    let c_conf = setup.wait(read_framed(&mut tls_io, 256)).await??;
     responder
         .read_confirmation(Time(now_micros + 3), &c_conf)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
@@ -174,19 +179,20 @@ pub(super) async fn handle_tcp_client(
             telemetry,
             ..
         },
-    ) = register_lane(
-        &fabric_tx,
-        record,
-        &mut pipeline,
-        LaneEndpoint {
-            cid,
-            ssrc,
-            carrier: ActiveCarrier::TcpTls,
-            remote_addr,
-            now_micros,
-        },
-    )
-    .await?;
+    ) = setup
+        .wait(register_lane(
+            &fabric_tx,
+            record,
+            &mut pipeline,
+            LaneEndpoint {
+                cid,
+                ssrc,
+                carrier: ActiveCarrier::TcpTls,
+                remote_addr,
+                now_micros,
+            },
+        ))
+        .await??;
 
     let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -202,7 +208,10 @@ pub(super) async fn handle_tcp_client(
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = (&use_raw_capsule, &tcp_capsule_demux);
 
-    write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]).await?;
+    setup
+        .wait(write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]))
+        .await??;
+    let shutdown = setup.established();
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some((local_v4, client_v4, (pkt_rx, seq, ack, raw_sock, _peer_guard))) =
@@ -286,7 +295,7 @@ pub(super) async fn handle_quic_client(
     peer_psks: SharedPeerPsks,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+    mut setup: Setup,
 ) -> io::Result<()> {
     let info = *conn.info();
     let remote_addr = conn.peer_addr();
@@ -318,7 +327,9 @@ pub(super) async fn handle_quic_client(
     )
     .map_err(|e| io::Error::other(format!("{e:?}")))?;
 
-    let m1 = read_framed(&mut control, MAX_INITIATION_BYTES + 64).await?;
+    let m1 = setup
+        .wait(read_framed(&mut control, MAX_INITIATION_BYTES + 64))
+        .await??;
     let cid = SessionCid(u64::from_be_bytes(random_bytes::<8>()?).max(1));
     let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
     let mut resolved_peer: Option<HubPeerId> = None;
@@ -376,9 +387,11 @@ pub(super) async fn handle_quic_client(
     let f2 = responder
         .write_response(Time(now_micros + 2), &mut m2_buf)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut control, &m2_buf[..f2.bytes]).await?;
+    setup
+        .wait(write_framed(&mut control, &m2_buf[..f2.bytes]))
+        .await??;
 
-    let c_conf = read_framed(&mut control, 256).await?;
+    let c_conf = setup.wait(read_framed(&mut control, 256)).await??;
     responder
         .read_confirmation(Time(now_micros + 3), &c_conf)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
@@ -413,20 +426,24 @@ pub(super) async fn handle_quic_client(
             telemetry,
             ..
         },
-    ) = register_lane(
-        &fabric_tx,
-        record,
-        &mut pipeline,
-        LaneEndpoint {
-            cid,
-            ssrc,
-            carrier: ActiveCarrier::Quic,
-            remote_addr,
-            now_micros,
-        },
-    )
-    .await?;
-    write_framed(&mut control, &s_conf_buf[..fs.bytes]).await?;
+    ) = setup
+        .wait(register_lane(
+            &fabric_tx,
+            record,
+            &mut pipeline,
+            LaneEndpoint {
+                cid,
+                ssrc,
+                carrier: ActiveCarrier::Quic,
+                remote_addr,
+                now_micros,
+            },
+        ))
+        .await??;
+    setup
+        .wait(write_framed(&mut control, &s_conf_buf[..fs.bytes]))
+        .await??;
+    let shutdown = setup.established();
 
     let (ctrl_r, ctrl_w) = control.into_split();
     let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
@@ -481,16 +498,25 @@ pub(super) async fn handle_https_client(
     peer_psks: SharedPeerPsks,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+    mut setup: Setup,
 ) -> io::Result<()> {
-    let setup_deadline = tokio::time::Instant::now() + handshake_timeout;
-    let sess = l2tunnel_https::server_full(stream, &server_tls, &allowlist, h2_cfg, setup_deadline)
-        .await?;
+    let setup_deadline = setup.deadline();
+    let sess = setup
+        .wait(l2tunnel_https::server_full(
+            stream,
+            &server_tls,
+            &allowlist,
+            h2_cfg,
+            setup_deadline,
+        ))
+        .await??;
     let (mut h2_io, info) = sess.into_full_stream()?;
     let tls_member = info.member;
     let session_id = SessionId(info.session_id);
 
-    let m1 = read_framed(&mut h2_io, MAX_INITIATION_BYTES + 64).await?;
+    let m1 = setup
+        .wait(read_framed(&mut h2_io, MAX_INITIATION_BYTES + 64))
+        .await??;
     let now_micros = 100u64;
     let deadline = Time(
         now_micros
@@ -572,9 +598,11 @@ pub(super) async fn handle_https_client(
     let f2 = responder
         .write_response(Time(now_micros + 2), &mut m2_buf)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut h2_io, &m2_buf[..f2.bytes]).await?;
+    setup
+        .wait(write_framed(&mut h2_io, &m2_buf[..f2.bytes]))
+        .await??;
 
-    let c_conf = read_framed(&mut h2_io, 256).await?;
+    let c_conf = setup.wait(read_framed(&mut h2_io, 256)).await??;
     responder
         .read_confirmation(Time(now_micros + 3), &c_conf)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
@@ -608,21 +636,25 @@ pub(super) async fn handle_https_client(
             telemetry,
             ..
         },
-    ) = register_lane(
-        &fabric_tx,
-        record,
-        &mut pipeline,
-        LaneEndpoint {
-            cid,
-            ssrc,
-            carrier: ActiveCarrier::HttpsH2,
-            remote_addr,
-            now_micros,
-        },
-    )
-    .await?;
+    ) = setup
+        .wait(register_lane(
+            &fabric_tx,
+            record,
+            &mut pipeline,
+            LaneEndpoint {
+                cid,
+                ssrc,
+                carrier: ActiveCarrier::HttpsH2,
+                remote_addr,
+                now_micros,
+            },
+        ))
+        .await??;
 
-    write_framed(&mut h2_io, &s_conf_buf[..fs.bytes]).await?;
+    setup
+        .wait(write_framed(&mut h2_io, &s_conf_buf[..fs.bytes]))
+        .await??;
+    let shutdown = setup.established();
 
     let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     let (reader, writer) = tokio::io::split(h2_io);

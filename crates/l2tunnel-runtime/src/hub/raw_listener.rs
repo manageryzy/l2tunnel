@@ -158,8 +158,10 @@ pub fn spawn_raw_hub_listener(
         // Map client 4-tuple `(client_v4)` -> active ingress channel (handshake or packet phase).
         let mut peers: HashMap<SocketAddrV4, mpsc::Sender<Vec<u8>>> = HashMap::new();
 
+        let mut clients = crate::hub::server::accepted::Connections::new(handshake_timeout);
         loop {
             tokio::select! {
+                _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => { peers.retain(|_, tx| !tx.is_closed()); }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         break;
@@ -191,8 +193,12 @@ pub fn spawn_raw_hub_listener(
                                 // New client TCP SYN -> spawn handshake + Fake TCP packet phase!
                                 if (parsed.flags & 0x02) != 0 && (parsed.flags & 0x10) == 0 {
                                     if peers.len() >= 1024 {
+                                        peers.retain(|_, tx| !tx.is_closed());
+                                    }
+                                    if peers.len() >= 1024 {
                                         continue;
                                     }
+                                    let Some(setup) = clients.accept(&shutdown) else { continue; };
                                     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(512);
                                     let _ = in_tx.try_send(pkt.to_vec());
                                     peers.insert(client_v4, in_tx);
@@ -204,8 +210,7 @@ pub fn spawn_raw_hub_listener(
                                     let al_c = Arc::clone(&allowlist);
                                     let sec_c = Arc::clone(&server_secret);
                                     let ftx_c = fabric_tx.clone();
-                                    let sd_c = shutdown.clone();
-                                    tokio::spawn(async move {
+                                    clients.tasks.spawn(async move {
                                         let _ = handle_raw_client(
                                             sock_c,
                                             dst_v4,
@@ -222,7 +227,7 @@ pub fn spawn_raw_hub_listener(
                                             psks_c,
                                             ftx_c,
                                             handshake_timeout,
-                                            sd_c,
+                                            setup,
                                         )
                                         .await;
                                     });
@@ -241,6 +246,7 @@ pub fn spawn_raw_hub_listener(
                 }
             }
         }
+        clients.drain().await;
     });
 
     Ok((SocketAddr::V4(actual_v4), task))
@@ -288,7 +294,7 @@ async fn handle_raw_client(
     peer_psks: SharedPeerPsks,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+    mut setup: crate::hub::server::accepted::Setup,
 ) -> io::Result<()> {
     use crate::hub::{
         LaneEndpoint, RegisteredLane, make_assigned_debug_info, policy_digest_from_metadata,
@@ -310,7 +316,8 @@ async fn handle_raw_client(
     let (hs_tx, hs_rx) = mpsc::channel::<Vec<u8>>(256);
     let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (phase_tx, phase_rx) = watch::channel(false);
-    let forwarder = tokio::spawn(async move {
+    let mut helpers = tokio::task::JoinSet::new();
+    helpers.spawn(async move {
         while let Some(pkt) = ingress_rx.recv().await {
             if *phase_rx.borrow() {
                 if pkt_tx.try_send(pkt).is_err() && pkt_tx.is_closed() {
@@ -370,7 +377,7 @@ async fn handle_raw_client(
     };
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Server, io_adapter)?;
-    let driver_task = tokio::spawn(async move {
+    let driver_task = helpers.spawn(async move {
         let _ = driver.run().await;
     });
 
@@ -382,19 +389,22 @@ async fn handle_raw_client(
         layer: mode.packet_layer(),
         digest: ConfigDigest([0x42; 32]),
     };
-    let mut tls_io = server_accept_io(
-        stream,
-        &server_tls,
-        &cur_allowlist,
-        session_cfg,
-        handshake_timeout,
-    )
-    .await
-    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+    let mut tls_io = setup
+        .wait(server_accept_io(
+            stream,
+            &server_tls,
+            &cur_allowlist,
+            session_cfg,
+            handshake_timeout,
+        ))
+        .await?
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
     let tls_member = tls_io.info().member;
     let session_id = SessionId(tls_io.info().session_id);
 
-    let m1 = read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64).await?;
+    let m1 = setup
+        .wait(read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64))
+        .await??;
     let now_micros = 100u64;
     let deadline = Time(
         now_micros
@@ -476,9 +486,11 @@ async fn handle_raw_client(
     let f2 = responder
         .write_response(Time(now_micros + 2), &mut m2_buf)
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut tls_io, &m2_buf[..f2.bytes]).await?;
+    setup
+        .wait(write_framed(&mut tls_io, &m2_buf[..f2.bytes]))
+        .await??;
 
-    let c_conf = read_framed(&mut tls_io, 256).await?;
+    let c_conf = setup.wait(read_framed(&mut tls_io, 256)).await??;
     responder
         .read_confirmation(Time(now_micros + 3), &c_conf)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
@@ -513,24 +525,28 @@ async fn handle_raw_client(
             telemetry,
             ..
         },
-    ) = register_lane(
-        &fabric_tx,
-        record,
-        &mut pipeline,
-        LaneEndpoint {
-            cid,
-            ssrc,
-            carrier: ActiveCarrier::RawPacket,
-            remote_addr: SocketAddr::V4(client_v4),
-            now_micros,
-        },
-    )
-    .await?;
+    ) = setup
+        .wait(register_lane(
+            &fabric_tx,
+            record,
+            &mut pipeline,
+            LaneEndpoint {
+                cid,
+                ssrc,
+                carrier: ActiveCarrier::RawPacket,
+                remote_addr: SocketAddr::V4(client_v4),
+                now_micros,
+            },
+        ))
+        .await??;
     let pre_sconf_seq = last_tx_seq.load(Ordering::Relaxed);
-    write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]).await?;
+    setup
+        .wait(write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]))
+        .await??;
     // Keep the userspace TCP engine alive until S_CONF is transmitted and
     // acknowledged by the peer so dropped S_CONF segments retransmit cleanly
     // on lossy links before switching the 5-tuple to packet phase.
+    let mut shutdown = setup.established();
     let ack_deadline = tokio::time::Instant::now() + handshake_timeout.min(Duration::from_secs(4));
     loop {
         let tx_seq = last_tx_seq.load(Ordering::Relaxed);
@@ -541,7 +557,10 @@ async fn handle_raw_client(
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
     }
     let _ = phase_tx.send(true);
     driver_task.abort();
@@ -571,7 +590,7 @@ async fn handle_raw_client(
     )
     .await;
 
-    forwarder.abort();
+    helpers.shutdown().await;
     drop(guard);
     Ok(())
 }

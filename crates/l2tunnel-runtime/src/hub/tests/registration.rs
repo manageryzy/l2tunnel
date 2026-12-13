@@ -135,3 +135,76 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     assert_eq!(tx.capacity(), 3);
     Ok(())
 }
+
+async fn stalled_after_tls(shutdown_first: bool) -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+    cfg.handshake_timeout = if shutdown_first {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(500)
+    };
+    let fabric = HubFabric::new(cfg.mode)?;
+    let server = HubServer::start(cfg, fabric).await?;
+    let addr = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing TCP listener"))?;
+    let member =
+        MemberKey::from_pkcs8(&fx.alice_member).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut tls = client_connect_io(
+        TcpStream::connect(addr).await?,
+        &fx.client_tls,
+        "hub.l2tunnel.internal",
+        &member,
+        SessionConfig {
+            layer: PacketLayer::Ip,
+            digest: ConfigDigest([0x42; 32]),
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    // Member authentication completed. Supply only the first byte of M1's length.
+    tls.write_all(&[0]).await?;
+    tls.flush().await?;
+    let wait = Duration::from_secs(2);
+    if shutdown_first {
+        tokio::time::timeout(wait, server.shutdown())
+            .await
+            .map_err(io::Error::other)?;
+    } else {
+        assert!(server.snapshot().await?.active_sessions.is_empty());
+    }
+    let mut buf = [0; 1];
+    match tokio::time::timeout(wait, tls.read(&mut buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => Ok(()),
+        Ok(Ok(_)) => Err(io::Error::other("unexpected reply to partial initiation")),
+        Err(_) => Err(io::Error::other(
+            "stalled authenticated transport still open",
+        )),
+    }
+}
+
+#[tokio::test]
+async fn stalled_stream_expires_after_outer_authentication() -> io::Result<()> {
+    stalled_after_tls(false).await
+}
+
+#[tokio::test]
+async fn stalled_stream_is_closed_on_server_shutdown() -> io::Result<()> {
+    stalled_after_tls(true).await
+}
+
+#[tokio::test]
+async fn invalid_setup_deadlines_fail_before_listening() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    for timeout in [Duration::ZERO, Duration::MAX] {
+        let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+        cfg.handshake_timeout = timeout;
+        let fabric = HubFabric::new(cfg.mode)?;
+        assert!(
+            matches!(HubServer::start(cfg, fabric).await, Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+    Ok(())
+}

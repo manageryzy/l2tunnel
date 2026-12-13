@@ -780,6 +780,21 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-udp5
 ```
 
+#### Hub listener ownership and admission, 2026-12-13
+
+* Phases 3 and 4, FIX-07 / FIX-12. Two [Linux loopback tests](../crates/l2tunnel-runtime/src/hub/tests/registration.rs)
+  completed TCP/TLS member authentication and sent only the first byte
+  of the initiation length. At `f4f1665` the socket remained open after
+  both the setup deadline and explicit server shutdown. TCP/TLS, HTTPS,
+  QUIC and raw listeners now [own and join their handlers](../crates/l2tunnel-runtime/src/hub/server/accepted.rs).
+  Each listener admits at most 128 pending setups. The deadline starts
+  at accept and covers outer authentication, Noise, registration and the
+  final confirmation write. Raw acknowledgement remains a separate,
+  interruptible post-confirmation wait. Raw bridge helpers are scoped to
+  their handler. Both reproductions, invalid timeout and paused-clock
+  capacity tests passed among 93 selected Linux Hub tests. Raw socket
+  operation still needs a privileged lab.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

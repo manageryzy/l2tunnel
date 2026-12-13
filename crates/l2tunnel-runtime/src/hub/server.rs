@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) mod accepted;
 mod datagrams;
 mod handshakes;
 mod obfs;
@@ -9,6 +10,7 @@ mod streams;
 mod udp;
 mod workers;
 
+use accepted::{Connections, Setup};
 use datagrams::{DatagramId, DatagramRoutes};
 use handshakes::{Handshakes, Request as HandshakeRequest};
 use obfs::run_udp_obfs_demux_loop;
@@ -55,6 +57,16 @@ pub struct HubServer {
 impl HubServer {
     /// Start a multi-client hub server owning `fabric` and all configured mixed-carrier listeners.
     pub async fn start(config: HubServerConfig, mut fabric: HubFabric) -> io::Result<Self> {
+        if config.handshake_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(config.handshake_timeout)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Hub handshake timeout",
+            ));
+        }
         if config.udp_bind.is_none()
             && config.tcp_bind.is_none()
             && config.quic_bind.is_none()
@@ -243,8 +255,10 @@ impl HubServer {
             let mut tcp_shutdown = shutdown_rx.clone();
 
             tasks.push(tokio::spawn(async move {
+                let mut clients = Connections::new(tcp_timeout);
                 loop {
                     tokio::select! {
+                        _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
                         _ = tcp_shutdown.changed() => {
                             if *tcp_shutdown.borrow() {
                                 break;
@@ -255,6 +269,7 @@ impl HubServer {
                                 continue;
                             };
                             tune_tcp_stream(&stream);
+                            let Some(setup) = clients.accept(&tcp_shutdown) else { continue; };
                             let cur_allowlist = tcp_allowlist
                                 .read()
                                 .map(|g| Arc::clone(&*g))
@@ -268,8 +283,7 @@ impl HubServer {
                             let sec = Arc::clone(&tcp_secret);
                             let capsule_demux = tcp_capsule_demux.clone();
                             let ftx = tcp_fabric_tx.clone();
-                            let sd = tcp_shutdown.clone();
-                            tokio::spawn(async move {
+                            clients.tasks.spawn(async move {
                                 let _ = handle_tcp_client(
                                     stream,
                                     remote_addr,
@@ -285,13 +299,14 @@ impl HubServer {
                                     capsule_demux,
                                     ftx,
                                     tcp_timeout,
-                                    sd,
+                                    setup,
                                 )
                                 .await;
                             });
                         }
                     }
                 }
+                clients.drain().await;
             }));
             Some(actual)
         } else {
@@ -327,8 +342,10 @@ impl HubServer {
                 digest: ConfigDigest([0x42; 32]),
             };
             tasks.push(tokio::spawn(async move {
+                let mut clients = Connections::new(q_timeout);
                 loop {
                     tokio::select! {
+                        _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
                         _ = q_shutdown.changed() => {
                             if *q_shutdown.borrow() {
                                 break;
@@ -338,6 +355,7 @@ impl HubServer {
                             let Ok(incoming) = accepted else {
                                 continue;
                             };
+                            let Some(mut setup) = clients.accept(&q_shutdown) else { continue; };
                             let cur_allowlist = q_allowlist
                                 .read()
                                 .map(|g| Arc::clone(&*g))
@@ -349,9 +367,8 @@ impl HubServer {
                             let psks = Arc::clone(&q_psks);
                             let sec = Arc::clone(&q_secret);
                             let ftx = q_fabric_tx.clone();
-                            let sd = q_shutdown.clone();
-                            tokio::spawn(async move {
-                                let Ok(conn) = incoming.authenticate(&cur_allowlist, base_session_cfg).await else {
+                            clients.tasks.spawn(async move {
+                                let Ok(Ok(conn)) = setup.wait(incoming.authenticate(&cur_allowlist, base_session_cfg)).await else {
                                     return;
                                 };
                                 let _ = handle_quic_client(
@@ -364,13 +381,14 @@ impl HubServer {
                                     psks,
                                     ftx,
                                     q_timeout,
-                                    sd,
+                                    setup,
                                 )
                                 .await;
                             });
                         }
                     }
                 }
+                clients.drain().await;
             }));
             Some(actual)
         } else {
@@ -492,8 +510,10 @@ impl HubServer {
             let h_timeout = config.handshake_timeout;
             let mut h_shutdown = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
+                let mut clients = Connections::new(h_timeout);
                 loop {
                     tokio::select! {
+                        _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
                         _ = h_shutdown.changed() => {
                             if *h_shutdown.borrow() {
                                 break;
@@ -508,6 +528,7 @@ impl HubServer {
                                 &stream,
                                 HUB_TCP_NOTSENT_LOWAT,
                             );
+                            let Some(setup) = clients.accept(&h_shutdown) else { continue; };
                             let cur_allowlist = h_allowlist.read().map(|g| Arc::clone(&*g)).ok();
                             let Some(cur_allowlist) = cur_allowlist else {
                                 continue;
@@ -518,8 +539,7 @@ impl HubServer {
                             let psks = Arc::clone(&h_psks);
                             let sec = Arc::clone(&h_secret);
                             let ftx = h_fabric_tx.clone();
-                            let sd = h_shutdown.clone();
-                            tokio::spawn(async move {
+                            clients.tasks.spawn(async move {
                                 let _ = handle_https_client(
                                     stream,
                                     remote_addr,
@@ -534,13 +554,14 @@ impl HubServer {
                                     psks,
                                     ftx,
                                     h_timeout,
-                                    sd,
+                                    setup,
                                 )
                                 .await;
                             });
                         }
                     }
                 }
+                clients.drain().await;
             }));
             Some(actual)
         } else {
