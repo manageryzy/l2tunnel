@@ -791,23 +791,29 @@ impl CommonTransactionContract {
         self.entry_plan(value)?;
         Ok(value)
     }
+    pub(super) fn engine_settings(
+        &self,
+        diagnostics: bool,
+    ) -> io::Result<common_engines::EngineSettings> {
+        Ok(common_engines::EngineSettings {
+            geometry: self.geometry,
+            native: self.native_limits()?,
+            ingress: self.resources.ack_coalescing,
+            rolling_ingress: self.resources.rolling_ingress,
+            rolling_fragments: self.resources.rolling_fragments,
+            compact_feedback_overhead: Some(self.feedback_overhead_bytes()?),
+            rolling_wait_diagnostics: diagnostics,
+        })
+    }
     fn entry_plan(&self, value: common::Configuration) -> io::Result<engine::storage::Plan> {
         let context = engine::Context {
             session: 1,
             epoch: self.resources.data_epoch.0,
             role: mg_role(self.role),
         };
-        engine::storage::Plan::for_engine_with_compact_wire_and_fragmentation(
-            value,
-            context,
-            self.geometry,
-            self.native_limits()?,
-            self.resources.ack_coalescing,
-            self.resources.rolling_ingress,
-            selected_fragment_policy(&value, self.resources.rolling_fragments),
-            self.feedback_overhead_bytes()?,
-        )
-        .map_err(invalid)
+        self.engine_settings(false)?
+            .plan(value, context)
+            .map_err(invalid)
     }
     /// Record-engine heap of the largest catalog entry: what a hot switch to
     /// it reserves next to the running engine (live-tuning memory cap,

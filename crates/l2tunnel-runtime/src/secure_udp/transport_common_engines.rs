@@ -89,6 +89,97 @@ impl Prepared {
     }
 }
 
+/// Session settings shared by catalog sizing, initial admission and every switch.
+#[derive(Clone, Copy)]
+pub(super) struct EngineSettings {
+    pub(super) geometry: records::Geometry,
+    pub(super) native: records::NativeLimits,
+    pub(super) ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
+    pub(super) rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
+    pub(super) rolling_fragments: Option<records::FragmentPolicy>,
+    pub(super) compact_feedback_overhead: Option<usize>,
+    pub(super) rolling_wait_diagnostics: bool,
+}
+
+/// Keep the admitted inventory and the settings for later generations together.
+pub(super) struct BankPlan {
+    identity: tx::Identity,
+    settings: EngineSettings,
+    inventory: storage::storage::Plan,
+}
+impl BankPlan {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.inventory.capacity_bytes()
+    }
+}
+
+fn context(identity: tx::Identity, epoch: Epoch) -> records::Context {
+    records::Context {
+        session: u128::from_be_bytes(identity.session.0),
+        epoch: epoch.0,
+        role: identity.role,
+    }
+}
+
+impl EngineSettings {
+    pub(super) fn bank_plan(
+        self,
+        initial: C,
+        identity: tx::Identity,
+        epoch: Epoch,
+        external: usize,
+    ) -> io::Result<BankPlan> {
+        let engine = self
+            .plan(initial, context(identity, epoch))
+            .map_err(super::invalid)?;
+        let inventory =
+            storage::storage::Plan::for_bank(engine, external).map_err(super::invalid)?;
+        Ok(BankPlan {
+            identity,
+            settings: self,
+            inventory,
+        })
+    }
+
+    pub(super) fn plan(
+        &self,
+        config: C,
+        context: records::Context,
+    ) -> Result<records::storage::Plan, records::storage::Error> {
+        let fragments = common_contract::selected_fragment_policy(&config, self.rolling_fragments);
+        let plan = match self.compact_feedback_overhead {
+            Some(overhead) => {
+                records::storage::Plan::for_engine_with_compact_wire_and_fragmentation(
+                    config,
+                    context,
+                    self.geometry,
+                    self.native,
+                    self.ingress,
+                    self.rolling_ingress,
+                    fragments,
+                    overhead,
+                )
+            }
+            None => records::storage::Plan::for_engine_with_fragmentation(
+                config,
+                context,
+                self.geometry,
+                self.native,
+                self.ingress,
+                self.rolling_ingress,
+                fragments,
+            ),
+        }?;
+        if self.rolling_wait_diagnostics {
+            plan.with_rolling_wait_diagnostics()?
+                .with_reliable_output_diagnostics()?
+                .with_receiver_handoff_diagnostics()
+        } else {
+            Ok(plan)
+        }
+    }
+}
+
 /// Holds the active engine and at most one reserved, staged or draining engine.
 pub(super) struct Bank {
     owner: u64,
@@ -97,165 +188,28 @@ pub(super) struct Bank {
     secondary: Option<Secondary>,
     reservation: Option<Reservation>,
     next_serial: u64,
-    geometry: records::Geometry,
-    native: records::NativeLimits,
-    ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-    rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-    rolling_fragments: Option<records::FragmentPolicy>,
-    compact_feedback_overhead: Option<usize>,
-    rolling_wait_diagnostics: bool,
+    settings: EngineSettings,
     // One actual Bank in a fallibly reserved cell keeps its two inline Engine
     // extents out of the retained State. The selected Common entry constructs
     // this owner before polling its I/O continuation.
     storage: super::owner::StateCell<storage::Bank>,
 }
 impl Bank {
-    // The selected common Driver will consume this exact constructor and its
-    // typed accessors. Keep the real backend compiled before that next slice.
-    #[allow(dead_code)]
-    pub(super) fn new(
-        identity: tx::Identity,
-        epoch: Epoch,
-        initial: C,
-        geometry: records::Geometry,
-        native: records::NativeLimits,
-        limits: storage::storage::Limits,
-        external_bytes: usize,
-    ) -> io::Result<Self> {
-        Self::new_with_ingress(
-            identity,
-            epoch,
-            initial,
-            geometry,
-            native,
-            limits,
-            external_bytes,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)] // Existing exact owners plus explicit local ingress policy.
-    pub(super) fn new_with_ingress(
-        identity: tx::Identity,
-        epoch: Epoch,
-        initial: C,
-        geometry: records::Geometry,
-        native: records::NativeLimits,
-        limits: storage::storage::Limits,
-        external_bytes: usize,
-        ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-    ) -> io::Result<Self> {
-        Self::new_with_options(
-            identity,
-            epoch,
-            initial,
-            geometry,
-            native,
-            limits,
-            external_bytes,
-            ingress,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)] // Actual Bank inputs plus independent selected custody.
-    pub(super) fn new_with_options(
-        identity: tx::Identity,
-        epoch: Epoch,
-        initial: C,
-        geometry: records::Geometry,
-        native: records::NativeLimits,
-        limits: storage::storage::Limits,
-        external_bytes: usize,
-        ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-        rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-    ) -> io::Result<Self> {
-        Self::new_with_fragmentation(
-            identity,
-            epoch,
-            initial,
-            geometry,
-            native,
-            limits,
-            external_bytes,
-            ingress,
-            rolling_ingress,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)] // Explicit complete immutable fragment policy.
-    pub(super) fn new_with_fragmentation(
-        identity: tx::Identity,
-        epoch: Epoch,
-        initial: C,
-        geometry: records::Geometry,
-        native: records::NativeLimits,
-        limits: storage::storage::Limits,
-        external_bytes: usize,
-        ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-        rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-        rolling_fragments: Option<records::FragmentPolicy>,
-    ) -> io::Result<Self> {
-        Self::new_selected(
-            identity,
-            epoch,
-            initial,
-            geometry,
-            native,
-            limits,
-            external_bytes,
-            ingress,
-            rolling_ingress,
-            rolling_fragments,
-            None,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)] // Selected wire geometry is bound before reservation.
-    pub(super) fn new_selected(
-        identity: tx::Identity,
-        epoch: Epoch,
-        initial: C,
-        geometry: records::Geometry,
-        native: records::NativeLimits,
-        limits: storage::storage::Limits,
-        external_bytes: usize,
-        ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-        rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-        rolling_fragments: Option<records::FragmentPolicy>,
-        compact_feedback_overhead: Option<usize>,
-        rolling_wait_diagnostics: bool,
-    ) -> io::Result<Self> {
+    pub(super) fn new(planned: &BankPlan, limits: storage::storage::Limits) -> io::Result<Self> {
+        let identity = planned.identity;
+        let plan = &planned.inventory;
+        let initial = *plan.initial().configuration();
+        let epoch = Epoch(plan.initial().context().epoch);
         if epoch.0 == 0 || identity.session.0 == [0; 16] || identity.local == identity.remote {
             return Err(invalid("invalid actual common engine Bank identity"));
         }
         tx::configuration_digest(&initial).map_err(io::Error::other)?;
-        let plan = plan_with_fragmentation(
-            initial,
-            identity,
-            epoch,
-            geometry,
-            native,
-            ingress,
-            rolling_ingress,
-            rolling_fragments,
-            compact_feedback_overhead,
-        )?;
-        let plan = if rolling_wait_diagnostics {
-            plan.with_rolling_wait_diagnostics()
-                .and_then(|plan| plan.with_reliable_output_diagnostics())
-                .and_then(|plan| plan.with_receiver_handoff_diagnostics())
-                .map_err(io::Error::other)?
-        } else {
-            plan
-        };
-        let plan =
-            storage::storage::Plan::for_bank(plan, external_bytes).map_err(io::Error::other)?;
         let owner = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| invalid("common engine Bank owner identity exhausted"))?;
-        let storage = storage::Bank::new_with(plan, limits, super::owner::StateCell::new)
+        let storage = storage::Bank::new_with(*plan, limits, super::owner::StateCell::new)
             .map_err(io::Error::other)??;
         let engine = storage.initial();
         Ok(Self {
@@ -269,18 +223,16 @@ impl Bank {
             secondary: None,
             reservation: None,
             next_serial: 1,
-            geometry,
-            native,
-            ingress,
-            rolling_ingress,
-            rolling_fragments,
-            compact_feedback_overhead,
-            rolling_wait_diagnostics,
+            settings: planned.settings,
             storage,
         })
     }
 
-    pub(super) fn enable_compact_wire(&mut self, feedback_overhead: usize) -> io::Result<()> {
+    pub(super) fn enable_compact_wire(&mut self) -> io::Result<()> {
+        let feedback_overhead = self
+            .settings
+            .compact_feedback_overhead
+            .ok_or_else(|| invalid("compact wire requires planned feedback overhead"))?;
         self.storage
             .enable_compact_wire(feedback_overhead)
             .map_err(io::Error::other)
@@ -388,25 +340,10 @@ impl Bank {
             .next_serial
             .checked_add(1)
             .ok_or_else(|| invalid("common reservation serial exhausted"))?;
-        let plan = plan_with_fragmentation(
-            exact.config,
-            self.identity,
-            exact.ticket.epoch,
-            self.geometry,
-            self.native,
-            self.ingress,
-            self.rolling_ingress,
-            self.rolling_fragments,
-            self.compact_feedback_overhead,
-        )?;
-        let plan = if self.rolling_wait_diagnostics {
-            plan.with_rolling_wait_diagnostics()
-                .and_then(|plan| plan.with_reliable_output_diagnostics())
-                .and_then(|plan| plan.with_receiver_handoff_diagnostics())
-                .map_err(io::Error::other)?
-        } else {
-            plan
-        };
+        let plan = self
+            .settings
+            .plan(exact.config, context(self.identity, exact.ticket.epoch))
+            .map_err(io::Error::other)?;
         let storage = self.storage.prepare(plan).map_err(io::Error::other)?;
         let serial = self.next_serial;
         self.reservation = Some(Reservation {
@@ -533,94 +470,6 @@ impl Bank {
     }
 }
 
-#[cfg(test)]
-fn plan(
-    config: C,
-    identity: tx::Identity,
-    epoch: Epoch,
-    geometry: records::Geometry,
-    native: records::NativeLimits,
-) -> io::Result<records::storage::Plan> {
-    plan_with_ingress(config, identity, epoch, geometry, native, None)
-}
-#[cfg(test)]
-fn plan_with_ingress(
-    config: C,
-    identity: tx::Identity,
-    epoch: Epoch,
-    geometry: records::Geometry,
-    native: records::NativeLimits,
-    ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-) -> io::Result<records::storage::Plan> {
-    plan_with_options(config, identity, epoch, geometry, native, ingress, None)
-}
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)] // Exact existing plan inputs plus selected input custody.
-fn plan_with_options(
-    config: C,
-    identity: tx::Identity,
-    epoch: Epoch,
-    geometry: records::Geometry,
-    native: records::NativeLimits,
-    ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-    rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-) -> io::Result<records::storage::Plan> {
-    plan_with_fragmentation(
-        config,
-        identity,
-        epoch,
-        geometry,
-        native,
-        ingress,
-        rolling_ingress,
-        None,
-        None,
-    )
-}
-#[allow(clippy::too_many_arguments)] // Actual existing plan inputs plus selected fragment owners.
-fn plan_with_fragmentation(
-    config: C,
-    identity: tx::Identity,
-    epoch: Epoch,
-    geometry: records::Geometry,
-    native: records::NativeLimits,
-    ingress: Option<l2tunnel_pipeline::ack_coalescing::Policy>,
-    rolling_ingress: Option<l2tunnel::rolling_records::IngressLimits>,
-    rolling_fragments: Option<records::FragmentPolicy>,
-    compact_feedback_overhead: Option<usize>,
-) -> io::Result<records::storage::Plan> {
-    if let Some(feedback_overhead) = compact_feedback_overhead {
-        return records::storage::Plan::for_engine_with_compact_wire_and_fragmentation(
-            config,
-            records::Context {
-                session: u128::from_be_bytes(identity.session.0),
-                epoch: epoch.0,
-                role: identity.role,
-            },
-            geometry,
-            native,
-            ingress,
-            rolling_ingress,
-            common_contract::selected_fragment_policy(&config, rolling_fragments),
-            feedback_overhead,
-        )
-        .map_err(io::Error::other);
-    }
-    records::storage::Plan::for_engine_with_fragmentation(
-        config,
-        records::Context {
-            session: u128::from_be_bytes(identity.session.0),
-            epoch: epoch.0,
-            role: identity.role,
-        },
-        geometry,
-        native,
-        ingress,
-        rolling_ingress,
-        common_contract::selected_fragment_policy(&config, rolling_fragments),
-    )
-    .map_err(io::Error::other)
-}
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }

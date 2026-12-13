@@ -192,37 +192,40 @@ pub(in crate::secure_udp::transport) fn native() -> records::NativeLimits {
         stall_micros: 50_000,
     }
 }
-pub(in crate::secure_udp::transport) fn initial_plan(role: Role) -> Result<records::storage::Plan> {
-    Ok(plan(
-        values()?[0],
-        identity(role),
-        Epoch(10),
-        geometry(),
-        native(),
-    )?)
+fn settings() -> EngineSettings {
+    EngineSettings {
+        geometry: geometry(),
+        native: native(),
+        ingress: None,
+        rolling_ingress: None,
+        rolling_fragments: None,
+        compact_feedback_overhead: None,
+        rolling_wait_diagnostics: false,
+    }
+}
+pub(in crate::secure_udp::transport) fn initial_plan(role: Role) -> Result<BankPlan> {
+    Ok(settings().bank_plan(values()?[0], identity(role), Epoch(10), EXTERNAL)?)
 }
 pub(in crate::secure_udp::transport) fn bank(role: Role) -> Result<Bank> {
     let maximum = values()?
         .into_iter()
         .try_fold(0, |maximum, value| -> Result<usize> {
-            Ok(maximum
-                .max(plan(value, identity(role), Epoch(11), geometry(), native())?.heap_bytes()))
+            Ok(maximum.max(
+                settings()
+                    .plan(value, context(identity(role), Epoch(11)))?
+                    .heap_bytes(),
+            ))
         })?;
-    let initial = storage::storage::Plan::for_bank(initial_plan(role)?, EXTERNAL)?;
+    let initial = initial_plan(role)?;
     let limit = initial
         .capacity_bytes()
         .checked_add(maximum)
         .ok_or("fixture budget overflow")?;
     Ok(Bank::new(
-        identity(role),
-        Epoch(10),
-        values()?[0],
-        geometry(),
-        native(),
+        &initial,
         storage::storage::Limits {
             capacity_bytes: limit,
         },
-        EXTERNAL,
     )?)
 }
 pub(in crate::secure_udp::transport) fn peer(role: Role, supported: &[C]) -> Result<tx::Peer<C>> {
@@ -248,24 +251,13 @@ pub(in crate::secure_udp::transport) fn peer(role: Role, supported: &[C]) -> Res
 #[test]
 fn real_common_budget_refusal_preserves_current_queue_and_readonly_peer_intent() -> Result {
     let values = values()?;
-    let initial = storage::storage::Plan::for_bank(initial_plan(Role::Client)?, EXTERNAL)?;
-    let target = plan(
-        values[1],
-        identity(Role::Client),
-        Epoch(11),
-        geometry(),
-        native(),
-    )?;
+    let initial = initial_plan(Role::Client)?;
+    let target = settings().plan(values[1], context(identity(Role::Client), Epoch(11)))?;
     let mut bank = Bank::new(
-        identity(Role::Client),
-        Epoch(10),
-        values[0],
-        geometry(),
-        native(),
+        &initial,
         storage::storage::Limits {
             capacity_bytes: initial.capacity_bytes() + target.heap_bytes() - 1,
         },
-        EXTERNAL,
     )?;
     let peer = peer(Role::Client, &values)?;
     let mut packet = [0x43; 80];

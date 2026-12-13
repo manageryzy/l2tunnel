@@ -86,24 +86,24 @@ fn selected() -> control_owner::Settings {
 fn sequence_bank(side: usize) -> Result<CommonBank> {
     let role = role(side);
     let values = fixture::values()?;
-    let initial = fixture::initial_plan(role)?;
+    let inventory = fixture::initial_plan(role)?;
     let mut heaps = [0; 3];
     for (index, value) in values.into_iter().enumerate() {
         heaps[index] = l2tunnel::record_engine::storage::Plan::for_engine(
             value,
             l2tunnel::record_engine::Context {
-                epoch: 11,
-                ..initial.context()
+                session: u128::from_be_bytes(fixture::identity(role).session.0),
+                role,
+                epoch: if index == 0 { 10 } else { 11 },
             },
             fixture::geometry(),
             fixture::native(),
         )?
         .heap_bytes();
     }
-    let inventory = l2tunnel::record_bank::storage::Plan::for_bank(initial, fixture::EXTERNAL)?;
     let fixed = inventory
         .capacity_bytes()
-        .checked_sub(initial.heap_bytes())
+        .checked_sub(heaps[0])
         .ok_or("fixture fixed budget underflow")?;
     // Every exercised switch retains the actual current heap while preparing
     // its target; later Aligned/Packed coexistence cannot use the Swift heap.
@@ -120,15 +120,10 @@ fn sequence_bank(side: usize) -> Result<CommonBank> {
         .checked_add(retained)
         .ok_or("fixture complete budget overflow")?;
     let bank = CommonBank::new(
-        fixture::identity(role),
-        Epoch(10),
-        values[0],
-        fixture::geometry(),
-        fixture::native(),
+        &inventory,
         l2tunnel::record_bank::storage::Limits {
             capacity_bytes: limit,
         },
-        fixture::EXTERNAL,
     )?;
     let usage = bank.usage();
     assert_eq!(usage.limit_bytes, limit);

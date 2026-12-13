@@ -1007,6 +1007,23 @@ stale and mismatched leases, matching retirement, interruption and expiry.
 Runtime Clippy passed with all targets, all features and warnings denied.
 The parent lifecycle and native gates remain open.
 
+#### Common storage admission, 2026-12-13
+
+Phase 6, FIX-07 / MBS-05 / CTS-02. [EngineSettings and BankPlan](../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs)
+replace the private constructor chains. Catalog sizing requests the original
+non-diagnostic baseline. Admission freezes the selected settings and actual
+inventory once. Construction consumes that inventory and preparations reuse
+those settings with the new epoch and selected fragment policy. Activation
+uses the admitted feedback overhead. Both initialization timing boundaries
+remain observable.
+
+The focused Linux run passed 21/21 with serial test threads, including the
+independent compact capacity check with diagnostics off and on, one-byte
+budget refusal, actual UDP switches, fragment groups and retained native
+writes. Runtime all-target all-feature Clippy passed with warnings denied.
+These checks cover the bank charge and its original external subtotal.
+Complete external resource qualification remains open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

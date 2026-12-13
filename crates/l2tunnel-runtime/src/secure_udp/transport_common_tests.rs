@@ -162,6 +162,61 @@ fn contracts_with_catalog_and_edit(
         make(security::Role::Responder)?,
     ])
 }
+#[test]
+fn planned_common_compact_capacity_matches_reservation_and_next_generation()
+-> catalog_fixture::Result {
+    use l2tunnel::{record_bank::storage, record_engine as engine};
+    let kind = cover::Appearance::QuicLike;
+    let [contract, _] = contracts(kind).map_err(io::Error::other)?;
+    let values = udp_values(kind).map_err(io::Error::other)?;
+    let identity = catalog_fixture::identity(mg::Role::Client);
+    let peer = catalog_fixture::peer(identity.role, &values)?;
+    for diagnostics in [false, true] {
+        // Price both engines independently of the runtime settings adapter.
+        let reference = |value, epoch| -> catalog_fixture::Result<usize> {
+            let plan = engine::storage::Plan::for_engine_with_compact_wire(
+                value,
+                engine::Context {
+                    session: u128::from_be_bytes(identity.session.0),
+                    epoch,
+                    role: identity.role,
+                },
+                contract.geometry(),
+                contract.native_limits()?,
+                contract.resources().ack_coalescing,
+                contract.resources().rolling_ingress,
+                contract.feedback_overhead_bytes()?,
+            )?;
+            let plan = if diagnostics {
+                plan.with_rolling_wait_diagnostics()?
+                    .with_reliable_output_diagnostics()?
+                    .with_receiver_handoff_diagnostics()?
+            } else {
+                plan
+            };
+            Ok(plan.heap_bytes())
+        };
+        let initial = contract.engine_settings(diagnostics)?.bank_plan(
+            values[0],
+            identity,
+            core::Epoch(10),
+            catalog_fixture::EXTERNAL,
+        )?;
+        let capacity_bytes = initial.capacity_bytes() + reference(values[1], 11)?;
+        let mut bank = common_engines::Bank::new(&initial, storage::Limits { capacity_bytes })?;
+        bank.enable_compact_wire()?;
+        assert_eq!(bank.usage().engine_bytes, reference(values[0], 10)?);
+        assert_eq!(bank.usage().capacity_bytes, initial.capacity_bytes());
+        let intent =
+            peer.preview_propose_until(&values[1], transaction::Tick(1), transaction::Tick(5000))?;
+        let mut prepared = bank.prepare(intent)?;
+        assert_eq!(bank.usage().capacity_bytes, capacity_bytes);
+        bank.cancel(&mut prepared)?;
+        assert_eq!(bank.usage().capacity_bytes, initial.capacity_bytes());
+    }
+    Ok(())
+}
+
 fn frame(port: u16, number: u8) -> Vec<u8> {
     let mut packet = vec![0; 46];
     packet[..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
