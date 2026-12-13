@@ -1577,3 +1577,30 @@ A second connected Hub fixture checks a refusal reason and all four
 disabled buttons. All 44 tests passed with the Android JDK 21 and
 offline Gradle 8.14.3 `:app:testDebugUnitTest`. See `red-jvm13.log`,
 `jvm13.log` and `jvm-final13.log`. This is host JVM coverage.
+
+#### Verification at `0f0ac07`, 2026-12-13
+
+The Linux working tree retained all seven original patch contents. Only
+the Git blob IDs in the `hub/mod.rs` patch header changed when the
+independent binding hunk landed. The original FEC change remains
+unstaged. The workspace passed `python3 tools/check.py` with offline
+Cargo, serial Rust tests at optimization level 1, debug assertions and
+overflow checks. Rust reported 3,263 passes across invocations, six
+ignored and zero failures. The runtime passed 552 cases. Python groups
+ran 152 (five skipped), 73, 132 and 295 cases. The simulator passed
+1,895 cases and two subtests.
+
+Both release binaries built and passed SHA-256 verification. Both
+isolated commands exited 1 because `no_new_privs` prevented sudo.
+Zero cells ran. Both namespace inventories were empty. Classification
+and throughput remain unmeasured. No release was cut. Local evidence
+under `work/common-hub-migration-20261213/` includes `check-cover13.log`,
+`release-cover13.sha256` and `labs-cover13.log`.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b3 \
+  --output-dir work/common-hub-migration-20261213/ogfw-cover13
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-cover13
+```
