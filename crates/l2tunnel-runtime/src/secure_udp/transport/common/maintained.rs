@@ -15,40 +15,19 @@ where
     D: NativeDevice + Send,
 {
     run_prepared_common(
-        prepare(device, parts, contract),
+        prepare_native(
+            device,
+            contract,
+            parts.deadline,
+            "maintained Common actual native layer differs",
+            |contract, _| Driver::new_common_on_maintained(parts, contract),
+        ),
         requests,
         shutdown,
         observe,
     )
 }
-#[inline(never)]
-fn prepare<D>(
-    device: D,
-    parts: member::maintained::InitialParts,
-    contract: CommonTransactionContract,
-) -> io::Result<PreparedRuntime<D>>
-where
-    D: NativeDevice + Send,
-{
-    contract.require_native_adapter()?;
-    if device.layer() != contract.native_layer() {
-        return Err(invalid("maintained Common actual native layer differs"));
-    }
-    let setup_deadline = parts.deadline;
-    if Instant::now() >= setup_deadline {
-        return Err(common_setup_expired());
-    }
-    let (socket, driver) = Driver::new_common_on_maintained(parts, contract)?;
-    if Instant::now() >= setup_deadline {
-        return Err(common_setup_expired());
-    }
-    Ok(PreparedRuntime {
-        device,
-        socket,
-        driver,
-        setup_deadline,
-    })
-}
+
 impl Driver {
     pub(in super::super) fn new_common_on_maintained(
         mut parts: member::maintained::InitialParts,

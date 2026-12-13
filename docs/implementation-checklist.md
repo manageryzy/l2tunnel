@@ -1411,6 +1411,22 @@ Both regressions failed before the change and passed afterward. Linux
 runtime Clippy with warnings denied and all 192 Common transport tests
 passed. Local evidence is in `udp-red11.log` and `udp-green11.log`.
 
+#### Common member handoff, 2026-12-13
+
+Phases 1 and 4, FIX-07 / CH-05. At `c61e580` the [proxy handoff test](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/proxy_guards.rs)
+installed the wrapper on authenticated UDP Parts and verified a proxy
+record directly on the receiving peer. The opaque port had discarded
+the selected wrapper. It now takes the same [UDP owners](../crates/l2tunnel-runtime/src/secure_udp/transport/common.rs)
+as the native port. A record must verify after unwrapping and cannot
+verify before. This case isolates handoff after authentication. It does
+not test wrapper selection in the initial handshake.
+
+Four native and three proxy paths now share original-deadline checks
+before and after construction. Native layer and proxy binding checks
+remain distinct. The proxy paths share bridge installation. Runtime
+Clippy passed with warnings denied. All 193 Linux Common tests passed.
+See `proxy-red11.log` and `proxy-green11.log`.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

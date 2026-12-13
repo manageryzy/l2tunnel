@@ -2,6 +2,29 @@
 use super::*;
 use crate::proxy::common_bridge::{Bridge, RecordPort};
 
+fn prepare_proxy<R: super::super::raw_carrier::RawBacking>(
+    device: RecordPort,
+    bridge: Bridge,
+    contract: CommonTransactionContract,
+    deadline: Instant,
+    missing_binding: &'static str,
+    missing_owner: &'static str,
+    build: impl FnOnce(CommonTransactionContract, Instant) -> io::Result<Owners<R>>,
+) -> io::Result<PreparedRuntime<RecordPort, R>> {
+    if contract.proxy_binding().is_none() {
+        return Err(invalid(missing_binding));
+    }
+    prepare_runtime(device, deadline, |origin| {
+        let (socket, mut driver) = build(contract, origin)?;
+        driver
+            .common
+            .as_deref_mut()
+            .ok_or_else(|| invalid(missing_owner))?
+            .proxy_bridge = Some(bridge);
+        Ok((socket, driver))
+    })
+}
+
 /// Consume the genuine retained TLS/QUIC member owner into the same record port.
 pub(crate) fn run_common_proxy_records_on_maintained(
     device: RecordPort,
@@ -12,32 +35,15 @@ pub(crate) fn run_common_proxy_records_on_maintained(
     shutdown: impl Future<Output = ()> + Send,
     observe: impl FnMut(&CommonSnapshot) + Send,
 ) -> impl Future<Output = io::Result<CommonStopped>> + Send {
-    let prepared = (|| {
-        if contract.proxy_binding().is_none() {
-            return Err(invalid(
-                "maintained Common record port lacks explicit proxy binding",
-            ));
-        }
-        let setup_deadline = parts.deadline;
-        if Instant::now() >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        let (socket, mut driver) = Driver::new_common_on_maintained(parts, contract)?;
-        driver
-            .common
-            .as_deref_mut()
-            .ok_or_else(|| invalid("maintained Common proxy owner absent"))?
-            .proxy_bridge = Some(bridge);
-        if Instant::now() >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        Ok(PreparedRuntime {
-            device,
-            socket,
-            driver,
-            setup_deadline,
-        })
-    })();
+    let prepared = prepare_proxy(
+        device,
+        bridge,
+        contract,
+        parts.deadline,
+        "maintained Common record port lacks explicit proxy binding",
+        "maintained Common proxy owner absent",
+        |contract, _| Driver::new_common_on_maintained(parts, contract),
+    );
     run_prepared_common(prepared, requests, shutdown, observe)
 }
 
@@ -50,36 +56,15 @@ pub(crate) fn run_common_proxy_records(
     shutdown: impl Future<Output = ()> + Send,
     observe: impl FnMut(&CommonSnapshot) + Send,
 ) -> impl Future<Output = io::Result<CommonStopped>> + Send {
-    let prepared = (|| {
-        if contract.proxy_binding().is_none() {
-            return Err(invalid(
-                "opaque Common record port lacks explicit proxy binding",
-            ));
-        }
-        let setup_deadline = parts.deadline;
-        let origin = Instant::now();
-        if origin >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        let (socket, mut driver) =
-            Driver::new_common(parts, contract, origin, |socket, driver| {
-                Ok((socket, owner::StateCell::new(driver)?))
-            })?;
-        driver
-            .common
-            .as_deref_mut()
-            .ok_or_else(|| invalid("Common proxy owner absent"))?
-            .proxy_bridge = Some(bridge);
-        if Instant::now() >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        Ok(PreparedRuntime {
-            device,
-            socket: socket.into(),
-            driver,
-            setup_deadline,
-        })
-    })();
+    let prepared = prepare_proxy(
+        device,
+        bridge,
+        contract,
+        parts.deadline,
+        "opaque Common record port lacks explicit proxy binding",
+        "Common proxy owner absent",
+        |contract, origin| udp_owners(parts, contract, origin),
+    );
     run_prepared_common(prepared, requests, shutdown, observe)
 }
 
@@ -97,32 +82,15 @@ pub(crate) fn run_common_proxy_records_on_raw<I>(
 where
     I: l2tunnel_raw_io::PacketIo + Send + 'static,
 {
-    let prepared = (|| {
-        if contract.proxy_binding().is_none() {
-            return Err(invalid(
-                "opaque raw Common record port lacks explicit proxy binding",
-            ));
-        }
-        let setup_deadline = parts.deadline();
-        if Instant::now() >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        let (socket, mut driver) = Driver::new_common_on_raw(parts, contract)?;
-        driver
-            .common
-            .as_deref_mut()
-            .ok_or_else(|| invalid("raw Common proxy owner absent"))?
-            .proxy_bridge = Some(bridge);
-        if Instant::now() >= setup_deadline {
-            return Err(common_setup_expired());
-        }
-        Ok(PreparedRuntime {
-            device,
-            socket,
-            driver,
-            setup_deadline,
-        })
-    })();
+    let prepared = prepare_proxy(
+        device,
+        bridge,
+        contract,
+        parts.deadline(),
+        "opaque raw Common record port lacks explicit proxy binding",
+        "raw Common proxy owner absent",
+        |contract, _| Driver::new_common_on_raw(parts, contract),
+    );
     run_prepared_common(prepared, requests, shutdown, observe)
 }
 

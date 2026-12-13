@@ -126,3 +126,72 @@ async fn proxy_local_switch_refuses_same_configuration_without_new_generation() 
     );
     Ok(())
 }
+#[tokio::test]
+async fn proxy_record_port_keeps_the_member_udp_wrapper() -> Result {
+    use crate::proxy::common_bridge;
+    use l2tunnel_security::udp_obfs::UdpObfs;
+    let kind = cover::Appearance::QuicLike;
+    let proxy = descriptor(true)?;
+    let [client, server] = contracts_with_catalog(kind, Catalog::new(proxy, &[proxy])?, 16)?;
+    let binding = core::ConfigDigest([0x77; 32]);
+    let client = client.with_proxy_binding(binding)?;
+    let server = server.with_proxy_binding(binding)?;
+    let (mut parts, peer) = parts_pair_with_configuration(
+        kind,
+        Some([client.cover(), server.cover()]),
+        client.expected_configuration(),
+    )
+    .await?;
+    // Exercise the member-to-runtime handoff independently of the handshake.
+    let wrapper = std::sync::Arc::new(UdpObfs::new(&[7; 32])?);
+    parts.udp_obfs = Some(wrapper.clone());
+    let (socket, mut receiver) =
+        Driver::new_common(peer, server, Instant::now(), |socket, driver| {
+            Ok((socket, Box::new(driver)))
+        })?;
+    let (port, _stream, bridge) = common_bridge::pair(96, Duration::from_secs(1))?;
+    let running = run_common_proxy_records(
+        port,
+        bridge,
+        parts,
+        client,
+        None,
+        std::future::pending(),
+        |_| {},
+    );
+    let check = async {
+        let mut wire = [0; 2048];
+        let mut plain = [0; 2048];
+        loop {
+            let n = socket.recv(&mut wire).await?;
+            let at = Instant::now();
+            let now = clock(receiver.origin, at)?;
+            let mut verified = |packet: &[u8]| {
+                receiver.receive_selected_inner_carrier(
+                    packet,
+                    now,
+                    now,
+                    at,
+                    at,
+                    None,
+                    None,
+                    |_| Ok(()),
+                )
+            };
+            assert!(
+                !verified(&wire[..n])?,
+                "proxy sent an unwrapped authenticated record"
+            );
+            if let Ok(size) = wrapper.open(&wire[..n], &mut plain)
+                && verified(&plain[..size])?
+            {
+                return Ok::<(), io::Error>(());
+            }
+        }
+    };
+    tokio::select! {
+        result = running => { result?; return Err("proxy stopped before first record".into()); }
+        result = tokio::time::timeout(Duration::from_secs(1),check) => result??,
+    }
+    Ok(())
+}

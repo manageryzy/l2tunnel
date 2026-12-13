@@ -705,7 +705,13 @@ where
     // This is actual ownership, not a copied Driver or a future-only box: the
     // same initialized security, Bank, socket and native owners enter the loop.
     run_prepared_common(
-        prepare_common_runtime(device, parts, contract),
+        prepare_native(
+            device,
+            contract,
+            parts.deadline,
+            "authenticated native layer differs from actual device",
+            |contract, origin| udp_owners(parts, contract, origin),
+        ),
         requests,
         shutdown,
         observe,
@@ -747,47 +753,64 @@ where
     })
 }
 
-struct PreparedRuntime<D, R: super::raw_carrier::RawBacking = super::raw_carrier::NoRaw> {
+struct PreparedRuntime<D, R: super::raw_carrier::RawBacking> {
     device: D,
     socket: carrier::IoOwner<R>,
     driver: owner::StateCell<Driver>,
     setup_deadline: Instant,
 }
 
-// Complete construction before any loop Future is polled. Boxing only a Future
-// would retain the constructors' debug scratch frames on the readiness poll stack.
+type Owners<R> = (carrier::IoOwner<R>, owner::StateCell<Driver>);
+
+// Run construction before polling the loop. All attachment paths inherit
+// the member deadline, including the time spent installing the proxy bridge.
 #[inline(never)]
-fn prepare_common_runtime<D>(
+fn prepare_runtime<D, R: super::raw_carrier::RawBacking>(
     device: D,
-    parts: member::Parts,
-    contract: CommonTransactionContract,
-) -> io::Result<PreparedRuntime<D>>
-where
-    D: NativeDevice + Send,
-{
-    contract.require_native_adapter()?;
-    if device.layer() != contract.native_layer() {
-        return Err(invalid(
-            "authenticated native layer differs from actual device",
-        ));
-    }
-    let setup_deadline = parts.deadline;
+    setup_deadline: Instant,
+    build: impl FnOnce(Instant) -> io::Result<Owners<R>>,
+) -> io::Result<PreparedRuntime<D, R>> {
     let origin = Instant::now();
     if origin >= setup_deadline {
         return Err(common_setup_expired());
     }
-    let udp_obfs = parts.udp_obfs.clone();
-    let (socket, driver) = Driver::new_common(parts, contract, origin, |socket, driver| {
-        Ok((socket, owner::StateCell::new(driver)?))
-    })?;
+    let (socket, driver) = build(origin)?;
     if Instant::now() >= setup_deadline {
         return Err(common_setup_expired());
     }
     Ok(PreparedRuntime {
         device,
-        socket: carrier::IoOwner::from_udp(socket, udp_obfs),
+        socket,
         driver,
         setup_deadline,
+    })
+}
+
+fn prepare_native<D: NativeDevice, R: super::raw_carrier::RawBacking>(
+    device: D,
+    contract: CommonTransactionContract,
+    deadline: Instant,
+    mismatch: &'static str,
+    build: impl FnOnce(CommonTransactionContract, Instant) -> io::Result<Owners<R>>,
+) -> io::Result<PreparedRuntime<D, R>> {
+    contract.require_native_adapter()?;
+    if device.layer() != contract.native_layer() {
+        return Err(invalid(mismatch));
+    }
+    prepare_runtime(device, deadline, |origin| build(contract, origin))
+}
+
+fn udp_owners(
+    mut parts: member::Parts,
+    contract: CommonTransactionContract,
+    origin: Instant,
+) -> io::Result<Owners<super::raw_carrier::NoRaw>> {
+    let wrapper = parts.udp_obfs.take();
+    Driver::new_common(parts, contract, origin, |socket, driver| {
+        Ok((
+            carrier::IoOwner::from_udp(socket, wrapper),
+            owner::StateCell::new(driver)?,
+        ))
     })
 }
 

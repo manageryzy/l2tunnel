@@ -21,41 +21,19 @@ where
     I: PacketIo + Send + 'static,
 {
     run_prepared_common(
-        prepare_raw_runtime(device, parts, contract),
+        prepare_native(
+            device,
+            contract,
+            parts.deadline(),
+            "raw Common actual native layer differs",
+            |contract, _| Driver::new_common_on_raw(parts, contract),
+        ),
         requests,
         shutdown,
         observe,
     )
 }
-#[inline(never)]
-fn prepare_raw_runtime<D, I>(
-    device: D,
-    parts: member::raw_carrier::RawInitialParts<I>,
-    contract: CommonTransactionContract,
-) -> io::Result<PreparedRuntime<D, RawAdapter<I>>>
-where
-    D: NativeDevice + Send,
-    I: PacketIo + Send + 'static,
-{
-    contract.require_native_adapter()?;
-    if device.layer() != contract.native_layer() {
-        return Err(invalid("raw Common actual native layer differs"));
-    }
-    let setup_deadline = parts.deadline();
-    if Instant::now() >= setup_deadline {
-        return Err(common_setup_expired());
-    }
-    let (socket, driver) = Driver::new_common_on_raw(parts, contract)?;
-    if Instant::now() >= setup_deadline {
-        return Err(common_setup_expired());
-    }
-    Ok(PreparedRuntime {
-        device,
-        socket,
-        driver,
-        setup_deadline,
-    })
-}
+
 impl Driver {
     pub(in super::super) fn new_common_on_raw<I: PacketIo + Send + 'static>(
         mut parts: member::raw_carrier::RawInitialParts<I>,
