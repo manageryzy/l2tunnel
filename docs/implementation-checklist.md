@@ -1317,6 +1317,19 @@ paging. Strict package Clippy passed. The split also resolved the debug
 test stack overflow seen during this change on the remote CSR path,
 with the default thread stack and unchanged remote test.
 
+#### Desktop local meter access, 2026-12-13
+
+Phase 3, DGUI-14 / FIX-12. The headless Statistics test at `349e0d8`
+reproduced the page rejecting a service offering meters alone. A local
+table is now readable before or without a topology sample. Manual and
+automatic reads fall back to local when a Common session or Hub client
+with metrics is no longer observed. A retained remote selection cannot
+make a proxy or Hub server issue a peer request.
+
+Linux `cargo test -p l2tunnel-desktop-ui --lib -- test_panel meters statistics`
+passed five tests, including an AccessKit click after a capability change.
+Strict package Clippy passed. No display or device qualification.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

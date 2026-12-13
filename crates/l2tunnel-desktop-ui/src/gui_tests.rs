@@ -769,6 +769,59 @@ fn devices_routes_and_policy_panel_clicks() -> Result<(), String> {
 }
 
 #[test]
+fn statistics_can_read_local_meters_without_topology_metrics() -> Result<(), String> {
+    let mut model = online_model("connected", Some("office"));
+    let mut state = UiState {
+        meters_side: local::MeterSide::Remote,
+        ..UiState::default()
+    };
+    let mut status = model.status().cloned().ok_or("service status")?;
+    status.observation = Some(
+        crate::fixture::snapshot(1, [0x42; 32], Some(1))
+            .map_err(|e| format!("fixture snapshot: {e}"))?,
+    );
+    let mut common = base_reply(7);
+    common.status = Some(status);
+    let _ = model.handle(Message::Status {
+        attach: 1,
+        start_follower: false,
+        result: Ok(Box::new(common)),
+    });
+    assert_eq!(state.meter_target(&model), local::MeterSide::Remote);
+    let mut info = model.info().cloned().ok_or("service info")?;
+    info.capabilities
+        .retain(|cap| cap.feature != Feature::Metrics);
+    let mut reply = base_reply(7);
+    reply.info = Some(info);
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::Info,
+        result: Ok(Box::new(reply)),
+    });
+    assert_eq!(pages::unavailable(&model, Page::Statistics), None);
+    assert_eq!(state.meter_target(&model), local::MeterSide::Local);
+    let mut harness = HeadlessHarness::new();
+    let commands = harness.click_button(
+        "CSR meters (flow control, runtime, MUX)",
+        &mut model,
+        &mut state,
+        Page::Statistics,
+    )?;
+    assert_eq!(state.meters_side, local::MeterSide::Local);
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        Command::Query {
+            query: Query::Meters {
+                side: local::MeterSide::Local,
+                ..
+            },
+            ..
+        }
+    )));
+    Ok(())
+}
+
+#[test]
 fn socks5_panel_refresh_apply_and_statistics_meters_and_export_clicks() -> Result<(), String> {
     let mut harness = HeadlessHarness::new();
     let mut model = online_model("connected", Some("office"));

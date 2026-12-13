@@ -141,6 +141,28 @@ pub struct UiState {
     /// Page the window should switch to (a page asked to navigate).
     pub goto: Option<Page>,
 }
+impl UiState {
+    // V5 advertises the local table. Only the Common session and Hub
+    // client have a single peer to which a remote read can be sent.
+    fn remote_meters_available(model: &Model) -> bool {
+        let observation = model
+            .status()
+            .and_then(|status| status.observation.as_ref());
+        model.capability(Feature::Metrics).is_ok()
+            && observation.is_some_and(|obs| {
+                obs.proxy.is_none()
+                    && (obs.common.is_some()
+                        || obs.hub.as_ref().is_some_and(|hub| hub.role == "hub-client"))
+            })
+    }
+    pub(crate) fn meter_target(&self, model: &Model) -> MeterSide {
+        if Self::remote_meters_available(model) {
+            self.meters_side
+        } else {
+            MeterSide::Local
+        }
+    }
+}
 impl Default for UiState {
     fn default() -> Self {
         Self {
@@ -331,6 +353,9 @@ pub fn active_protocol_short(model: &Model) -> Option<String> {
 /// Why `page` cannot be used now, if it cannot.
 pub fn unavailable(model: &Model, page: Page) -> Option<String> {
     model.path()?;
+    if page == Page::Statistics && model.capability(Feature::Meters).is_ok() {
+        return None;
+    }
     let feature = page.feature()?;
     model.capability(feature).err()
 }
@@ -1845,11 +1870,19 @@ fn device_choice(ui: &mut egui::Ui, id: &str, selected: &mut String, choices: &[
 
 fn statistics(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Command> {
     let mut commands = Vec::new();
-    let Some(metrics) = model.metrics().cloned() else {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Waiting for the first sample…");
-        });
+    let capability = model.capability(Feature::Metrics);
+    let Some(metrics) = model.metrics().filter(|_| capability.is_ok()).cloned() else {
+        if let Err(reason) = capability {
+            ui.weak(format!("Session metrics unavailable: {reason}"));
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for the first sample…");
+            });
+        }
+        if model.capability(Feature::Meters).is_ok() {
+            commands.extend(meters_section(ui, model, state));
+        }
         return commands;
     };
     ui.horizontal(|ui| {
@@ -2005,7 +2038,11 @@ fn meters_section(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> 
         .id_salt("statistics-csr-meters")
         .show(ui, |ui| {
             ui.weak("Live control/status registers from the running session (same data as `l2tunnelctl meters read`).");
-            let mut changed = false;
+            let remote = UiState::remote_meters_available(model);
+            let mut changed = !remote && state.meters_side == MeterSide::Remote;
+            if changed {
+                state.meters_side = MeterSide::Local;
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .radio_value(&mut state.meters_side, MeterSide::Local, "Local")
@@ -2013,7 +2050,7 @@ fn meters_section(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> 
                 {
                     changed = true;
                 }
-                if ui
+                if remote && ui
                     .radio_value(&mut state.meters_side, MeterSide::Remote, "Remote peer")
                     .changed()
                 {

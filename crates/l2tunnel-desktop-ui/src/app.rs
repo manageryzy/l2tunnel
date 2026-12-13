@@ -302,7 +302,7 @@ impl App {
             && now >= self.meters_at
         {
             self.meters_at = now.checked_add(METERS_SAMPLE).unwrap_or(now);
-            let side = self.ui.meters_side;
+            let side = self.ui.meter_target(&self.model);
             let prefix = self.ui.meters_prefix.trim().to_owned();
             let commands = self.model.refresh_meters(side, prefix, None);
             self.dispatch(commands);
