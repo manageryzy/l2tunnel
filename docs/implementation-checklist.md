@@ -1232,6 +1232,36 @@ Windows GNU x86-64 and Android arm64 Rust cross-checks passed. These
 checks use cooperative futures and do not qualify platform callbacks
 that block synchronously inside poll or actual device route protection.
 
+#### Verification at `3e216cc`, 2026-12-13
+
+The seven Common checkpoints from `1e58b59` through `3e216cc` remove the
+remaining driver fallbacks, share command and reply handling, and bound
+standby setup. The Linux working tree included seven pre-existing tracked
+edits. Their added and removed lines matched the saved patch.
+
+* `python3 tools/check.py` passed with the same offline Python environment
+  and serial optimized Rust settings as at `a27035d`. Across invocations
+  Rust reported 3,250 passes, six ignored and zero failures. The four
+  unittest groups ran 152 (five skipped), 73, 132 and 295 cases.
+  The simulator passed 1,895 cases and two subtests. Both service-level
+  migration tests and the platform callback success and refusal case passed.
+* The release build and both SHA-256 comparisons passed. Local evidence
+  under `work/common-hub-migration-20261213/` includes `suite9.log`,
+  `targets9.log`, `check-driver9.log`, `release-driver9.sha256` and
+  `labs-driver9.log`. Nothing was published.
+* Both lab commands exited 1 before the first cell because the host set
+  `no_new_privs`. Both namespace inventories were empty. Classification
+  and throughput remain unmeasured. Keep the separate live adapters pending
+  native completion, slow-peer isolation and mixed-version qualification.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a8 \
+  --output-dir work/common-hub-migration-20261213/ogfw-driver9
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-driver9
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
