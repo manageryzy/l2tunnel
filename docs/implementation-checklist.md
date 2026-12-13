@@ -1215,6 +1215,23 @@ The tests inject decoded control and use connected loopback sockets.
 Timeout after submission cannot establish the remote outcome. No change
 to wire bytes or claim of two-sided recovery after lost confirmations.
 
+#### Common standby socket lifetime, 2026-12-13
+
+Phases 3 and 4, CL-29 / DGUI-14 / FIX-12. At `859514b` a never-ready
+platform callback held the driver inside a service turn until the test
+watchdog expired. The other eight switch tests passed. Both roles now
+own one bind and protection future inside the pending phase. Polling
+returns immediately on Pending, uses the existing 25 ms standby timer,
+and expires at the original cap. Both roles publish connected addresses,
+credit, effective cover and switch count through the same promotion path.
+The regression checks one invocation, continued turns, timer bounds,
+expiry and the unchanged active snapshot on each side.
+
+All 190 Common transport tests and runtime Clippy passed locally.
+Windows GNU x86-64 and Android arm64 Rust cross-checks passed. These
+checks use cooperative futures and do not qualify platform callbacks
+that block synchronously inside poll or actual device route protection.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

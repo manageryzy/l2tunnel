@@ -43,7 +43,6 @@ impl Standby {
             deadline_us: now + DEADLINE_US,
             phase: InitiatorPhase::Committing {
                 socket: standby,
-                local_addr,
                 peer_addr,
                 token: TOKEN,
                 commit_frame: WireFrame {
@@ -249,5 +248,61 @@ async fn replies_must_match_live_submitted_proposal() -> Test {
             .map(|a| &a.phase),
         Some(InitiatorPhase::PendingBind { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_protection_yields_and_expires_without_rebinding() -> Test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (client, socket, server, now) = Box::pin(switch_pair(false)).await?;
+    let mut owner = IoOwner::from(socket);
+    for mut driver in [client, server] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        driver.install_carrier_switch(
+            None,
+            Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            })),
+            &owner,
+        );
+        if driver.info.role == Role::Initiator {
+            driver.carrier_switch.as_mut().ok_or("port")?.initiator = Some(InitiatorActive {
+                id: 1,
+                target: TARGET,
+                deadline_us: now + DEADLINE_US,
+                phase: InitiatorPhase::Proposed {
+                    frame: proposal().encode(),
+                    submitted: true,
+                },
+            });
+            let ready = WireFrame {
+                kind: KIND_READY,
+                port: 1234,
+                token: TOKEN,
+                ..proposal()
+            };
+            driver.receive_carrier_switch(now, &ready.encode())?;
+        } else {
+            driver.receive_carrier_switch(now, &proposal().encode())?;
+        }
+        let original = driver.carrier_switch_snapshot();
+        for at in [now, now + POLL_WAKE_US, now + DEADLINE_US] {
+            let instant = driver.origin + duration(at);
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                driver.service_carrier_switch(&mut owner, at, instant),
+            )
+            .await??;
+            assert_eq!(driver.carrier_switch_snapshot(), original);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if at < now + DEADLINE_US {
+                assert_eq!(driver.carrier_switch_wake(at), Some(at + POLL_WAKE_US));
+            } else {
+                assert_eq!(driver.carrier_switch_wake(at), None);
+            }
+        }
+    }
     Ok(())
 }

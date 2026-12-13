@@ -25,9 +25,10 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 /// Async platform callback invoked to protect every freshly bound standby UDP
 /// socket (e.g. Android `VpnService.protect`) before connecting or probing.
@@ -393,13 +394,13 @@ enum InitiatorPhase {
     },
     /// Authenticated Ready received; awaiting async standby bind + protect + connect.
     PendingBind {
+        bind: StandbyBind,
         peer_addr: SocketAddr,
         token: [u8; 32],
     },
     /// Bound standby UDP socket; probing until L2CA arrives.
     Probing {
         socket: UdpSocket,
-        local_addr: SocketAddr,
         peer_addr: SocketAddr,
         token: [u8; 32],
         last_probe_us: u64,
@@ -408,7 +409,6 @@ enum InitiatorPhase {
     /// Probe verified! Sent Commit; waiting for L2CK or first Common packet on standby.
     Committing {
         socket: UdpSocket,
-        local_addr: SocketAddr,
         peer_addr: SocketAddr,
         token: [u8; 32],
         commit_frame: [u8; FRAME_BYTES],
@@ -424,6 +424,7 @@ struct InitiatorActive {
 }
 
 struct ResponderPending {
+    bind: StandbyBind,
     id: u32,
     target: CarrierTarget,
     deadline_us: u64,
@@ -513,7 +514,7 @@ impl Port {
         if let Some(active) = &self.initiator {
             consider(active.deadline_us);
             match &active.phase {
-                InitiatorPhase::PendingBind { .. } => consider(now),
+                InitiatorPhase::PendingBind { bind, .. } => consider(bind.next_poll.max(now)),
                 InitiatorPhase::Probing {
                     last_probe_us: 0, ..
                 } => consider(now),
@@ -523,8 +524,9 @@ impl Port {
                 InitiatorPhase::Proposed { .. } => {}
             }
         }
-        if self.responder_pending.is_some() {
-            consider(now);
+        if let Some(pending) = &self.responder_pending {
+            consider(pending.deadline_us);
+            consider(pending.bind.next_poll.max(now));
         }
         if let Some(standby) = &self.responder {
             consider(standby.deadline_us);
@@ -545,15 +547,78 @@ impl Drop for Port {
     }
 }
 
-fn bind_standby_udp(local_ip: std::net::IpAddr) -> io::Result<(UdpSocket, SocketAddr)> {
-    let std_sock = StdUdpSocket::bind(SocketAddr::new(local_ip, 0))?;
-    std_sock.set_nonblocking(true)?;
-    let addr = std_sock.local_addr()?;
-    let sock = UdpSocket::from_std(std_sock)?;
-    Ok((sock, addr))
+/// One owned setup future per switch. Dropping the phase cancels protection
+/// and closes its socket without leaving a detached task behind.
+struct StandbyBind {
+    future: Pin<Box<dyn Future<Output = io::Result<UdpSocket>> + Send>>,
+    next_poll: u64,
+}
+
+impl StandbyBind {
+    fn new(
+        local: SocketAddr,
+        protector: Option<UdpSocketProtector>,
+        peer: Option<SocketAddr>,
+    ) -> Self {
+        let future = Box::pin(async move {
+            let socket = UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?;
+            if let Some(protect) = protector {
+                protect(&socket).await?;
+            }
+            if let Some(peer) = peer {
+                socket.connect(peer).await?;
+            }
+            Ok(socket)
+        });
+        Self {
+            future,
+            next_poll: 0,
+        }
+    }
+
+    async fn advance(&mut self, now: u64) -> Poll<io::Result<UdpSocket>> {
+        if now < self.next_poll {
+            return Poll::Pending;
+        }
+        self.next_poll = now.saturating_add(POLL_WAKE_US);
+        // Poll once with the session waker and yield even if protection stalls.
+        // The standby timer schedules another poll or expires the phase.
+        std::future::poll_fn(|cx| Poll::Ready(self.future.as_mut().poll(cx))).await
+    }
 }
 
 impl super::Driver {
+    fn promote_standby<R: super::raw_carrier::RawBacking>(
+        &mut self,
+        port: &mut Port,
+        owner: &mut IoOwner<R>,
+        target: CarrierTarget,
+        standby: UdpSocket,
+    ) -> io::Result<CarrierSwitchOutcome> {
+        let IoOwner::Udp(active) = owner else {
+            return Err(super::invalid("standby requires an active UDP carrier"));
+        };
+        let local_addr = standby.local_addr()?;
+        let peer_addr = standby.peer_addr()?;
+        let next = UdpIo::new_with_obfs(standby, active.obfs_clone());
+        self.credit_mark_buffers_dirty();
+        self.credit_observe_udp(&next)?;
+        *active = next;
+        port.effective_cover = target.appearance();
+        port.local_addr = local_addr;
+        port.peer_addr = peer_addr;
+        port.switches = port.switches.saturating_add(1);
+        if let Some(runtime) = self.common.as_deref_mut() {
+            runtime.observation_dirty = true;
+        }
+        Ok(CarrierSwitchOutcome {
+            target,
+            local_addr,
+            peer_addr,
+            switches: port.switches,
+        })
+    }
+
     pub(super) fn install_carrier_switch<R: super::raw_carrier::RawBacking>(
         &mut self,
         shared: Option<Arc<Shared>>,
@@ -720,57 +785,53 @@ impl super::Driver {
                         phase: InitiatorPhase::Proposed { frame, submitted },
                     });
                 }
-                InitiatorPhase::PendingBind { peer_addr, token } => {
-                    let bound = match bind_standby_udp(port.local_addr.ip()) {
-                        Ok((sock, local_addr)) => {
-                            let protected = match &port.protector {
-                                Some(protect) => protect(&sock).await,
-                                None => Ok(()),
-                            };
-                            match protected {
-                                Ok(()) => match sock.connect(peer_addr).await {
-                                    Ok(()) => Ok((sock, local_addr)),
-                                    Err(err) => Err(err),
-                                },
-                                Err(err) => Err(err),
-                            }
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match bound {
-                        Ok((standby, local_addr)) => {
-                            let mut last_probe_us = 0;
-                            let mut seq = 1_u32;
-                            if let Ok(probe) =
-                                encode_probe(target, &token, true, PROBE_MAGIC_REQ, id, seq)
-                            {
-                                let _ = standby.try_send(&probe);
-                                last_probe_us = now;
-                            } else {
-                                seq = 0;
-                            }
-                            port.initiator = Some(InitiatorActive {
-                                id,
-                                target,
-                                deadline_us,
-                                phase: InitiatorPhase::Probing {
-                                    socket: standby,
-                                    local_addr,
-                                    peer_addr,
-                                    token,
-                                    last_probe_us,
-                                    seq,
-                                },
-                            });
-                        }
-                        Err(_) => {
-                            port.complete_initiator(Err(CarrierSwitchError::BindFailed));
-                        }
+                InitiatorPhase::PendingBind {
+                    peer_addr,
+                    token,
+                    mut bind,
+                } => match bind.advance(now).await {
+                    Poll::Pending => {
+                        port.initiator = Some(InitiatorActive {
+                            id,
+                            target,
+                            deadline_us,
+                            phase: InitiatorPhase::PendingBind {
+                                peer_addr,
+                                token,
+                                bind,
+                            },
+                        });
                     }
-                }
+                    Poll::Ready(Ok(standby)) => {
+                        let mut last_probe_us = 0;
+                        let mut seq = 1_u32;
+                        if let Ok(probe) =
+                            encode_probe(target, &token, true, PROBE_MAGIC_REQ, id, seq)
+                        {
+                            let _ = standby.try_send(&probe);
+                            last_probe_us = now;
+                        } else {
+                            seq = 0;
+                        }
+                        port.initiator = Some(InitiatorActive {
+                            id,
+                            target,
+                            deadline_us,
+                            phase: InitiatorPhase::Probing {
+                                socket: standby,
+                                peer_addr,
+                                token,
+                                last_probe_us,
+                                seq,
+                            },
+                        });
+                    }
+                    Poll::Ready(Err(_)) => {
+                        port.complete_initiator(Err(CarrierSwitchError::BindFailed));
+                    }
+                },
                 InitiatorPhase::Probing {
                     socket: standby,
-                    local_addr,
                     peer_addr,
                     token,
                     mut last_probe_us,
@@ -818,7 +879,6 @@ impl super::Driver {
                         .encode();
                         InitiatorPhase::Committing {
                             socket: standby,
-                            local_addr,
                             peer_addr,
                             token,
                             commit_frame,
@@ -827,7 +887,6 @@ impl super::Driver {
                     } else {
                         InitiatorPhase::Probing {
                             socket: standby,
-                            local_addr,
                             peer_addr,
                             token,
                             last_probe_us,
@@ -843,7 +902,6 @@ impl super::Driver {
                 }
                 InitiatorPhase::Committing {
                     socket: standby,
-                    local_addr,
                     peer_addr,
                     token,
                     commit_frame,
@@ -902,23 +960,7 @@ impl super::Driver {
                         }
                     }
                     if swap_now {
-                        let new_udp = UdpIo::new_with_obfs(standby, obfs);
-                        self.credit_mark_buffers_dirty();
-                        self.credit_observe_udp(&new_udp)?;
-                        *socket = IoOwner::Udp(new_udp);
-                        port.effective_cover = target.appearance();
-                        port.local_addr = local_addr;
-                        port.peer_addr = peer_addr;
-                        port.switches = port.switches.saturating_add(1);
-                        if let Some(runtime) = self.common.as_deref_mut() {
-                            runtime.observation_dirty = true;
-                        }
-                        let outcome = CarrierSwitchOutcome {
-                            target,
-                            local_addr,
-                            peer_addr,
-                            switches: port.switches,
-                        };
+                        let outcome = self.promote_standby(port, socket, target, standby)?;
                         port.complete_initiator(Ok(outcome));
                     } else {
                         port.initiator = Some(InitiatorActive {
@@ -927,7 +969,6 @@ impl super::Driver {
                             deadline_us,
                             phase: InitiatorPhase::Committing {
                                 socket: standby,
-                                local_addr,
                                 peer_addr,
                                 token,
                                 commit_frame,
@@ -940,21 +981,16 @@ impl super::Driver {
         }
 
         // 4. Bind & protect any pending responder standby socket, then drive probing & commit swap.
-        if let Some(pending) = port.responder_pending.take()
+        if let Some(mut pending) = port.responder_pending.take()
             && now < pending.deadline_us
         {
-            let bound = match (bind_standby_udp(port.local_addr.ip()), random_token()) {
-                (Ok((sock, local_addr)), Ok(token)) => match &port.protector {
-                    Some(protect) => match protect(&sock).await {
-                        Ok(()) => Ok((sock, local_addr, token)),
-                        Err(err) => Err(err),
-                    },
-                    None => Ok((sock, local_addr, token)),
-                },
-                _ => Err(io::Error::other("standby bind failed")),
-            };
-            match bound {
-                Ok((sock, local_addr, token)) => {
+            match pending.bind.advance(now).await.map(|bound| {
+                let sock = bound?;
+                let addr = sock.local_addr()?;
+                Ok::<_, io::Error>((sock, addr, random_token()?))
+            }) {
+                Poll::Pending => port.responder_pending = Some(pending),
+                Poll::Ready(Ok((sock, local_addr, token))) => {
                     let ready = WireFrame {
                         kind: KIND_READY,
                         target: pending.target,
@@ -977,7 +1013,7 @@ impl super::Driver {
                     });
                     port.push_outgoing(ready, pending.deadline_us);
                 }
-                Err(_) => {
+                Poll::Ready(Err(_)) => {
                     let refuse = WireFrame {
                         kind: KIND_REFUSE,
                         target: pending.target,
@@ -1038,21 +1074,7 @@ impl super::Driver {
                     let _ = standby.socket.try_send(&confirm);
                     let _ = standby.socket.try_send(&confirm);
                 }
-                let obfs = match socket {
-                    IoOwner::Udp(u) => u.obfs_clone(),
-                    _ => None,
-                };
-                let new_udp = UdpIo::new_with_obfs(standby.socket, obfs);
-                self.credit_mark_buffers_dirty();
-                self.credit_observe_udp(&new_udp)?;
-                *socket = IoOwner::Udp(new_udp);
-                port.effective_cover = standby.target.appearance();
-                port.local_addr = standby.local_addr;
-                port.peer_addr = peer;
-                port.switches = port.switches.saturating_add(1);
-                if let Some(runtime) = self.common.as_deref_mut() {
-                    runtime.observation_dirty = true;
-                }
+                self.promote_standby(port, socket, standby.target, standby.socket)?;
                 let ack_frame = WireFrame {
                     kind: KIND_COMMIT_ACK,
                     target: standby.target,
@@ -1120,6 +1142,7 @@ impl super::Driver {
                     port.push_outgoing(refuse, deadline_us);
                 } else {
                     port.responder_pending = Some(ResponderPending {
+                        bind: StandbyBind::new(port.local_addr, port.protector.clone(), None),
                         id: frame.id,
                         target: frame.target,
                         deadline_us,
@@ -1139,8 +1162,14 @@ impl super::Driver {
                         }
                     )
                 {
+                    let peer_addr = SocketAddr::new(port.peer_addr.ip(), frame.port);
                     active.phase = InitiatorPhase::PendingBind {
-                        peer_addr: SocketAddr::new(port.peer_addr.ip(), frame.port),
+                        bind: StandbyBind::new(
+                            port.local_addr,
+                            port.protector.clone(),
+                            Some(peer_addr),
+                        ),
+                        peer_addr,
                         token: frame.token,
                     };
                 }
