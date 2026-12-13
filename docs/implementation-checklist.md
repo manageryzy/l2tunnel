@@ -1176,6 +1176,25 @@ sender, continued I/O with the request branch disabled, work wakes,
 cancellation and maintained carrier termination. Runtime Clippy and
 Windows GNU x86-64 and Android arm64 Rust checks passed.
 
+#### Common meter and rate reply custody, 2026-12-13
+
+Phases 1 and 4, FIX-05 / FIX-07 / MCSR-09 / LT-06. At `198b3c7` all
+seven new [reply cases](../crates/l2tunnel-runtime/src/secure_udp/transport_common_control_reply_tests.rs)
+failed and five controls passed. Direct profile dispatch in a local Common
+fixture reproduced replies completing before Control admission, expiry
+losing to a reply at the original cap, bad status codes changing the
+budget, and applying another change without space for its ACK.
+
+[Shared profile exchange](../crates/l2tunnel-runtime/src/secure_udp/transport_profile_exchange.rs)
+retains each service's encoded request, expected fields, original deadline,
+submission flag and bounded FIFO. Both paths check expiry before dispatch.
+Only an admitted, matching request can complete. Rate responses must echo
+both directional values and the expected status code. The responder
+reserves ACK space before applying. All 12 cases and runtime Clippy passed.
+These tests exercise profile dispatch and real Control backpressure with
+locally supplied decoded messages. The existing wire protocol still
+does not guarantee paired atomic application if the ACK is lost.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

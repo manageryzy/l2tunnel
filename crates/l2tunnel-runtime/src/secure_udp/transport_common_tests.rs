@@ -1206,3 +1206,6 @@ async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Resu
     assert!(polls > 0);
     Ok(())
 }
+
+#[path = "transport_common_control_reply_tests.rs"]
+mod control_replies;

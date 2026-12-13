@@ -7,7 +7,7 @@
 //! stream-bounded reply paging (`answer_bounded`). Decode errors and refusals
 //! never panic and never alter session state.
 
-use std::collections::VecDeque;
+use super::profile_exchange::Exchange;
 use std::io;
 use std::sync::Arc;
 
@@ -47,14 +47,10 @@ pub enum RemoteMeterError {
 pub(super) type Shared =
     super::command_slot::Slot<(String, Option<String>, u16), RemoteMeterReply, RemoteMeterError>;
 
-struct ActiveRequest {
-    id: u32,
+struct ExpectedPage {
     prefix: String,
     cursor: Option<String>,
     limit: u16,
-    deadline_us: u64,
-    encoded: Vec<u8>,
-    submitted: bool,
 }
 
 /// Session-loop side of remote CSR meter reads.
@@ -62,8 +58,7 @@ pub(super) struct Port {
     shared: Option<Arc<Shared>>,
     outbound_gate: RateGate,
     inbound_gate: RateGate,
-    active: Option<ActiveRequest>,
-    outgoing_responses: VecDeque<(Vec<u8>, u64)>,
+    exchange: Exchange<Vec<u8>, ExpectedPage, MAX_OUTGOING_RESPONSES>,
 }
 
 impl Port {
@@ -72,34 +67,30 @@ impl Port {
             shared,
             outbound_gate: RateGate::default(),
             inbound_gate: RateGate::default(),
-            active: None,
-            outgoing_responses: VecDeque::with_capacity(MAX_OUTGOING_RESPONSES),
+            exchange: Exchange::new(super::control::ProfileTag::MetersV1),
         }
     }
 
     fn queue_refusal(&mut self, id: u32, code: Code, deadline_us: u64) {
-        if self.outgoing_responses.len() >= MAX_OUTGOING_RESPONSES {
+        if !self.exchange.can_reply() {
             return;
         }
         let mut encoded = Vec::new();
         if (Refusal { id, code }).encode(&mut encoded).is_ok() {
-            self.outgoing_responses.push_back((encoded, deadline_us));
+            self.exchange.reply(encoded, deadline_us);
         }
     }
 
     fn complete_active(&mut self, result: Result<RemoteMeterReply, RemoteMeterError>) {
-        self.active = None;
+        self.exchange.finish();
         if let Some(shared) = &self.shared {
             shared.finish(result);
         }
     }
 
-    fn wake_at(&self) -> Option<u64> {
-        let active = self.active.as_ref().map(|req| req.deadline_us);
-        let response = self.outgoing_responses.front().map(|(_, dl)| *dl);
-        match (active, response) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    fn expire(&mut self, now: u64) {
+        if self.exchange.expired(now) {
+            self.complete_active(Err(RemoteMeterError::Timeout));
         }
     }
 }
@@ -127,13 +118,8 @@ impl super::Driver {
     }
 
     fn drive_remote_meters(&mut self, port: &mut Port, now: u64) -> io::Result<()> {
-        if let Some(active) = &port.active
-            && now >= active.deadline_us
-        {
-            port.complete_active(Err(RemoteMeterError::Timeout));
-        }
-
-        if port.active.is_none()
+        port.expire(now);
+        if port.exchange.idle()
             && let Some(shared) = port.shared.clone()
             && let Some((id, (prefix, cursor, limit))) = shared.take_queued()
         {
@@ -152,79 +138,42 @@ impl super::Driver {
                     shared.finish(Err(RemoteMeterError::Malformed));
                 } else {
                     let deadline_us = now.saturating_add(DEADLINE_MS.saturating_mul(1000));
-                    port.active = Some(ActiveRequest {
+                    port.exchange.start(
                         id,
-                        prefix,
-                        cursor,
-                        limit,
-                        deadline_us,
+                        ExpectedPage {
+                            prefix,
+                            cursor,
+                            limit,
+                        },
                         encoded,
-                        submitted: false,
-                    });
+                        deadline_us,
+                    )?;
                 }
             }
         }
 
-        if let Some(active) = &mut port.active
-            && !active.submitted
-        {
-            let deadline = active.deadline_us.min(self.lease);
-            let submitted = self.submit(
-                now,
-                self.records.control_scope(),
-                super::control::Body::ProfileControl {
-                    tag: super::control::ProfileTag::MetersV1,
-                    bytes: &active.encoded,
-                },
-                deadline,
-                true,
-            )?;
-            if submitted.is_some() {
-                active.submitted = true;
-            }
-        }
-
-        while let Some((encoded, deadline_us)) = port.outgoing_responses.pop_front() {
-            if now >= deadline_us {
-                continue;
-            }
-            let deadline = deadline_us.min(self.lease);
-            let submitted = self.submit(
-                now,
-                self.records.control_scope(),
-                super::control::Body::ProfileControl {
-                    tag: super::control::ProfileTag::MetersV1,
-                    bytes: &encoded,
-                },
-                deadline,
-                true,
-            )?;
-            if submitted.is_none() {
-                port.outgoing_responses.push_front((encoded, deadline_us));
-                break;
-            }
-        }
-        Ok(())
+        port.exchange.drive(self, now)
     }
 
     pub(super) fn receive_remote_meters(&mut self, now: u64, bytes: &[u8]) {
         let Some(mut port) = self.remote_meters.take() else {
             return;
         };
+        port.expire(now);
         let deadline_us = now.saturating_add(DEADLINE_MS.saturating_mul(1000));
         match Message::decode(bytes) {
             Ok(Message::Request(req)) => {
                 let now_ms = now / 1000;
                 if !port.inbound_gate.admit(now_ms) {
                     port.queue_refusal(req.id, Code::Busy, deadline_us);
-                } else if port.outgoing_responses.len() >= MAX_OUTGOING_RESPONSES {
+                } else if !port.exchange.can_reply() {
                     // Already saturated with queued replies; drop excess.
                 } else if let Some(table) = self.current_meters_table(now) {
                     let cap = self.control.liveness_max_body_bytes().min(MAX_REPLY_BYTES);
                     let mut out = Vec::new();
                     let generation = self.source_scope.epoch.0;
                     match wire::answer_bounded(&table, generation, &req, cap, &mut out) {
-                        Ok(()) => port.outgoing_responses.push_back((out, deadline_us)),
+                        Ok(()) => port.exchange.reply(out, deadline_us),
                         Err(wire::Error::Limits) => {
                             port.queue_refusal(req.id, Code::Limits, deadline_us);
                         }
@@ -237,11 +186,9 @@ impl super::Driver {
                 }
             }
             Ok(Message::Reply(reply)) => {
-                if let Some(active) = &port.active
-                    && active.id == reply.id
-                {
+                if let Some(active) = port.exchange.expected(now, reply.id) {
                     let req = Request {
-                        id: active.id,
+                        id: reply.id,
                         limit: active.limit,
                         prefix: &active.prefix,
                         cursor: active.cursor.as_deref(),
@@ -262,13 +209,13 @@ impl super::Driver {
                 }
             }
             Ok(Message::Refusal(refusal)) => {
-                if port.active.as_ref().is_some_and(|a| a.id == refusal.id) {
+                if port.exchange.expected(now, refusal.id).is_some() {
                     port.complete_active(Err(RemoteMeterError::PeerRefused(refusal.code)));
                 }
             }
             Err(error) => {
                 if let Some(id) = Message::id_of(bytes) {
-                    if port.active.as_ref().is_some_and(|a| a.id == id) {
+                    if port.exchange.expected(now, id).is_some() {
                         port.complete_active(Err(RemoteMeterError::Malformed));
                     } else {
                         let code = match error {
@@ -284,6 +231,6 @@ impl super::Driver {
     }
 
     pub(super) fn remote_meters_wake(&self) -> Option<u64> {
-        self.remote_meters.as_deref()?.wake_at()
+        self.remote_meters.as_deref()?.exchange.wake_at()
     }
 }

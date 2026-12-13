@@ -111,6 +111,8 @@ mod common_native_window;
 mod device_mtu;
 #[path = "transport_meters.rs"]
 mod meters;
+#[path = "transport_profile_exchange.rs"]
+mod profile_exchange;
 #[path = "transport_rate_budget.rs"]
 mod rate_budget;
 #[path = "transport_remote_meters.rs"]

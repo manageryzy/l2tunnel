@@ -3,9 +3,10 @@
 //! Carried on the authenticated `Liveness` control stream (`Control` scope)
 //! under whole-message custody with the same MUX admission and channel budget
 //! as other control traffic. Both ends validate bounds (`1 Mbit/s ..= 10 Gbit/s`)
-//! and apply the new wire-pacing budget only after peer confirmation.
+//! and preserve the directional rates. The responder applies a valid request
+//! with reserved ACK capacity. The requester waits for a matching live ACK.
 
-use std::collections::VecDeque;
+use super::profile_exchange::Exchange;
 use std::io;
 use std::sync::Arc;
 
@@ -101,50 +102,30 @@ impl WireFrame {
 
 pub(super) type Shared = super::command_slot::Slot<(u64, u64), (u64, u64), RateBudgetError>;
 
-struct ActiveRequest {
-    id: u32,
-    send_rate: u64,
-    receive_rate: u64,
-    deadline_us: u64,
-    frame: [u8; FRAME_BYTES],
-    submitted: bool,
-}
-
 /// Session-loop side of live speed-budget updates.
 pub(super) struct Port {
     shared: Option<Arc<Shared>>,
-    active: Option<ActiveRequest>,
-    outgoing: VecDeque<([u8; FRAME_BYTES], u64)>,
+    exchange: Exchange<[u8; FRAME_BYTES], (u64, u64), MAX_OUTGOING>,
 }
 
 impl Port {
     pub(super) fn new(shared: Option<Arc<Shared>>) -> Self {
         Self {
             shared,
-            active: None,
-            outgoing: VecDeque::with_capacity(MAX_OUTGOING),
+            exchange: Exchange::new(super::control::ProfileTag::RateBudgetV1),
         }
     }
 
     fn complete_active(&mut self, result: Result<(u64, u64), RateBudgetError>) {
-        self.active = None;
+        self.exchange.finish();
         if let Some(shared) = &self.shared {
             shared.finish(result);
         }
     }
 
-    fn push_outgoing(&mut self, frame: [u8; FRAME_BYTES], deadline_us: u64) {
-        if self.outgoing.len() < MAX_OUTGOING {
-            self.outgoing.push_back((frame, deadline_us));
-        }
-    }
-
-    fn wake_at(&self) -> Option<u64> {
-        let active = self.active.as_ref().map(|req| req.deadline_us);
-        let reply = self.outgoing.front().map(|(_, dl)| *dl);
-        match (active, reply) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    fn expire(&mut self, now: u64) {
+        if self.exchange.expired(now) {
+            self.complete_active(Err(RateBudgetError::Timeout));
         }
     }
 }
@@ -212,13 +193,8 @@ impl super::Driver {
     }
 
     fn drive_rate_budget(&mut self, port: &mut Port, now: u64) -> io::Result<()> {
-        if let Some(active) = &port.active
-            && now >= active.deadline_us
-        {
-            port.complete_active(Err(RateBudgetError::Timeout));
-        }
-
-        if port.active.is_none()
+        port.expire(now);
+        if port.exchange.idle()
             && let Some(shared) = port.shared.clone()
             && let Some((id, (send_rate, receive_rate))) = shared.take_queued()
         {
@@ -230,131 +206,79 @@ impl super::Driver {
                 peer_send_rate: receive_rate,
             }
             .encode();
-            port.active = Some(ActiveRequest {
+            port.exchange.start(
                 id,
-                send_rate,
-                receive_rate,
-                deadline_us: now.saturating_add(DEADLINE_US),
+                (send_rate, receive_rate),
                 frame,
-                submitted: false,
-            });
+                now.saturating_add(DEADLINE_US),
+            )?;
         }
 
-        if let Some(active) = &mut port.active
-            && !active.submitted
-        {
-            let deadline = active.deadline_us.min(self.lease);
-            let submitted = self.submit(
-                now,
-                self.records.control_scope(),
-                super::control::Body::ProfileControl {
-                    tag: super::control::ProfileTag::RateBudgetV1,
-                    bytes: &active.frame,
-                },
-                deadline,
-                true,
-            )?;
-            if submitted.is_some() {
-                active.submitted = true;
-            }
-        }
-
-        while let Some((frame, deadline_us)) = port.outgoing.pop_front() {
-            if now >= deadline_us {
-                continue;
-            }
-            let deadline = deadline_us.min(self.lease);
-            let submitted = self.submit(
-                now,
-                self.records.control_scope(),
-                super::control::Body::ProfileControl {
-                    tag: super::control::ProfileTag::RateBudgetV1,
-                    bytes: &frame,
-                },
-                deadline,
-                true,
-            )?;
-            if submitted.is_none() {
-                port.outgoing.push_front((frame, deadline_us));
-                break;
-            }
-        }
-        Ok(())
+        port.exchange.drive(self, now)
     }
 
     pub(super) fn receive_rate_budget(&mut self, now: u64, bytes: &[u8]) -> io::Result<()> {
         let Some(mut port) = self.rate_budget.take() else {
             return Ok(());
         };
-        let deadline_us = now.saturating_add(DEADLINE_US);
+        port.expire(now);
         let result = match WireFrame::decode(bytes) {
-            Some(frame) if frame.kind == KIND_REQUEST => {
-                if valid_rate(frame.initiator_send_rate) && valid_rate(frame.peer_send_rate) {
-                    let applied = self.apply_rate_budget(
-                        now,
-                        frame.peer_send_rate,
-                        frame.initiator_send_rate,
-                    );
-                    if applied.is_ok() {
-                        let ack = WireFrame {
-                            kind: KIND_ACK,
-                            code: CODE_OK,
-                            ..frame
-                        }
-                        .encode();
-                        port.push_outgoing(ack, deadline_us);
-                    }
-                    applied
-                } else {
-                    let refusal = WireFrame {
-                        kind: KIND_REFUSAL,
-                        code: CODE_OUT_OF_BOUNDS,
-                        ..frame
-                    }
-                    .encode();
-                    port.push_outgoing(refusal, deadline_us);
-                    Ok(())
-                }
-            }
-            Some(frame) if frame.kind == KIND_ACK => {
-                if let Some(active) = &port.active
-                    && active.id == frame.id
-                {
-                    if frame.initiator_send_rate == active.send_rate
-                        && frame.peer_send_rate == active.receive_rate
-                    {
-                        let (send_rate, receive_rate) = (active.send_rate, active.receive_rate);
-                        match self.apply_rate_budget(now, send_rate, receive_rate) {
-                            Ok(()) => {
-                                port.complete_active(Ok((send_rate, receive_rate)));
-                                Ok(())
-                            }
-                            Err(err) => {
-                                port.complete_active(Err(RateBudgetError::Closed));
-                                Err(err)
-                            }
-                        }
-                    } else {
-                        port.complete_active(Err(RateBudgetError::Malformed));
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                }
-            }
-            Some(frame) if frame.kind == KIND_REFUSAL => {
-                if port.active.as_ref().is_some_and(|a| a.id == frame.id) {
-                    port.complete_active(Err(RateBudgetError::PeerRefused));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+            Some(frame) => self.handle_rate_frame(&mut port, now, frame),
+            None => Ok(()),
         };
         self.rate_budget = Some(port);
         result
     }
 
+    fn handle_rate_frame(&mut self, port: &mut Port, now: u64, frame: WireFrame) -> io::Result<()> {
+        let send = frame.initiator_send_rate;
+        let receive = frame.peer_send_rate;
+        if frame.kind == KIND_REQUEST {
+            // Only this loop can enqueue a reply. Keep room for the ACK before
+            // changing the local budget, including under control backpressure.
+            if frame.code != CODE_OK || !port.exchange.can_reply() {
+                return Ok(());
+            }
+            let (kind, code) = if valid_rate(send) && valid_rate(receive) {
+                self.apply_rate_budget(now, receive, send)?;
+                (KIND_ACK, CODE_OK)
+            } else {
+                (KIND_REFUSAL, CODE_OUT_OF_BOUNDS)
+            };
+            let response = WireFrame {
+                kind,
+                code,
+                ..frame
+            }
+            .encode();
+            port.exchange
+                .reply(response, now.saturating_add(DEADLINE_US));
+            return Ok(());
+        }
+
+        let Some(&expected) = port.exchange.expected(now, frame.id) else {
+            return Ok(());
+        };
+        match (frame.kind, frame.code) {
+            _ if (send, receive) != expected => {
+                port.complete_active(Err(RateBudgetError::Malformed))
+            }
+            (KIND_ACK, CODE_OK) => {
+                if let Err(error) = self.apply_rate_budget(now, send, receive) {
+                    port.complete_active(Err(RateBudgetError::Closed));
+                    return Err(error);
+                }
+                port.complete_active(Ok(expected));
+            }
+            (KIND_REFUSAL, CODE_OUT_OF_BOUNDS) => {
+                port.complete_active(Err(RateBudgetError::PeerRefused))
+            }
+            _ => port.complete_active(Err(RateBudgetError::Malformed)),
+        }
+        Ok(())
+    }
+
     pub(super) fn rate_budget_wake(&self) -> Option<u64> {
-        self.rate_budget.as_deref()?.wake_at()
+        self.rate_budget.as_deref()?.exchange.wake_at()
     }
 }
