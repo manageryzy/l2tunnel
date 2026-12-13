@@ -696,6 +696,9 @@ impl Model {
             return Vec::new();
         }
         let operation = self.status.as_ref().and_then(|status| status.operation);
+        if action == Action::Kick && self.point_to_point_session().is_none() {
+            return Vec::new();
+        }
         if action == Action::Cancel && operation.is_none() {
             return Vec::new();
         }
@@ -885,6 +888,16 @@ impl Model {
     pub fn sessions(&self) -> Option<&[SessionState]> {
         self.sessions.as_deref()
     }
+    /// Only a current, single point-to-point server row permits member actions.
+    pub(crate) fn point_to_point_session(&self) -> Option<&SessionState> {
+        let [session] = self.sessions()? else {
+            return None;
+        };
+        (self.info()?.role == l2tunnel_client_core::local::Role::Server
+            && self.capability(Feature::Sessions).is_ok()
+            && session.matches_point_to_point(self.status()?))
+        .then_some(session)
+    }
     /// Latest tunnel test.
     pub fn test(&self) -> Option<&TestState> {
         self.test.as_ref()
@@ -906,7 +919,13 @@ impl Model {
         let Some(path) = self.path.clone() else {
             return Vec::new();
         };
-        if self.busy.is_some() {
+        if self.busy.is_some()
+            || self.capability(Feature::Profiles).is_err()
+            || self
+                .point_to_point_session()
+                .and_then(|session| session.profile.as_ref())
+                .is_none()
+        {
             return Vec::new();
         }
         self.busy = Some(Action::Profile);

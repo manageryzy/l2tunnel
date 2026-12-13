@@ -782,7 +782,12 @@ impl HubServerBackend {
         snap.active_sessions
             .iter()
             .map(|s| {
-                let pm = snap.peer_metrics.get(&s.peer_id);
+                // The registry aggregates both directions by peer, even if one
+                // lane of a pair is currently interrupted.
+                let pm = snap
+                    .peer_metrics
+                    .get(&s.peer_id)
+                    .filter(|_| s.lane_role == l2tunnel_hub::HubLaneRole::FullDuplex);
                 SessionState {
                     generation: s.generation,
                     peer: Some(format!(
@@ -791,11 +796,8 @@ impl HubServerBackend {
                         s.carrier,
                         s.lane_role.as_str()
                     )),
-                    connected_ms: Some(
-                        s.last_authenticated_micros
-                            .saturating_sub(s.activated_micros)
-                            / 1000,
-                    ),
+                    // No sample time shares the runtime's activation clock.
+                    connected_ms: None,
                     member: Some(format!("peer-{}", s.peer_id.0)),
                     profile: profile.clone(),
                     sent_bytes: pm.map(|m| m.wire_tx_bytes),

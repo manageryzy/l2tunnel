@@ -1693,3 +1693,45 @@ the rerun passed 3,267 Rust tests (six ignored), Python groups of 152 (five
 skipped), 73, 132 and 299, and 1,895 simulator tests plus two subtests.
 Offline locked Windows GNU x86-64 GUI and Android ARM64 cross-checks passed.
 These are compile checks. No native device, CI or privileged lab run.
+
+#### Server session ownership, 2026-12-13
+
+Phases 2 and 3, FIX-12 / DGUI-11. At `788a642`, a paired Hub listener
+returned `accepted` for v5 `session_kick`. The point-to-point command has
+no peer selector and queued a reconnect of the retained server plan.
+[Service admission](../crates/l2tunnel-client-core/src/service/sessions_local.rs)
+now checks replay first and rejects a fresh Hub kick with `unsupported`.
+The server list takes role, generation and backend together. Common reads
+the peer and wire totals from one frame. Hub skips the listener aggregate
+and lists each authenticated lane. Only a full-duplex row owns the peer's
+byte totals. The runtime supplies no sample instant on the lane activation
+clock, so the list omits Hub uptime. The standalone peer-specific control
+socket and v5 schema remain unchanged.
+
+- The [loopback fixtures](../crates/l2tunnel-client-core/src/hub_config/tests.rs)
+  verified unchanged paired rows and request key after refusal, and wire
+  totals on a full-duplex row. The Common service test retained relisten,
+  replay, conflict, busy and cancel coverage. All three passed.
+- Two [headless desktop tests](../crates/l2tunnel-desktop-ui/src/gui_tests.rs)
+  passed, including a mode change while a kick was armed. A single Hub row
+  with the same generation and profile cannot authorize either action.
+- Three [CLI tests](../tools/test_fake_local_service.py) used the real binary
+  and simulated service. They covered a single Hub profile, multiple rows,
+  stale generation before save, a change after save and the successful
+  Common path. The first positive run exposed the fake service resetting
+  generation and uptime on profile save. Only a successful connection now
+  resets them. A replacement refused after a successful save still leaves
+  the saved revision in place.
+
+Focused logs in `work/common-hub-migration-20261213/` include
+`kickred15.log`, `kickgreen15.log`, `kickdesk15b.log` and `kickcli15c.log`.
+
+The locked offline Windows GNU x86-64 GUI and Android ARM64 compile checks
+passed. The Linux `python3 tools/check.py` run (`check-sessions15.log`,
+`sessions15.sources.sha256`) used serial Rust tests at opt-level 1 with
+debug assertions and overflow checks. It passed 3,268 Rust tests (six
+ignored), Python groups of 152 (five skipped), 73, 132 and 301, plus
+1,895 simulator tests and two subtests. This includes another pass of
+the compact-wire case above. `python3 tools/check_checklists.py` retained
+1,916 tasks and 49 parity gates. No runtime, protocol or transport changes,
+native device tests, privileged regressions or release in this checkpoint.

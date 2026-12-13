@@ -44,11 +44,11 @@ pub(super) const HELP: &str =
   service status
   service info              (version, role, uptime, per-feature capabilities)
   service connect|reconnect|disconnect|drain-proxy [--request-key K] [--watch SECONDS | --detach]
-  session list                          (server: the live session, at most one)
+  session list                          (point-to-point session or authenticated Hub lanes)
   session kick [--request-key K] [--watch SECONDS | --detach]
-      (end the live session and listen again with the same plan)
+      (point-to-point only, end the session and listen again with the same plan)
   member revoke --allow-key FILE [--watch SECONDS]
-      (daemon server: save the running profile with FILE as its only trusted member key,
+      (point-to-point daemon server, save the profile with FILE as its only trusted member key,
        then replace the session; FILE must be an absolute path the service can read)
   service stop [--request-key K] [--watch SECONDS | --detach]   (daemon: disconnect, remove
       session routes, exit; start it again with service start)

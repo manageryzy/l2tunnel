@@ -45,7 +45,6 @@ class FakeService:
         self.active_profile: str | None = None
         self.test: dict | None = None
         self.test_ids = 0
-        self.generation: int | None = None
         self.instance = secrets.token_hex(8)
         self.lock = threading.Condition()
         self.phase = 'disconnected'
@@ -196,9 +195,10 @@ class FakeService:
             entry['setup']['elapsed_micros'] = int((time.monotonic() - entry['started']) * 1e6)
         entry['result'] = result
         self.operation = None
-        if phase == 'connected':
+        # Saving a profile or changing host settings keeps the live generation.
+        if result['outcome'] == 'connected':
             self.connected_at = time.monotonic()
-            self.generation = key
+            self.generation = result['generation']
         self.phase = phase
         self.publish()
 
@@ -240,7 +240,6 @@ class FakeService:
                 self.finish(key, {'outcome': 'cancelled'}, 'disconnected')
                 return
             entry['setup']['stage'] = 'ready_publication'
-            self.generation = key
             self.terminal = None
             self.finish(key, {'outcome': 'connected', 'generation': key}, 'connected')
 

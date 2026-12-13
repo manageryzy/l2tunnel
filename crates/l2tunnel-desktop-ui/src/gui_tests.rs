@@ -1701,9 +1701,7 @@ fn management_editor_save_browse_keys_generate_wizard_generate_and_service_stop_
     Ok(())
 }
 
-#[test]
-fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
-    let mut harness = HeadlessHarness::new();
+fn server_model() -> Model {
     let mut model = online_model("connected", Some("srv-main"));
 
     let mut info_reply = base_reply(7);
@@ -1732,7 +1730,7 @@ fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
 
     let mut sess_reply = base_reply(7);
     sess_reply.sessions = Some(vec![local::SessionState {
-        generation: 4,
+        generation: 1,
         peer: Some("198.51.100.55:44210".into()),
         connected_ms: Some(42_000),
         profile: Some("srv-main".into()),
@@ -1746,6 +1744,37 @@ fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
         result: Ok(Box::new(sess_reply)),
     });
 
+    model
+}
+
+#[test]
+fn hub_sessions_are_read_only_even_for_one_row_with_a_matching_generation() -> Result<(), String> {
+    let mut harness = HeadlessHarness::new();
+    let mut model = server_model();
+    let mut state = UiState::default();
+    let _ = harness.click_button("Kick session", &mut model, &mut state, Page::Management)?;
+    assert!(state.confirm.is_some());
+    observe(&mut model, hub_snapshot("hub-server")?)?;
+    let (output, _) = harness.render(&mut model, &mut state, Page::Management);
+    assert!(state.confirm.is_none());
+    assert!(HeadlessHarness::has_text(
+        &output,
+        "Hub lanes are read-only"
+    ));
+    assert!(HeadlessHarness::has_text(&output, "198.51.100.55:44210"));
+    for label in ["Kick session", "Confirm: end the session", "Revoke member"] {
+        assert!(HeadlessHarness::find_node_center(&output, label).is_none());
+    }
+    assert!(model.act(Action::Kick).is_empty());
+    assert!(model.revoke("/keys/new.pub".into()).is_empty());
+    assert!(!model.busy());
+    Ok(())
+}
+
+#[test]
+fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
+    let mut harness = HeadlessHarness::new();
+    let mut model = server_model();
     let mut ui_state = UiState::default();
     let arm_kick =
         harness.click_button("Kick session", &mut model, &mut ui_state, Page::Management)?;
@@ -1768,38 +1797,7 @@ fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
     );
 
     // Revoke member on fresh non-busy server model.
-    let mut rev_model = online_model("connected", Some("srv-main"));
-    let mut info_reply2 = base_reply(7);
-    info_reply2.info = Some(ServiceInfo {
-        version: env!("CARGO_PKG_VERSION").into(),
-        role: Role::Server,
-        api: OPERATIONS_VERSION,
-        uptime_ms: 9_000,
-        capabilities: [Feature::Lifecycle, Feature::Profiles, Feature::Sessions]
-            .into_iter()
-            .map(Capability::available)
-            .collect(),
-    });
-    let _ = rev_model.handle(Message::Query {
-        attach: 1,
-        query: Query::Info,
-        result: Ok(Box::new(info_reply2)),
-    });
-    let mut sess_reply2 = base_reply(7);
-    sess_reply2.sessions = Some(vec![local::SessionState {
-        generation: 4,
-        peer: Some("198.51.100.55:44210".into()),
-        connected_ms: Some(42_000),
-        profile: Some("srv-main".into()),
-        member: Some("ed25519:abcd1234".into()),
-        sent_bytes: Some(100),
-        received_bytes: Some(200),
-    }]);
-    let _ = rev_model.handle(Message::Query {
-        attach: 1,
-        query: Query::Sessions,
-        result: Ok(Box::new(sess_reply2)),
-    });
+    let mut rev_model = server_model();
     let mut rev_ui = UiState {
         revoke: "/etc/l2tunnel/member-new.pub".into(),
         ..UiState::default()

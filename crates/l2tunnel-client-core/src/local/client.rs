@@ -103,6 +103,14 @@ pub async fn submit_and_wait(
     let submitted = submit(path, None, action)
         .await
         .map_err(StepFailure::Submit)?;
+    wait_submitted(path, seconds, submitted).await
+}
+
+async fn wait_submitted(
+    path: &Path,
+    seconds: u64,
+    submitted: Submitted,
+) -> Result<super::OperationResult, StepFailure> {
     if !submitted.reply.ok {
         return Err(StepFailure::Refused(submitted.reply.code));
     }
@@ -163,7 +171,30 @@ pub struct Revoked {
     pub replaced: Option<super::OperationResult>,
 }
 
-/// Revoke the trusted member of the running server profile (owner decision
+// Recheck the listener before each keyed step. Use this status read's key
+// so an intervening keyed replacement conflicts instead of choosing a new key.
+async fn member_step(
+    path: &Path,
+    seconds: u64,
+    service: Option<super::ServiceId>,
+    session: &super::SessionState,
+    action: impl FnOnce(u64) -> OperationAction,
+) -> Result<super::OperationResult, StepFailure> {
+    let reply = query(path, OperationAction::Status {}).await?;
+    let status = reply
+        .status
+        .filter(|status| reply.service == service && session.matches_point_to_point(status))
+        .ok_or_else(|| StepFailure::Refused("session_changed".into()))?;
+    let key = status
+        .next_request_key
+        .ok_or(StepFailure::Submit(SubmitFailure::NoKey))?;
+    let submitted = submit(path, Some(key), action)
+        .await
+        .map_err(StepFailure::Submit)?;
+    wait_submitted(path, seconds, submitted).await
+}
+
+/// Revoke the trusted member of the running point-to-point server profile (owner decision
 /// 2026-11-23): save that profile with `allow_key` as its `--allow-key`
 /// (revision-checked), then replace the session with it. Two keyed
 /// operations; a failed save leaves the session untouched.
@@ -177,23 +208,25 @@ pub async fn revoke_member(
             "the new member key must be an absolute path the service can read".into(),
         ));
     }
-    let sessions = query(path, OperationAction::SessionList {})
-        .await?
-        .sessions
-        .unwrap_or_default();
-    let name = sessions
-        .first()
-        .and_then(|session| session.profile.clone())
-        .ok_or_else(|| {
-            StepFailure::Precondition(
-                "no live session from a stored profile; revoke edits that profile's --allow-key"
-                    .into(),
-            )
-        })?;
+    let listing = query(path, OperationAction::SessionList {}).await?;
+    let missing = || {
+        StepFailure::Precondition(
+            "revoke requires a live session from a stored point-to-point server profile".into(),
+        )
+    };
+    let session = match listing.sessions.as_deref().unwrap_or_default() {
+        [] => return Err(missing()),
+        [session] => session,
+        _ => return Err(StepFailure::Refused("unsupported".into())),
+    };
+    let name = session.profile.clone().ok_or_else(missing)?;
     let entry = query(path, OperationAction::ProfileGet { name: name.clone() })
         .await?
         .profile
         .ok_or_else(|| StepFailure::Refused("no profile in the reply".into()))?;
+    if entry.document.role != super::ProfileRole::Serve {
+        return Err(StepFailure::Refused("unsupported".into()));
+    }
     let mut document = entry.document;
     document
         .options
@@ -203,9 +236,11 @@ pub async fn revoke_member(
         document,
         expected_revision: Some(entry.revision),
     };
-    let saved = submit_and_wait(path, seconds, |request_key| OperationAction::Profile {
-        request_key,
-        change,
+    let saved = member_step(path, seconds, listing.service, session, |request_key| {
+        OperationAction::Profile {
+            request_key,
+            change,
+        }
     })
     .await?;
     if !saved.succeeded() {
@@ -215,7 +250,7 @@ pub async fn revoke_member(
             replaced: None,
         });
     }
-    let replaced = submit_and_wait(path, seconds, |request_key| {
+    let replaced = member_step(path, seconds, listing.service, session, |request_key| {
         OperationAction::ProfileConnect {
             request_key,
             name: name.clone(),

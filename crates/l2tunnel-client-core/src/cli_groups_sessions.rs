@@ -15,14 +15,16 @@ pub(super) fn write_sessions(out: &mut dyn Write, sessions: &[SessionState]) -> 
     for session in sessions {
         writeln!(
             out,
-            "generation {} · peer {} · up {} s · profile {}",
+            "generation {} · peer {} · up {} · profile {}",
             session.generation,
             session.peer.as_deref().unwrap_or("-"),
-            session.connected_ms.map_or(0, |ms| ms / 1000),
+            session
+                .connected_ms
+                .map_or_else(|| "unknown".into(), |ms| format!("{} s", ms / 1000)),
             session.profile.as_deref().unwrap_or("-"),
         )?;
         if let Some(member) = &session.member {
-            writeln!(out, "  trusted member {member}")?;
+            writeln!(out, "  identity {member}")?;
         }
         if let (Some(sent), Some(received)) = (session.sent_bytes, session.received_bytes) {
             writeln!(out, "  sent {sent} B · received {received} B")?;

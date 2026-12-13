@@ -609,6 +609,31 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         .map_err(|e| io::Error::other(format!("remote meters failed: {e}")))?;
     assert!(!rm.entries.is_empty());
 
+    // One full-duplex lane owns all of this peer's wire counters.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let reply = srv_handle
+            .operations_request(OperationRequest::new(OperationAction::SessionList {}))
+            .await;
+        if let Some([session]) = reply.sessions.as_deref()
+            && session.sent_bytes.is_some()
+            && session.received_bytes.is_some()
+        {
+            assert_eq!(session.connected_ms, None);
+            assert!(
+                session
+                    .member
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("peer-"))
+            );
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::other("missing full-duplex Hub session counters"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // Poll the API exercise separately from the large setup future.
     let tests = cli_handle.clone();
     tokio::spawn(async move { check_hub_tests(&tests).await })
@@ -844,6 +869,19 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
         Some(2),
         "server sessions list should expose both paired outer lanes"
     );
+    // The v5 point-to-point kick has no peer selector. It must not
+    // reconnect a Hub listener or consume a fresh request key.
+    let key = srv_handle
+        .next_key()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let kick = srv_handle
+        .operations_request(OperationRequest::new(OperationAction::SessionKick {
+            request_key: key.value(),
+        }))
+        .await;
+    let after = srv_handle
+        .operations_request(OperationRequest::new(OperationAction::SessionList {}))
+        .await;
 
     let dkey = cli_handle
         .next_key()
@@ -856,6 +894,15 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
     cli_task.abort();
     srv_task.abort();
     let _ = fs::remove_dir_all(&dir);
+    assert_eq!(kick.code, "unsupported");
+    assert!(!kick.ok);
+    assert_eq!(skey, key);
+    assert!(after.ok);
+    assert_eq!(after.sessions, srv_sessions.sessions);
+    for lane in srv_sessions.sessions.unwrap_or_default() {
+        assert_eq!((lane.sent_bytes, lane.received_bytes), (None, None));
+        assert_eq!(lane.connected_ms, None);
+    }
     Ok(())
 }
 

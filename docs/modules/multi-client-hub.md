@@ -133,12 +133,18 @@ Cancelling setup after the first lane connects requests its shutdown.
      - Unified into `l2tunneld daemon` (`ProfileRole::{HubConnect, HubServe}`),
        Local API v5 (`HubStatusSnapshot`, `metrics`, local+remote `meters`,
        `carrier_switch`, `tuning_get/switch`, `rate_budget_set`,
-       `test_start/get/cancel`, `sessions`), Desktop GUI (profile editor,
+       `test_start/get/cancel`, server `session_list`), Desktop GUI (profile editor,
        1-click `l2tunnel://v1/hub-connect` import, Overview status, live tuning
        and live UDP cover switch), Windows daemon (`l2tunnel-windows`: Wintun
        L3, TAP-Windows6 L2, driverless VXLAN L2, Hub Server), and Android
        (`l2tunnel-android` Local API v5 Hub backend + Kotlin UI/ShareURI
        support for the client carrier inventory above and driverless VXLAN L2).
+     - The [v5 server list](local-operations.md) shows authenticated lanes.
+       A paired peer has two rows. Peer-wide byte totals cannot be attributed
+       to each lane, and the last authenticated packet time cannot establish
+       uptime. The daemon rejects point-to-point `session_kick`. Standalone
+       `hub-serve` supports `l2tunnelctl hub kick` with its control socket and
+       a specific peer ID.
    - The [server admission path](../../crates/l2tunnel-runtime/src/hub/server/admission.rs)
      verifies that membership and Noise identify the same peer. The fabric
      checks the membership generation again when attaching the lane. A

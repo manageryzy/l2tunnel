@@ -134,9 +134,9 @@ pub enum OperationAction {
         /// Nonzero sequential service idempotency key.
         request_key: u64,
     },
-    /// The live server session (at most one: the server is point-to-point).
+    /// A point-to-point session or the Hub server’s authenticated outer lanes.
     SessionList {},
-    /// End the live server session and listen again with the same plan.
+    /// End the point-to-point session and listen again with the same plan.
     SessionKick {
         /// Nonzero sequential service idempotency key.
         request_key: u64,

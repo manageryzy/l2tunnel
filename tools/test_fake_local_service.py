@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import fake_local_service as fake
 
@@ -194,6 +195,49 @@ class FakeServiceTest(unittest.TestCase):
         self.assertEqual((entry['revision'], entry['document']['options']['--allow-key']), (2, '/keys/new.pub'))
         [session] = self.ctl('session', 'list')[1][-1]['sessions']
         self.assertNotEqual(session['member'], old_member, 'only the new member key is trusted')
+
+    def test_member_revoke_refuses_ambiguous_and_stale_sessions(self):
+        service = self.start(server=True)
+        document = Path(self.directory.name) / 'server.json'
+        document.write_text(json.dumps({'version': 1, 'role': 'serve', 'options': {'--allow-key': '/keys/old.pub'}}))
+        self.assertEqual(self.ctl('profile', 'import', 'server', '--file', str(document))[0], 0)
+        self.assertEqual(self.ctl('service', 'connect', '--profile', 'server', '--watch', '10')[0], 0)
+        [row] = self.ctl('session', 'list')[1][-1]['sessions']
+        before = service.last_key
+        for rows, code in (([row, row], 6), ([dict(row, generation=row['generation'] + 1)], 1)):
+            with patch.object(service, 'sessions_view', return_value=rows):
+                self.assertEqual(self.ctl('member', 'revoke', '--allow-key', '/keys/new.pub')[0], code)
+            self.assertEqual(service.last_key, before)
+
+        # A replacement between the save and reconnect must stop the second step.
+        original = service.status_view
+
+        def changed_after_save():
+            status = original()
+            if service.last_key > before:
+                status['generation'] += 1
+            return status
+
+        with patch.object(service, 'status_view', side_effect=changed_after_save):
+            self.assertEqual(self.ctl('member', 'revoke', '--allow-key', '/keys/new.pub')[0], 1)
+        self.assertEqual(service.last_key, before + 1)
+        self.assertEqual(service.generation, row['generation'])
+        self.assertEqual(self.ctl('profile', 'show', 'server')[1][-1]['profile']['revision'], 2)
+
+    def test_member_revoke_refuses_a_single_row_from_a_hub_profile(self):
+        service = self.start(server=True)
+        document = Path(self.directory.name) / 'hub.json'
+        document.write_text(json.dumps({'version': 1, 'role': 'hub_serve',
+                                        'options': {'--config': '/etc/l2tunnel/hub-server.json'}}))
+        self.assertEqual(self.ctl('profile', 'import', 'hub', '--file', str(document))[0], 0)
+        self.assertEqual(self.ctl('service', 'connect', '--profile', 'hub', '--watch', '10')[0], 0)
+        [session] = self.ctl('session', 'list')[1][-1]['sessions']
+        before = service.last_key
+        self.assertEqual(self.ctl('member', 'revoke', '--allow-key', '/keys/new.pub')[0], 6)
+        self.assertEqual(service.last_key, before)
+        entry = self.ctl('profile', 'show', 'hub')[1][-1]['profile']
+        self.assertEqual((entry['revision'], entry['document']), (1, json.loads(document.read_text())))
+        self.assertEqual(service.generation, session['generation'])
 
     def test_simulated_socks5_settings_and_flows(self):
         self.start()

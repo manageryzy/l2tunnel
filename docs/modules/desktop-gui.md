@@ -65,16 +65,19 @@ tasks closed). This does not by itself complete CL-18..CL-23 or CL-33 in
   usable, and their public keys or certificate SHA-256 (`profile_keys`).
   Trusted peers are the public keys a profile pins (`--allow-key`,
   `--noise-peer-key-file`).
-- Server sessions: mapped to the existing point-to-point model; no
-  protocol-core change. A server generation admits one pinned member, so
-  `session_list` holds at most the live session (generation, configured
-  peer, uptime, stored profile, trusted member key, authenticated byte
-  counters). `session_kick` is a keyed operation that ends the session and
-  listens again with the same retained plan (a server reconnect; the same
-  member may come back). `member revoke` is two keyed operations composed by
-  the frontends (`local::client::revoke_member`): save the running server
-  profile with the new `--allow-key` (revision-checked), then replace the
-  session with it, so the old member cannot reconnect.
+- Server sessions use `session_list` for both modes. A point-to-point
+  server admits one pinned member. Its row shows the service generation,
+  configured peer, uptime, profile, stored public key and reported wire
+  counters. A Hub server lists one read-only row per authenticated outer
+  lane. Its identity is the logical peer ID. Paired lanes share peer-wide
+  counters, so the rows omit individual byte totals.
+- Only a current point-to-point row offers `session_kick` and member
+  replacement. Kick listens again with the same plan and the same member
+  may return. Revocation requires a stored `serve` profile. The shared CLI
+  and GUI client checks the service and generation before saving the new
+  `--allow-key` with a revision check and again before reconnecting.
+  The two operations are independent. A failed reconnect can leave the new
+  profile saved.
 
 ## Recorded decisions (owner, 2026-11-24)
 
@@ -282,7 +285,7 @@ Three-card layout:
 
 ### Management
 
-Four sections (the server role adds **Peers and sessions**):
+Four sections (the server role adds **Server sessions**):
 
 - **Profiles**: service-owned cards with carrier-aware 5-group editor
   (Connection, Security & keys, Tunnel device, Protocol, Live tuning; plus
@@ -294,9 +297,9 @@ Four sections (the server role adds **Peers and sessions**):
   secret files, plus service-side key inspection (`profile_keys`).
 - **Service**: version, role, API level, instance ID, uptime, and confirmed
   `Stop service` (offline pages offer `Start service…`).
-- **Peers and sessions (server role)**: lists at most the one live
-  point-to-point session (resampled every second while open), with confirmed
-  `Kick session` and `Revoke member` actions.
+- **Server sessions** refreshes the list every second while open. Hub lanes
+  are read-only. Point-to-point servers support confirmed `Kick session`
+  and `Revoke member` actions.
 
 ### Events
 
@@ -327,7 +330,7 @@ queries; everything that changes state is a keyed operation.
 | Keys | `key generate` (member), `key generate-noise`, `key generate-secret` (local); `profile keys NAME` | `profile_keys` | implemented; rotation/revocation are file edits plus a profile save (owner decision: files only) |
 | Service | `service info`, `service stop` | `service_info`, keyed `service_stop` | implemented; stop only in the daemon (capability `stop`): disconnect, release session routes, exit |
 | Start service (offline panel) | `service start [--program PATH] [--wait S] [--install ...]` | none: `local::elevate` runs the administrator prompt, then waits on `status` | implemented (Linux `pkexec` + Windows one-click UAC auto-install); elevated qualification `DGUI-13` open |
-| Peers and sessions | `session list\|kick`, `member revoke --allow-key FILE` | `session_list`, keyed `session_kick`; revoke = keyed `profile` save + keyed `profile_connect` (replace) | implemented (1-to-1 server role; multi-client hub sessions use `l2tunnelctl hub status\|peers\|fdb\|kick\|unquarantine`) |
+| Server sessions | `session list`, `session kick`, `member revoke --allow-key FILE` | `session_list`, keyed `session_kick`, keyed `profile` save and `profile_connect` (replace) | implemented for point-to-point servers. Hub servers support listing only through v5. |
 | Events, export | `events`, `diagnostics export --output FILE [--include-addresses]` | `events`; the export is assembled client-side from read-only queries (no new action) | implemented |
 
 Common provides SOCKS5 over TCP-proxy (`DGUI-08`), CSR recovery/MUX/flow counters

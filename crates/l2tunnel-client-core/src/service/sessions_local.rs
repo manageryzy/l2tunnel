@@ -1,52 +1,50 @@
-//! `session_list` and `session_kick` for the point-to-point server.
+//! Server session listing and point-to-point session replacement.
 use super::*;
 use crate::local::{Role, SessionState};
 
 impl Handle {
-    /// Server role of the retained plan.
-    pub(super) fn serves(&self) -> bool {
-        self.0
-            .lock()
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.role() == Role::Server)
-    }
-    /// The live session, if any. `Err` when this service is not a server.
+    /// Read the role, generation and backend together before projecting rows.
     pub(super) fn sessions(&self) -> Result<Vec<SessionState>, SubmitError> {
-        if !self.serves() {
-            return Err(SubmitError::Unsupported);
-        }
-        let (snapshot, connected_at, profile, hub_server) = {
+        let (generation, common, connected_at, profile) = {
             let state = self.0.lock();
-            let hub_server = match &state.backend {
-                Some(ObservedBackend::HubServer(hub)) => Some(Arc::clone(hub)),
-                _ => None,
+            if state.plan.as_ref().map(Prepared::role) != Some(Role::Server) {
+                return Err(SubmitError::Unsupported);
+            }
+            let Some(generation) = state
+                .snapshot
+                .generation
+                .filter(|_| state.snapshot.phase == Phase::Connected)
+            else {
+                return Ok(Vec::new());
             };
-            (
-                Self::snapshot_locked(&state),
-                state.connected_at,
-                state.profile.clone(),
-                hub_server,
-            )
+            let profile = state.profile.clone();
+            let common = match &state.backend {
+                Some(ObservedBackend::HubServer(hub)) => {
+                    let hub = Arc::clone(hub);
+                    drop(state);
+                    return Ok(hub.sessions_view(profile));
+                }
+                Some(ObservedBackend::SecureUdpCommon(common)) => Some(Arc::clone(common)),
+                Some(ObservedBackend::Proxy(_)) => None,
+                Some(ObservedBackend::HubClient(_)) => return Err(SubmitError::Unsupported),
+                None => return Ok(Vec::new()),
+            };
+            (generation, common, state.connected_at, profile)
         };
-        if let Some(hub) = hub_server {
-            return Ok(hub.sessions_view(profile));
-        }
-        let Some(generation) = snapshot
-            .generation
-            .filter(|_| snapshot.phase == Phase::Connected)
-        else {
-            return Ok(Vec::new());
-        };
-        let peer = self
-            .observation(&snapshot)
-            .and_then(|observation| observation.common.map(|common| common.peer));
+        let frame = common.map(|backend| backend.frame());
+        let status = frame.as_ref().and_then(|frame| frame.status().ok());
+        let wire = status
+            .as_ref()
+            .filter(|status| status.running && status.terminal.is_none())
+            .and_then(|_| {
+                metrics_local::shared_wire(frame.as_ref()?.runtime.as_ref()?.meters.as_deref())
+            });
+        let peer = status.map(|status| status.peer);
         let member = profile.as_ref().and_then(|name| {
             let entry = self.profiles()?.get(name).ok()??;
             let path = entry.document.options.get("--allow-key")?;
             crate::local::keys::inspect("--allow-key", path)?.public
         });
-        let wire = self.metrics().and_then(|metrics| metrics.wire);
         Ok(vec![SessionState {
             generation: generation.value(),
             peer,
@@ -58,14 +56,17 @@ impl Handle {
             received_bytes: wire.map(|wire| wire.accepted_bytes),
         }])
     }
-    /// End the live server session and listen again with the same plan.
+    /// End the live point-to-point server session and listen again with the same plan.
     pub fn kick(&self, key: RequestKey) -> Result<Accepted, SubmitError> {
         let state = self.0.lock();
         if key.0 <= state.last_key {
             return self.submit_locked(state, Fingerprint::Kick, Command::Disconnect, key);
         }
         let plan = state.plan.clone().ok_or(SubmitError::State)?;
-        if plan.role() != Role::Server {
+        if plan.role() != Role::Server
+            || matches!(plan.data.endpoint, prepared::Endpoint::HubServer)
+            || matches!(state.backend, Some(ObservedBackend::HubServer(_)))
+        {
             return Err(SubmitError::Unsupported);
         }
         if state.backend.is_none() {

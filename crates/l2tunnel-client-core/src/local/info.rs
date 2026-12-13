@@ -41,7 +41,7 @@ pub enum Feature {
     Profiles,
     /// Member keys and trusted peers.
     Keys,
-    /// Server sessions: list, kick, revoke.
+    /// Server session listing. Kick and member replacement require point-to-point mode.
     Sessions,
     /// `service_stop` ends the service process.
     Stop,

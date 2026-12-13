@@ -194,10 +194,15 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Aggregate wire registers for a single Common frame.
+pub(super) fn shared_wire(table: Option<&Table>) -> Option<WireCounters> {
+    wire(table, "shared")
+}
+
 /// Project one running session's registers.
 pub(super) fn project(source: Source<'_>, sampled_ms: u64) -> Metrics {
     let table = source.table;
-    let aggregate = wire(table, "shared");
+    let aggregate = shared_wire(table);
     let mut lanes = source.lanes;
     for lane in &mut lanes {
         lane.wire = wire(table, &format!("lane{}", lane.lane));

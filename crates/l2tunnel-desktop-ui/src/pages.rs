@@ -2278,7 +2278,7 @@ fn management(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
     commands.extend(crate::profiles::keys(ui, model, &mut state.profiles));
     if model.capability(Feature::Sessions).is_ok() {
         ui.add_space(12.0);
-        ui.heading("Client session (server)");
+        ui.heading("Server sessions");
         commands.extend(sessions(ui, model, state));
     }
     commands
@@ -2294,14 +2294,14 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
         commands.extend(model.refresh_sessions());
     }
     let busy = model.busy();
-    let list = model.sessions().map(<[_]>::to_vec).unwrap_or_default();
+    let list = model.sessions().unwrap_or_default();
     if list.is_empty() {
-        ui.weak("No live session (the server waits for its member).");
+        ui.weak("No live sessions.");
     }
-    for session in &list {
+    for (index, session) in list.iter().enumerate() {
         rows(
             ui,
-            "session",
+            &format!("session-{index}"),
             &[
                 ("Generation", session.generation.to_string()),
                 ("Peer", session.peer.clone().unwrap_or_else(|| "—".into())),
@@ -2314,14 +2314,8 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
                         .unwrap_or_else(|| "— (not from a stored profile)".into()),
                 ),
                 (
-                    "Trusted member",
-                    session.member.clone().unwrap_or_else(|| {
-                        if session.profile.is_none() {
-                            "— (not from a stored profile)".into()
-                        } else {
-                            "—".into()
-                        }
-                    }),
+                    "Identity",
+                    session.member.clone().unwrap_or_else(|| "—".into()),
                 ),
                 (
                     "Sent / received",
@@ -2335,25 +2329,42 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
             ],
         );
     }
-    ui.horizontal(|ui| {
-        if ui.button("Refresh").clicked() {
-            commands.extend(model.refresh_sessions());
+    if ui.button("Refresh").clicked() {
+        commands.extend(model.refresh_sessions());
+    }
+    let Some(session) = model.point_to_point_session() else {
+        if state
+            .confirm
+            .as_deref()
+            .is_some_and(|id| id.starts_with("session:"))
+        {
+            state.confirm = None;
         }
-        let confirming = state.confirm.as_deref() == Some("session:kick");
+        if model
+            .status()
+            .and_then(|status| status.observation.as_ref())
+            .is_some_and(|snapshot| snapshot.hub.is_some())
+        {
+            ui.weak("Hub lanes are read-only here. Peer actions require a Hub control socket and a peer ID.");
+        }
+        return commands;
+    };
+    let from_profile = session.profile.is_some();
+    let id = format!("session:{:?}:{}", model.service(), session.generation);
+    ui.horizontal(|ui| {
+        let kick = format!("{id}:kick");
+        let confirming = state.confirm.as_deref() == Some(kick.as_str());
         let label = if confirming {
             "Confirm: end the session"
         } else {
             "Kick session"
         };
-        if ui
-            .add_enabled(!busy && !list.is_empty(), egui::Button::new(label))
-            .clicked()
-        {
+        if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
             if confirming {
                 state.confirm = None;
                 commands.extend(model.act(Action::Kick));
             } else {
-                state.confirm = Some("session:kick".into());
+                state.confirm = Some(kick);
             }
         }
     });
@@ -2361,7 +2372,6 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
         "Kicking ends the session; the server listens again and the same member may reconnect.",
     );
     if model.capability(Feature::Profiles).is_ok() {
-        let from_profile = list.iter().any(|session| session.profile.is_some());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("New member public key");
@@ -2372,7 +2382,8 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
             );
             let path = std::path::PathBuf::from(state.revoke.trim());
             let ready = from_profile && !busy && path.is_absolute();
-            let confirming = state.confirm.as_deref() == Some("member:revoke");
+            let revoke = format!("{id}:revoke:{}", path.display());
+            let confirming = state.confirm.as_deref() == Some(revoke.as_str());
             let label = if confirming {
                 "Confirm: revoke the current member"
             } else {
@@ -2383,7 +2394,7 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
                     state.confirm = None;
                     commands.extend(model.revoke(path));
                 } else {
-                    state.confirm = Some("member:revoke".into());
+                    state.confirm = Some(revoke);
                 }
             }
         });

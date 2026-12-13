@@ -110,8 +110,8 @@ user request key or operation entry.
 | `meters_catalog` | `prefix`, optional `cursor` (pattern index), `limit` 1..=256 | `meter_catalog` page (`version`, `entries`, `next`) |
 | `device_list`, `route_list` | — | `devices` / `routes` with ownership; code `unsupported` without `--state-dir` |
 | `device`, `route` | `request_key`, `change` (`op`: `create`/`configure`/`delete`; `add`/`remove`/`default`) | `operation`; result `host_applied` or `host_refused` |
-| `session_list` | — | `sessions`: at most the live server session (generation, peer?, connected_ms?, profile?, member?, sent/received bytes?); `unsupported` unless the retained plan is a server |
-| `session_kick` | `request_key` | `operation` (kind `session_kick`): end the live server session and listen again with the same plan; `state` when no session is live. Member revoke is composed by frontends from `profile` (save `--allow-key`) and `profile_connect` with `replace` |
+| `session_list` | — | `sessions` holds at most one point-to-point session or one row per authenticated Hub outer lane. Hub reports the lane generation, remote address, carrier, role and logical `peer-N` identity. Hub omits uptime and reports wire bytes only for full-duplex lanes. Non-servers return `unsupported`. |
+| `session_kick` | `request_key` | A point-to-point server ends its session and listens again with the retained plan. No live backend returns `state` on that server. A new Hub request returns `unsupported` without consuming a key. [Member replacement](desktop-gui.md) requires a stored `serve` profile. |
 | `service_stop` | `request_key` | `operation`; daemon only (capability `stop`, else `unsupported`): disconnect, release session routes, then the process exits |
 | `profile_list` | — | `profiles` (name, revision, version, role, summary, default, editable) |
 | `profile_keys` | `name` | `keys` (option, path, role, usable, reason?, public key or certificate SHA-256; never private material) |
