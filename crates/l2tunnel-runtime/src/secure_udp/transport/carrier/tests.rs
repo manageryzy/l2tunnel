@@ -52,6 +52,50 @@ async fn sockets() -> io::Result<(UdpSocket, UdpSocket)> {
     Ok((a, b))
 }
 
+#[tokio::test]
+async fn udp_receipt_matches_socket_payload_and_retains_record_length() -> TestResult {
+    use security::udp_obfs::UdpObfs;
+    for wrapped in [false, true] {
+        let (a, b) = sockets().await?;
+        let obfs = wrapped
+            .then(|| UdpObfs::new(&[7; 32]))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        let mut owner = UdpIo::new_with_obfs(a, obfs.clone());
+        let until = Instant::now() + Duration::from_secs(1);
+        timeout_at(until, owner.writable()).await??;
+        let body = b"test record";
+        let SendProgress::Whole { receipt, late } = udp_write(&mut owner, body, until)? else {
+            return Err("UDP receipt missing".into());
+        };
+        assert!(!late);
+        let mut wire = [0; 128];
+        let n = timeout_at(until, b.recv(&mut wire)).await??;
+        if let Some(obfs) = obfs {
+            let mut plain = [0; 128];
+            let size = obfs.open(&wire[..n], &mut plain)?;
+            assert_eq!(&plain[..size], body);
+        } else {
+            assert_eq!(&wire[..n], body);
+        }
+        assert_eq!(receipt.record_bytes, body.len());
+        assert_eq!(receipt.udp_bytes, Some(n));
+        assert_eq!(receipt.socket_ip_bytes, Some(n + 28));
+        assert_eq!(receipt.charged_bytes, n + 28);
+        assert_eq!(
+            udp_write(&mut owner, body, Instant::now())
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(
+            b.try_recv(&mut wire).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn maintained_receive_batch_promotes_ready_frames_without_renewing_arrival() -> TestResult {
     use tokio::io::AsyncWriteExt;

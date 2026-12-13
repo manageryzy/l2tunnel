@@ -12,7 +12,7 @@ impl Driver {
     ) -> io::Result<()> {
         let origin = self.origin;
         self.handed_sampled_via(
-            |wire| try_send_udp(socket, wire),
+            |wire| try_send_udp(socket, wire).map(carrier::UdpWrite::plain),
             bytes,
             kind,
             || clock(origin, Instant::now()),
@@ -20,7 +20,7 @@ impl Driver {
     }
     fn handed_sampled_via(
         &mut self,
-        mut send_wire: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send_wire: impl FnMut(&[u8]) -> io::Result<carrier::UdpWrite>,
         bytes: usize,
         kind: performance::WireKind,
         sample: impl FnOnce() -> io::Result<u64>,
@@ -34,19 +34,14 @@ impl Driver {
         self.counters.wire_packets = self.counters.wire_packets.saturating_add(1);
         self.counters.wire_bytes = self.counters.wire_bytes.saturating_add(cost as u64);
         match send_wire(&self.buffers.wire[..bytes]) {
-            Ok(sent) if sent == bytes => {
-                self.counters.socket_accepted_packets =
-                    self.counters.socket_accepted_packets.saturating_add(1);
-                self.counters.socket_accepted_ip_bytes = self
-                    .counters
-                    .socket_accepted_ip_bytes
-                    .saturating_add(cost as u64);
+            Ok(sent) if sent.record_bytes == bytes => {
+                let ip_bytes = sent.observe(&mut self.counters, self.ip)?;
                 if self
                     .common
                     .as_deref()
                     .is_some_and(|r| r.serializer.is_some())
                 {
-                    self.observe_near8_control_receipt(sample()?, cost)?;
+                    self.observe_near8_control_receipt(sample()?, ip_bytes)?;
                 }
                 Ok(())
             }
@@ -142,39 +137,8 @@ impl Driver {
         instant: Instant,
         sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
-        let (raw, obfs, obfs_buf) = socket.split_send_parts();
-        self.send_udp_sampled_inner(
-            raw,
-            |bytes| {
-                if let Some(obfs) = obfs {
-                    let wire_len = security::udp_obfs::OBFS_SALT_BYTES
-                        .checked_add(bytes.len())
-                        .ok_or_else(exhausted)?;
-                    if obfs_buf.len() < wire_len {
-                        obfs_buf.resize(wire_len, 0);
-                    }
-                    let mut salt = [0u8; security::udp_obfs::OBFS_SALT_BYTES];
-                    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
-                        .map_err(|_| io::Error::other("system randomness unavailable"))?;
-                    let sealed_len = obfs
-                        .seal(salt, bytes, &mut obfs_buf[..wire_len])
-                        .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
-                    let w = try_send_udp(raw, &obfs_buf[..sealed_len])?;
-                    if w != sealed_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "partial obfuscated UDP write",
-                        ));
-                    }
-                    Ok(bytes.len())
-                } else {
-                    try_send_udp(raw, bytes)
-                }
-            },
-            now,
-            instant,
-            sample,
-        )
+        let (raw, send) = socket.sender();
+        self.send_udp_sampled_inner(raw, send, now, instant, sample)
     }
     #[cfg(test)]
     pub(super) fn send_sampled(
@@ -186,7 +150,7 @@ impl Driver {
     ) -> io::Result<()> {
         self.send_udp_sampled_inner(
             socket,
-            |bytes| try_send_udp(socket, bytes),
+            |bytes| try_send_udp(socket, bytes).map(carrier::UdpWrite::plain),
             now,
             instant,
             sample,
@@ -195,7 +159,7 @@ impl Driver {
     fn send_udp_sampled_inner(
         &mut self,
         socket: &tokio::net::UdpSocket,
-        mut send_wire: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send_wire: impl FnMut(&[u8]) -> io::Result<carrier::UdpWrite>,
         now: u64,
         instant: Instant,
         mut sample: impl FnMut() -> Instant,

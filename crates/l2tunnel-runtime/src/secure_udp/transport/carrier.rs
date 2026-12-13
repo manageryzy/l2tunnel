@@ -118,14 +118,50 @@ impl UdpIo {
     pub(super) fn obfs_clone(&self) -> Option<std::sync::Arc<security::udp_obfs::UdpObfs>> {
         self.obfs.clone()
     }
-    pub(super) fn split_send_parts(
+    // Share the socket for credit sampling while the writer exclusively
+    // borrows the existing scratch buffer. Each call submits one datagram.
+    pub(super) fn sender(
         &mut self,
     ) -> (
         &tokio::net::UdpSocket,
-        Option<&security::udp_obfs::UdpObfs>,
-        &mut Vec<u8>,
+        impl FnMut(&[u8]) -> io::Result<UdpWrite> + '_,
     ) {
-        (&self.socket, self.obfs.as_deref(), &mut self.obfs_buf)
+        let raw = &self.socket;
+        let obfs = self.obfs.as_deref();
+        let scratch = &mut self.obfs_buf;
+        (raw, move |record: &[u8]| {
+            let datagram = if let Some(obfs) = obfs {
+                let len = security::udp_obfs::OBFS_SALT_BYTES
+                    .checked_add(record.len())
+                    .ok_or_else(exhausted)?;
+                if scratch.len() < len {
+                    scratch
+                        .try_reserve_exact(len - scratch.len())
+                        .map_err(io::Error::other)?;
+                    scratch.resize(len, 0);
+                }
+                let mut salt = [0; security::udp_obfs::OBFS_SALT_BYTES];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+                    .map_err(|_| io::Error::other("system randomness unavailable"))?;
+                let sealed = obfs
+                    .seal(salt, record, &mut scratch[..len])
+                    .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
+                &scratch[..sealed]
+            } else {
+                record
+            };
+            let udp_bytes = try_send_udp(raw, datagram)?;
+            if udp_bytes != datagram.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "partial UDP datagram handoff",
+                ));
+            }
+            Ok(UdpWrite {
+                record_bytes: record.len(),
+                udp_bytes,
+            })
+        })
     }
     pub(super) fn ip_overhead(&self) -> io::Result<usize> {
         if let Some(overhead) = self.ip_overhead {
@@ -903,50 +939,50 @@ fn complete(result: Result<SendReceipt, SendFailure>) -> io::Result<SendProgress
         Err(SendFailure::Ticket) => Err(protocol("original carrier ticket refused")),
     }
 }
+/// One socket acceptance. A wrapped datagram includes bytes outside the record.
+pub(super) struct UdpWrite {
+    pub(super) record_bytes: usize,
+    udp_bytes: usize,
+}
+
+impl UdpWrite {
+    #[cfg(test)]
+    pub(super) fn plain(bytes: usize) -> Self {
+        Self {
+            record_bytes: bytes,
+            udp_bytes: bytes,
+        }
+    }
+
+    fn ip_bytes(&self, overhead: usize) -> io::Result<usize> {
+        self.udp_bytes.checked_add(overhead).ok_or_else(exhausted)
+    }
+
+    pub(super) fn observe(&self, counters: &mut Counters, overhead: usize) -> io::Result<usize> {
+        let bytes = self.ip_bytes(overhead)?;
+        counters.socket_accepted_packets = counters.socket_accepted_packets.saturating_add(1);
+        counters.socket_accepted_ip_bytes = counters
+            .socket_accepted_ip_bytes
+            .saturating_add(bytes as u64);
+        Ok(bytes)
+    }
+}
+
 fn udp_write(socket: &mut UdpIo, bytes: &[u8], deadline: Instant) -> io::Result<SendProgress> {
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let record_bytes = bytes.len();
-    let written = if let Some(obfs) = socket.obfs.as_ref() {
-        let wire_len = security::udp_obfs::OBFS_SALT_BYTES
-            .checked_add(bytes.len())
-            .ok_or_else(exhausted)?;
-        if socket.obfs_buf.len() < wire_len {
-            socket.obfs_buf.resize(wire_len, 0);
-        }
-        let mut salt = [0u8; security::udp_obfs::OBFS_SALT_BYTES];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
-            .map_err(|_| io::Error::other("system randomness unavailable"))?;
-        let sealed_len = obfs
-            .seal(salt, bytes, &mut socket.obfs_buf[..wire_len])
-            .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
-        let w = super::try_send_udp(&socket.socket, &socket.obfs_buf[..sealed_len])?;
-        if w != sealed_len {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial obfuscated UDP write",
-            ));
-        }
-        record_bytes
-    } else {
-        let w = super::try_send_udp(&socket.socket, bytes)?;
-        if w != record_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial original UDP write",
-            ));
-        }
-        w
-    };
-    let accepted_at = Instant::now();
     let overhead = socket.ip_overhead()?;
+    let (_, mut send) = socket.sender();
+    let write = send(bytes)?;
+    let accepted_at = Instant::now();
+    let ip_bytes = write.ip_bytes(overhead)?;
     Ok(SendProgress::Whole {
         receipt: AcceptedReceipt {
-            record_bytes: written,
-            udp_bytes: Some(written),
-            charged_bytes: written.checked_add(overhead).ok_or_else(exhausted)?,
-            socket_ip_bytes: Some(written.checked_add(overhead).ok_or_else(exhausted)?),
+            record_bytes: write.record_bytes,
+            udp_bytes: Some(write.udp_bytes),
+            charged_bytes: ip_bytes,
+            socket_ip_bytes: Some(ip_bytes),
             boundary: super::super::SendBoundary::SocketAccepted,
             accepted_at,
             deadline,

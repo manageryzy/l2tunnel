@@ -447,7 +447,7 @@ impl Driver {
         let current = clock(origin, Instant::now())?.max(now);
         self.send_common_user_sampled(
             current,
-            |bytes| socket.try_send(bytes),
+            |bytes| socket.try_send(bytes).map(carrier::UdpWrite::plain),
             || clock(origin, Instant::now()).map(|time| time.max(now)),
         )
     }
@@ -455,14 +455,14 @@ impl Driver {
     pub(super) fn send_common_user_with(
         &mut self,
         now: u64,
-        send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
     ) -> io::Result<bool> {
-        self.send_common_user_sampled(now, send, || Ok(now))
+        self.send_common_user_sampled(now, |b| send(b).map(carrier::UdpWrite::plain), || Ok(now))
     }
     pub(super) fn send_common_user_sampled(
         &mut self,
         now: u64,
-        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(&[u8]) -> io::Result<carrier::UdpWrite>,
         mut sample: impl FnMut() -> io::Result<u64>,
     ) -> io::Result<bool> {
         if !self.prepare_common_wire(now)? {
@@ -1126,14 +1126,14 @@ impl Driver {
     pub(super) fn flush_common_wire_with(
         &mut self,
         now: u64,
-        send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
     ) -> io::Result<bool> {
-        self.flush_common_wire_sampled(now, send, || Ok(now))
+        self.flush_common_wire_sampled(now, |b| send(b).map(carrier::UdpWrite::plain), || Ok(now))
     }
     fn flush_common_wire_sampled(
         &mut self,
         now: u64,
-        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(&[u8]) -> io::Result<carrier::UdpWrite>,
         mut sample: impl FnMut() -> io::Result<u64>,
     ) -> io::Result<bool> {
         if !self.check_expiry(now)? {
@@ -1178,13 +1178,8 @@ impl Driver {
             .as_deref_mut()
             .ok_or_else(|| protocol("common sealed owner"))?;
         match send(&runtime.wire[..sealed.bytes]) {
-            Ok(bytes) if bytes == sealed.bytes => {
-                self.counters.socket_accepted_packets =
-                    self.counters.socket_accepted_packets.saturating_add(1);
-                self.counters.socket_accepted_ip_bytes = self
-                    .counters
-                    .socket_accepted_ip_bytes
-                    .saturating_add(cost as u64);
+            Ok(sent) if sent.record_bytes == sealed.bytes => {
+                let ip_bytes = sent.observe(&mut self.counters, self.ip)?;
                 let pending = runtime
                     .sealed
                     .take()
@@ -1194,9 +1189,9 @@ impl Driver {
                 {
                     metrics.accepted(
                         sample,
-                        bytes,
+                        sent.record_bytes,
                         super::super::SendBoundary::SocketAccepted,
-                        Some(cost),
+                        Some(ip_bytes),
                     );
                 }
                 let sampled = sample();
@@ -1243,7 +1238,7 @@ impl Driver {
                                 .fragment
                                 .as_ref()
                                 .is_some_and(|t| t.owns_first_original());
-                        serializer.accepted(*at, self.bucket.rate, cost, near)?;
+                        serializer.accepted(*at, self.bucket.rate, ip_bytes, near)?;
                         let handed = GateTransfer {
                             epoch: core::Epoch(pending.scope.epoch.0),
                             primary,

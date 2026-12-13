@@ -1394,6 +1394,23 @@ for visibility and signature formatting. All 544 runtime test names
 matched and the same 190 Common tests passed. Strict runtime Clippy passed
 with all targets and features. See `driver-bodies11.log` and `test-driver11.log`.
 
+#### Common UDP write accounting, 2026-12-13
+
+Phases 1 and 4, FIX-07 / CH-29. At `64f5bb9` a wrapped 11-byte record
+produced a 19-byte UDP payload but its receipt reported 11. A real Common
+driver reported 276 accepted IPv4 bytes against 292 from received datagrams
+plus headers. Plain UDP passed both controls. The [carrier](../crates/l2tunnel-runtime/src/secure_udp/transport/carrier.rs)
+now owns one writer for physical receipts and direct UDP batches. It
+checks whole writes, preserves the record length, and separately counts
+the datagram and IP bytes for socket acceptance, wire observations and
+serialization timing. The negotiated record geometry and pre-send bucket
+charge are unchanged. The two counters can therefore differ even on
+successful writes. This is socket accounting, not a capture of link traffic.
+
+Both regressions failed before the change and passed afterward. Linux
+runtime Clippy with warnings denied and all 192 Common transport tests
+passed. Local evidence is in `udp-red11.log` and `udp-green11.log`.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

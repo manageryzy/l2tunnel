@@ -448,7 +448,10 @@ fn actual_research_udp_wouldblock_keeps_ciphertext_number_token_debit_and_origin
                     .driver
                     .send_common_user_sampled(
                         now,
-                        |bytes| endpoint.socket.try_send(bytes),
+                        |bytes| endpoint
+                            .socket
+                            .try_send(bytes)
+                            .map(carrier::UdpWrite::plain),
                         || Ok(original.3)
                     )
                     .is_err()

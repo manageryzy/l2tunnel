@@ -14,6 +14,52 @@ async fn read_one(socket: &tokio::net::UdpSocket, driver: &mut Driver) -> Result
 }
 
 #[tokio::test]
+async fn udp_driver_counts_complete_socket_datagrams() -> Result {
+    use security::udp_obfs::UdpObfs;
+    for wrapped in [false, true] {
+        let kind = cover::Appearance::QuicLike;
+        let (contracts, _) = super::compact::selected_compact(kind)?;
+        let fixture = Fixture::from_contracts_with_tail(kind, contracts, false).await?;
+        let [mut a, b] = fixture.endpoints;
+        let obfs = wrapped
+            .then(|| UdpObfs::new(&[7; 32]))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        let mut io = carrier::UdpIo::new_with_obfs(a.socket, obfs);
+        let cap = Instant::now() + Duration::from_secs(1);
+        tokio::time::timeout_at(cap, io.writable()).await??;
+        let epoch = a.driver.transaction.epoch();
+        let now = clock(a.driver.origin, Instant::now())?;
+        a.driver
+            .transaction
+            .entry(epoch)?
+            .enqueue_borrowed(engine::Tick(now), &frame(28_802, 92))?;
+        let before = a.driver.counters;
+        while a.driver.counters.socket_accepted_packets == before.socket_accepted_packets {
+            let instant = Instant::now();
+            assert!(instant < cap, "missing UDP acceptance");
+            let now = clock(a.driver.origin, instant)?;
+            a.driver.progress_common(now)?;
+            a.driver
+                .send_udp_io_sampled(&mut io, now, instant, Instant::now)?;
+            tokio::task::yield_now().await;
+        }
+        let after = a.driver.counters;
+        let mut wire = [0; 2048];
+        let mut total = 0;
+        for _ in before.socket_accepted_packets..after.socket_accepted_packets {
+            let n = tokio::time::timeout_at(cap, b.socket.recv(&mut wire)).await??;
+            total += u64::try_from(n)? + 28;
+        }
+        assert_eq!(
+            after.socket_accepted_ip_bytes - before.socket_accepted_ip_bytes,
+            total
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn actual_udp_metrics_require_receipt_identity_and_preserve_late_acceptance() -> Result {
     for wrong_identity in [true, false] {
         let kind = cover::Appearance::QuicLike;

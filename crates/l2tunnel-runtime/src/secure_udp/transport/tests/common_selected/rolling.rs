@@ -364,7 +364,12 @@ fn actual_rolling_late_whole_write_records_physical_fact_and_retires_original_to
             assert!(now < cap);
             let result = endpoint.driver.send_common_user_sampled(
                 now,
-                |bytes| endpoint.socket.try_send(bytes),
+                |bytes| {
+                    endpoint
+                        .socket
+                        .try_send(bytes)
+                        .map(carrier::UdpWrite::plain)
+                },
                 || Ok(cap),
             );
             assert!(result.is_err());
