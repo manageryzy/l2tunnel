@@ -113,3 +113,66 @@ async fn invalid_budgets_fail_before_socket_setup() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paired_protector_survives_fragmented_tls_and_udp_rebind() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let tcp = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing TCP listener"))?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP listener"))?;
+    let mut down = fx.alice_tcp_cfg(tcp, None);
+    if let HubClientCarrier::TcpTls { tls, .. } = &mut down.carrier {
+        *tls = tls.clone().with_fragment_hello(true);
+    }
+    let (tx, mut protected) = mpsc::channel(4);
+    let client = HubClient::connect_pair_with_socket_protector(
+        fx.alice_udp_cfg(udp, None),
+        down,
+        Some(Arc::new(move |_| tx.try_send(()).map_err(io::Error::other))),
+    )
+    .await?;
+    assert_eq!(protected.len(), 2);
+    protected.try_recv().map_err(io::Error::other)?;
+    protected.try_recv().map_err(io::Error::other)?;
+    client
+        .roam_udp_socket("127.0.0.1:0".parse().map_err(io::Error::other)?)
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), protected.recv())
+            .await
+            .map_err(io::Error::other)?,
+        Some(())
+    );
+    client.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tcp_protection_failure_precedes_connect() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let result = HubClient::connect_with_socket_protector(
+        fx.alice_tcp_cfg(listener.local_addr()?, None),
+        Some(Arc::new(|_| Err(io::ErrorKind::PermissionDenied.into()))),
+    )
+    .await;
+    assert_eq!(
+        result.err().map(|e| e.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

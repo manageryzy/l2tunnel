@@ -8,27 +8,24 @@
 //! for ACK-independent Fake TCP Swift FEC/ARQ/LZ4/jumbo MTU transport!
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::hub::client::Established;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::raw_carrier::{HubRawSocket, encode_fake_tcp_ack, parse_ipv4_tcp};
 use crate::hub::server::admission::Admission;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::hub::session_pipeline::{HubDataCrypto, HubSessionPipeline};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::session_runner::{self, HubClientCommand, SharedPeerTelemetry};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::virtual_port::virtual_port_pair;
-use crate::hub::{HubClient, MaybeProtector};
+use crate::hub::{HubClient, client::ClientSetup};
 use l2tunnel_auth::{ClientTls, ServerTls};
-use l2tunnel_device::PacketLayer;
-use l2tunnel_handshake::{PeerKey, Profile as NoiseProfile};
-use l2tunnel_hub::HubClientOffer;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::sync::mpsc;
 use tokio::sync::watch;
-use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn seq_gt(a: u32, b: u32) -> bool {
@@ -432,30 +429,15 @@ async fn handle_raw_client(
 /// (`--sni`, `--server-pin`) + Noise v2 handshake on the exact 5-tuple, followed by
 /// ACK-independent Fake TCP packet phase with full `HubSessionPipeline` (Swift FEC/ARQ/LZ4/MTU/control).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_hub_raw_packet(
-    layer: PacketLayer,
+pub(super) async fn connect_hub_raw_packet(
+    mut setup: ClientSetup,
     remote: SocketAddr,
     tls: ClientTls,
     server_name: &str,
     tls_like_cover: bool,
     mark: u32,
-    noise_profile: NoiseProfile,
-    client_noise_secret: Zeroizing<[u8; 32]>,
-    server_noise_public: PeerKey,
-    psk: Option<Zeroizing<[u8; 32]>>,
-    member_pkcs8: Zeroizing<Vec<u8>>,
-    handshake_timeout: Duration,
-    transport_offer: Option<HubClientOffer>,
-    protector: MaybeProtector,
 ) -> io::Result<HubClient> {
-    use crate::hub::{policy_digest_from_metadata, read_framed, write_framed};
-    use l2tunnel_auth::{MemberKey, SessionConfig, client_connect_io};
-    use l2tunnel_core::ConfigDigest;
-    use l2tunnel_handshake::hub::{HubBinding, HubConfig, HubInitiator};
-    use l2tunnel_handshake::{LocalSecret, MAX_INITIATION_BYTES, Psk, SessionId, Time};
-    use l2tunnel_hub::{AssignedDebugInfo, HubProtectionSuite};
-    use ring::rand::SystemRandom;
+    use l2tunnel_handshake::SessionId;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::io::unix::AsyncFd;
@@ -481,7 +463,7 @@ pub async fn connect_hub_raw_packet(
     drop(route_probe);
 
     let (raw_sock, local_v4) = HubRawSocket::bind(SocketAddrV4::new(local_ip, 0), mark)?;
-    if let Some(cb) = &protector {
+    if let Some(cb) = &setup.protector {
         cb(raw_sock.as_fd())?;
     }
     let raw_sock = Arc::new(raw_sock);
@@ -547,6 +529,7 @@ pub async fn connect_hub_raw_packet(
     let last_rx_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let peer_acked_seq = Arc::new(AtomicU32::new(1000));
     let peer_acked_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handshake_timeout = setup.budget.remaining()?;
     let idle_ms = u64::try_from(handshake_timeout.as_millis())
         .unwrap_or(15_000)
         .max(4_000);
@@ -585,94 +568,15 @@ pub async fn connect_hub_raw_packet(
         let _ = driver.run().await;
     });
 
-    let member = MemberKey::from_pkcs8(&member_pkcs8)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
-    let session_cfg = SessionConfig {
-        layer,
-        digest: ConfigDigest([0x42; 32]),
-    };
-    let mut tls_io = client_connect_io(
-        stream,
-        &tls,
-        server_name,
-        &member,
-        session_cfg,
-        handshake_timeout,
-    )
-    .await
-    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
+    let layer = setup.layer;
+    setup.clamp_mtu(observed_route_mtu);
+    let mut tls_io = setup.authenticate(stream, &tls, server_name).await?;
     let session_id = SessionId(tls_io.info().session_id);
-
-    let deadline = Time(
-        100u64.saturating_add(u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000)),
-    );
-    let hub_cfg = HubConfig {
-        profile: noise_profile,
-        binding: HubBinding {
-            session: session_id,
-            configuration: [0x42; 32],
-            carrier: [0x99; 32],
-            outer: [0x24; 32],
-        },
-        deadline,
-    };
-    let mut rng = crate::hub::RingEntropy(SystemRandom::new());
-    let mut initiator = HubInitiator::new(
-        hub_cfg,
-        LocalSecret::new(Zeroizing::new(*client_noise_secret)),
-        server_noise_public,
-        psk.map(|p| Psk::new(Zeroizing::new(*p))),
-        Time(100),
-        &mut rng,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    if let Some(mut offer) = transport_offer {
-        if let Some(mtu) = observed_route_mtu {
-            offer.path_mtu = offer.path_mtu.min(mtu).max(l2tunnel_hub::MIN_HUB_MTU);
-        }
-        let encoded = offer.encode().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("hub offer: {e:?}"))
-        })?;
-        initiator
-            .set_initiation_payload(&encoded)
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    }
-
-    let mut m1_buf = [0u8; MAX_INITIATION_BYTES];
-    let f1 = initiator
-        .write_initiation(Time(110), &mut m1_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut tls_io, &m1_buf[..f1.bytes]).await?;
-
-    let m2 = read_framed(&mut tls_io, 512).await?;
-    initiator
-        .read_response(Time(120), &m2)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let assigned = AssignedDebugInfo::decode(initiator.response_metadata())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-    let policy_digest = policy_digest_from_metadata(initiator.response_metadata());
-    initiator
-        .set_policy_digest(policy_digest)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let mut cconf_buf = [0u8; 256];
-    let fc = initiator
-        .write_confirmation(Time(130), &mut cconf_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    write_framed(&mut tls_io, &cconf_buf[..fc.bytes]).await?;
-
-    let sconf = read_framed(&mut tls_io, 256).await?;
-    initiator
-        .read_confirmation(Time(140), &sconf)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let est = initiator
-        .finish_with_confirmation(Time(150))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root = est.root;
-    let negotiated = assigned.negotiated;
-    let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
+    let Established {
+        assigned,
+        mut pipeline,
+        crypto,
+    } = setup.stream(&mut tls_io, session_id).await?;
 
     // Allow the userspace TCP engine to flush its ACK of S_CONF, then emit one
     // redundant RFC 793 bare ACK on entry to packet phase so lossy links still
@@ -732,22 +636,13 @@ pub async fn connect_hub_raw_packet(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_hub_raw_packet(
-    _layer: PacketLayer,
+pub(super) async fn connect_hub_raw_packet(
+    _setup: ClientSetup,
     _remote: SocketAddr,
     _tls: ClientTls,
     _server_name: &str,
     _tls_like_cover: bool,
     _mark: u32,
-    _noise_profile: NoiseProfile,
-    _client_noise_secret: Zeroizing<[u8; 32]>,
-    _server_noise_public: PeerKey,
-    _psk: Option<Zeroizing<[u8; 32]>>,
-    _member_pkcs8: Zeroizing<Vec<u8>>,
-    _handshake_timeout: Duration,
-    _transport_offer: Option<HubClientOffer>,
-    _protector: MaybeProtector,
 ) -> io::Result<HubClient> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

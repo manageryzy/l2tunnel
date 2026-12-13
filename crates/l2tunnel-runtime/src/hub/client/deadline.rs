@@ -4,7 +4,8 @@ use super::*;
 use tokio::time::{Instant as Clock, timeout_at};
 
 #[derive(Clone, Copy)]
-pub(super) struct Budget {
+pub(in crate::hub) struct Budget {
+    pub started: Clock,
     pub end: Clock,
 }
 
@@ -20,7 +21,19 @@ impl Budget {
                     "invalid Hub client setup timeout",
                 )
             })?;
-        Ok(Self { end })
+        Ok(Self { started, end })
+    }
+
+    pub fn protocol_end(self) -> Time {
+        Time(u64::try_from((self.end - self.started).as_micros()).unwrap_or(u64::MAX))
+    }
+
+    pub fn now(self) -> io::Result<Time> {
+        let elapsed = Time(u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if elapsed >= self.protocol_end() {
+            return Err(expired());
+        }
+        Ok(elapsed)
     }
 
     pub fn remaining(self) -> io::Result<Duration> {
@@ -71,5 +84,29 @@ impl Drop for PendingLane {
         if let Some(shutdown) = &self.0 {
             let _ = shutdown.send(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn protocol_clock_counts_time_spent_before_noise_and_between_lanes() -> io::Result<()> {
+        let budget = Budget::new(Duration::from_secs(10))?;
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert_eq!(budget.remaining()?, Duration::from_secs(3));
+        assert_eq!(budget.now()?, Time(7_000_000));
+        assert_eq!(budget.protocol_end(), Time(10_000_000));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(
+            budget.remaining().err().map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(
+            budget.now().err().map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        Ok(())
     }
 }

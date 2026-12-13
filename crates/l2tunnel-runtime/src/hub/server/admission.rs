@@ -37,21 +37,18 @@ enum Origin<'a> {
 }
 
 impl Origin<'_> {
-    // Binding tags are deployed transcript inputs, including the common
-    // historical 0x88 for HTTPS and QUIC. Keep carrier policy distinct.
-    fn binding(&self) -> (u8, ActiveCarrier) {
+    fn carrier(&self) -> ActiveCarrier {
         match self {
-            Self::Stream(Stream::Tcp, _) => (0x77, ActiveCarrier::TcpTls),
-            Self::Stream(Stream::Quic(_), _) => (0x88, ActiveCarrier::Quic),
-            Self::Stream(Stream::Https, _) => (0x88, ActiveCarrier::HttpsH2),
+            Self::Stream(Stream::Tcp, _) => ActiveCarrier::TcpTls,
+            Self::Stream(Stream::Quic(_), _) => ActiveCarrier::Quic,
+            Self::Stream(Stream::Https, _) => ActiveCarrier::HttpsH2,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Self::Stream(Stream::Raw, _) => (0x99, ActiveCarrier::RawPacket),
-            Self::Datagram(Datagram::Bare(appearance), ..) => (
-                *appearance as u8,
-                active_carrier_for_appearance(*appearance),
-            ),
-            Self::Datagram(Datagram::OpenVpn(_), ..) => (0x55, ActiveCarrier::OpenVpnLike),
-            Self::Datagram(Datagram::Obfs, ..) => (0x66, ActiveCarrier::UdpObfs),
+            Self::Stream(Stream::Raw, _) => ActiveCarrier::RawPacket,
+            Self::Datagram(Datagram::Bare(appearance), ..) => {
+                active_carrier_for_appearance(*appearance)
+            }
+            Self::Datagram(Datagram::OpenVpn(_), ..) => ActiveCarrier::OpenVpnLike,
+            Self::Datagram(Datagram::Obfs, ..) => ActiveCarrier::UdpObfs,
         }
     }
 }
@@ -105,19 +102,10 @@ impl Admission {
         m1: &[u8],
         response: &mut [u8; 512],
     ) -> io::Result<(Challenge, usize)> {
-        let (tag, carrier) = origin.binding();
-        let cfg = HubConfig {
-            profile: self.profile,
-            binding: HubBinding {
-                session,
-                configuration: [0x42; 32],
-                carrier: [tag; 32],
-                outer: [0x24; 32],
-            },
-            deadline: Time(
-                now.saturating_add(u64::try_from(self.timeout.as_micros()).unwrap_or(u64::MAX)),
-            ),
-        };
+        let carrier = origin.carrier();
+        let deadline =
+            Time(now.saturating_add(u64::try_from(self.timeout.as_micros()).unwrap_or(u64::MAX)));
+        let cfg = transcript::config(self.profile, session, carrier, deadline);
         let mut responder = HubResponder::new(
             cfg,
             LocalSecret::new(Zeroizing::new(**self.secret)),
@@ -308,13 +296,8 @@ impl Admission {
             .finish_with_confirmation(time)
             .map_err(|_| io::ErrorKind::InvalidData)?
             .root;
-        let legacy = if carrier == ActiveCarrier::HttpsH2 {
-            HubProtectionSuite::OuterTransportOnly
-        } else {
-            HubProtectionSuite::ChaCha20Poly1305
-        };
         let crypto =
-            HubDataCrypto::from_root(&mut root, negotiated.map_or(legacy, |n| n.protection))?;
+            HubDataCrypto::from_root(&mut root, transcript::protection(carrier, negotiated))?;
         let pipeline = HubSessionPipeline::new_with_role(
             self.mode.packet_layer(),
             negotiated,

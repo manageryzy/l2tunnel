@@ -1,0 +1,42 @@
+//! Ordinary client sockets. QUIC keeps its own source-port selection.
+
+use super::*;
+
+impl ClientSetup {
+    pub(super) async fn tcp(&self, remote: SocketAddr) -> io::Result<TcpStream> {
+        let socket = if remote.is_ipv6() {
+            tokio::net::TcpSocket::new_v6()?
+        } else {
+            tokio::net::TcpSocket::new_v4()?
+        };
+        #[cfg(unix)]
+        apply_protector(&self.protector, &socket)?;
+        self.budget.remaining()?;
+        let tcp = socket.connect(remote).await?;
+        tune_tcp_stream(&tcp);
+        Ok(tcp)
+    }
+
+    pub(super) async fn udp(
+        &self,
+        remote: SocketAddr,
+    ) -> io::Result<(UdpSocket, impl Fn(&UdpSocket) -> io::Result<()> + use<>)> {
+        let bind = if remote.is_ipv6() {
+            SocketAddr::from(([0u16; 8], 0))
+        } else {
+            SocketAddr::from(([0u8; 4], 0))
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        tune_udp_socket_buffers(&socket, HUB_CLIENT_UDP_RCVBUF, HUB_CLIENT_UDP_SNDBUF);
+        #[cfg(unix)]
+        let protect = {
+            let protector = self.protector.clone();
+            move |sock: &UdpSocket| apply_protector(&protector, sock)
+        };
+        #[cfg(not(unix))]
+        let protect = |_: &UdpSocket| Ok(());
+        protect(&socket)?;
+        self.budget.remaining()?;
+        Ok((socket, protect))
+    }
+}

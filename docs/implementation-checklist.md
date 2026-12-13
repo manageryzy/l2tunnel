@@ -909,6 +909,24 @@ carrier-specific retries, assignment checks and legacy offers.
   The tests use TCP loopback and invalid UDP configurations. They do
   not exercise raw sockets.
 
+* Phase 4, FIX-07 / FIX-12 / HUB-PAR-02. All eight client paths now
+  use one [Noise exchange](../crates/l2tunnel-runtime/src/hub/client/handshake.rs).
+  The protocol clock includes time spent in socket setup, authentication
+  and any previous lane. Client and server share the deployed
+  [transcript tags and legacy protection](../crates/l2tunnel-runtime/src/hub/transcript.rs).
+  Streams keep their legacy offer encoding. UDP retains its signed proof,
+  optional timestamp and salt, bare identifiers, carrier framing and
+  retransmission rules. The [socket helper](../crates/l2tunnel-runtime/src/hub/client/socket.rs)
+  applies the same protector on initial UDP bind and roaming. QUIC retains
+  its port selection. Tests cover a rejected TCP socket before connect,
+  protected UDP plus fragmented TLS pairing and rebinding, a paused
+  protocol clock and truncated or unrelated datagram replies.
+  `cargo test --offline --locked -p l2tunnel-runtime --lib hub::` passed
+  104 tests. Runtime Clippy passed with all targets and features and
+  warnings denied. Locked offline Cargo checks passed without warnings
+  for Windows GNU x86-64 and Android arm64 after scoping the Unix field.
+  These are compile checks only.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

@@ -3,14 +3,17 @@
 use super::*;
 
 mod deadline;
+mod handshake;
 mod https;
 mod obfs;
 mod openvpn;
 mod quic;
+mod socket;
 mod tls;
 mod udp;
 
 use deadline::{Budget, PendingLane};
+pub(super) use handshake::{ClientSetup, Established};
 use https::connect_hub_https;
 use obfs::connect_hub_udp_obfs;
 use openvpn::connect_hub_openvpn;
@@ -227,30 +230,19 @@ impl HubClient {
     where
         S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
     {
-        let HubClientCarrier::Udp { remote, appearance } = config.carrier else {
+        let budget = Budget::new(config.handshake_timeout)?;
+        let (carrier, setup) = ClientSetup::split(config, Default::default(), budget);
+        let HubClientCarrier::Udp { remote, appearance } = carrier else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "connect_udp_with_sender requires HubClientCarrier::Udp",
             ));
         };
-        #[cfg(unix)]
-        let protector: MaybeProtector = None;
-        #[cfg(not(unix))]
-        let protector: MaybeProtector = ();
-        let budget = Budget::new(config.handshake_timeout)?;
         budget
             .connect(connect_hub_udp_inner(
-                config.layer,
+                setup,
                 remote,
                 appearance,
-                config.noise_profile,
-                config.client_noise_secret,
-                config.server_noise_public,
-                config.psk,
-                config.member_pkcs8,
-                config.handshake_timeout,
-                config.transport_offer,
-                protector,
                 send_wire,
                 recovery_cfg,
             ))
@@ -265,100 +257,29 @@ impl HubClient {
     }
 
     async fn open_lane(
-        mut config: HubClientConfig,
+        config: HubClientConfig,
         protector: MaybeProtector,
         budget: Budget,
     ) -> io::Result<Self> {
-        config.handshake_timeout = budget.remaining()?;
-        match config.carrier {
+        budget.remaining()?;
+        let (carrier, setup) = ClientSetup::split(config, protector, budget);
+        match carrier {
             HubClientCarrier::Udp { remote, appearance } => {
-                connect_hub_udp(
-                    config.layer,
-                    remote,
-                    appearance,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
+                connect_hub_udp(setup, remote, appearance).await
             }
             HubClientCarrier::TcpTls {
                 remote,
                 tls,
                 server_name,
-            } => {
-                connect_hub_tcp(
-                    config.layer,
-                    remote,
-                    tls,
-                    &server_name,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
-            }
+            } => connect_hub_tcp(setup, remote, tls, &server_name).await,
             HubClientCarrier::Quic {
                 remote,
-                config: qcfg,
+                config,
                 server_name,
-            } => {
-                connect_hub_quic(
-                    config.layer,
-                    remote,
-                    qcfg,
-                    &server_name,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
-            }
-            HubClientCarrier::OpenVpnLike { remote } => {
-                connect_hub_openvpn(
-                    config.layer,
-                    remote,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
-            }
+            } => connect_hub_quic(setup, remote, config, &server_name).await,
+            HubClientCarrier::OpenVpnLike { remote } => connect_hub_openvpn(setup, remote).await,
             HubClientCarrier::UdpObfs { remote, key } => {
-                connect_hub_udp_obfs(
-                    config.layer,
-                    remote,
-                    key,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
+                connect_hub_udp_obfs(setup, remote, key).await
             }
             HubClientCarrier::HttpsH2 {
                 remote,
@@ -366,25 +287,7 @@ impl HubClient {
                 server_name,
                 authority,
                 path,
-            } => {
-                connect_hub_https(
-                    config.layer,
-                    remote,
-                    tls,
-                    &server_name,
-                    &authority,
-                    &path,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
-                )
-                .await
-            }
+            } => connect_hub_https(setup, remote, tls, &server_name, &authority, &path).await,
             HubClientCarrier::RawPacket {
                 remote,
                 tls,
@@ -393,20 +296,12 @@ impl HubClient {
                 mark,
             } => {
                 raw_listener::connect_hub_raw_packet(
-                    config.layer,
+                    setup,
                     remote,
                     tls,
                     &server_name,
                     tls_like_cover,
                     mark,
-                    config.noise_profile,
-                    config.client_noise_secret,
-                    config.server_noise_public,
-                    config.psk,
-                    config.member_pkcs8,
-                    config.handshake_timeout,
-                    config.transport_offer,
-                    protector,
                 )
                 .await
             }

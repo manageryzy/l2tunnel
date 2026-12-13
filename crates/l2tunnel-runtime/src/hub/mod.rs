@@ -9,6 +9,7 @@ mod client_operations;
 mod membership;
 mod peer_registry;
 mod server;
+mod transcript;
 pub use client_operations::PartialLaneUpdate;
 use membership::{Membership, PeerLease, SharedRegistry};
 use peer_registry::{LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, register_lane};
@@ -684,7 +685,7 @@ fn peek_udp_cover(datagram: &[u8]) -> Option<PeekedUdpCover> {
     None
 }
 
-fn active_carrier_for_appearance(appearance: Appearance) -> ActiveCarrier {
+const fn active_carrier_for_appearance(appearance: Appearance) -> ActiveCarrier {
     match appearance {
         Appearance::QuicLike => ActiveCarrier::QuicLike,
         Appearance::MediaLike => ActiveCarrier::MediaLike,
@@ -794,12 +795,7 @@ impl HubClientCarrier {
     /// Wire [`ActiveCarrier`] corresponding to this client carrier selection.
     pub const fn active_carrier(&self) -> ActiveCarrier {
         match self {
-            Self::Udp { appearance, .. } => match appearance {
-                Appearance::QuicLike => ActiveCarrier::QuicLike,
-                Appearance::MediaLike => ActiveCarrier::MediaLike,
-                Appearance::TlsLike => ActiveCarrier::TlsLike,
-                Appearance::StunLike => ActiveCarrier::StunLike,
-            },
+            Self::Udp { appearance, .. } => active_carrier_for_appearance(*appearance),
             Self::TcpTls { .. } => ActiveCarrier::TcpTls,
             Self::Quic { .. } => ActiveCarrier::Quic,
             Self::OpenVpnLike { .. } => ActiveCarrier::OpenVpnLike,
