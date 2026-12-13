@@ -58,6 +58,29 @@ pub(super) fn finish(shared: &Shared, id: OperationId, result: Completed) {
     drop(state);
     shared.changed();
 }
+/// Disconnect, replace and stop must all release the same original
+/// generation. Never publish a proxy abort while its children still run.
+async fn release(
+    shared: &Shared,
+    active: &mut Option<Active>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    if let Some(session) = active.as_mut() {
+        if matches!(session.backend, ObservedBackend::Proxy(_)) {
+            if let Err(error) = proxy::stop(session, deadline).await {
+                proxy::retain_or_stop(shared, active, error.kind());
+                return Err(error);
+            }
+        } else {
+            hub::join(session).await;
+        }
+    }
+    if active.is_some() {
+        stopped(shared, active, Terminal::Aborted);
+    }
+    Ok(())
+}
+
 fn stopped(shared: &Shared, active: &mut Option<Active>, terminal: Terminal) -> &'static str {
     let generation = active.as_ref().map(|a| a.generation);
     let observation = active.as_ref().and_then(|a| a.backend.observe());
@@ -71,9 +94,8 @@ fn stopped(shared: &Shared, active: &mut Option<Active>, terminal: Terminal) -> 
             }
             _ => None,
         });
-    // Managed branches and the inline base UDP runtime own their I/O futures
-    // without spawned children. Drop every original socket/device owner before
-    // publishing release or reconnect.
+    // Drop inline device and socket owners after any managed task joins
+    // and before publishing release or reconnect.
     drop(active.take());
     // Routes and SOCKS5 listeners belong to this session; release them on end.
     shared.socks.stop_listener();
@@ -152,7 +174,12 @@ pub(super) fn establish(shared: Arc<Shared>, plan: Prepared, accepted: Accepted)
                 let result = tokio::time::timeout_at($deadline, $setup)
                     .await
                     .map_err(|_| expired())?;
-                check($deadline)?;
+                if let Err(error) = check($deadline) {
+                    if let Ok(mut session) = result {
+                        hub::join(&mut session).await;
+                    }
+                    return Err(error);
+                }
                 result
             }) as SetupFuture
         };
@@ -372,33 +399,28 @@ fn secure_udp_termination(
 }
 
 // One commit point for cancellation, generation, profile and actual readiness.
-// The helper is shared with a real-TLS late-cancel regression, not a test-only hook.
-pub(super) fn publish_ready(
-    shared: &Shared,
-    session: Active,
-    accepted: Accepted,
-) -> Option<Active> {
-    let state = shared.lock();
-    if accepted
-        .deadline
-        .is_none_or(|deadline| Instant::now() >= deadline)
-    {
-        drop(state);
-        drop(session);
-        finish(shared, accepted.operation, failed(expired()));
-        return None;
-    }
-    let cancelled = state
-        .entries
-        .iter()
-        .any(|entry| entry.accepted.operation == accepted.operation && entry.cancel);
-    if cancelled {
-        drop(state);
-        drop(session);
-        finish(shared, accepted.operation, Completed::Cancelled);
-        return None;
-    }
-    Some(commit_ready(shared, state, session, accepted))
+async fn publish_ready(shared: &Shared, mut session: Active, accepted: Accepted) -> Option<Active> {
+    let rejected = {
+        let state = shared.lock();
+        if accepted
+            .deadline
+            .is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            failed(expired())
+        } else if state
+            .entries
+            .iter()
+            .any(|entry| entry.accepted.operation == accepted.operation && entry.cancel)
+        {
+            Completed::Cancelled
+        } else {
+            return Some(commit_ready(shared, state, session, accepted));
+        }
+    };
+    hub::join(&mut session).await;
+    drop(session);
+    finish(shared, accepted.operation, rejected);
+    None
 }
 fn commit_ready(
     shared: &Shared,
@@ -424,38 +446,45 @@ fn commit_ready(
 
 // Automatic attempts have no user request entry. Publish their status and
 // the new generation under one lock without touching the command ledger.
-fn finish_recovery(
+async fn finish_recovery(
     shared: &Shared,
     accepted: Accepted,
     result: Option<io::Result<Active>>,
 ) -> Option<Active> {
-    let mut state = shared.lock();
-    if result.is_none() || state.queued.is_some() {
-        state.recovery.cancel();
-        drop(state);
-        drop(result);
-        shared.changed();
-        return None;
-    }
-    if let Some(Ok(session)) = result {
-        if !matches!(session.backend, ObservedBackend::Proxy(_))
-            && accepted.deadline.is_some_and(|at| Instant::now() < at)
-        {
-            state.recovery.mark_recovered();
-            return Some(install_ready(shared, state, session));
+    let (rejected, cancelled) = {
+        let mut state = shared.lock();
+        let cancelled = result.is_none() || state.queued.is_some();
+        let session = result.and_then(Result::ok);
+        if cancelled {
+            state.recovery.cancel();
+            (session, true)
+        } else if let Some(session) = session {
+            if !matches!(session.backend, ObservedBackend::Proxy(_))
+                && accepted.deadline.is_some_and(|at| Instant::now() < at)
+            {
+                state.recovery.mark_recovered();
+                return Some(install_ready(shared, state, session));
+            }
+            (Some(session), false)
+        } else {
+            (None, false)
         }
-        // A late or unsupported session must release its resources
-        // before another attempt can start.
-        drop(state);
-        drop(session);
-        state = shared.lock();
+    };
+    if let Some(mut session) = rejected {
+        hub::join(&mut session).await;
     }
-    state.snapshot.listening = None;
-    state.snapshot.phase = Phase::Failed;
-    if state.recovery.record_attempt_failure() {
-        state.terminal_reason = Some("recovery_exhausted".into());
+    if !cancelled {
+        let mut state = shared.lock();
+        if state.queued.is_some() {
+            state.recovery.cancel();
+        } else {
+            state.snapshot.listening = None;
+            state.snapshot.phase = Phase::Failed;
+            if state.recovery.record_attempt_failure() {
+                state.terminal_reason = Some("recovery_exhausted".into());
+            }
+        }
     }
-    drop(state);
     shared.changed();
     None
 }
@@ -489,15 +518,10 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
             match command {
                 Command::Disconnect => {
                     shared.lock().recovery.cancel();
-                    if let Some(session) = active.as_mut()
-                        && matches!(session.backend, ObservedBackend::Proxy(_))
-                        && let Err(error) = proxy::stop(session, accepted.deadline).await
-                    {
-                        proxy::retain_or_stop(&shared, &mut active, error.kind());
+                    if let Err(error) = release(&shared, &mut active, accepted.deadline).await {
                         finish(&shared, accepted.operation, failed(error));
                         continue;
                     }
-                    let _ = stopped(&shared, &mut active, Terminal::Aborted);
                     finish(&shared, accepted.operation, Completed::Aborted);
                 }
                 Command::Common(configuration) => {
@@ -564,17 +588,10 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                         finish(&shared, accepted.operation, failed(expired()));
                         continue;
                     }
-                    if let Some(session) = active.as_mut()
-                        && matches!(session.backend, ObservedBackend::Proxy(_))
-                        && let Err(error) = proxy::stop(session, accepted.deadline).await
-                    {
+                    if let Err(error) = release(&shared, &mut active, accepted.deadline).await {
                         drop(plan);
-                        proxy::retain_or_stop(&shared, &mut active, error.kind());
                         finish(&shared, accepted.operation, failed(error));
                         continue;
-                    }
-                    if active.is_some() {
-                        let _ = stopped(&shared, &mut active, Terminal::Aborted);
                     }
                     let mut setup = establish(shared.clone(), plan, accepted);
                     let result = loop {
@@ -624,27 +641,15 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                                         }
                                     }
                                 };
-                                let cleanup = proxy::stop(
-                                    active.as_mut().ok_or_else(|| {
-                                        io::Error::other("proxy cleanup lost owner")
-                                    })?,
-                                    accepted.deadline,
-                                )
-                                .await;
-                                let result = match cleanup {
-                                    Ok(()) => {
-                                        stopped(&shared, &mut active, Terminal::Aborted);
-                                        result
-                                    }
-                                    Err(error) => {
-                                        proxy::retain_or_stop(&shared, &mut active, error.kind());
-                                        failed(error)
-                                    }
-                                };
+                                let result =
+                                    match release(&shared, &mut active, accepted.deadline).await {
+                                        Ok(()) => result,
+                                        Err(error) => failed(error),
+                                    };
                                 finish(&shared, accepted.operation, result);
                                 continue;
                             }
-                            if let Some(session) = publish_ready(&shared, session, accepted) {
+                            if let Some(session) = publish_ready(&shared, session, accepted).await {
                                 active = Some(session);
                             }
                             continue;
@@ -667,15 +672,10 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                 }
                 Command::Stop => {
                     shared.lock().recovery.cancel();
-                    if let Some(session) = active.as_mut()
-                        && matches!(session.backend, ObservedBackend::Proxy(_))
-                        && let Err(error) = proxy::stop(session, accepted.deadline).await
-                    {
-                        proxy::retain_or_stop(&shared, &mut active, error.kind());
+                    if let Err(error) = release(&shared, &mut active, accepted.deadline).await {
                         finish(&shared, accepted.operation, failed(error));
                         continue;
                     }
-                    let _ = stopped(&shared, &mut active, Terminal::Aborted);
                     // The process exits next: release session routes first.
                     if let Some(host) = shared.host.get() {
                         host.release().await;
@@ -799,7 +799,7 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                     }
                 };
                 drop(setup);
-                active = finish_recovery(&shared, accepted, result);
+                active = finish_recovery(&shared, accepted, result).await;
             } else {
                 shared.wake.notified().await;
             }

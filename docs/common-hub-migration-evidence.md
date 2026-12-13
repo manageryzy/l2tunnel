@@ -1886,3 +1886,66 @@ throughput and regression floors remain unverified. No release was cut.
 Local receipts under `work/common-hub-migration-20261213/` include
 `check-status17.log`, `status17.sources.sha256`, `mobile17.sources.sha256`,
 `release-status17.sha256`, `ogfw-status17.log` and `speed-status17.log`.
+
+#### Hub generation release, 2026-12-13
+
+Phases 3 and 4, FIX-07 and CL-38. At `084e1a5` the daemon could report
+a stopped generation while the listener still owned its UDP address.
+Immediate replacement returned `AddrInUse` and single and paired clients
+had no typed shutdown observation (`ownerred18.log`).
+
+The [service owner](../crates/l2tunnel-client-core/src/service/owner.rs)
+shares the release path across disconnect, replacement, process stop
+and failed proxy readiness. It retains the proxy-specific deadline and
+cleanup semantics. The [Hub owner](../crates/l2tunnel-client-core/src/service/owner/hub.rs)
+signals the client lanes and closes the test slot, or wakes the listener
+to call `HubServer::shutdown`. It awaits the runner before recording the
+terminal observation. Unpublished ready sessions rejected at the manual
+or automatic commit point also release their tasks outside the shared lock.
+A forcibly dropped owner can signal shutdown but cannot await completion.
+
+The abrupt cancellation test retained a control handle to both lanes.
+A repeat exposed a race between virtual port EOF and a pending shutdown
+(`standred18.log`). All nine [runner branches](../crates/l2tunnel-runtime/src/hub/session_runner.rs)
+check for a true shutdown signal on port closure. A closed false watch
+still reports device closure. The same run reproduced a separate Linux
+[standalone](../crates/l2tunnel-client-core/src/hub_config/connect.rs)
+shutdown timeout after the first UDP handshake datagram. That client
+now observes stop during setup as well as during forwarding and backoff.
+No session event is emitted for an interrupted unauthenticated attempt.
+
+The focused Linux run passed 85 tests (`lifecycle18.log`). Four tests
+each passed 50 consecutive runs with the same client-core binary
+(`repeat18.log`). These cover listener replacement and process stop on
+the same UDP port, expired manual and automatic publication, dropping
+the paired owner while retaining control, and stopping a Linux client
+in a 30-second handshake within one second of the shutdown request.
+
+`python3 tools/check.py` passed formatting, Clippy, 3,281 Rust tests
+(six ignored), Python groups of 152 (five skipped), 73, 132 and 301,
+and 1,895 simulator tests with two subtests. Rust tests ran serially at
+opt-level 1 with debug assertions and overflow checks. The following
+offline compiler checks and release build passed on Linux.
+
+```sh
+cargo check --offline --locked --target x86_64-pc-windows-gnu -p l2tunnel-windows --features gui
+cargo check --offline --locked --target aarch64-linux-android -p l2tunnel-android
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+```
+
+Both binary checksums verified. Both lab commands exited 1 because
+`no_new_privs` prevented sudo. Zero cells ran and the namespace lists
+were empty before and after. Classification, throughput and regression
+floors remain unverified. No remote CI, native Windows or Android device
+test, or release was performed.
+
+```sh
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b8 \
+  --output-dir work/common-hub-migration-20261213/ogfw-owner18
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-owner18
+```
+
+Local receipts under `work/common-hub-migration-20261213/` include
+`owner18.sources.sha256`, `check-owner18.log`, `release-owner18.sha256`,
+`ogfw-owner18.log`, `speed-owner18.log` and `labs-owner18.log`.

@@ -29,6 +29,8 @@ mod serve;
 mod server;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::client_fixture;
 
 pub use attachment::{HubAttachment, HubForwardExit, HubPacketCounts};
 pub use client::HubConnectionPlan;

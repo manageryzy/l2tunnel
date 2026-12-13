@@ -541,6 +541,8 @@ pub(crate) struct HubServerBackend {
     generation: u64,
     started: Instant,
     cached: Mutex<Option<Arc<ListenerSample>>>,
+    // One runner. Preserve a release request arriving before its first poll.
+    pub(super) stop: tokio::sync::Notify,
 }
 
 impl HubServerBackend {
@@ -578,6 +580,7 @@ impl HubServerBackend {
             generation,
             started: Instant::now(),
             cached: Mutex::new(None),
+            stop: tokio::sync::Notify::new(),
         }
     }
 

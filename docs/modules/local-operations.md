@@ -87,6 +87,15 @@ An exhausted attempt reports `active = false` and the service reports
 `terminal_reason = "recovery_exhausted"`. Automatic attempts have no
 user request key or operation entry.
 
+For a connected Hub generation, the daemon waits for the client lanes or
+the listener tasks to exit before completing disconnect, replacing the
+generation or signalling process stop. A local disconnect retains the
+service terminal `Aborted`. The client observation also records the lane
+termination reason, normally `shutdown`. A replacement uses the remaining
+time on its original setup deadline. Abrupt cancellation of the service
+owner only signals shutdown. Use the normal lifecycle commands when the
+caller needs to reuse the listener address immediately.
+
 `{"version":5,"action":{"command":NAME,...}}` with `deny_unknown_fields`:
 
 | Command | Fields | Reply |

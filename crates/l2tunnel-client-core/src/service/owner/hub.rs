@@ -11,6 +11,34 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Ask both lanes to exit even if a control or test handle outlives the
+/// service. On abrupt owner cancellation only the signal can be guaranteed.
+fn stop_client(backend: &HubClientBackend) {
+    backend.tests().close();
+    backend.control().request_shutdown();
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        if let ObservedBackend::HubClient(backend) = &self.backend {
+            stop_client(backend);
+        }
+    }
+}
+
+/// Join the original tasks before dropping their handles. Release may use
+/// up a reconnect's remaining time. The new setup keeps its original deadline.
+pub(super) async fn join(session: &mut Active) {
+    match &session.backend {
+        ObservedBackend::HubClient(client) => stop_client(client),
+        ObservedBackend::HubServer(server) => server.stop.notify_one(),
+        _ => return,
+    }
+    // The command owns local abort. Natural exits are recorded in the
+    // backend before this future returns, including concurrent peer closure.
+    let _ = session.runtime.as_mut().await;
+}
+
 pub(super) async fn establish_client(
     shared: &Arc<Shared>,
     plan: &Prepared,
@@ -132,7 +160,10 @@ pub(super) async fn establish_server(
         .inspect_err(|_| {
             setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
         })?;
-    check(deadline)?;
+    if let Err(error) = check(deadline) {
+        server.shutdown().await;
+        return Err(error);
+    }
 
     if let Some(addr) = server
         .quic_addr()
@@ -167,19 +198,26 @@ pub(super) async fn establish_server(
     let run_backend = Arc::clone(&backend);
     let run_shared = Arc::clone(shared);
     let runtime: RunFuture = Box::pin(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            match server.snapshot().await {
-                Ok(snap) => {
-                    run_backend.store_snapshot(snap);
-                    run_shared.changed();
+        let result = tokio::select! {
+            biased;
+            _ = run_backend.stop.notified() => Ok(()),
+            error = async {
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    match server.snapshot().await {
+                        Ok(snap) => {
+                            run_backend.store_snapshot(snap);
+                            run_shared.changed();
+                        }
+                        Err(error) => break error,
+                    }
                 }
-                Err(_) => break,
-            }
-        }
-        Ok(())
+            } => Err(error),
+        };
+        server.shutdown().await;
+        result
     });
 
     Ok(Active {
@@ -187,4 +225,105 @@ pub(super) async fn establish_server(
         backend: ObservedBackend::HubServer(backend),
         generation: accepted.operation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub_config::{HubServerFileConfig, client_fixture, prepare_hub_profile};
+    use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};
+    use l2tunnel_runtime::hub::HubSessionExitReason;
+
+    #[tokio::test]
+    async fn hub_owner_reaps_unpublished_listeners_before_retry() -> io::Result<()> {
+        let (dir, peer) = client_fixture("late-ready")?;
+        let plan = Arc::new(HubServerPlan {
+            config: HubServerFileConfig::load(&peer.server_config)?,
+            base_dir: dir.clone(),
+            control_socket: None,
+        });
+        for automatic in [false, true] {
+            let (handle, _run) = channel();
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(5))
+                .ok_or_else(expired)?;
+            let mut accepted = Accepted {
+                operation: OperationId(1),
+                deadline: Some(deadline),
+            };
+            let session =
+                establish_server(&handle.0, accepted, deadline, Arc::clone(&plan)).await?;
+            let address = handle
+                .snapshot()
+                .listening
+                .ok_or_else(|| io::Error::other("missing listener"))?
+                .address;
+            accepted.deadline = Some(Instant::now());
+            let published = if automatic {
+                finish_recovery(&handle.0, accepted, Some(Ok(session))).await
+            } else {
+                publish_ready(&handle.0, session, accepted).await
+            };
+            assert!(published.is_none());
+            assert!(handle.snapshot().listening.is_none());
+            let _rebound = std::net::UdpSocket::bind(address)?;
+        }
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[tokio::test]
+    async fn hub_owner_abort_stops_both_lanes_with_retained_control() -> io::Result<()> {
+        let (dir, peer) = client_fixture("retained-pair")?;
+        let (config, fabric) =
+            HubServerFileConfig::load(&peer.server_config)?.build_runtime(&dir)?;
+        let server = HubServer::start(config, fabric).await?;
+        let addr = server
+            .udp_addr()
+            .ok_or_else(|| io::Error::other("missing listener"))?
+            .to_string();
+        let plan = prepare_hub_profile(&ProfileDocument {
+            version: PROFILE_VERSION,
+            role: ProfileRole::HubConnect,
+            options: [
+                (
+                    "--config".to_owned(),
+                    peer.client_config.to_string_lossy().into_owned(),
+                ),
+                ("--remote".to_owned(), addr.clone()),
+                (
+                    "--paired-downlink-carrier".to_owned(),
+                    "quic-like".to_owned(),
+                ),
+                ("--paired-downlink-remote".to_owned(), addr),
+            ]
+            .into(),
+        })?;
+        let (handle, run) = channel();
+        let owner = tokio::spawn(run);
+        let submit = |e: SubmitError| io::Error::other(format!("{e:?}"));
+        let accepted = handle
+            .connect(plan, handle.next_key().map_err(submit)?)
+            .map_err(submit)?;
+        let ready = handle.wait(accepted.operation).await.map_err(submit)?;
+        assert!(matches!(ready, Completed::Connected { .. }), "{ready:?}");
+        let Some(ObservedBackend::HubClient(backend)) = handle.0.lock().backend.clone() else {
+            return Err(io::Error::other("missing Hub backend"));
+        };
+        let control = backend.control();
+        assert!(control.is_paired());
+        assert!(control.termination().is_none() && control.downlink_termination().is_none());
+        owner.abort();
+        assert!(matches!(owner.await, Err(e) if e.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.termination().is_none() || control.downlink_termination().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        for end in [control.termination(), control.downlink_termination()] {
+            assert_eq!(end.map(|t| t.reason), Some(HubSessionExitReason::Shutdown));
+        }
+        server.shutdown().await;
+        std::fs::remove_dir_all(dir)
+    }
 }

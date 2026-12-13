@@ -107,3 +107,13 @@ pub(super) async fn signaled(rx: Option<&mut watch::Receiver<bool>>) {
     }
     std::future::pending().await
 }
+
+// An owner can signal shutdown and drop the port in a single poll. Resolve
+// the two ready branches consistently without biasing traffic selection.
+pub(super) fn port_closed(shutdown: &watch::Receiver<bool>) -> HubSessionExitReason {
+    if *shutdown.borrow() {
+        HubSessionExitReason::Shutdown
+    } else {
+        HubSessionExitReason::DeviceClosed
+    }
+}

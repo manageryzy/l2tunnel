@@ -59,7 +59,12 @@ pub async fn run_hub_connect_with_shutdown(
         });
         eprintln!("{connecting}");
         let _ = io::stderr().flush();
-        let connect_res = file_cfg.connection_plan(base_dir)?.connect().await;
+        let plan = file_cfg.connection_plan(base_dir)?;
+        let connect_res = tokio::select! {
+            biased;
+            _ = sig_rx.wait_for(|stop| *stop) => return Ok(()),
+            result = plan.connect() => result,
+        };
         let mut client = match connect_res {
             Ok(c) => {
                 backoff = Duration::from_secs(1);

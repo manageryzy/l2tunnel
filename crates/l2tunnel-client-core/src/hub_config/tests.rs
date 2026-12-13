@@ -370,6 +370,146 @@ async fn check_hub_tests(handle: &crate::service::Handle) -> io::Result<()> {
     Ok(())
 }
 
+fn submit_error(e: crate::service::SubmitError) -> io::Error {
+    io::Error::other(format!("Hub operation: {e:?}"))
+}
+
+async fn disconnect_hub(handle: &crate::service::Handle) -> io::Result<()> {
+    use crate::service::{Completed, Observation, Terminal};
+    let before = handle.snapshot();
+    let generation = before
+        .generation
+        .ok_or_else(|| io::Error::other("no live generation"))?;
+    let accepted = handle
+        .disconnect(handle.next_key().map_err(submit_error)?)
+        .map_err(submit_error)?;
+    let result = tokio::time::timeout(Duration::from_secs(3), handle.wait(accepted.operation))
+        .await?
+        .map_err(submit_error)?;
+    assert!(matches!(result, Completed::Aborted), "{result:?}");
+    assert_eq!(
+        handle
+            .wait_stopped(generation)
+            .await
+            .map_err(submit_error)?,
+        Terminal::Aborted
+    );
+    let after = handle.snapshot();
+    assert!(after.listening.is_none());
+    match after.runtime {
+        Some(Observation::HubClient(frame)) => {
+            assert_eq!(frame.status.exit_reason.as_deref(), Some("shutdown"));
+            assert_eq!(frame.status.outer_connections, Some(0));
+            assert_eq!(frame.service_terminal, Some(Terminal::Aborted));
+            assert_eq!(
+                frame.termination.map(|t| t.reason),
+                Some(HubSessionExitReason::Shutdown)
+            );
+        }
+        Some(Observation::HubServer(frame)) => {
+            assert_eq!(frame.service_terminal, Some(Terminal::Aborted));
+            let address = before
+                .listening
+                .ok_or_else(|| io::Error::other("no listener"))?
+                .address;
+            let _socket = std::net::UdpSocket::bind(address)?;
+        }
+        _ => return Err(io::Error::other("missing Hub terminal observation")),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standalone_shutdown_interrupts_inflight_hub_handshake() -> io::Result<()> {
+    let (dir, peer) = client_fixture("stop-handshake")?;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut config = HubClientFileConfig::load(&peer.client_config)?;
+    config.remote = silent.local_addr()?;
+    config.handshake_timeout_secs = 30;
+    fs::write(&peer.client_config, serde_json::to_vec(&config)?)?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run = super::run_hub_connect_with_shutdown(&peer.client_config, stopped);
+    tokio::pin!(run);
+    let mut packet = [0; 2048];
+    tokio::select! {
+        result = &mut run => return Err(io::Error::other(format!("unexpected exit: {result:?}"))),
+        first = tokio::time::timeout(Duration::from_secs(2), silent.recv(&mut packet)) => {
+            assert!(first?? > 0);
+        }
+    }
+    stop.send(true).map_err(io::Error::other)?;
+    tokio::time::timeout(Duration::from_secs(1), run).await??;
+    fs::remove_dir_all(dir)
+}
+
+#[tokio::test]
+async fn daemon_hub_listener_replacement_joins_before_rebinding() -> io::Result<()> {
+    use crate::service::{self, Completed, Prepared, Terminal, hub_backend::HubServerPlan};
+    let (dir, peer) = client_fixture("replace-listener")?;
+    let mut config = HubServerFileConfig::load(&peer.server_config)?;
+    let plan = |config| {
+        Prepared::hub_server(HubServerPlan {
+            base_dir: dir.clone(),
+            config,
+            control_socket: None,
+        })
+    };
+    let (handle, run) = service::channel();
+    let task = tokio::spawn(run);
+    let mut stop = handle.enable_stop();
+    let first = handle
+        .connect(
+            plan(config.clone())?,
+            handle.next_key().map_err(submit_error)?,
+        )
+        .map_err(submit_error)?;
+    let connected = handle.wait(first.operation).await.map_err(submit_error)?;
+    assert!(
+        matches!(connected, Completed::Connected { .. }),
+        "{connected:?}"
+    );
+    let addr = handle
+        .snapshot()
+        .listening
+        .ok_or_else(|| io::Error::other("no UDP address"))?
+        .address;
+    config.udp_bind = Some(addr);
+    let second = handle
+        .reconnect(plan(config)?, handle.next_key().map_err(submit_error)?)
+        .map_err(submit_error)?;
+    let replacement = tokio::time::timeout(Duration::from_secs(3), handle.wait(second.operation))
+        .await?
+        .map_err(submit_error)?;
+    assert!(
+        matches!(replacement, Completed::Connected { generation } if generation == second.operation),
+        "{replacement:?}"
+    );
+    assert_eq!(
+        handle
+            .wait_stopped(first.operation)
+            .await
+            .map_err(submit_error)?,
+        Terminal::Aborted
+    );
+    assert_eq!(handle.snapshot().listening.map(|s| s.address), Some(addr));
+    let last = handle
+        .stop(handle.next_key().map_err(submit_error)?)
+        .map_err(submit_error)?;
+    tokio::time::timeout(Duration::from_secs(3), stop.changed())
+        .await?
+        .map_err(io::Error::other)?;
+    assert!(*stop.borrow());
+    assert!(matches!(
+        handle.wait(last.operation).await.map_err(submit_error)?,
+        Completed::Aborted
+    ));
+    let _socket = std::net::UdpSocket::bind(addr)?;
+    task.abort();
+    let _ = task.await;
+    fs::remove_dir_all(dir)
+}
+
 #[tokio::test]
 async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::Result<()> {
     use crate::local::{
@@ -702,16 +842,11 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         .await
         .map_err(io::Error::other)??;
 
-    let dkey = cli_handle
-        .next_key()
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let _ = cli_handle.disconnect(dkey);
-    let skey = srv_handle
-        .next_key()
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let _ = srv_handle.disconnect(skey);
+    disconnect_hub(&cli_handle).await?;
+    disconnect_hub(&srv_handle).await?;
     cli_task.abort();
     srv_task.abort();
+    let _ = tokio::join!(cli_task, srv_task);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -958,16 +1093,12 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
         .operations_request(OperationRequest::new(OperationAction::SessionList {}))
         .await;
 
-    let dkey = cli_handle
-        .next_key()
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let _ = cli_handle.disconnect(dkey);
-    let skey = srv_handle
-        .next_key()
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let _ = srv_handle.disconnect(skey);
+    let skey = srv_handle.next_key().map_err(submit_error)?;
+    disconnect_hub(&cli_handle).await?;
+    disconnect_hub(&srv_handle).await?;
     cli_task.abort();
     srv_task.abort();
+    let _ = tokio::join!(cli_task, srv_task);
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(kick.code, "unsupported");
     assert!(!kick.ok);
@@ -981,7 +1112,7 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
     Ok(())
 }
 
-fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
+pub(crate) fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     client_fixture_on(tag, "quic-like")
 }
 

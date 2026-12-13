@@ -1410,7 +1410,7 @@ pub async fn run_quic_datagram_session<F>(
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if !tx_backpressured && pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -1660,7 +1660,7 @@ pub async fn run_stream_session<R, W, F>(
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, fabric_batch_cap), if can_admit_fabric => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -1883,7 +1883,7 @@ where
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2165,7 +2165,7 @@ where
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if admit_native => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2375,7 +2375,7 @@ where
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2486,7 +2486,7 @@ pub async fn run_openvpn_client_session<P>(
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2686,7 +2686,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2872,7 +2872,7 @@ where
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -2988,7 +2988,7 @@ pub async fn run_udp_obfs_client_session<P>(
             }
             n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
                 if n == 0 {
-                    exit_reason = HubSessionExitReason::DeviceClosed;
+                    exit_reason = turn::port_closed(&shutdown);
                     break;
                 }
                 let now = now_us();
@@ -3050,6 +3050,24 @@ mod rpc_tests {
             None,
         );
         HubSessionPipeline::new_with_role(PacketLayer::Ip, prof, 0, true, 0)
+    }
+
+    #[test]
+    fn port_closed_preserves_an_already_requested_shutdown() -> io::Result<()> {
+        for requested in [false, true] {
+            let (tx, rx) = watch::channel(false);
+            if requested {
+                tx.send(true).map_err(io::Error::other)?;
+            }
+            drop(tx);
+            let expected = if requested {
+                HubSessionExitReason::Shutdown
+            } else {
+                HubSessionExitReason::DeviceClosed
+            };
+            assert_eq!(turn::port_closed(&rx), expected);
+        }
+        Ok(())
     }
 
     #[tokio::test]
