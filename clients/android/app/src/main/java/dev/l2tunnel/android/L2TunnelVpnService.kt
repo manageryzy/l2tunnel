@@ -59,6 +59,8 @@ data class VpnUiState(
     val peer: String? = null,
     val cover: String? = null,
     val carrierSwitches: Long = 0L,
+    val availableCovers: Set<String> = emptySet(),
+    val coverRefusal: String? = null,
     val wireSentBytes: Long = 0L,
     val wireSentPackets: Long = 0L,
     val wireReceivedPackets: Long = 0L,
@@ -270,10 +272,10 @@ class L2TunnelVpnService : VpnService() {
                     phase = "authenticating",
                     headline = "Connecting…",
                     peer = profile.udpPeer,
-                    cover = profile.cover,
+                    cover = null,
                     profileName = profileDir.name,
                     effectiveLayer = profile.layerDisplayLabel(),
-                    effectiveCarrier = profile.carrierDisplayLabel(),
+                    effectiveCarrier = null,
                     effectivePrivilege = if (profile.requiresRoot) {
                         "Acquiring root (${profile.privilegeBackend.label})…"
                     } else {
@@ -560,7 +562,13 @@ class L2TunnelVpnService : VpnService() {
                         )
                         val updatedHistory = (_uiState.value.history + sample).takeLast(MAX_HISTORY_SAMPLES)
                         val headline = formatHeadline(st)
-                        val effectiveCover = c?.currentCover ?: st.cover ?: profile.cover
+                        val connected = st.ok && st.phase == "connected"
+                        val effectiveCover = when {
+                            !connected -> null
+                            c != null -> c.currentCover
+                            else -> st.cover
+                        }
+                        val effectiveCarrier = if (connected) c?.currentCarrier ?: st.carrier else null
                         val currentState = _uiState.value
                         val effectiveDetail = st.terminalReason ?: if (st.phase == "failed") {
                             "Handshake/admission did not complete — check server address, UDP cover, and client/admission keys (see Stats & Logs)."
@@ -575,7 +583,10 @@ class L2TunnelVpnService : VpnService() {
                                 detail = effectiveDetail,
                                 peer = st.peer ?: profile.udpPeer,
                                 cover = effectiveCover,
-                                carrierSwitches = c?.switches ?: currentState.carrierSwitches,
+                                effectiveCarrier = effectiveCarrier,
+                                carrierSwitches = c?.switches ?: 0L,
+                                availableCovers = if (connected) c?.availableCovers.orEmpty() else emptySet(),
+                                coverRefusal = c?.refusal,
                                 wireSentBytes = m?.wireSentBytes ?: currentState.wireSentBytes,
                                 wireSentPackets = m?.wireSentPackets ?: currentState.wireSentPackets,
                                 wireReceivedPackets = m?.wireReceivedPackets ?: currentState.wireReceivedPackets,
@@ -601,8 +612,11 @@ class L2TunnelVpnService : VpnService() {
                                 history = updatedHistory,
                             ),
                         )
-                        updateNotification("$headline · $effectiveCover")
+                        updateNotification(listOfNotNull(headline, effectiveCover ?: effectiveCarrier).joinToString(" · "))
                     } catch (e: Exception) {
+                        if (sessionToken.get() == token && _uiState.value.availableCovers.isNotEmpty()) {
+                            publishState(_uiState.value.copy(availableCovers = emptySet(), coverRefusal = null))
+                        }
                         pollFailures += 1
                         if (pollFailures <= 3 || pollFailures % 10 == 0) {
                             Log.w(TAG, "Local API v5 poll failed (#$pollFailures): ${e.javaClass.simpleName}: ${e.message}")
@@ -630,12 +644,17 @@ class L2TunnelVpnService : VpnService() {
 
     private fun triggerCarrierSwitch(target: String) {
         val client = apiClient ?: return
+        val state = _uiState.value
+        if (!state.running || state.phase != "connected" || target !in state.availableCovers || state.cover == target) return
+        val token = sessionToken.get()
         serviceScope.launch {
             try {
                 val res = client.carrierSwitch(target)
-                appendEvent("android", "Live UDP cover switched -> ${res?.currentCover ?: target}")
-                Log.i(TAG, "Carrier switch -> $target result=${res?.currentCover}")
+                if (sessionToken.get() != token) return@launch
+                appendEvent("android", "Active UDP cover is ${res.currentCover}")
+                Log.i(TAG, "Carrier switch -> $target result=${res.currentCover}")
             } catch (e: Exception) {
+                if (sessionToken.get() != token) return@launch
                 appendEvent("android", "Cover switch to $target failed: ${e.message}")
                 Log.w(TAG, "Carrier switch to $target failed: ${e.message}")
             }

@@ -1559,3 +1559,21 @@ wrapped Hub UDP stayed ineligible. See `clients13.log`, `core13b.log`,
 `clippy13.log` and `targets13.log`. Strict package Clippy and Windows
 GNU x86-64 and Android arm64 Rust checks passed. Native execution remains
 open.
+
+#### Android live cover controls, 2026-12-13
+
+Phase 2, DGUI-14 / FIX-05. Two [JVM cases](../clients/android/app/src/test/java/dev/l2tunnel/android/LocalApiV5CodecTest.kt)
+failed on the original parser. It missed nested Hub carrier and peer
+fields and enabled switching on a TCP session without any available
+cover. The app now intersects the service choices with the supported
+UDP cover IDs. A legacy explicit permission remains readable. Switch
+success requires an affirmative reply and the matching effective cover.
+Older successful replies without a view trigger one readback.
+
+The first full JVM run exposed a [Compose fixture](../clients/android/app/src/test/java/dev/l2tunnel/android/ComposeUiFlowsTest.kt)
+that only set the connected flag. Its click test now supplies two
+allowed IDs and checks the active and excluded buttons separately.
+A second connected Hub fixture checks a refusal reason and all four
+disabled buttons. All 44 tests passed with the Android JDK 21 and
+offline Gradle 8.14.3 `:app:testDebugUnitTest`. See `red-jvm13.log`,
+`jvm13.log` and `jvm-final13.log`. This is host JVM coverage.

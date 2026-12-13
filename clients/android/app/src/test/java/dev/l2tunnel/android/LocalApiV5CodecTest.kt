@@ -12,6 +12,32 @@ import java.io.IOException
 
 class LocalApiV5CodecTest {
     @Test
+    fun noLiveUdpChoiceMeansNoSwitch() {
+        val reply = JSONObject(
+            """{"ok":true,"carrier_switch":{"current_carrier":"tcp","choices":[
+                {"id":"media-like","available":false,"reason":"Reconnect"},
+                {"id":"future-lane","available":true}
+            ]}}""",
+        )
+        val view = LocalApiV5Codec.parseCarrier(reply)
+        assertEquals(false, view?.supported)
+        assertEquals("Reconnect", view?.refusal)
+        assertEquals("tcp", view?.currentCarrier)
+    }
+
+    @Test
+    fun nestedHubCarrierAndPeerOverrideProfileFields() {
+        val reply = JSONObject(
+            """{"ok":true,"status":{"observation":{"carrier":"quic-like","peer":"old",
+                "hub":{"carrier":"media-like","peer":"active"}}}}""",
+        )
+        val status = LocalApiV5Codec.parseStatus(reply)
+        assertEquals("media-like", status.carrier)
+        assertEquals("media-like", status.cover)
+        assertEquals("active", status.peer)
+    }
+
+    @Test
     fun hubRatesUseBothNegotiatedDirectionsAndConvertBitsOnlyOnce() {
         for (source in listOf("hub", "negotiated")) {
             val negotiated = JSONObject().put("rate_budget_bps", 1000000).put("receive_rate_budget_bps", 24000000)
@@ -67,6 +93,42 @@ class LocalApiV5CodecTest {
         assertNotNull(status.recovery)
         assertFalse(status.recovery!!.active)
         assertEquals(1L, status.recovery!!.totalRecoveries)
+    }
+
+    @Test
+    fun carrierChoicesAndAcknowledgementUseTheActualTarget() {
+        val reply = JSONObject(
+            """{"ok":true,"carrier_switch":{"current_carrier":"udp","current_cover":"media-like","choices":[
+                {"id":"quic-like","available":true},{"id":"media-like","available":false},
+                {"id":"future-cover","available":true}
+            ]}}""",
+        )
+        val view = LocalApiV5Codec.confirmCarrierSwitch(reply, "media-like") { error("unexpected fallback") }
+        assertEquals(setOf("quic-like"), view.availableCovers)
+        val legacy = JSONObject().put("ok", true)
+        assertEquals(view, LocalApiV5Codec.confirmCarrierSwitch(legacy, "media-like") { view })
+        val denied = JSONObject().put("ok", false).put("code", "unsupported_carrier")
+        val failure = runCatching {
+            LocalApiV5Codec.confirmCarrierSwitch(denied, "media-like") { error("refusal cannot fall back") }
+        }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("unsupported_carrier", failure?.message)
+        assertTrue(runCatching {
+            LocalApiV5Codec.confirmCarrierSwitch(legacy, "tls-like") { view }
+        }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun nonUdpCarriersNeverBecomeUdpCovers() {
+        for (name in AndroidVpnProfile.SUPPORTED_HUB_CARRIERS - AndroidVpnProfile.SUPPORTED_COVERS.toSet()) {
+            val carrier = JSONObject().put("carrier", name).put("udp_cover", name)
+            for (obs in listOf(carrier, JSONObject().put("common", carrier), JSONObject().put("hub", carrier))) {
+                val reply = JSONObject().put("ok", true).put("status", JSONObject().put("observation", obs))
+                val status = LocalApiV5Codec.parseStatus(reply)
+                assertEquals(name, status.carrier)
+                assertEquals(null, status.cover)
+            }
+        }
     }
 
     @Test(expected = IOException::class)

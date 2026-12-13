@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import dev.l2tunnel.android.AndroidVpnProfile
 import dev.l2tunnel.android.TuningSettingSnapshot
 import dev.l2tunnel.android.VpnUiState
 
@@ -66,7 +67,7 @@ fun ConnectionScreen(
         if (!connected) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "Connect the tunnel in Overview to use live make-before-break cover switching, FEC/MTU tuning, speed budgets, and in-process tunnel tests.",
+                    text = "Connect the tunnel in Overview to check available cover changes, FEC/MTU tuning, speed budgets, and in-process tunnel tests.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp),
@@ -143,42 +144,44 @@ private fun UdpCoverSwitchCard(
     connected: Boolean,
     onSwitchCover: (String) -> Unit,
 ) {
-    val covers = listOf(
-        "quic-like" to "QUIC-like",
-        "media-like" to "Media-like",
-        "tls-like" to "TLS-like",
-        "stun-like" to "STUN-like",
-    )
+    val covers = AndroidVpnProfile.SUPPORTED_COVERS
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Live UDP Cover Switch (Make-Before-Break)",
+                text = "Live UDP cover",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Opens a protected standby UDP socket, probes the peer, and cuts over seamlessly without dropping the session.",
+                text = when {
+                    !connected -> "Connect to see available covers."
+                    state.availableCovers.isEmpty() -> state.coverRefusal ?: "No live UDP cover change is available."
+                    state.hubSession -> "Changes the cover on the primary Hub lane."
+                    else -> "Probes a standby UDP socket before switching the Common session."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                covers.forEachIndexed { idx, (id, label) ->
+                covers.forEachIndexed { idx, id ->
                     val active = state.cover == id
+                    val enabled = connected && !active && id in state.availableCovers
+                    val label = id.removeSuffix("-like").uppercase()
                     SegmentedButton(
                         modifier = Modifier.testTag(UiTestTags.coverButton(id)),
                         selected = active,
-                        onClick = { if (connected && !active) onSwitchCover(id) },
-                        enabled = connected,
+                        onClick = { if (enabled) onSwitchCover(id) },
+                        enabled = enabled,
                         shape = SegmentedButtonDefaults.itemShape(index = idx, count = covers.size),
                         label = { Text(label) },
                     )
                 }
             }
             Text(
-                text = "Active cover: ${state.cover ?: "—"} · Peer: ${state.peer ?: "—"} · Switches: ${state.carrierSwitches}",
+                text = "Active ${state.cover ?: state.effectiveCarrier ?: "—"} · Peer ${state.peer ?: "—"} · Switches ${state.carrierSwitches}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -191,6 +191,35 @@ class ComposeUiFlowsTest {
     }
 
     @Test
+    fun connectedHubCanRefuseAllCoverChanges() {
+        val reason = "Live cover switching requires ordinary UDP"
+        composeRule.setContent {
+            L2TunnelTheme {
+                ConnectionScreen(
+                    state = VpnUiState(
+                        running = true,
+                        phase = "connected",
+                        effectiveCarrier = "tcp",
+                        coverRefusal = reason,
+                        hubSession = true,
+                    ),
+                    isWideLayout = false,
+                    onSwitchCover = { error("Disabled cover submitted") },
+                    onTuningSwitch = {},
+                    onRateBudgetSet = { _, _ -> },
+                    onTestPing = {},
+                    onTestSpeed = { _, _, _ -> },
+                    onTestCancel = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText(reason).performScrollTo().assertIsDisplayed()
+        AndroidVpnProfile.SUPPORTED_COVERS.forEach { id ->
+            composeRule.onNodeWithTag(UiTestTags.coverButton(id)).assertIsNotEnabled()
+        }
+    }
+
+    @Test
     fun connectionScreenSwitchesCoverCapsuleMtuAndRateBudgetWhenConnected() {
         val switchedCovers = mutableListOf<String>()
         val switchedTuning = mutableListOf<TuningSettingSnapshot>()
@@ -208,6 +237,7 @@ class ComposeUiFlowsTest {
                         phase = "connected",
                         headline = "Connected",
                         cover = "quic-like",
+                        availableCovers = setOf("quic-like", "media-like"),
                         peer = "198.51.100.10:24440",
                         tuning = TuningViewSnapshot(
                             live = true,
@@ -229,7 +259,9 @@ class ComposeUiFlowsTest {
             }
         }
 
-        composeRule.onNodeWithTag(UiTestTags.coverButton("media-like")).performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.coverButton("quic-like")).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.coverButton("tls-like")).assertIsNotEnabled()
+        composeRule.onNodeWithTag(UiTestTags.coverButton("media-like")).performScrollTo().assertIsEnabled().performClick()
         composeRule.onNodeWithTag(UiTestTags.pathMtuChip(1300)).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.repairChip("1/8")).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.ratePresetChip(200)).performScrollTo().performClick()

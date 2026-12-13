@@ -200,13 +200,9 @@ private fun HeroConnectionCard(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.testTag(UiTestTags.OVERVIEW_HEADLINE),
                         )
-                        val isRawPacket = (state.effectiveCarrier == "raw-packet") ||
-                            (activeProfile?.profile?.isRawPacketCarrier == true) ||
-                            (state.cover == "raw-packet")
-                        val coverBadge = when {
-                            isRawPacket -> "Fake TCP (${activeProfile?.profile?.cover ?: "tls-like"})"
-                            state.cover != null -> state.cover
-                            else -> null
+                        val coverBadge = when (state.effectiveCarrier) {
+                            "raw-packet" -> "Fake TCP"
+                            else -> state.cover ?: state.effectiveCarrier
                         }
                         Text(
                             text = "Phase: ${state.phase}" +
@@ -343,22 +339,21 @@ private fun LiveMetricsGrid(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val effectiveCarrier = state.effectiveCarrier
-                ?: activeProfile?.profile?.carrier
-                ?: "udp"
-            val isRawPacket = effectiveCarrier == "raw-packet" ||
-                activeProfile?.profile?.isRawPacketCarrier == true ||
-                state.cover == "raw-packet"
             val endpointSub = when {
                 state.carrierSwitches > 0 -> "${state.carrierSwitches} cover switch(es)"
-                isRawPacket -> "Fake TCP · Raw IPv4"
+                effectiveCarrier == "raw-packet" -> "Fake TCP · Raw IPv4"
                 effectiveCarrier == "tcp" -> "TCP · TLS 1.3"
+                effectiveCarrier == "https" -> "HTTPS · HTTP/2"
                 effectiveCarrier == "quic" -> "QUIC · TLS 1.3"
-                else -> "UDP · Dynamic NAT"
+                effectiveCarrier == "udp-obfs" -> "Obfuscated UDP"
+                effectiveCarrier == "openvpn-like" -> "OpenVPN-like UDP"
+                state.cover != null -> "UDP · Dynamic NAT"
+                else -> "—"
             }
             val rttSub = when {
-                isRawPacket -> "Bootstrap cover: ${activeProfile?.profile?.cover ?: "tls-like"}"
-                effectiveCarrier == "tcp" || effectiveCarrier == "quic" -> "Carrier: ${effectiveCarrier.uppercase()}"
-                else -> "UDP cover: ${state.cover ?: activeProfile?.profile?.cover ?: "—"}"
+                effectiveCarrier == "raw-packet" -> "Raw packet carrier"
+                state.cover != null -> "UDP cover ${state.cover}"
+                else -> "Carrier ${effectiveCarrier ?: "—"}"
             }
             MetricTile(
                 modifier = Modifier.weight(1f),

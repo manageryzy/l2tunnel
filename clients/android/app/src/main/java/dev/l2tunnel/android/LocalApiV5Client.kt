@@ -58,7 +58,15 @@ object LocalApiV5Codec {
         val status = reply.optJSONObject("status")
         val observation = status?.optJSONObject("observation")
         val common = observation?.optJSONObject("common")
-        val hub = observation?.optJSONObject("hub") ?: observation?.optJSONObject("negotiated")
+        val daemonHub = observation?.optJSONObject("hub")
+        val hub = daemonHub ?: observation?.optJSONObject("negotiated")
+        val lane = common ?: daemonHub ?: observation
+        val carrier = lane?.text("carrier")
+        // Older flat Hub responses repeated the transport name in udp_cover.
+        val cover = when (carrier) {
+            "udp", "udp-obfs", null -> lane?.text("udp_cover")
+            else -> carrier
+        }?.takeIf { it in AndroidVpnProfile.SUPPORTED_COVERS }
         fun hubBytes(field: String) = hub?.let { optLongOrNull(it, field) }?.takeIf { it > 0L }?.div(8L)
         val recoveryObj = status?.optJSONObject("recovery")
         val recovery = recoveryObj?.let {
@@ -77,18 +85,16 @@ object LocalApiV5Codec {
             phase = status?.optString("phase", "unknown") ?: "unknown",
             nextRequestKey = status?.let { optLongOrNull(it, "next_request_key") },
             terminalReason = status?.optString("terminal_reason", "")?.ifEmpty { null },
-            peer = common?.optString("peer", "")?.ifEmpty { null }
-                ?: observation?.optString("peer", "")?.ifEmpty { null },
-            carrier = common?.optString("carrier", "")?.ifEmpty { null }
-                ?: observation?.optString("carrier", "")?.ifEmpty { null },
-            cover = common?.optString("carrier", "")?.ifEmpty { null }
-                ?: observation?.optString("udp_cover", "")?.ifEmpty { null },
+            peer = lane?.text("peer") ?: observation?.text("peer"),
+            carrier = carrier,
+            cover = cover,
             connectedMs = status?.let { optLongOrNull(it, "connected_ms") },
             sendRateBytesPerSec = common?.let { optLongOrNull(it, "send_rate") } ?: hubBytes("rate_budget_bps"),
             receiveRateBytesPerSec = common?.let { optLongOrNull(it, "receive_rate") } ?: hubBytes("receive_rate_budget_bps"),
             eventCursor = status?.optLong("event_cursor", 0L) ?: 0L,
             recovery = recovery,
-            hubSession = hub != null || observation?.optJSONObject("assigned") != null,
+            hubSession = hub != null || observation?.optJSONObject("assigned") != null ||
+                observation?.has("requested_carrier") == true,
         )
     }
 
@@ -116,14 +122,49 @@ object LocalApiV5Codec {
     fun parseCarrier(reply: JSONObject): CarrierSnapshot? {
         if (!reply.optBoolean("ok", false)) return null
         val c = reply.optJSONObject("carrier_switch") ?: return null
+        val known = AndroidVpnProfile.SUPPORTED_COVERS
+        val choices = c.optJSONArray("choices")
+        val allowed = mutableSetOf<String>()
+        var reason: String? = null
+        if (choices != null) {
+            for (index in 0 until choices.length()) {
+                val item = choices.optJSONObject(index) ?: continue
+                val id = item.text("id")?.takeIf { it in known } ?: continue
+                if (item.optBoolean("available", false)) {
+                    allowed.add(id)
+                } else if (reason == null) {
+                    reason = item.text("reason")
+                }
+            }
+        } else if (!c.has("choices") && c.optBoolean("supported", false)) {
+            // Legacy replies carried one explicit permission for all UDP covers.
+            allowed.addAll(known)
+        }
         return CarrierSnapshot(
-            supported = c.optBoolean("supported", true),
-            currentCover = c.optString("current_cover", "").ifEmpty { null },
-            local = c.optString("local", "").ifEmpty { null },
-            peer = c.optString("peer", "").ifEmpty { null },
+            currentCarrier = c.text("current_carrier"),
+            currentCover = c.text("current_cover")?.takeIf { it in known },
+            local = c.text("local"),
+            peer = c.text("peer"),
             switches = c.optLong("switches", 0L),
+            availableCovers = allowed,
+            refusal = reason.takeIf { allowed.isEmpty() },
         )
     }
+
+    fun confirmCarrierSwitch(reply: JSONObject, target: String, readCurrent: () -> CarrierSnapshot?): CarrierSnapshot {
+        if (!reply.optBoolean("ok", false)) {
+            throw IOException(reply.text("code") ?: "Cover switch refused")
+        }
+        // Older Hub services acknowledged without returning a view.
+        val result = parseCarrier(reply) ?: readCurrent()
+        if (result == null || result.currentCover != target) {
+            throw IOException("The active cover did not confirm the requested change")
+        }
+        return result
+    }
+
+    private fun JSONObject.text(key: String): String? =
+        if (isNull(key)) null else optString(key, "").ifEmpty { null }
 
     fun parseTuning(reply: JSONObject): TuningViewSnapshot? {
         if (!reply.optBoolean("ok", false)) return null
@@ -278,12 +319,16 @@ data class MetricsSnapshot(
 )
 
 data class CarrierSnapshot(
-    val supported: Boolean,
+    val currentCarrier: String?,
     val currentCover: String?,
     val local: String?,
     val peer: String?,
     val switches: Long,
-)
+    val availableCovers: Set<String>,
+    val refusal: String?,
+) {
+    val supported: Boolean get() = availableCovers.isNotEmpty()
+}
 
 data class TuningSettingSnapshot(
     val repair: String,
@@ -360,9 +405,11 @@ class LocalApiV5Client(
     fun carrierShow(): CarrierSnapshot? =
         LocalApiV5Codec.parseCarrier(request(JSONObject().put("command", "carrier_switch_get")))
 
-    fun carrierSwitch(target: String): CarrierSnapshot? =
-        LocalApiV5Codec.parseCarrier(
+    fun carrierSwitch(target: String): CarrierSnapshot =
+        LocalApiV5Codec.confirmCarrierSwitch(
             request(JSONObject().put("command", "carrier_switch").put("target", target)),
+            target,
+            ::carrierShow,
         )
 
     fun tuningGet(): TuningViewSnapshot? =
