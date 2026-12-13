@@ -1750,6 +1750,14 @@ async fn lease_expiry_and_peer_outage_trigger_bounded_fresh_auth_recovery() -> R
             let reply = client
                 .operations_request(OperationRequest::new(OperationAction::Status {}))
                 .await;
+            if let Some(st) = reply.status.as_ref()
+                && st.phase == "authenticating"
+            {
+                assert!(st.recovery.as_ref().is_some_and(|r| r.active
+                    && r.attempt == 1
+                    && r.next_retry_ms.is_none()
+                    && r.total_recoveries == 1));
+            }
             if let Some(st) = reply.status
                 && st.phase == "failed"
                 && st.terminal_reason.as_deref() == Some("recovery_exhausted")

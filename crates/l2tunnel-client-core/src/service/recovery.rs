@@ -113,140 +113,144 @@ pub(super) fn is_recoverable(reason: &str) -> bool {
     )
 }
 
-#[derive(Clone, Debug)]
-struct PendingRecovery {
-    attempt: u32,
-    retry_at: Instant,
+#[derive(Clone, Copy, Debug)]
+struct Attempt {
+    number: u32,
     reason: &'static str,
     role: Role,
 }
 
-/// Service-owned bounded recovery scheduler.
+#[derive(Debug, Default)]
+enum RecoveryPhase {
+    #[default]
+    Idle,
+    Waiting(Attempt, Instant),
+    Authenticating(Attempt),
+    Exhausted(Attempt),
+}
+
+/// One service-owned episode, shared by Common and Hub clients.
 #[derive(Debug, Default)]
 pub(super) struct RecoveryTracker {
     policy: AutoRecoveryPolicy,
-    pending: Option<PendingRecovery>,
+    phase: RecoveryPhase,
     total_recoveries: u64,
     last_reason: Option<&'static str>,
-    last_attempt: u32,
-    exhausted: bool,
 }
 
 impl RecoveryTracker {
     pub(super) fn set_policy(&mut self, policy: AutoRecoveryPolicy) {
         self.policy = policy;
-        if !policy.enabled {
-            self.pending = None;
-            self.exhausted = false;
+        // A policy change can stop future retries. Only the owner can
+        // cancel a setup it has already started.
+        if (!policy.enabled || policy.effective_max_attempts() == 0)
+            && !matches!(self.phase, RecoveryPhase::Authenticating(_))
+        {
+            self.cancel();
         }
     }
 
-    /// Cancel any scheduled retry (called on explicit user Disconnect/Connect/Reconnect/Stop).
     pub(super) fn cancel(&mut self) {
-        self.pending = None;
-        self.exhausted = false;
-        self.last_attempt = 0;
+        self.phase = RecoveryPhase::Idle;
     }
 
-    /// Schedule the first recovery attempt after an unexpected session stop.
-    /// Returns `true` if a retry was scheduled.
-    pub(super) fn schedule_on_stop(&mut self, reason: &'static str, role: Role) -> bool {
-        if !self.policy.enabled || !is_recoverable(reason) || matches!(role, Role::Unconfigured) {
-            self.pending = None;
-            return false;
+    pub(super) fn owner_closed(&mut self) {
+        if matches!(
+            self.phase,
+            RecoveryPhase::Waiting(..) | RecoveryPhase::Authenticating(_)
+        ) {
+            self.cancel();
         }
-        let max_attempts = self.policy.effective_max_attempts();
-        if max_attempts == 0 {
-            self.pending = None;
+    }
+
+    fn schedule(&mut self, attempt: Attempt) -> bool {
+        let delay = self.backoff(attempt.number, attempt.reason, attempt.role);
+        let Some(at) = Instant::now().checked_add(delay) else {
+            self.phase = RecoveryPhase::Exhausted(attempt);
             return false;
-        }
-        let delay = self.backoff(1, reason, role);
-        let now = Instant::now();
-        self.exhausted = false;
-        self.last_reason = Some(reason);
-        self.last_attempt = 1;
-        self.pending = Some(PendingRecovery {
-            attempt: 1,
-            retry_at: now + delay,
-            reason,
-            role,
-        });
+        };
+        self.phase = RecoveryPhase::Waiting(attempt, at);
         true
     }
 
-    /// Record a failed recovery attempt and either schedule the next backoff or exhaust.
-    /// Returns `true` if exhausted.
-    pub(super) fn record_attempt_failure(&mut self, reason: &'static str, role: Role) -> bool {
-        let max_attempts = self.policy.effective_max_attempts();
-        let next_attempt = self.last_attempt.saturating_add(1);
-        if !self.policy.enabled || next_attempt > max_attempts {
-            self.pending = None;
-            self.exhausted = true;
-            self.last_reason = Some(reason);
-            return true;
+    pub(super) fn schedule_on_stop(&mut self, reason: &'static str, role: Role) -> bool {
+        if !self.policy.enabled
+            || self.policy.effective_max_attempts() == 0
+            || !is_recoverable(reason)
+            || matches!(role, Role::Unconfigured)
+        {
+            self.cancel();
+            return false;
         }
-        let delay = self.backoff(next_attempt, reason, role);
-        let now = Instant::now();
-        self.last_attempt = next_attempt;
         self.last_reason = Some(reason);
-        self.pending = Some(PendingRecovery {
-            attempt: next_attempt,
-            retry_at: now + delay,
+        self.schedule(Attempt {
+            number: 1,
             reason,
             role,
-        });
+        })
+    }
+
+    pub(super) fn next_retry(&self) -> Option<Instant> {
+        match self.phase {
+            RecoveryPhase::Waiting(_, at) => Some(at),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_due(&mut self) -> bool {
+        if let RecoveryPhase::Waiting(attempt, at) = self.phase
+            && Instant::now() >= at
+        {
+            self.phase = RecoveryPhase::Authenticating(attempt);
+            return true;
+        }
         false
     }
 
-    /// Record a successful automatic fresh-authentication recovery.
+    /// Return true only on the transition to exhausted.
+    pub(super) fn record_attempt_failure(&mut self) -> bool {
+        let RecoveryPhase::Authenticating(attempt) = self.phase else {
+            return false;
+        };
+        if !self.policy.enabled || attempt.number >= self.policy.effective_max_attempts() {
+            self.phase = RecoveryPhase::Exhausted(attempt);
+            return true;
+        }
+        !self.schedule(Attempt {
+            number: attempt.number + 1,
+            ..attempt
+        })
+    }
+
     pub(super) fn mark_recovered(&mut self) {
-        self.pending = None;
-        self.exhausted = false;
-        self.last_attempt = 0;
-        self.total_recoveries = self.total_recoveries.saturating_add(1);
+        if matches!(self.phase, RecoveryPhase::Authenticating(_)) {
+            self.phase = RecoveryPhase::Idle;
+            self.total_recoveries = self.total_recoveries.saturating_add(1);
+        }
     }
 
-    /// Next scheduled retry timestamp, attempt number, reason, and role, if any.
-    pub(super) fn next_retry(&self) -> Option<(Instant, u32, &'static str, Role)> {
-        self.pending
-            .as_ref()
-            .map(|p| (p.retry_at, p.attempt, p.reason, p.role))
-    }
-
-    /// Clear `pending` just before executing the due attempt (retaining `last_attempt`/`last_reason`).
-    pub(super) fn take_due(&mut self) -> Option<(u32, &'static str, Role)> {
-        let pending = self.pending.take()?;
-        self.last_attempt = pending.attempt;
-        self.last_reason = Some(pending.reason);
-        Some((pending.attempt, pending.reason, pending.role))
-    }
-
-    /// Project observable recovery status for `ServiceStatus`.
     pub(super) fn snapshot(&self, now: Instant) -> Option<RecoveryStatus> {
-        let max_attempts = self.policy.effective_max_attempts();
-        if let Some(pending) = &self.pending {
-            let remaining = pending.retry_at.saturating_duration_since(now);
-            let next_retry_ms = Some(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX));
-            return Some(RecoveryStatus {
-                active: true,
-                attempt: pending.attempt,
-                max_attempts,
-                next_retry_ms,
-                reason: pending.reason.to_owned(),
-                total_recoveries: self.total_recoveries,
-            });
-        }
-        if self.exhausted || self.total_recoveries > 0 {
-            return Some(RecoveryStatus {
-                active: false,
-                attempt: self.last_attempt,
-                max_attempts,
-                next_retry_ms: None,
-                reason: self.last_reason.unwrap_or("recovered").to_owned(),
-                total_recoveries: self.total_recoveries,
-            });
-        }
-        None
+        let (active, attempt, reason, next_retry_ms) = match self.phase {
+            RecoveryPhase::Waiting(a, at) => {
+                let ms = u64::try_from(at.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u64::MAX);
+                (true, a.number, a.reason, Some(ms))
+            }
+            RecoveryPhase::Authenticating(a) => (true, a.number, a.reason, None),
+            RecoveryPhase::Exhausted(a) => (false, a.number, a.reason, None),
+            RecoveryPhase::Idle if self.total_recoveries > 0 => {
+                (false, 0, self.last_reason.unwrap_or("recovered"), None)
+            }
+            RecoveryPhase::Idle => return None,
+        };
+        Some(RecoveryStatus {
+            active,
+            attempt,
+            max_attempts: self.policy.effective_max_attempts(),
+            next_retry_ms,
+            reason: reason.to_owned(),
+            total_recoveries: self.total_recoveries,
+        })
     }
 
     fn backoff(&self, attempt: u32, reason: &str, role: Role) -> Duration {
@@ -267,5 +271,110 @@ impl RecoveryTracker {
             .initial_backoff
             .saturating_mul(factor)
             .min(self.policy.max_backoff)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn status_covers_backoff_and_running_attempts_until_exhaustion() {
+        let mut tracker = RecoveryTracker::default();
+        tracker.set_policy(AutoRecoveryPolicy {
+            max_attempts: 2,
+            ..AutoRecoveryPolicy::default_enabled()
+        });
+        assert!(tracker.schedule_on_stop("peer_timeout", Role::Client));
+        for attempt in 1..=2 {
+            assert!(!tracker.take_due());
+            let waiting = tracker.snapshot(Instant::now());
+            assert!(
+                waiting
+                    .is_some_and(|s| s.active && s.attempt == attempt && s.next_retry_ms.is_some())
+            );
+            tokio::time::advance(Duration::from_secs(3)).await;
+            assert!(tracker.take_due());
+            assert!(tracker.next_retry().is_none());
+            assert!(!tracker.take_due());
+            let running = tracker.snapshot(Instant::now());
+            assert!(running.is_some_and(|s| s.active
+                && s.attempt == attempt
+                && s.reason == "peer_timeout"
+                && s.next_retry_ms.is_none()));
+            assert_eq!(tracker.record_attempt_failure(), attempt == 2);
+        }
+        assert!(
+            tracker
+                .snapshot(Instant::now())
+                .is_some_and(|s| !s.active && s.attempt == 2 && s.next_retry_ms.is_none())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_reauthentication_stays_observable_until_success_or_cancellation() {
+        let mut tracker = RecoveryTracker::default();
+        tracker.set_policy(AutoRecoveryPolicy::default_enabled());
+        for completed in 0..=1 {
+            assert!(tracker.schedule_on_stop("lease_expired", Role::Server));
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(tracker.take_due());
+            assert!(tracker.snapshot(Instant::now()).is_some_and(|s| s.active
+                && s.total_recoveries == completed
+                && s.next_retry_ms.is_none()));
+            if completed == 0 {
+                tracker.mark_recovered();
+            } else {
+                tracker.cancel();
+            }
+            assert!(
+                tracker
+                    .snapshot(Instant::now())
+                    .is_some_and(|s| !s.active && s.total_recoveries == 1)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_the_service_clears_backoff_and_reauthentication() {
+        use crate::service::channel;
+        for in_flight in [false, true] {
+            let (handle, run) = channel();
+            handle.set_auto_recovery(AutoRecoveryPolicy::default_enabled());
+            assert!(
+                handle
+                    .0
+                    .lock()
+                    .recovery
+                    .schedule_on_stop("peer_timeout", Role::Client)
+            );
+            if in_flight {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert!(handle.0.lock().recovery.take_due());
+            }
+            let status = || handle.0.lock().recovery.snapshot(Instant::now());
+            assert!(status().is_some_and(|s| s.active));
+            drop(run);
+            assert!(status().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_backoff_and_unrepresentable_deadlines_do_not_start() {
+        let mut tracker = RecoveryTracker::default();
+        tracker.set_policy(AutoRecoveryPolicy::default_enabled());
+        assert!(tracker.schedule_on_stop("peer_timeout", Role::Client));
+        tracker.set_policy(AutoRecoveryPolicy::default());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!tracker.take_due());
+        assert!(tracker.snapshot(Instant::now()).is_none());
+        tracker.set_policy(AutoRecoveryPolicy {
+            initial_backoff: Duration::MAX,
+            max_backoff: Duration::MAX,
+            ..AutoRecoveryPolicy::default_enabled()
+        });
+        assert!(!tracker.schedule_on_stop("peer_timeout", Role::Client));
+        assert!(tracker.next_retry().is_none());
+        assert!(tracker.snapshot(Instant::now()).is_some_and(|s| !s.active));
     }
 }

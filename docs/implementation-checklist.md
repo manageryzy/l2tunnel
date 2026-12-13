@@ -825,6 +825,38 @@ python3 tools/benchmark_protocol_matrix.py \
   `x86_64-pc-windows-gnu` and `l2tunnel-android` on
   `aarch64-linux-android` passed without warnings. These are compile checks.
 
+* Phase 4, FIX-07 / FIX-12. A clean archive of `977ece3` passed all 93
+  selected Hub runtime tests. The [archived compatibility run](../work/common-hub-migration-20261213/mixed6/README.md)
+  against `d62e9e2` passed **796/796** loopback cases. For each of
+  mock TAP and TUN, 216 single-lane and 180 paired cases cover all four
+  revision pairs and nine carriers, adding HTTPS/H2 to the earlier eight.
+  Paired cases use the same carrier on each lane and an explicit profile.
+  Checks include lane count and binding, negotiated mode on both lanes,
+  bidirectional bytes, asymmetric budgets, meters and Swift FEC tuning.
+  Sixty-four Swift requests selected Direct on HTTPS or TCP/TLS without
+  a raw capsule. Four additional TUN cases passed interrupted Swift
+  reauthentication. The 52 smoke cases overlap the main run. Native
+  devices, raw sockets, mixed-carrier pairing and throughput are outside
+  this matrix.
+
+#### Common and Hub service recovery, 2026-12-13
+
+* Phase 3, CL-38 / FIX-12. The first full workspace run after the
+  admission changes timed out waiting for Common outage exhaustion.
+  The same binary passed the test three times in isolation. The cause
+  of the six-second timeout is unresolved. Separately, two paused-clock
+  tests reproduced missing or inactive status during fresh authentication,
+  contrary to the [local API](../crates/l2tunnel-client-core/src/local/operations.rs).
+  [Recovery tracking](../crates/l2tunnel-client-core/src/service/recovery.rs)
+  now distinguishes backoff, authentication, exhaustion and idle.
+  The [service owner](../crates/l2tunnel-client-core/src/service/owner.rs)
+  publishes recovery and the new generation together, keeps automatic
+  attempts out of the user request ledger and accounts for late setup
+  results. Closing the owner clears unfinished retries. Four clock tests
+  and the original outage case with the same timeout and an additional
+  status assertion passed. All-target all-feature client-core Clippy and
+  Windows GNU and Android arm64 Rust target checks passed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

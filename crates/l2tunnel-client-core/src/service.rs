@@ -1361,6 +1361,7 @@ impl Drop for Completion {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         state.snapshot.phase = Phase::Closed;
+        state.recovery.owner_closed();
         state.snapshot.listening = None;
         let proxy_unreleased = matches!(&state.backend,
             Some(ObservedBackend::Proxy(backend)) if !backend.released());

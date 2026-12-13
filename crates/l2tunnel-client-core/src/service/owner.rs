@@ -406,17 +406,6 @@ fn commit_ready(
     session: Active,
     accepted: Accepted,
 ) -> Active {
-    if !matches!(session.backend, ObservedBackend::HubServer(_)) {
-        state.snapshot.listening = None;
-    }
-    state.snapshot.runtime = session.backend.observe();
-    state.backend = Some(session.backend.clone());
-    state.snapshot.generation = Some(session.generation);
-    state.connected_at = Some(Instant::now());
-    state.snapshot.terminal = None;
-    state.terminal_reason = None;
-    state.snapshot.operation = None;
-    state.snapshot.phase = Phase::Connected;
     if let Some(entry) = state
         .entries
         .iter_mut()
@@ -430,6 +419,59 @@ fn commit_ready(
         }
         entry.result = Some(result);
     }
+    install_ready(shared, state, session)
+}
+
+// Automatic attempts have no user request entry. Publish their status and
+// the new generation under one lock without touching the command ledger.
+fn finish_recovery(
+    shared: &Shared,
+    accepted: Accepted,
+    result: Option<io::Result<Active>>,
+) -> Option<Active> {
+    let mut state = shared.lock();
+    if result.is_none() || state.queued.is_some() {
+        state.recovery.cancel();
+        drop(state);
+        drop(result);
+        shared.changed();
+        return None;
+    }
+    if let Some(Ok(session)) = result {
+        if !matches!(session.backend, ObservedBackend::Proxy(_))
+            && accepted.deadline.is_some_and(|at| Instant::now() < at)
+        {
+            state.recovery.mark_recovered();
+            return Some(install_ready(shared, state, session));
+        }
+        // A late or unsupported session must release its resources
+        // before another attempt can start.
+        drop(state);
+        drop(session);
+        state = shared.lock();
+    }
+    state.snapshot.listening = None;
+    state.snapshot.phase = Phase::Failed;
+    if state.recovery.record_attempt_failure() {
+        state.terminal_reason = Some("recovery_exhausted".into());
+    }
+    drop(state);
+    shared.changed();
+    None
+}
+
+fn install_ready(shared: &Shared, mut state: events::StateGuard<'_>, session: Active) -> Active {
+    if !matches!(session.backend, ObservedBackend::HubServer(_)) {
+        state.snapshot.listening = None;
+    }
+    state.snapshot.runtime = session.backend.observe();
+    state.backend = Some(session.backend.clone());
+    state.snapshot.generation = Some(session.generation);
+    state.connected_at = Some(Instant::now());
+    state.snapshot.terminal = None;
+    state.terminal_reason = None;
+    state.snapshot.operation = None;
+    state.snapshot.phase = Phase::Connected;
     drop(state);
     shared.changed();
     session
@@ -711,7 +753,7 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
             }
         } else {
             let next_retry = shared.lock().recovery.next_retry();
-            if let Some((retry_at, _attempt, reason, role)) = next_retry {
+            if let Some(retry_at) = next_retry {
                 tokio::select! {
                     () = shared.wake.notified() => {
                         continue;
@@ -722,8 +764,8 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                     let mut state = shared.lock();
                     if state.queued.is_some() {
                         None
-                    } else if let (Some(_), Some(plan)) =
-                        (state.recovery.take_due(), state.plan.clone())
+                    } else if let Some(plan) = state.plan.clone()
+                        && state.recovery.take_due()
                     {
                         let next_gen = state
                             .snapshot
@@ -757,42 +799,7 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                     }
                 };
                 drop(setup);
-                match result {
-                    None => {
-                        // A user command arrived during automatic recovery; cancel and serve it.
-                        shared.lock().recovery.cancel();
-                        shared.changed();
-                    }
-                    Some(Ok(session)) => {
-                        if matches!(session.backend, ObservedBackend::Proxy(_)) {
-                            // Automatic recovery currently targets non-proxy Common sessions.
-                            drop(session);
-                            let mut state = shared.lock();
-                            let exhausted = state.recovery.record_attempt_failure(reason, role);
-                            if exhausted {
-                                state.terminal_reason = Some("recovery_exhausted".into());
-                            }
-                            state.snapshot.phase = Phase::Failed;
-                            drop(state);
-                            shared.changed();
-                        } else if let Some(ready) = publish_ready(&shared, session, accepted) {
-                            shared.lock().recovery.mark_recovered();
-                            shared.changed();
-                            active = Some(ready);
-                        }
-                    }
-                    Some(Err(_)) => {
-                        let mut state = shared.lock();
-                        state.snapshot.listening = None;
-                        state.snapshot.phase = Phase::Failed;
-                        let exhausted = state.recovery.record_attempt_failure(reason, role);
-                        if exhausted {
-                            state.terminal_reason = Some("recovery_exhausted".into());
-                        }
-                        drop(state);
-                        shared.changed();
-                    }
-                }
+                active = finish_recovery(&shared, accepted, result);
             } else {
                 shared.wake.notified().await;
             }
