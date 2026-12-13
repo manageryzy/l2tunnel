@@ -233,3 +233,138 @@ fn common_native_batch_refills_actual_aligned_backlog_with_original_custody() ->
             Ok(())
         })
 }
+
+struct WriteFault {
+    socket: UnixDatagram,
+    error: Option<io::Error>,
+    attempts: usize,
+}
+impl AsRawFd for WriteFault {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+impl PacketDevice for WriteFault {
+    type Error = io::Error;
+    fn layer(&self) -> PacketLayer {
+        PacketLayer::Ethernet
+    }
+    fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.attempts += 1;
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if self.socket.send(packet)? != packet.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn common_native_transient_failure_preserves_custody_until_acceptance_or_expiry() -> Result {
+    let mut fixture = Fixture::from_contracts(
+        cover::Appearance::QuicLike,
+        one_channel_aligned_contracts()?,
+    )
+    .await?;
+    let expected = [frame(40000, 1), frame(40000, 2)];
+    for packet in &expected {
+        fixture.admit(0, packet).await?;
+    }
+    for _ in 0..32 {
+        fixture.turn_with_held_native(Some(1)).await?;
+    }
+    let driver = &mut fixture.endpoints[1].driver;
+    let first = driver.native.front().ok_or("no held native packet")?;
+    let token = first.metadata().token;
+    let deadline = first.metadata().deadline;
+    let since = first.since();
+    let (socket, peer) = UnixDatagram::pair()?;
+    socket.set_nonblocking(true)?;
+    peer.set_nonblocking(true)?;
+    let mut device = NativeReady::with_interest(
+        WriteFault {
+            socket,
+            error: None,
+            attempts: 0,
+        },
+        Interest::WRITABLE,
+    )?;
+    let mut ready =
+        tokio::time::timeout(Duration::from_secs(1), device.ready_mut(Interest::WRITABLE))
+            .await??;
+    let mut now = fixture.now;
+    let failures = [
+        io::Error::from(io::ErrorKind::Interrupted),
+        io::Error::from(io::ErrorKind::NetworkDown),
+        #[cfg(target_os = "linux")]
+        io::Error::from_raw_os_error(5),
+        #[cfg(target_os = "linux")]
+        io::Error::from_raw_os_error(105),
+    ];
+    let mut output = [0; 1024];
+    for error in failures {
+        ready.get_inner_mut().error = Some(error);
+        assert!(
+            !driver.write_native(&mut ready, || Ok(now))?,
+            "failed write was committed"
+        );
+        let held = driver.native.front().ok_or("lost native custody")?;
+        assert_eq!(held.metadata().token, token);
+        assert_eq!(held.metadata().deadline, deadline);
+        assert_eq!(held.since(), since);
+        assert_eq!(held.bytes(), expected[0]);
+        assert_eq!(driver.counters.native_written, 0);
+        assert_eq!(driver.performance.counters.native_write_batch_packets, 0);
+        assert_eq!(driver.performance.counters.native_write_would_block, 0);
+        assert_eq!(driver.native_retry_at, now + 1_000);
+        assert!(driver.wake_common(now)? <= driver.origin + Duration::from_micros(now + 1_000));
+        let attempts = ready.get_inner_mut().attempts;
+        assert!(!driver.write_native(&mut ready, || Ok(now))?);
+        assert_eq!(ready.get_inner_mut().attempts, attempts);
+        now += 1_000;
+    }
+    assert!(driver.write_native(&mut ready, || Ok(now))?);
+    assert_eq!(driver.native_retry_at, 0);
+    let count = peer.recv(&mut output)?;
+    assert_eq!(output[..count], expected[0]);
+    assert_eq!(driver.counters.native_written, 1);
+    driver.collect_native(now)?;
+    let last = driver
+        .native
+        .front()
+        .ok_or("missing second native packet")?;
+    let deadline = last.metadata().deadline;
+    let token = last.metadata().token;
+    ready.get_inner_mut().error = Some(io::ErrorKind::NetworkDown.into());
+    assert!(!driver.write_native(&mut ready, || Ok(now))?);
+    let attempts = ready.get_inner_mut().attempts;
+    assert_eq!(
+        driver
+            .write_native(&mut ready, || Ok(deadline))
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+    assert_eq!(driver.terminal, Some(StopReason::NativeStall));
+    assert_eq!(ready.get_inner_mut().attempts, attempts);
+    assert_eq!(
+        driver
+            .native
+            .front()
+            .ok_or("lost expired packet")?
+            .metadata()
+            .token,
+        token
+    );
+    assert_eq!(driver.counters.native_written, 1);
+    assert_eq!(
+        peer.recv(&mut output).err().map(|error| error.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    Ok(())
+}

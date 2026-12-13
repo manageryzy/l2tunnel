@@ -1039,6 +1039,25 @@ all-target all-feature Clippy. Windows GNU x86-64 and Android arm64 Rust
 checks passed. Device qualification remains open. Inspection of the existing
 write path exposed an independent transient-error handling issue.
 
+#### Common native write failure, 2026-12-13
+
+Phase 6 follow-up, FIX-07 / CTS-02 / MBS-05. At `e41fbb0` the new
+[device fault case](../crates/l2tunnel-runtime/src/secure_udp/transport_common_native_batch_tests.rs)
+failed on the first Interrupted write. The transport converted the error
+to success, which let the driver commit a pending Bank token. Four control
+cases passed. The fixed driver retains the original bytes, age, deadline,
+identity and token on Interrupted, NetworkDown and the existing Linux
+transient error set. A 1 ms write-only retry delay prevents a busy loop
+without clearing cached writable readiness. Actual WouldBlock still clears
+readiness. The original stall, operation and session caps still apply.
+
+All five cases passed after the fix, including Linux EIO and ENOBUFS,
+no early retry, no false delivery or WouldBlock count, exactly one received
+packet after recovery and NativeStall at the original cap for a second
+packet. Runtime Clippy passed with all targets and features. This used
+an injected Unix device with a real datagram peer. Physical device and
+throughput qualification remain open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

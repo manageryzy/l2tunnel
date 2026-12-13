@@ -451,7 +451,7 @@ where
             let (read_native, write_native, interest, wake) =
                 execution.measure_result(TimingStage::CommonWakePlanning, || {
                     let read_native = driver.can_admit_native()?;
-                    let write_native = !driver.native.is_empty();
+                    let write_native = !driver.native.is_empty() && now >= driver.native_retry_at;
                     let interest = if read_native && write_native {
                         Interest::READABLE.add(Interest::WRITABLE)
                     } else if write_native {
@@ -460,7 +460,10 @@ where
                         Interest::READABLE
                     };
                     let mut wake = driver.wake_selected_io(&socket, now)?;
-                    if native_spent > 0 || (driver.native_deliverable()? && driver.native_room()) {
+                    if now >= driver.native_retry_at
+                        && (native_spent > 0
+                            || (driver.native_deliverable()? && driver.native_room()))
+                    {
                         wake.at = wake.at.min(sample());
                     }
                     if let Some(at) = driver.tunnel_test_wake(now) {
@@ -1103,7 +1106,6 @@ fn try_native_write<D: NativeDevice>(
             ready.clear_ready_matching(tokio::io::Ready::WRITABLE);
             Ok(false)
         }
-        Err(error) if is_transient_native_device_error(&error) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -1840,6 +1842,8 @@ struct Driver {
     inputs: Option<buffers::Inputs>,
     envelope_rx: u64,
     native: native_storage::Queue<common_native::CommonNative>,
+    // A failed write can leave Unix readiness set. Back off only this direction.
+    native_retry_at: u64,
     bucket: Bucket,
     reserve: usize,
     ip: usize,
@@ -2613,6 +2617,9 @@ impl Driver {
         device: &mut NativeReady<D>,
         mut now: impl FnMut() -> io::Result<u64>,
     ) -> io::Result<usize> {
+        if self.native_retry_at != 0 && now()? < self.native_retry_at {
+            return Ok(0);
+        }
         // Rolling can publish a record after this turn's collection. A writable
         // device can spend the existing batch grant to prepare and hand it off.
         if self.native.is_empty() && (!self.native_room() || !self.native_deliverable()?) {

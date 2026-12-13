@@ -761,7 +761,7 @@ impl Driver {
         mut sample: impl FnMut() -> io::Result<u64>,
     ) -> io::Result<bool> {
         let before = sample()?;
-        if !self.check_expiry(before)? {
+        if !self.check_expiry(before)? || before < self.native_retry_at {
             return Ok(false);
         }
         self.service_due_acks(before)?;
@@ -804,6 +804,7 @@ impl Driver {
             .tunnel_tests
             .as_mut()
             .is_some_and(|port| port.capture(packet.bytes(), Duration::from_micros(before)));
+        self.native_retry_at = 0;
         let result = if captured {
             Ok(true)
         } else {
@@ -851,6 +852,15 @@ impl Driver {
                 .saturating_add(1);
         }
         let after = sample()?;
+        // A transient failure is neither acceptance nor a reactor WouldBlock.
+        // Keep cached readiness and the original token, age and stall deadline.
+        let result = match result {
+            Err(error) if is_transient_native_device_error(&error) => {
+                self.native_retry_at = after.saturating_add(1_000);
+                Ok(false)
+            }
+            other => other,
+        };
         if let Ok(progress) = result.as_ref()
             && let Some(runtime) = self.common.as_deref_mut()
         {
@@ -2234,6 +2244,7 @@ impl Driver {
         for at in [
             self.challenge.as_ref().map(|c| c.deadline),
             self.native.common_deadline(),
+            (self.native_retry_at > now).then_some(self.native_retry_at),
             self.native
                 .oldest_since()
                 .map(|at| add(at, self.config.native.stall_timeout))

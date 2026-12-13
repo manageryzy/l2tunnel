@@ -1348,6 +1348,7 @@ impl Driver {
                     inputs: Some(inputs),
                     envelope_rx: 1,
                     native,
+                    native_retry_at: 0,
                     bucket: Bucket::new(send_rate, burst),
                     reserve,
                     ip,
