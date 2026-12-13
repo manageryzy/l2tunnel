@@ -2,26 +2,17 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tcp_client(
     stream: TcpStream,
     remote_addr: SocketAddr,
-    mode: HubFabricMode,
-    noise_profile: NoiseProfile,
-    transport_policy: HubServerTransportPolicy,
+    mut admission: Admission,
     server_tls: Arc<ServerTls>,
     allowlist: Arc<MemberAllowlist>,
-    server_secret: Arc<Zeroizing<[u8; 32]>>,
-    server_pub: PeerKey,
-    registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
     tcp_capsule_demux: Option<tcp_capsule::TcpCapsuleServerDemux>,
-    fabric_tx: mpsc::Sender<FabricCommand>,
-    handshake_timeout: Duration,
     mut setup: Setup,
 ) -> io::Result<()> {
     let session_cfg = SessionConfig {
-        layer: mode.packet_layer(),
+        layer: admission.mode.packet_layer(),
         digest: ConfigDigest([0x42; 32]),
     };
     let mut tls_io = setup
@@ -30,7 +21,7 @@ pub(super) async fn handle_tcp_client(
             &server_tls,
             &allowlist,
             session_cfg,
-            handshake_timeout,
+            admission.timeout,
         ))
         .await?
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
@@ -38,37 +29,6 @@ pub(super) async fn handle_tcp_client(
     let tls_member = tls_io.info().member;
     let session_id = SessionId(tls_io.info().session_id);
 
-    let m1 = setup
-        .wait(read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64))
-        .await??;
-    let now_micros = 100u64;
-    let deadline = Time(
-        now_micros
-            .saturating_add(u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000)),
-    );
-    let hub_cfg = HubConfig {
-        profile: noise_profile,
-        binding: HubBinding {
-            session: session_id,
-            configuration: [0x42; 32],
-            carrier: [0x77; 32],
-            outer: [0x24; 32],
-        },
-        deadline,
-    };
-    let mut rng = RingEntropy(SystemRandom::new());
-    let mut responder = HubResponder::new(
-        hub_cfg,
-        LocalSecret::new(Zeroizing::new(**server_secret)),
-        Time(now_micros),
-        &mut rng,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let cid = SessionCid(u64::from_be_bytes(random_bytes::<8>()?).max(1));
-    let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
-    let mut resolved_peer: Option<HubPeerId> = None;
-    let mut negotiated: Option<HubNegotiatedProfile> = None;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let tcp_observed_mtu = {
         use std::os::fd::AsFd;
@@ -76,125 +36,35 @@ pub(super) async fn handle_tcp_client(
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let tcp_observed_mtu: Option<u16> = None;
-    let mut effective_tcp_policy = transport_policy;
     if tcp_capsule_demux.is_some()
         && let Some(mtu) = tcp_observed_mtu
     {
-        effective_tcp_policy.max_path_mtu = effective_tcp_policy
-            .max_path_mtu
-            .min(mtu)
-            .max(l2tunnel_hub::MIN_HUB_MTU);
+        admission.clamp_path_mtu(mtu);
     }
-    responder
-        .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
-            let offer = if init_payload.is_empty() {
-                None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
-                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
-            {
-                Some(HubClientOffer::decode(init_payload).ok()?)
-            } else {
-                return None;
-            };
-            let reg = registry.read().ok()?;
-            let record = reg.lookup_by_noise(NoiseKey(client_noise.0))?;
-            if !reg.verify_member_binding(record.id, tls_member) {
-                return None;
-            }
-            let psk = if matches!(noise_profile, NoiseProfile::IkPsk2) {
-                let psks_guard = peer_psks.read().ok()?;
-                let raw = psks_guard.get(&record.id)?;
-                Some(Psk::new(Zeroizing::new(**raw)))
-            } else {
-                None
-            };
-            let neg = if let Some(ref cli_offer) = offer {
-                Some(HubNegotiatedProfile::negotiate(
-                    Some(cli_offer),
-                    &effective_tcp_policy,
-                    record.quotas.max_bps,
-                    ActiveCarrier::TcpTls,
-                    None,
-                )?)
-            } else {
-                None
-            };
-            let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
-            let meta = debug_info.encode().ok()?;
-            let policy_digest = policy_digest_from_metadata(&meta);
-            resolved_peer = Some(record.id);
-            negotiated = neg;
-            Some(PeerAdmission {
-                psk,
-                policy_digest,
-                response_metadata: meta,
-            })
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-
-    let peer_id = resolved_peer
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown peer"))?;
-    let mut m2_buf = [0u8; 512];
-    let f2 = responder
-        .write_response(Time(now_micros + 2), &mut m2_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    setup
-        .wait(write_framed(&mut tls_io, &m2_buf[..f2.bytes]))
-        .await??;
-
-    let c_conf = setup.wait(read_framed(&mut tls_io, 256)).await??;
-    responder
-        .read_confirmation(Time(now_micros + 3), &c_conf)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let mut s_conf_buf = [0u8; 256];
-    let fs = responder
-        .write_confirmation(Time(now_micros + 4), &mut s_conf_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let est = responder
-        .finish_with_confirmation(Time(now_micros + 5))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root = est.root;
-    let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let use_raw_capsule = negotiated
-        .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
-    let record = registry
-        .read()
-        .ok()
-        .and_then(|r| r.get(peer_id).cloned())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new_with_role(
-        mode.packet_layer(),
-        negotiated,
-        0,
-        false,
-        record.quotas.max_bps,
-    )?;
-    let (
+    let StreamLane {
+        pipeline,
+        crypto,
         vport,
-        RegisteredLane {
-            guard,
-            cancel_rx,
-            telemetry,
-            ..
-        },
-    ) = setup
-        .wait(register_lane(
-            &fabric_tx,
-            record,
-            &mut pipeline,
-            LaneEndpoint {
-                cid,
-                ssrc,
-                carrier: ActiveCarrier::TcpTls,
-                remote_addr,
-                now_micros,
+        registered:
+            RegisteredLane {
+                guard,
+                cancel_rx,
+                telemetry,
             },
+        confirmation,
+    } = setup
+        .wait(admission.stream(
+            &mut tls_io,
+            Stream::Tcp,
+            tls_member,
+            session_id,
+            remote_addr,
         ))
         .await??;
-
-    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
+    let use_raw_capsule = pipeline
+        .negotiated()
+        .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
+    let deliver = vport.server_delivery(guard.key, admission.fabric_tx.clone(), None);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let raw_capsule_setup = if use_raw_capsule
         && let Some(demux) = tcp_capsule_demux
@@ -209,7 +79,7 @@ pub(super) async fn handle_tcp_client(
     let _ = (&use_raw_capsule, &tcp_capsule_demux);
 
     setup
-        .wait(write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]))
+        .wait(write_framed(&mut tls_io, confirmation.bytes()))
         .await??;
     let shutdown = setup.established();
 
@@ -280,21 +150,12 @@ pub(super) async fn handle_tcp_client(
     }
 
     drop(guard);
-    let _ = server_pub;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_quic_client(
     conn: l2tunnel_quic::AuthenticatedConnection,
-    mode: HubFabricMode,
-    noise_profile: NoiseProfile,
-    transport_policy: HubServerTransportPolicy,
-    server_secret: Arc<Zeroizing<[u8; 32]>>,
-    registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
-    fabric_tx: mpsc::Sender<FabricCommand>,
-    handshake_timeout: Duration,
+    admission: Admission,
     mut setup: Setup,
 ) -> io::Result<()> {
     let info = *conn.info();
@@ -302,151 +163,34 @@ pub(super) async fn handle_quic_client(
     let (mut control, dg_tx, dg_rx) = conn.into_parts();
     let quic_max_dg = dg_tx.max_datagram_size();
     let session_id = SessionId(info.session_id);
-    let authed_member = info.member;
-    let now_micros = 1_000u64;
-    let deadline = Time(
-        now_micros
-            .saturating_add(u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000)),
-    );
-    let hub_cfg = HubConfig {
-        profile: noise_profile,
-        binding: HubBinding {
-            session: session_id,
-            configuration: [0x42; 32],
-            carrier: [0x88; 32],
-            outer: [0x24; 32],
-        },
-        deadline,
-    };
-    let mut rng = RingEntropy(SystemRandom::new());
-    let mut responder = HubResponder::new(
-        hub_cfg,
-        LocalSecret::new(Zeroizing::new(**server_secret)),
-        Time(now_micros),
-        &mut rng,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let m1 = setup
-        .wait(read_framed(&mut control, MAX_INITIATION_BYTES + 64))
-        .await??;
-    let cid = SessionCid(u64::from_be_bytes(random_bytes::<8>()?).max(1));
-    let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
-    let mut resolved_peer: Option<HubPeerId> = None;
-    let mut negotiated: Option<HubNegotiatedProfile> = None;
-    responder
-        .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
-            let offer = if init_payload.is_empty() {
-                None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
-                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
-            {
-                Some(HubClientOffer::decode(init_payload).ok()?)
-            } else {
-                return None;
-            };
-            let reg = registry.read().ok()?;
-            let record = reg.lookup_by_noise(NoiseKey(client_noise.0))?;
-            if !reg.verify_member_binding(record.id, authed_member) {
-                return None;
-            }
-            let psk = if matches!(noise_profile, NoiseProfile::IkPsk2) {
-                let psks_guard = peer_psks.read().ok()?;
-                let raw = psks_guard.get(&record.id)?;
-                Some(Psk::new(Zeroizing::new(**raw)))
-            } else {
-                None
-            };
-            let neg = if let Some(ref cli_offer) = offer {
-                Some(HubNegotiatedProfile::negotiate(
-                    Some(cli_offer),
-                    &transport_policy,
-                    record.quotas.max_bps,
-                    ActiveCarrier::Quic,
-                    quic_max_dg,
-                )?)
-            } else {
-                None
-            };
-            let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
-            let meta = debug_info.encode().ok()?;
-            let policy_digest = policy_digest_from_metadata(&meta);
-            resolved_peer = Some(record.id);
-            negotiated = neg;
-            Some(PeerAdmission {
-                psk,
-                policy_digest,
-                response_metadata: meta,
-            })
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-
-    let peer_id = resolved_peer
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown peer"))?;
-    let mut m2_buf = [0u8; 512];
-    let f2 = responder
-        .write_response(Time(now_micros + 2), &mut m2_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    setup
-        .wait(write_framed(&mut control, &m2_buf[..f2.bytes]))
-        .await??;
-
-    let c_conf = setup.wait(read_framed(&mut control, 256)).await??;
-    responder
-        .read_confirmation(Time(now_micros + 3), &c_conf)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let mut s_conf_buf = [0u8; 256];
-    let fs = responder
-        .write_confirmation(Time(now_micros + 4), &mut s_conf_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let est = responder
-        .finish_with_confirmation(Time(now_micros + 5))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root = est.root;
-    let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let record = registry
-        .read()
-        .ok()
-        .and_then(|r| r.get(peer_id).cloned())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new_with_role(
-        mode.packet_layer(),
-        negotiated,
-        0,
-        false,
-        record.quotas.max_bps,
-    )?;
-    let (
+    let StreamLane {
+        pipeline,
+        crypto,
         vport,
-        RegisteredLane {
-            guard,
-            cancel_rx,
-            telemetry,
-            ..
-        },
-    ) = setup
-        .wait(register_lane(
-            &fabric_tx,
-            record,
-            &mut pipeline,
-            LaneEndpoint {
-                cid,
-                ssrc,
-                carrier: ActiveCarrier::Quic,
-                remote_addr,
-                now_micros,
+        registered:
+            RegisteredLane {
+                guard,
+                cancel_rx,
+                telemetry,
             },
+        confirmation,
+    } = setup
+        .wait(admission.stream(
+            &mut control,
+            Stream::Quic(quic_max_dg),
+            info.member,
+            session_id,
+            remote_addr,
         ))
         .await??;
+    let negotiated = pipeline.negotiated();
     setup
-        .wait(write_framed(&mut control, &s_conf_buf[..fs.bytes]))
+        .wait(write_framed(&mut control, confirmation.bytes()))
         .await??;
     let shutdown = setup.established();
 
     let (ctrl_r, ctrl_w) = control.into_split();
-    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, admission.fabric_tx.clone(), None);
     if negotiated.is_some_and(|n| n.use_quic_datagram) {
         session_runner::run_quic_datagram_session(
             ctrl_r,
@@ -483,21 +227,13 @@ pub(super) async fn handle_quic_client(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_https_client(
     stream: TcpStream,
     remote_addr: SocketAddr,
-    mode: HubFabricMode,
-    noise_profile: NoiseProfile,
-    transport_policy: HubServerTransportPolicy,
+    admission: Admission,
     server_tls: Arc<l2tunnel_https::ServerTls>,
     h2_cfg: l2tunnel_https::Config,
     allowlist: Arc<MemberAllowlist>,
-    server_secret: Arc<Zeroizing<[u8; 32]>>,
-    registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
-    fabric_tx: mpsc::Sender<FabricCommand>,
-    handshake_timeout: Duration,
     mut setup: Setup,
 ) -> io::Result<()> {
     let setup_deadline = setup.deadline();
@@ -514,149 +250,32 @@ pub(super) async fn handle_https_client(
     let tls_member = info.member;
     let session_id = SessionId(info.session_id);
 
-    let m1 = setup
-        .wait(read_framed(&mut h2_io, MAX_INITIATION_BYTES + 64))
-        .await??;
-    let now_micros = 100u64;
-    let deadline = Time(
-        now_micros
-            .saturating_add(u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000)),
-    );
-    let hub_cfg = HubConfig {
-        profile: noise_profile,
-        binding: HubBinding {
-            session: session_id,
-            configuration: [0x42; 32],
-            carrier: [0x88; 32],
-            outer: [0x24; 32],
-        },
-        deadline,
-    };
-    let mut rng = RingEntropy(SystemRandom::new());
-    let mut responder = HubResponder::new(
-        hub_cfg,
-        LocalSecret::new(Zeroizing::new(**server_secret)),
-        Time(now_micros),
-        &mut rng,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let cid = SessionCid(u64::from_be_bytes(random_bytes::<8>()?).max(1));
-    let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
-    let mut resolved_peer: Option<HubPeerId> = None;
-    let mut negotiated: Option<HubNegotiatedProfile> = None;
-    responder
-        .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
-            let offer = if init_payload.is_empty() {
-                None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
-                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
-            {
-                Some(HubClientOffer::decode(init_payload).ok()?)
-            } else {
-                return None;
-            };
-            let reg = registry.read().ok()?;
-            let record = reg.lookup_by_noise(NoiseKey(client_noise.0))?;
-            if !reg.verify_member_binding(record.id, tls_member) {
-                return None;
-            }
-            let psk = if matches!(noise_profile, NoiseProfile::IkPsk2) {
-                let psks_guard = peer_psks.read().ok()?;
-                let raw = psks_guard.get(&record.id)?;
-                Some(Psk::new(Zeroizing::new(**raw)))
-            } else {
-                None
-            };
-            let neg = if let Some(ref cli_offer) = offer {
-                Some(HubNegotiatedProfile::negotiate(
-                    Some(cli_offer),
-                    &transport_policy,
-                    record.quotas.max_bps,
-                    ActiveCarrier::HttpsH2,
-                    None,
-                )?)
-            } else {
-                None
-            };
-            let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
-            let meta = debug_info.encode().ok()?;
-            let policy_digest = policy_digest_from_metadata(&meta);
-            resolved_peer = Some(record.id);
-            negotiated = neg;
-            Some(PeerAdmission {
-                psk,
-                policy_digest,
-                response_metadata: meta,
-            })
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-
-    let peer_id = resolved_peer
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown peer"))?;
-    let mut m2_buf = [0u8; 512];
-    let f2 = responder
-        .write_response(Time(now_micros + 2), &mut m2_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    setup
-        .wait(write_framed(&mut h2_io, &m2_buf[..f2.bytes]))
-        .await??;
-
-    let c_conf = setup.wait(read_framed(&mut h2_io, 256)).await??;
-    responder
-        .read_confirmation(Time(now_micros + 3), &c_conf)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let mut s_conf_buf = [0u8; 256];
-    let fs = responder
-        .write_confirmation(Time(now_micros + 4), &mut s_conf_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let est = responder
-        .finish_with_confirmation(Time(now_micros + 5))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root = est.root;
-    let suite = negotiated.map_or(HubProtectionSuite::OuterTransportOnly, |n| n.protection);
-    let record = registry
-        .read()
-        .ok()
-        .and_then(|r| r.get(peer_id).cloned())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new_with_role(
-        mode.packet_layer(),
-        negotiated,
-        0,
-        false,
-        record.quotas.max_bps,
-    )?;
-    let (
+    let StreamLane {
+        pipeline,
+        crypto,
         vport,
-        RegisteredLane {
-            guard,
-            cancel_rx,
-            telemetry,
-            ..
-        },
-    ) = setup
-        .wait(register_lane(
-            &fabric_tx,
-            record,
-            &mut pipeline,
-            LaneEndpoint {
-                cid,
-                ssrc,
-                carrier: ActiveCarrier::HttpsH2,
-                remote_addr,
-                now_micros,
+        registered:
+            RegisteredLane {
+                guard,
+                cancel_rx,
+                telemetry,
             },
+        confirmation,
+    } = setup
+        .wait(admission.stream(
+            &mut h2_io,
+            Stream::Https,
+            tls_member,
+            session_id,
+            remote_addr,
         ))
         .await??;
-
     setup
-        .wait(write_framed(&mut h2_io, &s_conf_buf[..fs.bytes]))
+        .wait(write_framed(&mut h2_io, confirmation.bytes()))
         .await??;
     let shutdown = setup.established();
 
-    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, admission.fabric_tx.clone(), None);
     let (reader, writer) = tokio::io::split(h2_io);
     session_runner::run_stream_session(
         reader,

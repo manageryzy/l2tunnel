@@ -11,6 +11,10 @@ pub(super) struct Request {
 }
 
 impl Request {
+    pub fn session(self) -> SessionId {
+        SessionId(self.id)
+    }
+
     pub fn response(self, tag: u8, payload: &[u8]) -> Vec<u8> {
         let mut body = Vec::with_capacity(21 + payload.len());
         body.extend_from_slice(&HUB_UDP_HANDSHAKE_MAGIC);

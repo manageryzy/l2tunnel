@@ -208,3 +208,74 @@ async fn invalid_setup_deadlines_fail_before_listening() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn authenticated_member_must_match_noise_identity_on_stream_and_udp() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let tcp = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing TCP"))?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    let mut stream = fx.alice_tcp_cfg(tcp, None);
+    let mut datagram = fx.alice_udp_cfg(
+        udp,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+    );
+    for cfg in [&mut stream, &mut datagram] {
+        cfg.member_pkcs8 = fx.bob_member.clone();
+        cfg.handshake_timeout = Duration::from_millis(600);
+    }
+    let (a, b) = tokio::join!(HubClient::connect(stream), HubClient::connect(datagram));
+    assert!(a.is_err() && b.is_err());
+    let snapshot = server.snapshot().await?;
+    assert!(snapshot.active_sessions.is_empty());
+    assert!(snapshot.udp.m1_rejected > 0);
+    assert_eq!(snapshot.udp.m2_sent, 0);
+    let valid = HubClient::connect(fx.alice_tcp_cfg(tcp, None)).await?;
+    assert!(valid.negotiated_profile().is_none());
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn psk_admission_matches_registered_peer_on_stream_and_udp() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+    cfg.noise_profile = NoiseProfile::IkPsk2;
+    let psk = Zeroizing::new([0x3a; 32]);
+    cfg.peer_psks.insert(HubPeerId(1), psk.clone());
+    let fabric = HubFabric::new(cfg.mode)?;
+    let server = HubServer::start(cfg, fabric).await?;
+    let tcp = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("missing TCP"))?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    let mut stream = fx.alice_tcp_cfg(
+        tcp,
+        Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+    );
+    let mut datagram = fx.alice_udp_cfg(udp, None);
+    for cfg in [&mut stream, &mut datagram] {
+        cfg.noise_profile = NoiseProfile::IkPsk2;
+        cfg.psk = Some(psk.clone());
+    }
+    let mut wrong = fx.alice_tcp_cfg(tcp, None);
+    wrong.noise_profile = NoiseProfile::IkPsk2;
+    wrong.psk = Some(Zeroizing::new([0x4b; 32]));
+    assert!(HubClient::connect(wrong).await.is_err());
+    assert!(server.snapshot().await?.active_sessions.is_empty());
+    let first = HubClient::connect(stream).await?;
+    assert!(first.negotiated_profile().is_some());
+    let second = HubClient::connect(datagram).await?;
+    assert!(second.negotiated_profile().is_none());
+    assert_eq!(server.snapshot().await?.active_sessions.len(), 1);
+    server.shutdown().await;
+    Ok(())
+}

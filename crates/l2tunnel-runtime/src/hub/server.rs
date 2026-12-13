@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) mod accepted;
+pub(super) mod admission;
 mod datagrams;
 mod handshakes;
 mod obfs;
@@ -11,6 +12,7 @@ mod udp;
 mod workers;
 
 use accepted::{Connections, Setup};
+use admission::{Admission, Challenge, Confirmed, Datagram, Stream, StreamLane};
 use datagrams::{DatagramId, DatagramRoutes};
 use handshakes::{Handshakes, Request as HandshakeRequest};
 use obfs::run_udp_obfs_demux_loop;
@@ -125,6 +127,18 @@ impl HubServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (fabric_tx, mut fabric_rx) = mpsc::channel::<FabricCommand>(8192);
 
+        let admission = Admission {
+            mode: config.mode,
+            profile: config.noise_profile,
+            policy: transport_policy,
+            secret: server_secret,
+            public: server_pub,
+            registry: Arc::clone(&registry),
+            psks: Arc::clone(&peer_psks),
+            fabric_tx: fabric_tx.clone(),
+            timeout: config.handshake_timeout,
+        };
+
         // Arm cleanup before any listener is spawned. A later bind error
         // or cancelled startup must release already running owners.
         let shutdown = ShutdownOnDrop(shutdown_tx);
@@ -187,28 +201,14 @@ impl HubServer {
             let actual = socket.local_addr()?;
             let udp_sessions = Arc::clone(&sessions);
             let udp_stats_ref = Arc::clone(&udp_stats);
-            let udp_registry = Arc::clone(&registry);
-            let udp_psks = Arc::clone(&peer_psks);
-            let udp_secret = Arc::clone(&server_secret);
-            let udp_fabric_tx = fabric_tx.clone();
-            let udp_mode = config.mode;
-            let udp_profile = config.noise_profile;
-            let udp_timeout = config.handshake_timeout;
+            let udp_admission = admission.clone();
             let udp_shutdown = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 run_udp_demux_loop(
                     socket,
-                    udp_mode,
-                    udp_profile,
-                    transport_policy,
-                    udp_secret,
-                    server_pub,
-                    udp_registry,
-                    udp_psks,
+                    udp_admission,
                     udp_sessions,
                     udp_stats_ref,
-                    udp_fabric_tx,
-                    udp_timeout,
                     udp_shutdown,
                 )
                 .await;
@@ -229,11 +229,8 @@ impl HubServer {
                     "missing server_tls",
                 ));
             };
-            let tcp_registry = Arc::clone(&registry);
-            let tcp_psks = Arc::clone(&peer_psks);
+            let mut tcp_admission = admission.clone();
             let tcp_allowlist = Arc::clone(&allowlist);
-            let tcp_secret = Arc::clone(&server_secret);
-            let tcp_fabric_tx = fabric_tx.clone();
             let tcp_capsule_demux = if transport_policy.tcp_raw_capsule == TcpRawCapsuleMode::Off {
                 None
             } else {
@@ -244,18 +241,14 @@ impl HubServer {
                     },
                 )
             };
-            let mut tcp_transport_policy = transport_policy;
             if tcp_capsule_demux.is_none() {
-                tcp_transport_policy.allowed_capabilities &=
+                tcp_admission.policy.allowed_capabilities &=
                     !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
             }
-            let tcp_mode = config.mode;
-            let tcp_profile = config.noise_profile;
-            let tcp_timeout = config.handshake_timeout;
             let mut tcp_shutdown = shutdown_rx.clone();
 
             tasks.push(tokio::spawn(async move {
-                let mut clients = Connections::new(tcp_timeout);
+                let mut clients = Connections::new(tcp_admission.timeout);
                 loop {
                     tokio::select! {
                         _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
@@ -278,27 +271,16 @@ impl HubServer {
                                 continue;
                             };
                             let tls = Arc::clone(&tls);
-                            let reg = Arc::clone(&tcp_registry);
-                            let psks = Arc::clone(&tcp_psks);
-                            let sec = Arc::clone(&tcp_secret);
+                            let admission = tcp_admission.clone();
                             let capsule_demux = tcp_capsule_demux.clone();
-                            let ftx = tcp_fabric_tx.clone();
                             clients.tasks.spawn(async move {
                                 let _ = handle_tcp_client(
                                     stream,
                                     remote_addr,
-                                    tcp_mode,
-                                    tcp_profile,
-                                    tcp_transport_policy,
+                                    admission,
                                     tls,
                                     cur_allowlist,
-                                    sec,
-                                    server_pub,
-                                    reg,
-                                    psks,
                                     capsule_demux,
-                                    ftx,
-                                    tcp_timeout,
                                     setup,
                                 )
                                 .await;
@@ -328,21 +310,15 @@ impl HubServer {
             let actual = endpoint
                 .local_addr()
                 .map_err(|e| io::Error::other(format!("hub QUIC local_addr: {e}")))?;
-            let q_registry = Arc::clone(&registry);
-            let q_psks = Arc::clone(&peer_psks);
+            let q_admission = admission.clone();
             let q_allowlist = Arc::clone(&allowlist);
-            let q_secret = Arc::clone(&server_secret);
-            let q_fabric_tx = fabric_tx.clone();
-            let q_mode = config.mode;
-            let q_profile = config.noise_profile;
-            let q_timeout = config.handshake_timeout;
             let mut q_shutdown = shutdown_rx.clone();
             let base_session_cfg = SessionConfig {
-                layer: q_mode.packet_layer(),
+                layer: q_admission.mode.packet_layer(),
                 digest: ConfigDigest([0x42; 32]),
             };
             tasks.push(tokio::spawn(async move {
-                let mut clients = Connections::new(q_timeout);
+                let mut clients = Connections::new(q_admission.timeout);
                 loop {
                     tokio::select! {
                         _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
@@ -363,24 +339,14 @@ impl HubServer {
                             let Some(cur_allowlist) = cur_allowlist else {
                                 continue;
                             };
-                            let reg = Arc::clone(&q_registry);
-                            let psks = Arc::clone(&q_psks);
-                            let sec = Arc::clone(&q_secret);
-                            let ftx = q_fabric_tx.clone();
+                            let admission = q_admission.clone();
                             clients.tasks.spawn(async move {
                                 let Ok(Ok(conn)) = setup.wait(incoming.authenticate(&cur_allowlist, base_session_cfg)).await else {
                                     return;
                                 };
                                 let _ = handle_quic_client(
                                     conn,
-                                    q_mode,
-                                    q_profile,
-                                    transport_policy,
-                                    sec,
-                                    reg,
-                                    psks,
-                                    ftx,
-                                    q_timeout,
+                                    admission,
                                     setup,
                                 )
                                 .await;
@@ -407,16 +373,9 @@ impl HubServer {
                 bind_addr,
                 config.raw_mark,
                 config.raw_tls_like_cover,
-                config.mode,
-                config.noise_profile,
-                transport_policy,
+                admission.clone(),
                 tls,
-                Arc::clone(&server_secret),
-                Arc::clone(&registry),
-                Arc::clone(&peer_psks),
                 Arc::clone(&allowlist),
-                fabric_tx.clone(),
-                config.handshake_timeout,
                 shutdown_rx.clone(),
             )?;
             tasks.push(raw_task);
@@ -443,32 +402,11 @@ impl HubServer {
             let actual = socket.local_addr()?;
             let o_sessions = Arc::clone(&sessions);
             let o_stats = Arc::clone(&udp_stats);
-            let o_registry = Arc::clone(&registry);
-            let o_psks = Arc::clone(&peer_psks);
-            let o_secret = Arc::clone(&server_secret);
-            let o_fabric_tx = fabric_tx.clone();
-            let o_mode = config.mode;
-            let o_profile = config.noise_profile;
-            let o_timeout = config.handshake_timeout;
+            let o_admission = admission.clone();
             let o_shutdown = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
-                run_udp_obfs_demux_loop(
-                    socket,
-                    obfs,
-                    o_mode,
-                    o_profile,
-                    transport_policy,
-                    o_secret,
-                    server_pub,
-                    o_registry,
-                    o_psks,
-                    o_sessions,
-                    o_stats,
-                    o_fabric_tx,
-                    o_timeout,
-                    o_shutdown,
-                )
-                .await;
+                run_udp_obfs_demux_loop(socket, obfs, o_admission, o_sessions, o_stats, o_shutdown)
+                    .await;
             }));
             Some(actual)
         } else {
@@ -497,20 +435,13 @@ impl HubServer {
             let listener = TcpListener::bind(bind_addr).await?;
             let actual = listener.local_addr()?;
             let https_tls = Arc::new(https_tls);
-            let h_registry = Arc::clone(&registry);
-            let h_psks = Arc::clone(&peer_psks);
+            let mut h_admission = admission.clone();
             let h_allowlist = Arc::clone(&allowlist);
-            let h_secret = Arc::clone(&server_secret);
-            let h_fabric_tx = fabric_tx.clone();
-            let mut h_policy = transport_policy;
-            h_policy.tcp_raw_capsule = TcpRawCapsuleMode::Off;
-            h_policy.allowed_capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
-            let h_mode = config.mode;
-            let h_profile = config.noise_profile;
-            let h_timeout = config.handshake_timeout;
+            h_admission.policy.tcp_raw_capsule = TcpRawCapsuleMode::Off;
+            h_admission.policy.allowed_capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
             let mut h_shutdown = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
-                let mut clients = Connections::new(h_timeout);
+                let mut clients = Connections::new(h_admission.timeout);
                 loop {
                     tokio::select! {
                         _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => {}
@@ -535,25 +466,15 @@ impl HubServer {
                             };
                             let tls = Arc::clone(&https_tls);
                             let h2_cfg_clone = h2_cfg.clone();
-                            let reg = Arc::clone(&h_registry);
-                            let psks = Arc::clone(&h_psks);
-                            let sec = Arc::clone(&h_secret);
-                            let ftx = h_fabric_tx.clone();
+                            let admission = h_admission.clone();
                             clients.tasks.spawn(async move {
                                 let _ = handle_https_client(
                                     stream,
                                     remote_addr,
-                                    h_mode,
-                                    h_profile,
-                                    h_policy,
+                                    admission,
                                     tls,
                                     h2_cfg_clone,
                                     cur_allowlist,
-                                    sec,
-                                    reg,
-                                    psks,
-                                    ftx,
-                                    h_timeout,
                                     setup,
                                 )
                                 .await;

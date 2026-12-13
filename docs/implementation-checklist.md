@@ -795,6 +795,18 @@ python3 tools/benchmark_protocol_matrix.py \
   capacity tests passed among 93 selected Linux Hub tests. Raw socket
   operation still needs a privileged lab.
 
+* Phase 4, FIX-07 / FIX-12. Seven server-side Noise handshakes now
+  use one [admission path](../crates/l2tunnel-runtime/src/hub/server/admission.rs).
+  The authenticated peer record travels with the challenge through
+  fabric registration. Stream member authentication and signed UDP
+  payloads retain different proof requirements. Binding tags, HTTPS
+  legacy protection, TCP capsule policy, QUIC limits, UDP replay filters
+  and OpenVPN ID selection stay carrier-specific. The [member and PSK
+  tests](../crates/l2tunnel-runtime/src/hub/tests/registration.rs)
+  passed before and after consolidation, including wrong-key rejection,
+  mismatched identities and successful legacy and negotiated sessions.
+  All 95 selected Linux Hub tests passed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

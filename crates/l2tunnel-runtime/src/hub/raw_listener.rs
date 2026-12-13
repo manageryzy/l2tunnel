@@ -9,19 +9,18 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::raw_carrier::{HubRawSocket, encode_fake_tcp_ack, parse_ipv4_tcp};
+use crate::hub::server::admission::Admission;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::session_pipeline::{HubDataCrypto, HubSessionPipeline};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::session_runner::{self, HubClientCommand, SharedPeerTelemetry};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::virtual_port::virtual_port_pair;
-use crate::hub::{
-    FabricCommand, HubClient, MaybeProtector, SharedAllowlist, SharedPeerPsks, SharedRegistry,
-};
+use crate::hub::{HubClient, MaybeProtector, SharedAllowlist};
 use l2tunnel_auth::{ClientTls, ServerTls};
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::{PeerKey, Profile as NoiseProfile};
-use l2tunnel_hub::{HubClientOffer, HubServerTransportPolicy};
+use l2tunnel_hub::HubClientOffer;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -117,21 +116,13 @@ impl l2tunnel_raw_io::PacketIo for ChannelPacketIo {
 
 /// Bind and spawn the multi-client Linux/Android Fake TCP (`raw-packet`) Hub server listener.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_raw_hub_listener(
+pub(super) fn spawn_raw_hub_listener(
     bind_addr: SocketAddr,
     mark: u32,
     tls_like_cover: bool,
-    mode: crate::hub::HubFabricMode,
-    noise_profile: NoiseProfile,
-    transport_policy: HubServerTransportPolicy,
+    admission: Admission,
     server_tls: Arc<ServerTls>,
-    server_secret: Arc<Zeroizing<[u8; 32]>>,
-    registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
     allowlist: SharedAllowlist,
-    fabric_tx: mpsc::Sender<FabricCommand>,
-    handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let SocketAddr::V4(bind_v4) = bind_addr else {
@@ -158,7 +149,7 @@ pub fn spawn_raw_hub_listener(
         // Map client 4-tuple `(client_v4)` -> active ingress channel (handshake or packet phase).
         let mut peers: HashMap<SocketAddrV4, mpsc::Sender<Vec<u8>>> = HashMap::new();
 
-        let mut clients = crate::hub::server::accepted::Connections::new(handshake_timeout);
+        let mut clients = crate::hub::server::accepted::Connections::new(admission.timeout);
         loop {
             tokio::select! {
                 _ = clients.tasks.join_next(), if !clients.tasks.is_empty() => { peers.retain(|_, tx| !tx.is_closed()); }
@@ -205,11 +196,8 @@ pub fn spawn_raw_hub_listener(
 
                                     let sock_c = Arc::clone(&raw_sock);
                                     let tls_c = Arc::clone(&tls);
-                                    let reg_c = Arc::clone(&registry);
-                                    let psks_c = Arc::clone(&peer_psks);
+                                    let admission = admission.clone();
                                     let al_c = Arc::clone(&allowlist);
-                                    let sec_c = Arc::clone(&server_secret);
-                                    let ftx_c = fabric_tx.clone();
                                     clients.tasks.spawn(async move {
                                         let _ = handle_raw_client(
                                             sock_c,
@@ -217,16 +205,9 @@ pub fn spawn_raw_hub_listener(
                                             client_v4,
                                             in_rx,
                                             tls_like_cover,
-                                            mode,
-                                            noise_profile,
-                                            transport_policy,
+                                            admission,
                                             tls_c,
                                             al_c,
-                                            sec_c,
-                                            reg_c,
-                                            psks_c,
-                                            ftx_c,
-                                            handshake_timeout,
                                             setup,
                                         )
                                         .await;
@@ -253,21 +234,13 @@ pub fn spawn_raw_hub_listener(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_raw_hub_listener(
+pub(super) fn spawn_raw_hub_listener(
     _bind_addr: SocketAddr,
     _mark: u32,
     _tls_like_cover: bool,
-    _mode: crate::hub::HubFabricMode,
-    _noise_profile: NoiseProfile,
-    _transport_policy: HubServerTransportPolicy,
+    _admission: Admission,
     _server_tls: Arc<ServerTls>,
-    _server_secret: Arc<Zeroizing<[u8; 32]>>,
-    _registry: SharedRegistry,
-    _peer_psks: SharedPeerPsks,
     _allowlist: SharedAllowlist,
-    _fabric_tx: mpsc::Sender<FabricCommand>,
-    _handshake_timeout: Duration,
     _shutdown: watch::Receiver<bool>,
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     Err(io::Error::new(
@@ -284,31 +257,18 @@ async fn handle_raw_client(
     client_v4: std::net::SocketAddrV4,
     mut ingress_rx: mpsc::Receiver<Vec<u8>>,
     tls_like_cover: bool,
-    mode: crate::hub::HubFabricMode,
-    noise_profile: NoiseProfile,
-    transport_policy: HubServerTransportPolicy,
+    admission: Admission,
     server_tls: Arc<ServerTls>,
     allowlist: SharedAllowlist,
-    server_secret: Arc<Zeroizing<[u8; 32]>>,
-    registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
-    fabric_tx: mpsc::Sender<FabricCommand>,
-    handshake_timeout: Duration,
     mut setup: crate::hub::server::accepted::Setup,
 ) -> io::Result<()> {
-    use crate::hub::{
-        LaneEndpoint, RegisteredLane, make_assigned_debug_info, policy_digest_from_metadata,
-        random_bytes, read_framed, register_lane, write_framed,
-    };
+    use crate::hub::server::admission::{Stream, StreamLane};
+    use crate::hub::{RegisteredLane, random_bytes, write_framed};
     use l2tunnel_auth::{SessionConfig, server_accept_io};
     use l2tunnel_core::ConfigDigest;
-    use l2tunnel_handshake::hub::{HubBinding, HubConfig, HubResponder, PeerAdmission};
-    use l2tunnel_handshake::{LocalSecret, MAX_INITIATION_BYTES, Psk, SessionId, Time};
-    use l2tunnel_hub::{
-        ActiveCarrier, HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_V2_BYTES, HubNegotiatedProfile,
-        HubPeerId, HubProtectionSuite, NoiseKey, SessionCid, SessionSsrc,
-    };
-    use ring::rand::SystemRandom;
+    use l2tunnel_handshake::SessionId;
+    let mut admission = admission;
+    let handshake_timeout = admission.timeout;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // Route inbound packets to the TCP bootstrap bridge during handshake, then directly
@@ -341,12 +301,8 @@ async fn handle_raw_client(
     let observed_route_mtu = l2tunnel_platform_linux::probe_ipv4_route_mtu(client_v4).ok();
     let bootstrap_mtu =
         observed_route_mtu.map_or(1400, |m| 1400_usize.min(usize::from(m)).max(576));
-    let mut effective_policy = transport_policy;
     if let Some(mtu) = observed_route_mtu {
-        effective_policy.max_path_mtu = effective_policy
-            .max_path_mtu
-            .min(mtu)
-            .max(l2tunnel_hub::MIN_HUB_MTU);
+        admission.clamp_path_mtu(mtu);
     }
     let tcp_cfg = l2tunnel_raw_tcp::Config {
         local: local_v4,
@@ -386,7 +342,7 @@ async fn handle_raw_client(
         .map_err(|_| io::Error::other("allowlist lock poisoned"))?
         .clone();
     let session_cfg = SessionConfig {
-        layer: mode.packet_layer(),
+        layer: admission.mode.packet_layer(),
         digest: ConfigDigest([0x42; 32]),
     };
     let mut tls_io = setup
@@ -402,146 +358,29 @@ async fn handle_raw_client(
     let tls_member = tls_io.info().member;
     let session_id = SessionId(tls_io.info().session_id);
 
-    let m1 = setup
-        .wait(read_framed(&mut tls_io, MAX_INITIATION_BYTES + 64))
-        .await??;
-    let now_micros = 100u64;
-    let deadline = Time(
-        now_micros
-            .saturating_add(u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000)),
-    );
-    let hub_cfg = HubConfig {
-        profile: noise_profile,
-        binding: HubBinding {
-            session: session_id,
-            configuration: [0x42; 32],
-            carrier: [0x99; 32],
-            outer: [0x24; 32],
-        },
-        deadline,
-    };
-    let mut rng = crate::hub::RingEntropy(SystemRandom::new());
-    let mut responder = HubResponder::new(
-        hub_cfg,
-        LocalSecret::new(Zeroizing::new(**server_secret)),
-        Time(now_micros),
-        &mut rng,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let cid = SessionCid(u64::from_be_bytes(random_bytes::<8>()?).max(1));
-    let ssrc = SessionSsrc(u32::from_be_bytes(random_bytes::<4>()?).max(1));
-    let mut resolved_peer: Option<HubPeerId> = None;
-    let mut negotiated: Option<HubNegotiatedProfile> = None;
-    responder
-        .read_initiation(Time(now_micros + 1), &m1, |client_noise, init_payload| {
-            let offer = if init_payload.is_empty() {
-                None
-            } else if init_payload.len() == HUB_CLIENT_OFFER_BYTES
-                || init_payload.len() == HUB_CLIENT_OFFER_V2_BYTES
-            {
-                Some(HubClientOffer::decode(init_payload).ok()?)
-            } else {
-                return None;
-            };
-            let reg = registry.read().ok()?;
-            let record = reg.lookup_by_noise(NoiseKey(client_noise.0))?;
-            if !reg.verify_member_binding(record.id, tls_member) {
-                return None;
-            }
-            let psk = if matches!(noise_profile, NoiseProfile::IkPsk2) {
-                let psks_guard = peer_psks.read().ok()?;
-                let raw = psks_guard.get(&record.id)?;
-                Some(Psk::new(Zeroizing::new(**raw)))
-            } else {
-                None
-            };
-            let neg = if let Some(ref cli_offer) = offer {
-                Some(HubNegotiatedProfile::negotiate(
-                    Some(cli_offer),
-                    &effective_policy,
-                    record.quotas.max_bps,
-                    ActiveCarrier::RawPacket,
-                    None,
-                )?)
-            } else {
-                None
-            };
-            let debug_info = make_assigned_debug_info(record, cid, ssrc, neg);
-            let meta = debug_info.encode().ok()?;
-            let policy_digest = policy_digest_from_metadata(&meta);
-            resolved_peer = Some(record.id);
-            negotiated = neg;
-            Some(PeerAdmission {
-                psk,
-                policy_digest,
-                response_metadata: meta,
-            })
-        })
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-
-    let peer_id = resolved_peer
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown peer"))?;
-    let mut m2_buf = [0u8; 512];
-    let f2 = responder
-        .write_response(Time(now_micros + 2), &mut m2_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    setup
-        .wait(write_framed(&mut tls_io, &m2_buf[..f2.bytes]))
-        .await??;
-
-    let c_conf = setup.wait(read_framed(&mut tls_io, 256)).await??;
-    responder
-        .read_confirmation(Time(now_micros + 3), &c_conf)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))?;
-    let mut s_conf_buf = [0u8; 256];
-    let fs = responder
-        .write_confirmation(Time(now_micros + 4), &mut s_conf_buf)
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-
-    let est = responder
-        .finish_with_confirmation(Time(now_micros + 5))
-        .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root = est.root;
-    let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-    let record = registry
-        .read()
-        .ok()
-        .and_then(|r| r.get(peer_id).cloned())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
-    let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let mut pipeline = HubSessionPipeline::new_with_role(
-        mode.packet_layer(),
-        negotiated,
-        0,
-        false,
-        record.quotas.max_bps,
-    )?;
-    let (
+    let StreamLane {
+        pipeline,
+        crypto,
         vport,
-        RegisteredLane {
-            guard,
-            cancel_rx,
-            telemetry,
-            ..
-        },
-    ) = setup
-        .wait(register_lane(
-            &fabric_tx,
-            record,
-            &mut pipeline,
-            LaneEndpoint {
-                cid,
-                ssrc,
-                carrier: ActiveCarrier::RawPacket,
-                remote_addr: SocketAddr::V4(client_v4),
-                now_micros,
+        registered:
+            RegisteredLane {
+                guard,
+                cancel_rx,
+                telemetry,
             },
+        confirmation,
+    } = setup
+        .wait(admission.stream(
+            &mut tls_io,
+            Stream::Raw,
+            tls_member,
+            session_id,
+            SocketAddr::V4(client_v4),
         ))
         .await??;
     let pre_sconf_seq = last_tx_seq.load(Ordering::Relaxed);
     setup
-        .wait(write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]))
+        .wait(write_framed(&mut tls_io, confirmation.bytes()))
         .await??;
     // Keep the userspace TCP engine alive until S_CONF is transmitted and
     // acknowledged by the peer so dropped S_CONF segments retransmit cleanly
@@ -568,7 +407,7 @@ async fn handle_raw_client(
 
     let seq = last_tx_seq.load(Ordering::Relaxed);
     let ack = last_rx_ack.load(Ordering::Relaxed);
-    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, admission.fabric_tx.clone(), None);
     let send_sock = Arc::clone(&raw_sock);
     session_runner::run_fake_tcp_packet_session(
         local_v4,
