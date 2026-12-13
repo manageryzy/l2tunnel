@@ -424,6 +424,15 @@ Reconnect with the desired setting. An older UDP client may report a
 timeout and a QUIC client may report a dropped reply. The receiver cannot
 retroactively protect records that arrived ahead of the change request.
 
+For paired Swift FEC sessions, upgrade the client first. When the two
+negotiated path MTUs differ, the current client rejects a single tuning
+request that would overwrite one of them. Reconnect with a common supported
+path MTU before tuning both lanes together. In the [UDP and QUIC loopback
+checks](../implementation-checklist.md#hub-client-interoperability-2026-12-13)
+the client at `d62e9e2` reported FEC 1/8 on both lanes after a new server
+accepted only the primary change. The downlink retained 1/4 and its original
+MTU. An older client's success message cannot confirm paired convergence.
+
 The [switch owner](../../crates/l2tunnel-runtime/src/hub/session_pipeline/record_switch.rs)
 holds new input on both sides and waits for local queues, reassembly and record
 engines to drain. Preparation expires after four seconds. Retries do not reset

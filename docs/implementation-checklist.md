@@ -940,6 +940,68 @@ bridge. The following phase 4 changes cover their setup and lifetime.
   Linux. Both crates passed all-target all-feature Clippy with warnings
   denied. Windows GNU x86-64 and Android arm64 compile checks passed.
 
+#### Hub client interoperability, 2026-12-13
+
+* Phases 1 and 4, FIX-07 / HUB-PAR-02 / HUB-PAR-04. A clean archive
+  of `5c04efa` passed 101 Hub runtime tests. The [loopback replay](../work/common-hub-migration-20261213/mixed7/README.md)
+  paired it with `d62e9e2` in all four revision combinations. Only the
+  archived test fixture changed. The remaining crate and app sources
+  matched their hashes. The first smoke run passed 88/92 cases.
+  Four UDP/QUIC tests required successful tuning across different
+  negotiated path MTUs. This conflicted with the existing fixed path
+  MTU rule. Original logs remain in `mixed7/initial`.
+* The revised harness tested successful tuning at matching path MTUs
+  and refusal at unequal defaults separately, with unchanged production
+  code. **1,020/1,020** cases met their expectations. Mock TAP and TUN
+  each passed 240 single and 264 paired cases, including fragmented TLS.
+  The 128 mixed pairs included UDP with QUIC and UDP with fragmented
+  TCP/TLS in both directions. In 96 cases a Swift request selected
+  Direct on TCP/TLS or HTTPS. Eight additional current-client tests
+  verified local refusal, both profiles unchanged and subsequent
+  delivery with path MTUs 1,350 and 1,400. Four TUN reconnect cases
+  checked Swift reauthentication. The 100 smoke tests overlap the matrix.
+  The replay excludes raw sockets, native devices and performance.
+* **Rolling upgrade limitation.** Eight separate old-client diagnostics
+  and a follow-up probe read each lane's remote meters. The four old/old
+  controls applied FEC 1/8 and the primary path MTU to both lanes. In
+  **4/4 old-client/current-server cases** the old client reported
+  success on both lanes, yet the server applied 1/8 only to the primary.
+  The secondary retained 1/4 and its own path MTU. This disagreement
+  falls outside the positive matrix. The [upgrade guidance](modules/multi-client-hub.md#hub-v2-transition-limits)
+  recommends clients first. Paired commits are still sequential.
+
+#### Verification at `5c04efa`, 2026-12-13
+
+* [Local Linux check](../work/common-hub-migration-20261213/check-client7.log)
+  passed with all seven pre-existing edits present. The serial offline
+  run of `python3 tools/check.py` used test optimization level 1 with
+  debug assertions and overflow checks. Formatting, workspace Clippy,
+  3,223 Rust test executions, documentation, CLI checks, Python harnesses,
+  1,895 simulator tests and two subtests passed. Six Rust executions
+  were ignored.
+* Rebuilt the Linux release binaries and verified both hashes against
+  `work/common-hub-migration-20261213/release-client7.sha256`. Both
+  [isolated regression attempts](../work/common-hub-migration-20261213/labs-client7.log)
+  exited 1 before any cells ran. The host's `no_new_privs` flag prevented
+  sudo elevation. The namespace inventories were empty before and after.
+  Classification, throughput and native device behavior remain unverified.
+  No release was cut.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a6 \
+  --output-dir work/common-hub-migration-20261213/ogfw-client7
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-client7
+```
+
+The next independent phase 6 candidate is the private Common
+[transaction family](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction_family.rs).
+The sole family binds the Common catalog and engine bank. Hub has a
+different delivery boundary. Check reservation identity, cancellation,
+expiry, stage, commit, abort and retirement before removing indirection.
+Keep both live delivery adapters until the native gates pass.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
