@@ -27,7 +27,7 @@ use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Async platform callback invoked to protect every freshly bound standby UDP
 /// socket (e.g. Android `VpnService.protect`) before connecting or probing.
@@ -42,7 +42,6 @@ use l2tunnel_cover::{
 use l2tunnel_security::Role;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::carrier::{IoOwner, UdpIo};
@@ -373,89 +372,8 @@ fn decode_probe(
 
 type Outcome = Result<CarrierSwitchOutcome, CarrierSwitchError>;
 
-struct Pending {
-    id: u32,
-    target: CarrierTarget,
-    reply: oneshot::Sender<Outcome>,
-}
-
-struct SharedState {
-    next_id: u32,
-    queued: Option<Pending>,
-    in_flight: Option<oneshot::Sender<Outcome>>,
-    closed: bool,
-}
-
-impl Default for SharedState {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            queued: None,
-            in_flight: None,
-            closed: false,
-        }
-    }
-}
-
-/// Shared service-to-runtime handle for live carrier switching (at most one
-/// switch in flight per session).
-#[derive(Default)]
-pub(super) struct Shared {
-    state: Mutex<SharedState>,
-}
-
-impl Shared {
-    pub(super) fn request(
-        &self,
-        target: CarrierTarget,
-    ) -> Result<oneshot::Receiver<Outcome>, CarrierSwitchError> {
-        let Ok(mut state) = self.state.lock() else {
-            return Err(CarrierSwitchError::Closed);
-        };
-        if state.closed {
-            return Err(CarrierSwitchError::Closed);
-        }
-        if state.queued.is_some() || state.in_flight.is_some() {
-            return Err(CarrierSwitchError::Busy);
-        }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1).max(1);
-        let (tx, rx) = oneshot::channel();
-        state.queued = Some(Pending {
-            id,
-            target,
-            reply: tx,
-        });
-        Ok(rx)
-    }
-
-    fn take_queued(&self) -> Option<(u32, CarrierTarget)> {
-        let mut state = self.state.lock().ok()?;
-        let pending = state.queued.take()?;
-        state.in_flight = Some(pending.reply);
-        Some((pending.id, pending.target))
-    }
-
-    fn finish(&self, result: Outcome) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(sender) = state.in_flight.take()
-        {
-            let _sent = sender.send(result);
-        }
-    }
-
-    pub(super) fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            if let Some(queued) = state.queued.take() {
-                let _sent = queued.reply.send(Err(CarrierSwitchError::Closed));
-            }
-            if let Some(sender) = state.in_flight.take() {
-                let _sent = sender.send(Err(CarrierSwitchError::Closed));
-            }
-        }
-    }
-}
+pub(super) type Shared =
+    super::command_slot::Slot<CarrierTarget, CarrierSwitchOutcome, CarrierSwitchError>;
 
 enum InitiatorPhase {
     /// Sent Propose; waiting for authenticated Ready.

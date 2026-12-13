@@ -93,6 +93,8 @@ pub use common_reuse::{
 mod buffer_metrics;
 #[path = "transport_carrier_switch.rs"]
 mod carrier_switch;
+#[path = "transport_command_slot.rs"]
+mod command_slot;
 #[path = "transport_common_contract.rs"]
 mod common_contract;
 #[path = "transport_common_fragments.rs"]

@@ -9,12 +9,11 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use l2tunnel_meters::wire::{
     self, Code, DEADLINE_MS, MAX_REPLY_BYTES, Message, RateGate, Refusal, Request,
 };
-use tokio::sync::oneshot;
 
 /// Most queued outbound replies/refusals waiting for control-stream space.
 const MAX_OUTGOING_RESPONSES: usize = 2;
@@ -45,97 +44,8 @@ pub enum RemoteMeterError {
     Closed,
 }
 
-struct PendingClient {
-    id: u32,
-    prefix: String,
-    cursor: Option<String>,
-    limit: u16,
-    reply: oneshot::Sender<Result<RemoteMeterReply, RemoteMeterError>>,
-}
-
-struct SharedState {
-    next_id: u32,
-    queued: Option<PendingClient>,
-    in_flight: Option<oneshot::Sender<Result<RemoteMeterReply, RemoteMeterError>>>,
-    closed: bool,
-}
-
-impl Default for SharedState {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            queued: None,
-            in_flight: None,
-            closed: false,
-        }
-    }
-}
-
-/// Shared service-to-runtime handle for remote CSR meter reads (at most one
-/// read in flight per session).
-#[derive(Default)]
-pub(super) struct Shared {
-    state: Mutex<SharedState>,
-}
-
-impl Shared {
-    /// Queue one remote read; returns `Busy` when one is already pending.
-    pub(super) fn request(
-        &self,
-        prefix: String,
-        cursor: Option<String>,
-        limit: u16,
-    ) -> Result<oneshot::Receiver<Result<RemoteMeterReply, RemoteMeterError>>, RemoteMeterError>
-    {
-        let Ok(mut state) = self.state.lock() else {
-            return Err(RemoteMeterError::Closed);
-        };
-        if state.closed {
-            return Err(RemoteMeterError::Closed);
-        }
-        if state.queued.is_some() || state.in_flight.is_some() {
-            return Err(RemoteMeterError::Busy);
-        }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1).max(1);
-        let (tx, rx) = oneshot::channel();
-        state.queued = Some(PendingClient {
-            id,
-            prefix,
-            cursor,
-            limit,
-            reply: tx,
-        });
-        Ok(rx)
-    }
-
-    fn take_queued(&self) -> Option<(u32, String, Option<String>, u16)> {
-        let mut state = self.state.lock().ok()?;
-        let pending = state.queued.take()?;
-        state.in_flight = Some(pending.reply);
-        Some((pending.id, pending.prefix, pending.cursor, pending.limit))
-    }
-
-    fn finish(&self, result: Result<RemoteMeterReply, RemoteMeterError>) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(sender) = state.in_flight.take()
-        {
-            let _sent = sender.send(result);
-        }
-    }
-
-    pub(super) fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            if let Some(queued) = state.queued.take() {
-                let _sent = queued.reply.send(Err(RemoteMeterError::Closed));
-            }
-            if let Some(sender) = state.in_flight.take() {
-                let _sent = sender.send(Err(RemoteMeterError::Closed));
-            }
-        }
-    }
-}
+pub(super) type Shared =
+    super::command_slot::Slot<(String, Option<String>, u16), RemoteMeterReply, RemoteMeterError>;
 
 struct ActiveRequest {
     id: u32,
@@ -230,7 +140,7 @@ impl super::Driver {
 
         if port.active.is_none()
             && let Some(shared) = port.shared.clone()
-            && let Some((id, prefix, cursor, limit)) = shared.take_queued()
+            && let Some((id, (prefix, cursor, limit))) = shared.take_queued()
         {
             let now_ms = now / 1000;
             if !port.outbound_gate.admit(now_ms) {

@@ -464,9 +464,18 @@ pub(super) enum Command {
 pub fn common_channel() -> (CommonControlHandle, CommonControlRequests) {
     let (sender, receiver) = mpsc::channel(1);
     let tests = std::sync::Arc::new(super::tunnel_tests::Shared::default());
-    let meters = std::sync::Arc::new(super::remote_meters::Shared::default());
-    let rate_budget = std::sync::Arc::new(super::rate_budget::Shared::default());
-    let carrier_switch = std::sync::Arc::new(super::carrier_switch::Shared::default());
+    let meters = std::sync::Arc::new(super::remote_meters::Shared::new(
+        RemoteMeterError::Busy,
+        RemoteMeterError::Closed,
+    ));
+    let rate_budget = std::sync::Arc::new(super::rate_budget::Shared::new(
+        RateBudgetError::Busy,
+        RateBudgetError::Closed,
+    ));
+    let carrier_switch = std::sync::Arc::new(super::carrier_switch::Shared::new(
+        CarrierSwitchError::Busy,
+        CarrierSwitchError::Closed,
+    ));
     (
         CommonControlHandle(
             sender,
@@ -541,7 +550,7 @@ impl CommonControlHandle {
         limit: u16,
     ) -> Result<super::remote_meters::RemoteMeterReply, super::remote_meters::RemoteMeterError>
     {
-        let receiver = self.2.request(prefix, cursor, limit)?;
+        let receiver = self.2.request((prefix, cursor, limit))?;
         // A full channel already holds a request that wakes the loop.
         let _ = self.0.try_send(Command::MetersWake);
         receiver
@@ -555,7 +564,12 @@ impl CommonControlHandle {
         send_rate: u64,
         receive_rate: u64,
     ) -> Result<(u64, u64), super::rate_budget::RateBudgetError> {
-        let receiver = self.3.request(send_rate, receive_rate)?;
+        if !super::rate_budget::valid_rate(send_rate)
+            || !super::rate_budget::valid_rate(receive_rate)
+        {
+            return Err(RateBudgetError::InvalidRate);
+        }
+        let receiver = self.3.request((send_rate, receive_rate))?;
         let _ = self.0.try_send(Command::RateBudgetWake);
         receiver
             .await

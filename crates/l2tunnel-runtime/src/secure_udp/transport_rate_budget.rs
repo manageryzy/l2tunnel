@@ -7,9 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex};
-
-use tokio::sync::oneshot;
+use std::sync::Arc;
 
 /// Minimum live speed budget per direction: 1 Mbit/s (`125_000` bytes/s).
 pub const MIN_RATE_BYTES_PER_SEC: u64 = 125_000;
@@ -101,97 +99,7 @@ impl WireFrame {
     }
 }
 
-type Outcome = Result<(u64, u64), RateBudgetError>;
-
-struct Pending {
-    id: u32,
-    send_rate: u64,
-    receive_rate: u64,
-    reply: oneshot::Sender<Outcome>,
-}
-
-struct SharedState {
-    next_id: u32,
-    queued: Option<Pending>,
-    in_flight: Option<oneshot::Sender<Outcome>>,
-    closed: bool,
-}
-
-impl Default for SharedState {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            queued: None,
-            in_flight: None,
-            closed: false,
-        }
-    }
-}
-
-/// Shared service-to-runtime handle for live speed-budget updates (at most one
-/// update in flight per session).
-#[derive(Default)]
-pub(super) struct Shared {
-    state: Mutex<SharedState>,
-}
-
-impl Shared {
-    pub(super) fn request(
-        &self,
-        send_rate: u64,
-        receive_rate: u64,
-    ) -> Result<oneshot::Receiver<Outcome>, RateBudgetError> {
-        if !valid_rate(send_rate) || !valid_rate(receive_rate) {
-            return Err(RateBudgetError::InvalidRate);
-        }
-        let Ok(mut state) = self.state.lock() else {
-            return Err(RateBudgetError::Closed);
-        };
-        if state.closed {
-            return Err(RateBudgetError::Closed);
-        }
-        if state.queued.is_some() || state.in_flight.is_some() {
-            return Err(RateBudgetError::Busy);
-        }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1).max(1);
-        let (tx, rx) = oneshot::channel();
-        state.queued = Some(Pending {
-            id,
-            send_rate,
-            receive_rate,
-            reply: tx,
-        });
-        Ok(rx)
-    }
-
-    fn take_queued(&self) -> Option<(u32, u64, u64)> {
-        let mut state = self.state.lock().ok()?;
-        let pending = state.queued.take()?;
-        state.in_flight = Some(pending.reply);
-        Some((pending.id, pending.send_rate, pending.receive_rate))
-    }
-
-    fn finish(&self, result: Result<(u64, u64), RateBudgetError>) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(sender) = state.in_flight.take()
-        {
-            let _sent = sender.send(result);
-        }
-    }
-
-    pub(super) fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            if let Some(queued) = state.queued.take() {
-                let _sent = queued.reply.send(Err(RateBudgetError::Closed));
-            }
-            if let Some(sender) = state.in_flight.take() {
-                let _sent = sender.send(Err(RateBudgetError::Closed));
-            }
-        }
-    }
-}
+pub(super) type Shared = super::command_slot::Slot<(u64, u64), (u64, u64), RateBudgetError>;
 
 struct ActiveRequest {
     id: u32,
@@ -317,7 +225,7 @@ impl super::Driver {
 
         if port.active.is_none()
             && let Some(shared) = port.shared.clone()
-            && let Some((id, send_rate, receive_rate)) = shared.take_queued()
+            && let Some((id, (send_rate, receive_rate))) = shared.take_queued()
         {
             let frame = WireFrame {
                 kind: KIND_REQUEST,

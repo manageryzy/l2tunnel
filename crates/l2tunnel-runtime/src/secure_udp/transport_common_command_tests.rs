@@ -52,3 +52,48 @@ fn common_requests_after_setup_cancellation_are_immediately_closed() {
         Poll::Ready(Err(CarrierSwitchError::Closed))
     ));
 }
+
+#[tokio::test]
+async fn common_requests_keep_independent_ids_and_service_errors() -> Result<(), &'static str> {
+    use std::task::{Context, Waker};
+    let (handle, requests) = common_channel();
+    let mut cx = Context::from_waker(Waker::noop());
+    let rate = MIN_RATE_BYTES_PER_SEC;
+    assert_eq!(
+        handle.set_rate_budget(0, rate).await,
+        Err(RateBudgetError::InvalidRate)
+    );
+    let mut rates = std::pin::pin!(handle.set_rate_budget(rate, rate + 1));
+    let mut meters = std::pin::pin!(handle.meters_remote_read("rx".into(), None, 7));
+    let mut carrier = std::pin::pin!(handle.switch_carrier(CarrierTarget::UdpMediaLike));
+    assert!(rates.as_mut().poll(&mut cx).is_pending());
+    assert!(meters.as_mut().poll(&mut cx).is_pending());
+    assert!(carrier.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        handle.set_rate_budget(rate, rate).await,
+        Err(RateBudgetError::Busy)
+    );
+    assert_eq!(requests.4.take_queued(), Some((1, (rate, rate + 1))));
+    assert_eq!(requests.3.take_queued(), Some((1, ("rx".into(), None, 7))));
+    assert_eq!(
+        requests.5.take_queued(),
+        Some((1, CarrierTarget::UdpMediaLike))
+    );
+    requests.4.finish(Ok((rate, rate + 1)));
+    requests.3.finish(Err(RemoteMeterError::Malformed));
+    requests
+        .5
+        .finish(Err(CarrierSwitchError::UnsupportedCarrier));
+    assert_eq!(rates.await, Ok((rate, rate + 1)));
+    assert!(matches!(meters.await, Err(RemoteMeterError::Malformed)));
+    assert!(matches!(
+        carrier.await,
+        Err(CarrierSwitchError::UnsupportedCarrier)
+    ));
+    let mut next = std::pin::pin!(handle.set_rate_budget(rate, rate));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(requests.4.take_queued(), Some((2, (rate, rate))));
+    drop(requests);
+    assert_eq!(next.await, Err(RateBudgetError::Closed));
+    Ok(())
+}

@@ -1146,6 +1146,21 @@ paths remain idempotent. The two deterministic first-poll and cancellation
 cases passed after the change, including a full wake channel. Runtime
 all-target all-feature Clippy passed with warnings denied.
 
+#### One bounded request per Common service, 2026-12-13
+
+Phases 3 and 4, FIX-12 / FIX-07. Meter reads, rate updates and carrier
+switches use separate instances of the same [command slot](../crates/l2tunnel-runtime/src/secure_udp/transport_command_slot.rs).
+Each keeps a single queued or in-flight reply, its own nonzero wrapping
+sequence, typed Busy and Closed results and an idempotent close. Waiter
+cancellation cannot release work already admitted. Validation, wire
+correlation and deadlines remain with each service. Replies wake callers
+after the slot lock is released.
+
+Five Linux cases passed covering queued and in-flight closure, early and
+duplicate completion, a dropped waiter, ID wrap, independent service IDs,
+typed failures, invalid rates and a full wake channel. Runtime all-target
+all-feature Clippy passed with warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
