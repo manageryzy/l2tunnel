@@ -1490,6 +1490,23 @@ warnings denied before adding the Credit test. See `red-debit12.log`,
 `green12b.log`, `clippy12.log` and the five passing cases in
 `red-recv12.log`. The separate receive quota case failed there.
 
+#### Common UDP receive quota, 2026-12-13
+
+Phases 1 and 4, FIX-07 / CH-05. At `13ca0d7` a single receive slot
+consumed two short wrapped datagrams and returned the third. Both
+readiness paths had unbounded discard loops. The [UDP adapter](../crates/l2tunnel-runtime/src/secure_udp/transport/carrier/udp.rs)
+now reads one datagram per successful call. The driver counts empty
+and malformed UDP inputs as rejected before decoding and applies the
+normal per-packet work and deadline checks. A kernel peek can still
+precede Tokio readiness. Read and write share checked scratch sizing.
+
+The [loopback case](../crates/l2tunnel-runtime/src/secure_udp/transport/carrier/tests.rs)
+failed before the change and passed on both paths afterward. Eleven
+focused debug tests passed, along with strict Linux runtime Clippy and
+offline Rust checks for Windows GNU x86-64 and Android arm64. See
+`red-recv12.log`, `green-recv12.log`, `clippy-recv12.log` and
+`targets-final12.log`. These builds do not exercise native devices.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

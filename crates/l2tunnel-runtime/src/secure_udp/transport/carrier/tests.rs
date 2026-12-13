@@ -53,6 +53,38 @@ async fn sockets() -> io::Result<(UdpSocket, UdpSocket)> {
 }
 
 #[tokio::test]
+async fn udp_receive_consumes_one_quota_slot_per_datagram() -> TestResult {
+    use security::udp_obfs::UdpObfs;
+    for peeked in [false, true] {
+        let (a, b) = sockets().await?;
+        let wrapper = std::sync::Arc::new(UdpObfs::new(&[7; 32])?);
+        let valid = wrapper.seal_vec([5; 8], b"test record")?;
+        let until = Instant::now() + Duration::from_secs(1);
+        for bytes in [b"".as_slice(), &[0; 8], valid.as_slice()] {
+            timeout_at(until, a.send(bytes)).await??;
+        }
+        timeout_at(until, b.readable()).await??;
+        let mut owner: IoOwner = IoOwner::from_udp(b, Some(wrapper));
+        let mut observed = peeked;
+        let mut output = [0; 128];
+        for expected in [b"".as_slice(), b"", b"test record"] {
+            let (bytes, received, framing) = owner
+                .receive_after_selection(&mut output, &mut observed)
+                .await?;
+            assert_eq!(&output[..bytes], expected);
+            assert!(received.is_none() && framing.is_none());
+            assert_eq!(observed, peeked);
+        }
+        assert!(
+            matches!(owner.receive_after_selection(&mut output, &mut observed).await,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert!(!observed);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn udp_receipt_matches_socket_payload_and_retains_record_length() -> TestResult {
     use security::udp_obfs::UdpObfs;
     for wrapped in [false, true] {

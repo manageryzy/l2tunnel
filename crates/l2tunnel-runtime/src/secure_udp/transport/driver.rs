@@ -450,7 +450,10 @@ where
                                         }
                                         break;
                                     }
-                                    if length > driver.cover.limits().max_packet_bytes {
+                                    if length > driver.cover.limits().max_packet_bytes
+                                        || (length == 0
+                                            && matches!(socket, carrier::IoOwner::Udp(_)))
+                                    {
                                         driver.counters.received_packets =
                                             driver.counters.received_packets.saturating_add(1);
                                         driver.counters.rejected_packets =

@@ -82,105 +82,10 @@ impl Plan {
         self.capacity
     }
 }
-/// Bare UDP socket paired with its cached IP+UDP wire header overhead (`28` IPv4 / `48` IPv6)
-/// so the send hot path never invokes `getsockname()` per datagram, plus optional full-packet
-/// [`security::udp_obfs::UdpObfs`] masking.
-pub(super) struct UdpIo {
-    socket: tokio::net::UdpSocket,
-    ip_overhead: Option<usize>,
-    obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
-    obfs_buf: Vec<u8>,
-}
-impl UdpIo {
-    pub(super) fn new(socket: tokio::net::UdpSocket) -> Self {
-        Self::new_with_obfs(socket, None)
-    }
-    pub(super) fn new_with_obfs(
-        socket: tokio::net::UdpSocket,
-        obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
-    ) -> Self {
-        let ip_overhead = socket
-            .local_addr()
-            .ok()
-            .map(|addr| if addr.is_ipv6() { 48 } else { 28 });
-        let obfs_buf = if obfs.is_some() {
-            vec![0u8; 4096]
-        } else {
-            Vec::new()
-        };
-        Self {
-            socket,
-            ip_overhead,
-            obfs,
-            obfs_buf,
-        }
-    }
-    pub(super) fn obfs_clone(&self) -> Option<std::sync::Arc<security::udp_obfs::UdpObfs>> {
-        self.obfs.clone()
-    }
-    // Share the socket for credit sampling while the writer exclusively
-    // borrows the existing scratch buffer. Each call submits one datagram.
-    pub(super) fn sender(
-        &mut self,
-    ) -> (
-        &tokio::net::UdpSocket,
-        impl FnMut(&[u8]) -> io::Result<UdpWrite> + '_,
-    ) {
-        let raw = &self.socket;
-        let obfs = self.obfs.as_deref();
-        let scratch = &mut self.obfs_buf;
-        (raw, move |record: &[u8]| {
-            let datagram = if let Some(obfs) = obfs {
-                let len = security::udp_obfs::OBFS_SALT_BYTES
-                    .checked_add(record.len())
-                    .ok_or_else(exhausted)?;
-                if scratch.len() < len {
-                    scratch
-                        .try_reserve_exact(len - scratch.len())
-                        .map_err(io::Error::other)?;
-                    scratch.resize(len, 0);
-                }
-                let mut salt = [0; security::udp_obfs::OBFS_SALT_BYTES];
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
-                    .map_err(|_| io::Error::other("system randomness unavailable"))?;
-                let sealed = obfs
-                    .seal(salt, record, &mut scratch[..len])
-                    .map_err(|e| io::Error::other(format!("udp-obfs seal: {e}")))?;
-                &scratch[..sealed]
-            } else {
-                record
-            };
-            let udp_bytes = try_send_udp(raw, datagram)?;
-            if udp_bytes != datagram.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "partial UDP datagram handoff",
-                ));
-            }
-            Ok(UdpWrite {
-                record_bytes: record.len(),
-                udp_bytes,
-            })
-        })
-    }
-    pub(super) fn ip_overhead(&self) -> io::Result<usize> {
-        if let Some(overhead) = self.ip_overhead {
-            Ok(overhead)
-        } else {
-            Ok(if self.socket.local_addr()?.is_ipv6() {
-                48
-            } else {
-                28
-            })
-        }
-    }
-}
-impl std::ops::Deref for UdpIo {
-    type Target = tokio::net::UdpSocket;
-    fn deref(&self) -> &Self::Target {
-        &self.socket
-    }
-}
+mod udp;
+use udp::udp_write;
+pub(super) use udp::{UdpIo, UdpWrite};
+
 /// Sole real socket owner. Carrier-only backing does not enlarge bare-UDP frames.
 pub(super) enum IoOwner<R: RawBacking = NoRaw> {
     Udp(UdpIo),
@@ -692,41 +597,11 @@ impl<R: RawBacking> IoOwner<R> {
         observed_udp: &mut bool,
     ) -> io::Result<(usize, Option<Instant>, Option<InputFraming>)> {
         if *observed_udp && let Self::Udp(socket) = self {
-            if let Some(obfs) = socket.obfs.as_ref() {
-                let need = output
-                    .len()
-                    .saturating_add(security::udp_obfs::OBFS_SALT_BYTES);
-                if socket.obfs_buf.len() < need {
-                    socket.obfs_buf.resize(need, 0);
-                }
-                let raw = socket2::SockRef::from(&socket.socket);
-                loop {
-                    match std::io::Read::read(&mut &*raw, &mut socket.obfs_buf[..need]) {
-                        Ok(length) => {
-                            if let Ok(plain_len) = obfs.open(&socket.obfs_buf[..length], output) {
-                                return Ok((plain_len, None, None));
-                            }
-                            // Discard truncated/unauthenticated datagrams without replying.
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            *observed_udp = false;
-                            break;
-                        }
-                        Err(error) => {
-                            *observed_udp = false;
-                            return Err(error);
-                        }
-                    }
-                }
-            } else {
-                let raw = socket2::SockRef::from(&**socket);
-                match std::io::Read::read(&mut &*raw, output) {
-                    Ok(length) => return Ok((length, None, None)),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        *observed_udp = false;
-                    }
-                    Err(error) => {
-                        *observed_udp = false;
+            match socket.receive_one(output, true) {
+                Ok(length) => return Ok((length, None, None)),
+                Err(error) => {
+                    *observed_udp = false;
+                    if error.kind() != io::ErrorKind::WouldBlock {
                         return Err(error);
                     }
                 }
@@ -757,24 +632,7 @@ impl<R: RawBacking> IoOwner<R> {
     }
     pub(super) fn try_receive(&mut self, output: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Udp(socket) => {
-                let Some(obfs) = socket.obfs.as_ref() else {
-                    return socket.socket.try_recv(output);
-                };
-                let need = output
-                    .len()
-                    .saturating_add(security::udp_obfs::OBFS_SALT_BYTES);
-                if socket.obfs_buf.len() < need {
-                    socket.obfs_buf.resize(need, 0);
-                }
-                loop {
-                    let n = socket.socket.try_recv(&mut socket.obfs_buf[..need])?;
-                    if let Ok(plain_len) = obfs.open(&socket.obfs_buf[..n], output) {
-                        return Ok(plain_len);
-                    }
-                    // Silently discard truncated/invalid datagrams without replying.
-                }
-            }
+            Self::Udp(socket) => socket.receive_one(output, false),
             Self::Maintained(values) => values[0].receive(output).map(|(bytes, _, _)| bytes),
             Self::Raw(values) => values[0].try_receive(output).map(|(bytes, _)| bytes),
             Self::Carrier(values) => {
@@ -938,57 +796,6 @@ fn complete(result: Result<SendReceipt, SendFailure>) -> io::Result<SendProgress
         Err(SendFailure::Io(error)) => Err(error),
         Err(SendFailure::Ticket) => Err(protocol("original carrier ticket refused")),
     }
-}
-/// One socket acceptance. A wrapped datagram includes bytes outside the record.
-pub(super) struct UdpWrite {
-    pub(super) record_bytes: usize,
-    udp_bytes: usize,
-}
-
-impl UdpWrite {
-    #[cfg(test)]
-    pub(super) fn plain(bytes: usize) -> Self {
-        Self {
-            record_bytes: bytes,
-            udp_bytes: bytes,
-        }
-    }
-
-    fn ip_bytes(&self, overhead: usize) -> io::Result<usize> {
-        self.udp_bytes.checked_add(overhead).ok_or_else(exhausted)
-    }
-
-    pub(super) fn observe(&self, counters: &mut Counters, overhead: usize) -> io::Result<usize> {
-        let bytes = self.ip_bytes(overhead)?;
-        counters.socket_accepted_packets = counters.socket_accepted_packets.saturating_add(1);
-        counters.socket_accepted_ip_bytes = counters
-            .socket_accepted_ip_bytes
-            .saturating_add(bytes as u64);
-        Ok(bytes)
-    }
-}
-
-fn udp_write(socket: &mut UdpIo, bytes: &[u8], deadline: Instant) -> io::Result<SendProgress> {
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    let overhead = socket.ip_overhead()?;
-    let (_, mut send) = socket.sender();
-    let write = send(bytes)?;
-    let accepted_at = Instant::now();
-    let ip_bytes = write.ip_bytes(overhead)?;
-    Ok(SendProgress::Whole {
-        receipt: AcceptedReceipt {
-            record_bytes: write.record_bytes,
-            udp_bytes: Some(write.udp_bytes),
-            charged_bytes: ip_bytes,
-            socket_ip_bytes: Some(ip_bytes),
-            boundary: super::super::SendBoundary::SocketAccepted,
-            accepted_at,
-            deadline,
-        },
-        late: accepted_at >= deadline,
-    })
 }
 fn buffer(bytes: usize) -> io::Result<Vec<u8>> {
     let mut result = Vec::new();
