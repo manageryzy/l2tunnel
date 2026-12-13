@@ -19,6 +19,9 @@ pub(in crate::hub) struct ClientSetup {
 }
 
 pub(in crate::hub) struct Established {
+    pub(super) layer: PacketLayer,
+    pub(super) remote: SocketAddr,
+    pub(super) carrier: ActiveCarrier,
     pub assigned: AssignedDebugInfo,
     pub pipeline: HubSessionPipeline,
     pub crypto: HubDataCrypto,
@@ -264,6 +267,9 @@ impl Exchange {
             HubDataCrypto::from_root(&mut root, transcript::protection(self.carrier, negotiated))?;
         let pipeline = HubSessionPipeline::new_with_role(self.layer, negotiated, 0, true, 0)?;
         Ok(Established {
+            layer: self.layer,
+            remote: self.remote,
+            carrier: self.carrier,
             assigned,
             pipeline,
             crypto,

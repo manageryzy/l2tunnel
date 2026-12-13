@@ -29,7 +29,6 @@ where
     S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
 {
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let layer = setup.layer;
     let overall_deadline = setup.budget.end;
     let client_cid = u64::from_be_bytes(random_bytes::<8>()?).max(1);
     let client_ssrc = u32::from_be_bytes(random_bytes::<4>()?).max(1);
@@ -176,11 +175,7 @@ where
     // Stage 2: C_CONF -> S_CONF with bounded deadline-driven retries (recovers dropped C_CONF or S_CONF).
     let mut cconf_attempts: u32 = 0;
     let mut retry_delay = HUB_UDP_RETRY_INITIAL;
-    let Established {
-        assigned,
-        mut pipeline,
-        crypto,
-    } = 'sconf_exchange: loop {
+    let established = 'sconf_exchange: loop {
         let now = Instant::now();
         if now >= overall_deadline {
             return Err(io::Error::new(
@@ -228,15 +223,10 @@ where
         retry_delay = retry_delay.saturating_mul(2).min(HUB_UDP_RETRY_MAX);
     };
 
-    let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    let task_telemetry = telemetry.clone();
-    let server_cid = assigned.assigned_cid.0;
-    let server_ssrc = assigned.assigned_ssrc.0;
+    let server_cid = established.assigned.assigned_cid.0;
+    let server_ssrc = established.assigned.assigned_ssrc.0;
 
-    let task = tokio::spawn(async move {
+    established.launch(move |lane| async move {
         let _ = session_runner::run_udp_client_session_with_sender(
             socket,
             remote,
@@ -244,29 +234,17 @@ where
             client_cid,
             server_cid,
             server_ssrc,
-            pipeline,
-            crypto,
-            vport,
+            lane.pipeline,
+            lane.crypto,
+            lane.vport,
             |app, lcid, pcid, ssrc_val| cover_for_session(app, lcid, pcid, ssrc_val, ssrc_val).ok(),
             protect_socket,
             send_wire,
             recovery_cfg,
-            task_telemetry,
-            cmd_rx,
-            shutdown_rx,
+            lane.telemetry,
+            lane.commands,
+            lane.shutdown,
         )
         .await;
-    });
-
-    Ok(HubClient::from_parts(
-        assigned,
-        port_handle,
-        active_carrier_for_appearance(appearance),
-        remote,
-        telemetry,
-        cmd_tx,
-        true,
-        shutdown_tx,
-        task,
-    ))
+    })
 }

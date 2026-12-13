@@ -10,7 +10,9 @@ and the v1 handshake unchanged.
 The [client-core inventory](../../crates/l2tunnel-client-core/src/carriers.rs)
 checks these rows against the profile identifiers, Hub certificate requirements
 and live targets. Live means an active client may request that cover on a
-compatible UDP control lane. Hub requires a negotiated v2 session. Common can
+compatible UDP control lane. Hub requires a negotiated v2 session with
+ordinary UDP on the primary lane. OpenVPN-like and UDP-obfs support socket
+roaming, but changing their framing requires a new connection. Common can
 retain an existing UDP obfuscation layer across a cover change. Changing the
 obfuscation layer itself requires reconnecting. Server roles cannot initiate.
 
@@ -43,6 +45,11 @@ Daemon preflight builds both requested lanes before attachment, including
 any certificate, key and HTTPS path requirements on the second lane.
 Android supports one protected Hub connection. Hub has no local SOCKS
 listener. Use the Common proxy profile for that operation.
+
+One client setup deadline covers socket creation, outer authentication
+and the full Hub confirmation exchange. For paired sessions both lanes
+share the shorter configured timeout from the start of the call.
+Cancelling setup after the first lane connects requests its shutdown.
 
 ## Key Capabilities
 

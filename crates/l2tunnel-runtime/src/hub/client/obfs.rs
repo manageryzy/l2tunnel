@@ -13,7 +13,6 @@ pub(super) async fn connect_hub_udp_obfs(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?,
     );
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let layer = setup.layer;
     let overall_deadline = setup.budget.end;
     let (mut exchange, m1_body) = setup.datagram(None)?;
     const RETRY_INITIAL: Duration = Duration::from_millis(250);
@@ -57,11 +56,7 @@ pub(super) async fn connect_hub_udp_obfs(
     };
 
     retry_delay = RETRY_INITIAL;
-    let Established {
-        assigned,
-        mut pipeline,
-        crypto,
-    } = 'sconf_exchange: loop {
+    let established = 'sconf_exchange: loop {
         if Instant::now() >= overall_deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -95,39 +90,22 @@ pub(super) async fn connect_hub_udp_obfs(
         retry_delay = retry_delay.saturating_mul(2).min(RETRY_MAX);
     };
 
-    let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    let task_telemetry = telemetry.clone();
-    let server_cid = assigned.assigned_cid.0;
+    let server_cid = established.assigned.assigned_cid.0;
 
-    let task = tokio::spawn(async move {
+    established.launch(move |lane| async move {
         session_runner::run_udp_obfs_client_session(
             socket,
             remote,
             obfs,
             server_cid,
-            pipeline,
-            crypto,
-            vport,
+            lane.pipeline,
+            lane.crypto,
+            lane.vport,
             protect_socket,
-            task_telemetry,
-            cmd_rx,
-            shutdown_rx,
+            lane.telemetry,
+            lane.commands,
+            lane.shutdown,
         )
         .await;
-    });
-
-    Ok(HubClient::from_parts(
-        assigned,
-        port_handle,
-        ActiveCarrier::UdpObfs,
-        remote,
-        telemetry,
-        cmd_tx,
-        true,
-        shutdown_tx,
-        task,
-    ))
+    })
 }

@@ -8,7 +8,6 @@ pub(super) async fn connect_hub_openvpn(
     remote: SocketAddr,
 ) -> io::Result<HubClient> {
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let layer = setup.layer;
     let overall_deadline = setup.budget.end;
     let client_sid = random_bytes::<8>()?;
 
@@ -147,11 +146,7 @@ pub(super) async fn connect_hub_openvpn(
 
     let mut cconf_attempts = 0u32;
     let mut retry_delay = HUB_OVPN_RETRY_INITIAL;
-    let Established {
-        assigned,
-        mut pipeline,
-        crypto,
-    } = 'sconf_exchange: loop {
+    let established = 'sconf_exchange: loop {
         if Instant::now() >= overall_deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -190,38 +185,21 @@ pub(super) async fn connect_hub_openvpn(
         retry_delay = retry_delay.saturating_mul(2).min(HUB_OVPN_RETRY_MAX);
     };
 
-    let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    let task_telemetry = telemetry.clone();
-    let peer_id24 = openvpn_carrier::ovpn_peer_id24(assigned.assigned_ssrc.0);
+    let peer_id24 = openvpn_carrier::ovpn_peer_id24(established.assigned.assigned_ssrc.0);
 
-    let task = tokio::spawn(async move {
+    established.launch(move |lane| async move {
         session_runner::run_openvpn_client_session(
             socket,
             remote,
             peer_id24,
-            pipeline,
-            crypto,
-            vport,
+            lane.pipeline,
+            lane.crypto,
+            lane.vport,
             protect_socket,
-            task_telemetry,
-            cmd_rx,
-            shutdown_rx,
+            lane.telemetry,
+            lane.commands,
+            lane.shutdown,
         )
         .await;
-    });
-
-    Ok(HubClient::from_parts(
-        assigned,
-        port_handle,
-        ActiveCarrier::OpenVpnLike,
-        remote,
-        telemetry,
-        cmd_tx,
-        true,
-        shutdown_tx,
-        task,
-    ))
+    })
 }

@@ -8,14 +8,10 @@
 //! for ACK-independent Fake TCP Swift FEC/ARQ/LZ4/jumbo MTU transport!
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::hub::client::Established;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::raw_carrier::{HubRawSocket, encode_fake_tcp_ack, parse_ipv4_tcp};
 use crate::hub::server::admission::Admission;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::hub::session_runner::{self, HubClientCommand, SharedPeerTelemetry};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::hub::virtual_port::virtual_port_pair;
+use crate::hub::session_runner;
 use crate::hub::{HubClient, client::ClientSetup};
 use l2tunnel_auth::{ClientTls, ServerTls};
 use std::io;
@@ -568,15 +564,10 @@ pub(super) async fn connect_hub_raw_packet(
         let _ = driver.run().await;
     });
 
-    let layer = setup.layer;
     setup.clamp_mtu(observed_route_mtu);
     let mut tls_io = setup.authenticate(stream, &tls, server_name).await?;
     let session_id = SessionId(tls_io.info().session_id);
-    let Established {
-        assigned,
-        mut pipeline,
-        crypto,
-    } = setup.stream(&mut tls_io, session_id).await?;
+    let established = setup.stream(&mut tls_io, session_id).await?;
 
     // Allow the userspace TCP engine to flush its ACK of S_CONF, then emit one
     // redundant RFC 793 bare ACK on entry to packet phase so lossy links still
@@ -592,47 +583,30 @@ pub(super) async fn connect_hub_raw_packet(
     if encode_fake_tcp_ack(local_v4, remote_v4, 1, seq, ack, &mut handoff_ack).is_ok() {
         let _ = raw_sock.send_to(&handoff_ack, remote_v4);
     }
-    let (vport, port_handle) = virtual_port_pair(layer, crate::hub::HUB_PORT_QUEUE_CAPACITY)?;
-    let deliver = vport.client_delivery();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    let task_telemetry = telemetry.clone();
     let send_sock = Arc::clone(&raw_sock);
-
-    let task = tokio::spawn(async move {
+    established.launch_with_shutdown((shutdown_tx, shutdown_rx), move |lane| async move {
+        let deliver = lane.vport.client_delivery();
         session_runner::run_fake_tcp_packet_session(
             local_v4,
             remote_v4,
             seq,
             ack,
             tls_like_cover,
-            pipeline,
-            crypto,
-            vport,
+            lane.pipeline,
+            lane.crypto,
+            lane.vport,
             pkt_rx,
             move |pkt| send_sock.send_to(pkt, remote_v4).map(|_| ()),
             deliver,
-            task_telemetry,
-            Some(cmd_rx),
-            shutdown_rx,
+            lane.telemetry,
+            Some(lane.commands),
+            lane.shutdown,
             None,
             None,
         )
         .await;
         workers.shutdown().await;
-    });
-
-    Ok(HubClient::from_parts(
-        assigned,
-        port_handle,
-        l2tunnel_hub::ActiveCarrier::RawPacket,
-        remote,
-        telemetry,
-        cmd_tx,
-        false,
-        shutdown_tx,
-        task,
-    ))
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

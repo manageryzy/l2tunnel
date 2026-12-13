@@ -884,12 +884,9 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-recovery6
 ```
 
-The [Hub client](../crates/l2tunnel-runtime/src/hub/client.rs) still
-has eight initiator paths, including fragmented TCP/TLS and the raw
-bridge. The next phase 4 step is to share client setup and check that
-the direct and paired APIs respect a single setup deadline, including
-cleanup after an interrupted second lane. Preserve the socket protector,
-carrier-specific retries, assignment checks and legacy offers.
+At `1ac17a4` the [Hub client](../crates/l2tunnel-runtime/src/hub/client.rs)
+had eight initiator paths, including fragmented TCP/TLS and the raw
+bridge. The following phase 4 changes cover their setup and lifetime.
 
 #### Hub client setup lifetime, 2026-12-13
 
@@ -926,6 +923,22 @@ carrier-specific retries, assignment checks and legacy offers.
   warnings denied. Locked offline Cargo checks passed without warnings
   for Windows GNU x86-64 and Android arm64 after scoping the Unix field.
   These are compile checks only.
+
+* Phases 2 and 4, DGUI-14 / FIX-07 / FIX-12. One
+  [lane launcher](../crates/l2tunnel-runtime/src/hub/client/launch.rs)
+  now binds ports, telemetry, command queues and shutdown to the
+  authenticated carrier and assignment. Seven sites previously supplied
+  their own lane metadata and a separate UDP flag. Paired setup and
+  updates now share one cancellation guard. A Linux [client-core test](../crates/l2tunnel-client-core/src/hub_config/tests.rs)
+  reproduced four incorrectly enabled cover choices on each of
+  OpenVPN-like and UDP-obfs. The [operation](../crates/l2tunnel-runtime/src/hub/client_operations.rs)
+  and [API projection](../crates/l2tunnel-client-core/src/carriers.rs)
+  now require ordinary UDP on the negotiated primary lane. Socket
+  roaming remains available for all three UDP framings. All 11
+  Hub configuration tests including that regression,
+  three carrier inventory tests and 104 Hub runtime tests passed on
+  Linux. Both crates passed all-target all-feature Clippy with warnings
+  denied. Windows GNU x86-64 and Android arm64 compile checks passed.
 
 ## Handoff status
 

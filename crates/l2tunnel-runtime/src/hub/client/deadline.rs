@@ -66,12 +66,12 @@ fn expired() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Hub client setup deadline elapsed")
 }
 
-// A JoinHandle alone detaches its task if the pair future is cancelled.
-pub(super) struct PendingLane(Option<watch::Sender<bool>>);
+// Signal a lane that cannot stay active if a paired setup or update is cancelled.
+pub(in crate::hub) struct PendingLane(Option<watch::Sender<bool>>);
 
 impl PendingLane {
-    pub fn new(lane: &HubClient) -> Self {
-        Self(Some(lane.primary.shutdown_tx.clone()))
+    pub fn new(lane: &HubClientLaneMeta) -> Self {
+        Self(Some(lane.shutdown_tx.clone()))
     }
 
     pub fn commit(mut self) {

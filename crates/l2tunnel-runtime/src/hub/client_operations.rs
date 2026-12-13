@@ -67,17 +67,6 @@ impl std::error::Error for PartialLaneUpdate {
     }
 }
 
-// Dropping the caller after primary confirmation must not leave a known
-// divergent downlink running.
-struct PendingDownlink<'a>(Option<&'a HubClientLaneMeta>);
-impl Drop for PendingDownlink<'_> {
-    fn drop(&mut self) {
-        if let Some(lane) = self.0 {
-            let _ = lane.shutdown_tx.send(true);
-        }
-    }
-}
-
 impl HubClientLaneMeta {
     fn stopped(&self) -> bool {
         self.telemetry.termination().is_some()
@@ -113,10 +102,11 @@ impl HubClientControl {
         let Some(sec) = &self.secondary else {
             return Ok(primary);
         };
-        let mut guard = PendingDownlink(Some(sec));
+        // After primary confirmation, cancellation must stop a potentially divergent downlink.
+        let guard = client::PendingLane::new(sec);
         let downlink = match request(&sec.cmd_tx, until, make).await {
             Ok(value) if agrees(&primary, &value) => {
-                guard.0 = None;
+                guard.commit();
                 return Ok(primary);
             }
             Ok(_) => io::Error::new(io::ErrorKind::InvalidData, "lane settings disagree"),
@@ -316,10 +306,10 @@ impl HubClientControl {
         appearance: Appearance,
         timeout: Duration,
     ) -> io::Result<()> {
-        if !self.primary.is_udp {
+        if !self.is_bare_udp() || self.negotiated_profile().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "live cover switching requires UDP",
+                "live cover switching requires ordinary UDP and negotiated Hub v2",
             ));
         }
         self.control_request(timeout, |reply| HubClientCommand::SwitchUdpCover {

@@ -1177,3 +1177,76 @@ async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> i
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available() -> io::Result<()>
+{
+    use crate::carriers::CoverSession;
+    use l2tunnel_cover::Appearance;
+
+    let (dir, alice) = client_fixture("cover-framing")?;
+    let mut file = HubServerFileConfig::load(&alice.server_config)?;
+    file.udp_obfs_bind = Some("127.0.0.1:0".parse().map_err(io::Error::other)?);
+    file.udp_obfs_key_hex = Some("7a".repeat(32));
+    let (cfg, fabric) = file.build_runtime(&dir)?;
+    let server = HubServer::start(cfg, fabric).await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP"))?;
+    let obfs = server
+        .udp_obfs_addr()
+        .ok_or_else(|| io::Error::other("missing UDP-obfs"))?;
+    let mut observed = Vec::new();
+    for (name, remote) in [
+        ("quic-like", udp),
+        ("openvpn-like", udp),
+        ("udp-obfs", obfs),
+    ] {
+        let mut profile = HubClientFileConfig::load(&alice.client_config)?;
+        profile.carrier = name.into();
+        profile.remote = remote;
+        if name == "udp-obfs" {
+            profile.obfs_key_hex = file.udp_obfs_key_hex.clone();
+        }
+        let client = profile.connection_plan(&dir)?.connect().await?;
+        let control = client.control();
+        assert!(control.is_udp());
+        let scope = CoverSession::hub(Some(&control));
+        let count = scope.choices().iter().filter(|c| c.available).count();
+        // A zero budget distinguishes local refusal from a queued request.
+        let kind = control
+            .switch_udp_cover(Appearance::MediaLike, Duration::ZERO)
+            .await
+            .err()
+            .map(|e| e.kind());
+        observed.push((name, scope, count, kind));
+        client.close().await;
+    }
+    server.shutdown().await;
+    fs::remove_dir_all(dir)?;
+    assert_eq!(
+        observed,
+        [
+            (
+                "quic-like",
+                CoverSession::HubClient,
+                4,
+                Some(io::ErrorKind::TimedOut)
+            ),
+            (
+                "openvpn-like",
+                CoverSession::Reconnect,
+                0,
+                Some(io::ErrorKind::Unsupported)
+            ),
+            (
+                "udp-obfs",
+                CoverSession::Reconnect,
+                0,
+                Some(io::ErrorKind::Unsupported)
+            ),
+        ]
+    );
+    Ok(())
+}

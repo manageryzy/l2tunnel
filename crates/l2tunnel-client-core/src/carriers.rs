@@ -133,7 +133,7 @@ impl CoverSession {
             None => Self::Stopped,
             Some(c) if c.termination().is_some() => Self::Stopped,
             Some(c) if c.negotiated_profile().is_none() => Self::Legacy,
-            Some(c) if c.is_udp() => Self::HubClient,
+            Some(c) if c.is_bare_udp() => Self::HubClient,
             Some(_) => Self::Reconnect,
         }
     }

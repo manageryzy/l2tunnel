@@ -850,7 +850,6 @@ struct HubClientLaneMeta {
     ssrc: SessionSsrc,
     telemetry: SharedPeerTelemetry,
     cmd_tx: mpsc::Sender<HubClientCommand>,
-    is_udp: bool,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -980,14 +979,28 @@ impl HubClientControl {
         self.primary.telemetry.flow_recovery()
     }
 
-    /// Whether the primary session uses a UDP datagram carrier supporting cover/roam control.
+    /// Whether the primary carrier supports UDP socket roaming.
     pub const fn is_udp(&self) -> bool {
-        self.primary.is_udp
+        matches!(
+            HubLaneTransportChannel::default_for_carrier(self.primary.carrier),
+            HubLaneTransportChannel::UdpDatagram
+                | HubLaneTransportChannel::OpenVpnDatagram
+                | HubLaneTransportChannel::UdpObfsDatagram
+        )
+    }
+
+    /// Whether the primary socket uses ordinary UDP framing. Live cover
+    /// changes also require an active, negotiated Hub v2 session.
+    pub const fn is_bare_udp(&self) -> bool {
+        matches!(
+            HubLaneTransportChannel::default_for_carrier(self.primary.carrier),
+            HubLaneTransportChannel::UdpDatagram
+        )
     }
 
     /// Trigger a live UDP source-port rebind (NAT roam).
     pub async fn roam_udp_socket(&self, new_bind: SocketAddr) -> io::Result<()> {
-        if !self.primary.is_udp {
+        if !self.is_udp() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "roaming is only supported for UDP hub clients",

@@ -5,6 +5,7 @@ use super::*;
 mod deadline;
 mod handshake;
 mod https;
+mod launch;
 mod obfs;
 mod openvpn;
 mod quic;
@@ -12,8 +13,10 @@ mod socket;
 mod tls;
 mod udp;
 
-use deadline::{Budget, PendingLane};
-pub(super) use handshake::{ClientSetup, Established};
+use deadline::Budget;
+pub(super) use deadline::PendingLane;
+pub(super) use handshake::ClientSetup;
+use handshake::Established;
 use https::connect_hub_https;
 use obfs::connect_hub_udp_obfs;
 use openvpn::connect_hub_openvpn;
@@ -22,40 +25,6 @@ use tls::connect_hub_tcp;
 use udp::{connect_hub_udp, connect_hub_udp_inner};
 
 impl HubClient {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_parts(
-        assigned: AssignedDebugInfo,
-        port_handle: FabricPortHandle,
-        carrier: ActiveCarrier,
-        remote: SocketAddr,
-        telemetry: SharedPeerTelemetry,
-        cmd_tx: mpsc::Sender<HubClientCommand>,
-        is_udp: bool,
-        shutdown_tx: watch::Sender<bool>,
-        task: tokio::task::JoinHandle<()>,
-    ) -> Self {
-        let cid = assigned.assigned_cid;
-        let ssrc = assigned.assigned_ssrc;
-        Self {
-            assigned,
-            port_handle,
-            primary: HubClientLaneMeta {
-                update_lock: Arc::new(tokio::sync::Mutex::new(())),
-                carrier,
-                remote,
-                cid,
-                ssrc,
-                telemetry,
-                cmd_tx,
-                is_udp,
-                shutdown_tx,
-            },
-            secondary: None,
-            task,
-            secondary_task: None,
-        }
-    }
-
     /// Connect and authenticate to a multi-client [`HubServer`], returning the verified
     /// read-only [`AssignedDebugInfo`] (forced VNI, domain ID, VRF, IP, isolation).
     pub async fn connect(config: HubClientConfig) -> io::Result<Self> {
@@ -156,7 +125,7 @@ impl HubClient {
         let up_protector = ();
 
         let up_client = Self::open_lane(uplink, up_protector, budget).await?;
-        let up_pending = PendingLane::new(&up_client);
+        let up_pending = PendingLane::new(&up_client.primary);
         let dn_client = match Self::open_lane(downlink, protector, budget).await {
             Ok(c) => c,
             Err(err) => {
@@ -165,7 +134,7 @@ impl HubClient {
             }
         };
 
-        let dn_pending = PendingLane::new(&dn_client);
+        let dn_pending = PendingLane::new(&dn_client.primary);
         let up_role = up_client
             .assigned
             .negotiated

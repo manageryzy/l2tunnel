@@ -25,10 +25,8 @@ pub(super) async fn connect_hub_https(
     let (mut h2_io, info) = sess.into_full_stream()?;
     let session_id = SessionId(info.session_id);
 
-    setup.stream(&mut h2_io, session_id).await?.launch_stream(
-        layer,
-        remote,
-        ActiveCarrier::HttpsH2,
-        h2_io,
-    )
+    setup
+        .stream(&mut h2_io, session_id)
+        .await?
+        .launch_stream(h2_io)
 }

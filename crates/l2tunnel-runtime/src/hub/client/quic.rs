@@ -15,7 +15,6 @@ pub(super) async fn connect_hub_quic(
     apply_protector(&setup.protector, &std_sock)?;
     let endpoint = QuicClientEndpoint::from_std_socket(std_sock, &qcfg)
         .map_err(|e| io::Error::other(format!("hub QUIC client bind: {e}")))?;
-    let layer = setup.layer;
     let member = setup.member()?;
     let session_cfg = setup.session_config();
     let conn = endpoint
@@ -25,34 +24,25 @@ pub(super) async fn connect_hub_quic(
     let session_id = SessionId(conn.info().session_id);
     let (mut control, dg_tx, dg_rx) = conn.into_parts();
 
-    let Established {
-        assigned,
-        mut pipeline,
-        crypto,
-    } = setup.stream(&mut control, session_id).await?;
-    let negotiated = assigned.negotiated;
-    let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
-    let deliver = vport.client_delivery();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    let task_telemetry = telemetry.clone();
+    let established = setup.stream(&mut control, session_id).await?;
     let (ctrl_r, ctrl_w) = control.into_split();
 
-    let task = tokio::spawn(async move {
+    let negotiated = established.assigned.negotiated;
+    established.launch(move |lane| async move {
+        let deliver = lane.vport.client_delivery();
         if negotiated.is_some_and(|n| n.use_quic_datagram) {
             session_runner::run_quic_datagram_session(
                 ctrl_r,
                 ctrl_w,
                 dg_tx,
                 dg_rx,
-                pipeline,
-                crypto,
-                vport,
+                lane.pipeline,
+                lane.crypto,
+                lane.vport,
                 deliver,
-                task_telemetry,
-                Some(cmd_rx),
-                shutdown_rx,
+                lane.telemetry,
+                Some(lane.commands),
+                lane.shutdown,
                 None,
             )
             .await;
@@ -60,28 +50,16 @@ pub(super) async fn connect_hub_quic(
             session_runner::run_stream_session(
                 ctrl_r,
                 ctrl_w,
-                pipeline,
-                crypto,
-                vport,
+                lane.pipeline,
+                lane.crypto,
+                lane.vport,
                 deliver,
-                task_telemetry,
-                Some(cmd_rx),
-                shutdown_rx,
+                lane.telemetry,
+                Some(lane.commands),
+                lane.shutdown,
                 None,
             )
             .await;
         }
-    });
-
-    Ok(HubClient::from_parts(
-        assigned,
-        port_handle,
-        ActiveCarrier::Quic,
-        remote,
-        telemetry,
-        cmd_tx,
-        false,
-        shutdown_tx,
-        task,
-    ))
+    })
 }
