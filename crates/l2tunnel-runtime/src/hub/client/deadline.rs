@@ -1,0 +1,75 @@
+//! The deadline starts before socket creation and covers all requested lanes.
+
+use super::*;
+use tokio::time::{Instant as Clock, timeout_at};
+
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    pub end: Clock,
+}
+
+impl Budget {
+    pub fn new(timeout: Duration) -> io::Result<Self> {
+        let started = Clock::now();
+        let end = started
+            .checked_add(timeout)
+            .filter(|end| *end > started && u64::try_from(timeout.as_micros()).is_ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid Hub client setup timeout",
+                )
+            })?;
+        Ok(Self { end })
+    }
+
+    pub fn remaining(self) -> io::Result<Duration> {
+        self.end
+            .checked_duration_since(Clock::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(expired)
+    }
+
+    pub async fn connect(
+        self,
+        setup: impl Future<Output = io::Result<HubClient>>,
+    ) -> io::Result<HubClient> {
+        self.remaining()?;
+        let result = timeout_at(self.end, setup).await.map_err(|_| expired())?;
+        // A synchronous callback or a ready I/O future can finish after the timer.
+        if Clock::now() >= self.end {
+            match result {
+                Ok(client) => client.control().request_shutdown(),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+                Err(_) => {}
+            }
+            return Err(expired());
+        }
+        result
+    }
+}
+
+fn expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Hub client setup deadline elapsed")
+}
+
+// A JoinHandle alone detaches its task if the pair future is cancelled.
+pub(super) struct PendingLane(Option<watch::Sender<bool>>);
+
+impl PendingLane {
+    pub fn new(lane: &HubClient) -> Self {
+        Self(Some(lane.primary.shutdown_tx.clone()))
+    }
+
+    pub fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingLane {
+    fn drop(&mut self) {
+        if let Some(shutdown) = &self.0 {
+            let _ = shutdown.send(true);
+        }
+    }
+}

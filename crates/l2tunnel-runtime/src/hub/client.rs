@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod deadline;
 mod https;
 mod obfs;
 mod openvpn;
@@ -9,6 +10,7 @@ mod quic;
 mod tls;
 mod udp;
 
+use deadline::{Budget, PendingLane};
 use https::connect_hub_https;
 use obfs::connect_hub_udp_obfs;
 use openvpn::connect_hub_openvpn;
@@ -82,7 +84,8 @@ impl HubClient {
     /// Both outer connections authenticate as the same peer and receive the exact same
     /// server-assigned peer ID, IP, VRF, domain, and forced VNI placement, failing closed if
     /// the server disables paired lanes (`allow_paired_lanes == false`) or returns mismatched
-    /// assignments.
+    /// assignments. Both lanes share one setup deadline measured from the start of
+    /// the call, using the shorter of their configured handshake timeouts.
     pub async fn connect_pair(
         uplink: HubClientConfig,
         downlink: HubClientConfig,
@@ -108,8 +111,8 @@ impl HubClient {
     }
 
     async fn connect_pair_inner(
-        mut uplink: HubClientConfig,
-        mut downlink: HubClientConfig,
+        uplink: HubClientConfig,
+        downlink: HubClientConfig,
         protector: MaybeProtector,
     ) -> io::Result<Self> {
         if uplink.layer != downlink.layer {
@@ -118,6 +121,18 @@ impl HubClient {
                 "paired hub uplink and downlink must share the same packet layer",
             ));
         }
+        let budget = Budget::new(uplink.handshake_timeout.min(downlink.handshake_timeout))?;
+        budget
+            .connect(Self::open_pair(uplink, downlink, protector, budget))
+            .await
+    }
+
+    async fn open_pair(
+        mut uplink: HubClientConfig,
+        mut downlink: HubClientConfig,
+        protector: MaybeProtector,
+        budget: Budget,
+    ) -> io::Result<Self> {
         let mut up_offer = uplink
             .transport_offer
             .unwrap_or_else(|| HubClientOffer::for_carrier(uplink.carrier.active_carrier()));
@@ -137,8 +152,9 @@ impl HubClient {
         #[cfg(not(unix))]
         let up_protector = ();
 
-        let up_client = Self::connect_inner(uplink, up_protector).await?;
-        let dn_client = match Self::connect_inner(downlink, protector).await {
+        let up_client = Self::open_lane(uplink, up_protector, budget).await?;
+        let up_pending = PendingLane::new(&up_client);
+        let dn_client = match Self::open_lane(downlink, protector, budget).await {
             Ok(c) => c,
             Err(err) => {
                 up_client.close().await;
@@ -146,6 +162,7 @@ impl HubClient {
             }
         };
 
+        let dn_pending = PendingLane::new(&dn_client);
         let up_role = up_client
             .assigned
             .negotiated
@@ -188,6 +205,8 @@ impl HubClient {
                     return Err(err);
                 }
             };
+        up_pending.commit();
+        dn_pending.commit();
         Ok(Self {
             assigned: up_client.assigned,
             port_handle,
@@ -218,25 +237,39 @@ impl HubClient {
         let protector: MaybeProtector = None;
         #[cfg(not(unix))]
         let protector: MaybeProtector = ();
-        connect_hub_udp_inner(
-            config.layer,
-            remote,
-            appearance,
-            config.noise_profile,
-            config.client_noise_secret,
-            config.server_noise_public,
-            config.psk,
-            config.member_pkcs8,
-            config.handshake_timeout,
-            config.transport_offer,
-            protector,
-            send_wire,
-            recovery_cfg,
-        )
-        .await
+        let budget = Budget::new(config.handshake_timeout)?;
+        budget
+            .connect(connect_hub_udp_inner(
+                config.layer,
+                remote,
+                appearance,
+                config.noise_profile,
+                config.client_noise_secret,
+                config.server_noise_public,
+                config.psk,
+                config.member_pkcs8,
+                config.handshake_timeout,
+                config.transport_offer,
+                protector,
+                send_wire,
+                recovery_cfg,
+            ))
+            .await
     }
 
     async fn connect_inner(config: HubClientConfig, protector: MaybeProtector) -> io::Result<Self> {
+        let budget = Budget::new(config.handshake_timeout)?;
+        budget
+            .connect(Self::open_lane(config, protector, budget))
+            .await
+    }
+
+    async fn open_lane(
+        mut config: HubClientConfig,
+        protector: MaybeProtector,
+        budget: Budget,
+    ) -> io::Result<Self> {
+        config.handshake_timeout = budget.remaining()?;
         match config.carrier {
             HubClientCarrier::Udp { remote, appearance } => {
                 connect_hub_udp(

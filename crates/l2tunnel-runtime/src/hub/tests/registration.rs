@@ -1,5 +1,7 @@
 use super::*;
 
+mod setup;
+
 #[tokio::test]
 async fn fabric_refusal_never_confirms_or_publishes_a_lane() -> io::Result<()> {
     let fx = ParityFixture::new()?;

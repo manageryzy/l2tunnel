@@ -891,6 +891,24 @@ the direct and paired APIs respect a single setup deadline, including
 cleanup after an interrupted second lane. Preserve the socket protector,
 carrier-specific retries, assignment checks and legacy offers.
 
+#### Hub client setup lifetime, 2026-12-13
+
+* Phase 4, FIX-07 / FIX-12 / HUB-PAR-02. Two authenticated loopback
+  listeners that withheld M2 reproduced indefinite waits past the
+  configured deadline in single and paired setup. A zero timeout also
+  returned the wrong error. TCP uplink cleanup on caller cancellation
+  already passed. The [client deadline](../crates/l2tunnel-runtime/src/hub/client/deadline.rs)
+  now bounds the entire call, including the injectable UDP path. Paired
+  callers use the shorter configured timeout for both lanes together.
+  File-based clients set both to the same value. Pending lanes signal
+  shutdown if setup is interrupted. A scoped task set owns the raw
+  reader and bridge driver across cancellation and handoff.
+  All four [setup tests](../crates/l2tunnel-runtime/src/hub/tests/registration/setup.rs)
+  passed with `cargo test --offline --locked -p l2tunnel-runtime --lib hub::tests::registration::setup`.
+  All-target all-feature runtime Clippy passed with warnings denied.
+  The tests use TCP loopback and invalid UDP configurations. They do
+  not exercise raw sockets.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

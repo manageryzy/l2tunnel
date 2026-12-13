@@ -493,15 +493,16 @@ pub async fn connect_hub_raw_packet(
 
     let rx_sock = Arc::clone(&raw_sock);
     let mut rx_shutdown = shutdown_rx.clone();
-    let reader_task = tokio::spawn(async move {
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(async move {
         let Ok(async_fd) = AsyncFd::with_interest(rx_sock, tokio::io::Interest::READABLE) else {
             return;
         };
         let mut rx_buf = vec![0u8; 65_536];
         loop {
             tokio::select! {
-                _ = rx_shutdown.changed() => {
-                    if *rx_shutdown.borrow() {
+                changed = rx_shutdown.changed() => {
+                    if changed.is_err() || *rx_shutdown.borrow() {
                         break;
                     }
                 }
@@ -580,7 +581,7 @@ pub async fn connect_hub_raw_packet(
     };
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Client, io_adapter)?;
-    let driver_task = tokio::spawn(async move {
+    let driver_task = workers.spawn(async move {
         let _ = driver.run().await;
     });
 
@@ -714,7 +715,7 @@ pub async fn connect_hub_raw_packet(
             None,
         )
         .await;
-        reader_task.abort();
+        workers.shutdown().await;
     });
 
     Ok(HubClient::from_parts(
