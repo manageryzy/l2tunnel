@@ -423,30 +423,26 @@ async fn exchange_stage(
     epoch: u64,
     stage: u8,
 ) -> Result {
-    let before = [
-        common_frame(&handles[0])?
+    // Sample the delivery count and liveness from the same publication.
+    let progress = |side: usize| -> Result<_> {
+        let runtime = common_frame(&handles[side])?
             .runtime
-            .ok_or("missing client runtime")?
-            .counters
-            .native_written,
-        common_frame(&handles[1])?
-            .runtime
-            .ok_or("missing server runtime")?
-            .counters
-            .native_written,
-    ];
-    let pongs = [
-        common_frame(&handles[0])?
-            .runtime
-            .ok_or("missing client liveness")?
-            .liveness
-            .last_pong_micros,
-        common_frame(&handles[1])?
-            .runtime
-            .ok_or("missing server liveness")?
-            .liveness
-            .last_pong_micros,
-    ];
+            .ok_or("missing Common runtime")?;
+        Ok((
+            runtime.counters.native_written,
+            runtime.liveness.last_pong_micros,
+        ))
+    };
+    let before = [progress(0)?, progress(1)?];
+    let failure = |side: usize, step: &str, error: Error| {
+        let peer = if side == 0 { "client" } else { "server" };
+        format!(
+            "Common stage {stage}, epoch {epoch}, {peer} {step} failed ({error}). \
+                 Native writes and last pong (us) changed from {:?} to {:?}",
+            before[side],
+            progress(side)
+        )
+    };
     let mut forward = packet(31 + stage * 8, 512 + usize::from(stage) * 17);
     let mut reverse = packet(35 + stage * 8, 389 + usize::from(stage) * 23);
     // Reuse the original opaque fixture while supplying valid UDP lengths to
@@ -474,11 +470,27 @@ async fn exchange_stage(
     assert!(forward.iter().any(|byte| *byte != 0) && reverse.iter().any(|byte| *byte != 0));
     hosts[0].send(&forward)?;
     hosts[1].send(&reverse)?;
-    tokio::try_join!(hosts[1].expect(&forward), hosts[0].expect(&reverse))?;
     tokio::try_join!(
-        await_common(&handles[0], expected, epoch, before[0] + 1, pongs[0]),
-        await_common(&handles[1], expected, epoch, before[1] + 1, pongs[1])
+        async {
+            hosts[1]
+                .expect(&forward)
+                .await
+                .map_err(|e| failure(1, "delivery", e))
+        },
+        async {
+            hosts[0]
+                .expect(&reverse)
+                .await
+                .map_err(|e| failure(0, "delivery", e))
+        }
     )?;
+    let check_status = |side: usize| async move {
+        let (written, pong) = before[side];
+        await_common(&handles[side], expected, epoch, written + 1, pong)
+            .await
+            .map_err(|e| failure(side, "status and liveness", e))
+    };
+    tokio::try_join!(check_status(0), check_status(1))?;
     Ok(())
 }
 

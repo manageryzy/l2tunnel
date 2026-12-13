@@ -30,6 +30,9 @@ pub struct Profile {
     envelope: EnvelopeDigest,
     initial: Configuration,
     data: ConfigDigest,
+    // Populated by the role checks for original UDP. Outer bindings own
+    // their own setup identities. Never cache a runtime or its resources.
+    udp_configuration: Option<security::ConfigDigest>,
     carrier: Option<Box<CarrierBinding>>,
     raw: Option<Box<raw::RawSelection>>,
     maintained: Option<Box<maintained::Selection>>,
@@ -291,9 +294,7 @@ impl Profile {
         result.proxy_retirement = retained;
         result.proxy_measured = measured.map(Box::new);
         if result.maintained.is_none() && result.raw.is_none() {
-            for role in [security::Role::Initiator, security::Role::Responder] {
-                result.runtime_contract(role)?;
-            }
+            result.validate_udp_roles()?;
         }
         Ok(result)
     }
@@ -321,9 +322,7 @@ impl Profile {
             connection, settings, peers, initiator, responder, catalog, parameters,
         )?;
         profile.connection_reuse = true;
-        for role in [security::Role::Initiator, security::Role::Responder] {
-            profile.runtime_contract(role)?;
-        }
+        profile.validate_udp_roles()?;
         Ok(profile)
     }
     fn select_reuse_application(
@@ -395,7 +394,7 @@ impl Profile {
     ) -> io::Result<Self> {
         // Finish constructing the catalog before validating either role's
         // runtime inventory. Each operation holds large concrete profile values.
-        let result = Self::build_selected(
+        let mut result = Self::build_selected(
             connection,
             settings,
             peers,
@@ -414,9 +413,29 @@ impl Profile {
         if let Some(policy) = raw_policy {
             return result.select_raw(policy);
         }
-        result.runtime_contract(security::Role::Initiator)?;
-        result.runtime_contract(security::Role::Responder)?;
+        result.validate_udp_roles()?;
         Ok(result)
+    }
+
+    fn validate_udp_roles(&mut self) -> io::Result<()> {
+        let initiator = self
+            .compact_contract(security::Role::Initiator)?
+            .expected_configuration();
+        let responder = self
+            .compact_contract(security::Role::Responder)?
+            .expected_configuration();
+        if initiator != responder {
+            return Err(invalid("Common UDP setup identity differs between roles"));
+        }
+        self.udp_configuration = Some(initiator);
+        Ok(())
+    }
+
+    fn udp_setup(&self, role: security::Role) -> io::Result<security::ConfigDigest> {
+        match self.udp_configuration {
+            Some(configuration) => Ok(configuration),
+            None => Ok(self.compact_contract(role)?.expected_configuration()),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -622,6 +641,7 @@ impl Profile {
             envelope,
             initial,
             data,
+            udp_configuration: None,
             carrier: None,
             raw: None,
             maintained: None,
@@ -758,7 +778,7 @@ impl Profile {
             return self.establish_maintained(config, role);
         }
         if self.raw.is_none() && self.carrier.is_none() {
-            config.binding.configuration = self.compact_contract(role)?.expected_configuration().0;
+            config.binding.configuration = self.udp_setup(role)?.0;
         }
         if self.raw.is_some() {
             return self.establish_raw(config, role);
@@ -795,6 +815,8 @@ impl Profile {
         }
         let mut result = self.clone();
         result.live_catalog = Some(Box::new(catalog));
+        // Live entries still need the original role-specific resource checks.
+        result.udp_configuration = None;
         Ok(result)
     }
     /// This profile with a live-tuning policy (client choices or server
@@ -852,9 +874,7 @@ impl Profile {
         if let Some(binding) = self.carrier.as_deref() {
             return Ok(binding.configuration);
         }
-        Ok(self
-            .compact_contract(security::Role::Initiator)?
-            .expected_configuration())
+        self.udp_setup(security::Role::Initiator)
     }
     /// Transfer the exact selected role resources/catalog and setup identity.
     pub fn runtime_contract(

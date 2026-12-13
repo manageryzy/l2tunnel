@@ -276,6 +276,10 @@ async fn genuine_outer_binds_both_roles_and_full_asymmetric_resources_without_ch
         let old_e0 = requested.envelope();
         let old_c0 = requested.initial();
         let old_catalog = requested.catalog().clone();
+        assert_eq!(requested.udp_configuration, Some(old_h0));
+        let live = requested.with_live_catalog(old_catalog.clone())?;
+        assert_eq!(live.udp_configuration, None);
+        assert_eq!(live.configuration()?, old_h0);
         let x = requested.bind_outer(a.authenticated())?;
         let y = requested.bind_outer(b.authenticated())?;
         assert_eq!(x.configuration()?, y.configuration()?);
@@ -299,6 +303,12 @@ async fn genuine_outer_binds_both_roles_and_full_asymmetric_resources_without_ch
             );
             let actual = bound.runtime_contract(role)?;
             let old = requested.runtime_contract(role)?;
+            assert_eq!(old.expected_configuration(), old_h0);
+            assert_eq!(
+                requested.establish_config(role)?.binding.configuration,
+                old_h0.0
+            );
+            assert_eq!(live.establish_config(role)?.binding.configuration, old_h0.0);
             assert_eq!(actual.expected_configuration(), bound.configuration()?);
             assert_eq!(actual.initial(), bound.initial());
             assert_eq!(actual.data_digest(), bound.data_digest());

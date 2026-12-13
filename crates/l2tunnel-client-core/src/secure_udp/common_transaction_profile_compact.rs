@@ -60,9 +60,7 @@ impl Profile {
         if result.raw_policy().is_some() {
             result.validate_raw_request()?;
         } else {
-            for role in [security::Role::Initiator, security::Role::Responder] {
-                result.runtime_contract(role)?;
-            }
+            result.validate_udp_roles()?;
         }
         Ok(result)
     }

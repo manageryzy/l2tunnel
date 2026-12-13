@@ -2212,3 +2212,55 @@ All eight focused owner tests passed on Linux with
 They also passed in the separate source archive without local patches.
 The retained logs are `swift22b.log` and `isolated22b.log` under
 `work/common-hub-migration-20261213/`.
+
+#### Common UDP status and setup, 2026-12-13
+
+Phase 4, FIX-07. A Linux debug build from `git archive a33fe88` with
+only the Swift comparison files overlaid aborted in
+`current_thread_secure_udp_service_preserves_full_lifecycle` on its default
+test stack. GDB showed a lifecycle reply requesting Common status.
+Reading the setup identity reconstructed the full compact contract,
+including catalog validation and storage planning. A second contract
+construction for the role's establishment configuration was on the
+same status path.
+
+The [original UDP profile](../crates/l2tunnel-client-core/src/secure_udp/common_transaction_profile.rs)
+now retains the setup digest after independently checking both role
+contracts and requiring their digests to agree. The proxy, connection
+reuse and compact selection constructors use that same check. A live
+catalog invalidates the retained result so its resources are still
+checked. Outer profiles retain their own binding rules. Runtime ownership,
+authentication comparisons and wire bytes are unchanged. The role tests
+compare the retained value with fresh contracts and establishment settings,
+including a live catalog and authenticated outer rebinding.
+
+The first optimized workspace run also timed out in the maintained QUIC
+half-duplex exchange after both sides observed the switch. The unchanged
+binary passed ten consecutive focused repeats. The [exchange fixture](../crates/l2tunnel-client-core/src/service/tests/secure_udp_common.rs)
+now samples writes and last pong from one publication per side. Failures
+identify the stage, epoch, side and whether delivery or status and liveness
+was pending. Deadlines are unchanged. The original timeout remains
+unexplained. Both subsequent suites passed that test.
+
+The same archive with the four client changes added passed
+`cargo test --offline --locked -p l2tunnel-swift -p l2tunnel-hub -p l2tunnel-runtime -p l2tunnel-client-core -p l2tunnel --lib --no-fail-fast`
+in an unoptimized build with serial tests, 1,295 passed and one ignored.
+All six overlaid source files matched the working tree by SHA-256.
+The archive excluded the seven pre-existing patches.
+
+On the working tree, `python3 tools/check.py` passed with formatting,
+Clippy, 3,292 Rust tests (six ignored), 653 Python tests (five skipped)
+and 1,895 simulator tests plus two subtests. Rust tests ran serially at
+opt-level 1 with debug assertions and overflow checks. The Windows GNU GUI
+and Android ARM64 compiler checks passed. No Windows or Android device
+run, remote CI or release took place.
+
+`cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+passed and both binaries verified against the new hashes. The isolated
+OpenGFW matrix (`lm13c2`) and speed regression each exited 1 before any
+cell ran. The host reported `NoNewPrivs: 1` and sudo refused elevation.
+Namespace lists were empty before and after. No classification or speed
+result is available. Local logs under `work/common-hub-migration-20261213/`
+include `isolated22a.log`, `stack22.log`, `quic22.log`, `debug22.log`,
+`isolated22b.log`, `check-swift22.log`, `check-swift22b.log`,
+`release-swift22.log` and `labs-swift22.log`.
