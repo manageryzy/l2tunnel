@@ -150,8 +150,7 @@ impl OperationReply {
             && self
                 .status
                 .as_ref()
-                .and_then(|status| status.observation.as_ref())
-                .and_then(|snapshot| snapshot.hub.as_ref())
+                .and_then(super::ServiceStatus::active_hub)
                 .is_some_and(|hub| hub.role == "hub-client")
             && self.tuning.as_ref().and_then(|view| view.current.as_ref()) == Some(wanted)
     }

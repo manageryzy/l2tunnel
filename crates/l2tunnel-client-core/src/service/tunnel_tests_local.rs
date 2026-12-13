@@ -147,7 +147,7 @@ impl Handle {
         }
         let tests = match target(self) {
             Ok(Target::Hub(hub)) => {
-                let mut response = hub.tests.request(&hub.control(), action).await;
+                let mut response = hub.tests.request(hub.control(), action).await;
                 response.service = self.service_id();
                 return response;
             }

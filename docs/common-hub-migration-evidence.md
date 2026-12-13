@@ -1830,3 +1830,59 @@ six tests, including headless views, QUIC stream and DATAGRAM loopback,
 and paired UDP. Local logs in `work/common-hub-migration-20261213/`
 include `statusred17.log`, `statusgreen17.log`, `displayred17.log`
 and `displaygreen17.log`. No wire or v5 schema change.
+
+#### Android and daemon client ownership, 2026-12-13
+
+Phases 2–4 and 6, FIX-07 / FIX-12 / LT-05. At `c5b2aa5`, the Android
+socket returned no generation for a connected session
+(`mobile-red17.log`). The app now installs the same
+[client backend](../crates/l2tunnel-client-core/src/service/hub_backend.rs)
+as the daemon, including its measurement clock, per-generation tests,
+lane bindings, terminal observation and confirmed change replies.
+[Daemon dispatch](../crates/l2tunnel-client-core/src/service/operations_local/live.rs)
+selects the backend once. Each host checks identity across the peer
+round trip. Common retains its own keyed tuning path. The Android
+[status compatibility fields](modules/local-operations.md#hub-status)
+use the original assignment and the latest negotiated values. Connection
+IDs and media identifiers stay out of the Android assignment object.
+
+The [Android manifest](../apps/l2tunnel-android/Cargo.toml) no longer
+depends directly on Hub or VXLAN. Offline Cargo metadata compared
+one removal at a time for Linux x86-64, Windows GNU x86-64 and Android
+ARM64 with all features and with defaults disabled. Only the two
+expected edges changed on targets where they applied. The resulting
+manifest and lockfile matched the working tree (`edges17.log`).
+
+The focused Linux run (`changegreen17b.log`) passed 18 tests across
+client-core, desktop and the Android executable. These include the
+private control socket, a cover switch from a second handle, a live
+MTU and FEC change, independent 20/80 Mbit/s negotiated budgets, a
+replaced session, legacy passthrough and both QUIC channels. The rates
+are settings. The test does not measure throughput. An offline JDK 21
+Gradle `:app:testDebugUnitTest --rerun` passed all 49 JVM tests including
+13 codec tests (`jvmrerun17.log`).
+
+Final checks for the listener and Android changes ran on Linux.
+`python3 tools/check.py` passed formatting, Clippy, 3,276 Rust tests
+(six ignored), Python groups of 152 (five skipped), 73, 132 and 301,
+and 1,895 simulator tests with two subtests. Rust ran serially at
+opt-level 1 with debug assertions and overflow checks. Both cross-target
+checks passed. No native Windows, Android device or remote CI run.
+
+```sh
+cargo check --offline --locked --target x86_64-pc-windows-gnu -p l2tunnel-windows --features gui
+cargo check --offline --locked --target aarch64-linux-android -p l2tunnel-android
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b7 \
+  --output-dir work/common-hub-migration-20261213/ogfw-status17
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-status17
+```
+
+Both release binary checksums verified. Both isolated commands exited
+1 before any cells ran because `no_new_privs` prevented sudo. The
+namespace lists were empty before and after. Classification, native
+throughput and regression floors remain unverified. No release was cut.
+Local receipts under `work/common-hub-migration-20261213/` include
+`check-status17.log`, `status17.sources.sha256`, `mobile17.sources.sha256`,
+`release-status17.sha256`, `ogfw-status17.log` and `speed-status17.log`.

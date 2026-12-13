@@ -535,6 +535,10 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
     incomplete.tuning = None;
     assert!(!incomplete.confirms_hub_tuning(&request));
     incomplete.tuning = tuned.tuning.clone();
+    if let Some(status) = &mut incomplete.status {
+        status.phase = "stopping".to_owned();
+    }
+    assert!(!incomplete.confirms_hub_tuning(&request));
     incomplete.status = None;
     assert!(!incomplete.confirms_hub_tuning(&request));
     let tuning = tuned
@@ -1393,6 +1397,27 @@ async fn drive_hub_client_session_exit_reasons_and_proxy_scope_validation() -> i
     assert_eq!(ev_c["reason"], "shutdown");
     assert!(res_c.is_ok(), "intentional shutdown must return Ok(())");
 
+    // Exact passthrough has no negotiated MUX, MTU or switch epoch.
+    let mut legacy = base_cli.clone();
+    legacy.engine = "legacy".into();
+    legacy.remote = udp_addr;
+    let client = legacy.connection_plan(&dir)?.connect().await?;
+    let backend = crate::service::hub_backend::HubClientBackend::new(
+        client.control(),
+        &legacy,
+        "test".into(),
+        false,
+        8,
+    );
+    let frame = backend.observe();
+    assert_eq!(frame.status.engine.as_deref(), Some("legacy"));
+    assert_eq!(frame.status.tx_mux_channels, None);
+    assert_eq!(frame.status.rx_mux_channels, None);
+    assert_eq!(frame.status.record_epoch, None);
+    assert_eq!((frame.status.device_mtu, frame.status.path_mtu), (0, 0));
+    client.close().await;
+    assert_eq!(backend.observe().to_local_snapshot().phase, "stopped");
+
     // Losing the controlling watch must not spin on a permanently ready receiver.
     let mut owner_file = base_cli.clone();
     owner_file.remote = udp_addr;
@@ -1483,12 +1508,10 @@ async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available(
         if name == "quic-like" {
             let backend = crate::service::hub_backend::HubClientBackend::new(
                 control.clone(),
-                "tun".into(),
-                udp,
+                &profile,
                 "headless".into(),
                 false,
                 1,
-                Vec::new(),
             );
             let id = control.assigned_debug_info().peer_id;
             for (index, target) in [

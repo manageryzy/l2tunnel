@@ -110,8 +110,9 @@ fn format_protection(suite: HubProtectionSuite) -> &'static str {
     }
 }
 
-/// Live multi-client Hub client backend owned by the daemon service.
-pub(crate) struct HubClientBackend {
+/// One authenticated Hub generation shared by daemon and Android control
+/// sockets. A reconnect creates a fresh owner for measurements and tests.
+pub struct HubClientBackend {
     control: HubClientControl,
     layer: String,
     remote: SocketAddr,
@@ -283,19 +284,30 @@ impl<'a> HubCommands<'a> {
 }
 
 impl HubClientBackend {
-    pub(crate) fn new(
+    /// Retain only display metadata from the file profile. The authenticated
+    /// control handle remains the authority for negotiated settings.
+    pub fn new(
         control: HubClientControl,
-        layer: String,
-        remote: SocketAddr,
+        profile: &HubClientFileConfig,
         local_label: String,
         attached: bool,
         generation: u64,
-        carrier_warnings: Vec<String>,
     ) -> Self {
+        let neg_capsule = control
+            .negotiated_profile()
+            .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
+        let carrier_warnings = crate::local::carrier_posture_warnings(
+            &profile.carrier,
+            Some(profile.remote.port()),
+            profile.sni.is_some(),
+            neg_capsule,
+            Some(&profile.quic_wire_defense),
+            profile.quic_prefer_low_sport,
+        );
         Self {
             control,
-            layer,
-            remote,
+            layer: profile.layer.clone(),
+            remote: profile.remote,
             local_label,
             measurements: HubMeasurements::new(generation, attached),
             carrier_warnings,
@@ -320,22 +332,29 @@ impl HubClientBackend {
             .or_else(|| self.control.termination())
     }
 
-    pub(crate) fn control(&self) -> HubClientControl {
-        self.control.clone()
+    /// Borrow the handle for this generation without reopening a session.
+    pub fn control(&self) -> &HubClientControl {
+        &self.control
     }
 
-    fn current_carrier(&self) -> String {
-        HubCarrierStatus::observe(&self.control).id.to_owned()
+    /// Counters reset when the authenticated generation is replaced.
+    pub fn measurements(&self) -> &HubMeasurements {
+        &self.measurements
+    }
+
+    /// In-band tests belong to this session and close on replacement.
+    pub fn tests(&self) -> &HubTests {
+        &self.tests
     }
 
     fn hub_status(
         &self,
         m: &HubPeerMetrics,
         neg: Option<HubNegotiatedProfile>,
+        term: Option<&HubSessionTermination>,
     ) -> HubStatusSnapshot {
         let info = self.control.assigned_debug_info();
         let binding = self.control.lane_binding();
-        let term = self.termination();
         let lane_state_str = |b: Option<l2tunnel_hub::HubLaneBinding>| {
             b.map_or(HubLaneState::Unbound, |l| l.state)
                 .as_str()
@@ -343,7 +362,11 @@ impl HubClientBackend {
         };
         HubStatusSnapshot {
             role: "hub-client".to_owned(),
-            carrier: self.current_carrier(),
+            carrier: binding
+                .control_lane
+                .and_then(|b| crate::carriers::Carrier::from_hub(b.carrier))
+                .map_or("unknown", |c| c.id)
+                .to_owned(),
             layer: self.layer.clone(),
             local: self.local_label.clone(),
             peer: self.remote.to_string(),
@@ -361,16 +384,22 @@ impl HubClientBackend {
                     .to_owned(),
             ),
             fec: neg.map(|n| format_fec(n.fec_numerator, n.fec_denominator)),
-            quic_datagram: neg.is_some_and(|n| n.use_quic_datagram),
-            device_mtu: neg.map_or(1500, |n| n.device_mtu),
-            path_mtu: neg.map_or(1400, |n| n.path_mtu),
+            quic_datagram: [binding.uplink_data_lane, binding.downlink_data_lane]
+                .into_iter()
+                .flatten()
+                .any(|lane| {
+                    lane.state == HubLaneState::Active
+                        && lane.channel == HubLaneTransportChannel::QuicDatagram
+                }),
+            device_mtu: neg.map_or(0, |n| n.device_mtu),
+            path_mtu: neg.map_or(0, |n| n.path_mtu),
             rate_budget_bps: neg.map_or(0, |n| n.rate_budget_bps),
             receive_rate_budget_bps: neg.map_or(0, |n| n.receive_rate_budget_bps),
             outer_connections: Some(binding.active_outer_connections),
-            tx_mux_channels: Some(neg.map_or(1, |n| n.tx_mux_channels)),
-            rx_mux_channels: Some(neg.map_or(1, |n| n.rx_mux_channels)),
+            tx_mux_channels: neg.map(|n| n.tx_mux_channels),
+            rx_mux_channels: neg.map(|n| n.rx_mux_channels),
             mux_mapping: neg.map(|n| format_mux_mapping(n.mux_mapping).to_owned()),
-            record_epoch: Some(m.record_epoch.max(1)),
+            record_epoch: neg.map(|_| m.record_epoch.max(1)),
             control_lane_state: Some(lane_state_str(binding.control_lane)),
             uplink_lane_state: Some(lane_state_str(binding.uplink_data_lane)),
             downlink_lane_state: Some(lane_state_str(binding.downlink_data_lane)),
@@ -381,13 +410,15 @@ impl HubClientBackend {
         }
     }
 
-    pub(crate) fn observe(&self) -> HubClientFrame {
+    /// Capture a live or terminal status frame, including the measured generation.
+    pub fn observe(&self) -> HubClientFrame {
+        let termination = self.termination();
         let metrics = self.control.metrics();
         let negotiated = self.control.negotiated_profile();
         let (device_read_packets, device_written_packets) =
             self.measurements.counts().unwrap_or_default();
         HubClientFrame {
-            status: self.hub_status(&metrics, negotiated),
+            status: self.hub_status(&metrics, negotiated, termination.as_ref()),
             metrics,
             device_read_packets,
             device_written_packets,
@@ -395,7 +426,7 @@ impl HubClientBackend {
             generation: self.measurements.generation,
             elapsed_micros: self.measurements.elapsed_us(),
             service_terminal: None,
-            termination: self.termination(),
+            termination,
         }
     }
 
@@ -406,34 +437,80 @@ impl HubClientBackend {
         ))
     }
 
-    pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Option<(Metrics, MeterPage)> {
+    /// Take a measurement with the session's own attachment label.
+    pub fn metrics_view(&self, sampled_ms: u64) -> Option<(Metrics, MeterPage)> {
         self.measurements
             .metrics(&self.control, &self.local_label, sampled_ms)
     }
 
-    pub(crate) fn carrier_switch_view(&self) -> CarrierSwitchView {
+    /// Read the active primary carrier and its legal changes.
+    pub fn carrier_switch_view(&self) -> CarrierSwitchView {
         HubCarrierStatus::observe(&self.control)
             .view(self.local_label.clone(), self.remote.to_string())
     }
 
-    pub(crate) fn commands(&self) -> HubCommands<'_> {
-        HubCommands::new(&self.control)
+    /// Apply one inline change. The host checks session identity after the
+    /// peer round trip and supplies its own lifecycle status. Never attach
+    /// a new session's choices to a stale acknowledgement.
+    pub async fn apply_change(
+        &self,
+        action: &crate::local::OperationAction,
+        confirm: impl FnOnce() -> crate::local::OperationReply,
+    ) -> Result<crate::local::OperationReply, &'static str> {
+        use crate::local::OperationAction;
+        let commands = HubCommands::new(&self.control);
+        match action {
+            OperationAction::CarrierSwitch { target } => commands.switch_carrier(target).await?,
+            OperationAction::TuningSwitch { setting, .. } => {
+                commands.apply_tuning(setting).await?;
+            }
+            OperationAction::RateBudgetSet {
+                send_rate,
+                receive_rate,
+            } => {
+                commands.set_rate_budget(*send_rate, *receive_rate).await?;
+            }
+            _ => return Err("unsupported"),
+        }
+        let mut reply = confirm();
+        if !reply.ok {
+            return Ok(reply);
+        }
+        let current = reply.status.as_ref().is_some_and(|s| {
+            s.generation == Some(self.measurements.generation)
+                && s.active_hub().is_some_and(|h| h.role == "hub-client")
+        });
+        if !current {
+            return Err("session_changed");
+        }
+        match action {
+            OperationAction::CarrierSwitch { .. } => {
+                reply.carrier_switch = Some(Box::new(self.carrier_switch_view()))
+            }
+            OperationAction::TuningSwitch { .. } => {
+                reply.tuning = Some(Box::new(self.tuning_view()))
+            }
+            _ => {}
+        }
+        Ok(reply)
     }
 
-    pub(crate) fn tuning_view(&self) -> TuningView {
+    /// Read controls available to the live lane set.
+    pub fn tuning_view(&self) -> TuningView {
         hub_control_tuning_view(Some(&self.control))
     }
 }
 
 impl HubClientFrame {
-    pub(crate) fn to_local_snapshot(&self) -> Snapshot {
+    /// Project one frame without resampling the runtime.
+    pub fn to_local_snapshot(&self) -> Snapshot {
         let compression = match self.negotiated.map(|n| n.compression) {
             Some(HubCompression::Lz4) => Compression::Lz4,
             _ => Compression::Off,
         };
         Snapshot {
             epoch: self.generation,
-            phase: if self.service_terminal.is_some() {
+            phase: if self.service_terminal.is_some() || self.termination.is_some() {
                 "stopped".to_owned()
             } else {
                 "connected".to_owned()

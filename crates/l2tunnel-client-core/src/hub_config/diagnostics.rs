@@ -1,47 +1,60 @@
 //! Stable CLI, daemon and control-socket observation formats.
-use l2tunnel_hub::{AssignedDebugInfo, HubLaneBinding, HubMuxMapping};
+use l2tunnel_hub::{AssignedDebugInfo, HubLaneBinding, HubMuxMapping, HubNegotiatedProfile};
 use l2tunnel_runtime::hub::{HubSessionExitReason, HubSessionTermination, HubSnapshot};
 use l2tunnel_vxlan::Vni;
 use std::io;
 
 /// Format read-only server-assigned debug info as structured JSON for client CLI/GUI visibility.
 pub fn assigned_debug_json(info: &AssignedDebugInfo) -> serde_json::Value {
-    let negotiated = info.negotiated.map(|n| {
-        serde_json::json!({
-            "mode": format!("{:?}", n.mode),
-            "protection": format!("{:?}", n.protection),
-            "compression": format!("{:?}", n.compression),
-            "fec_numerator": n.fec_numerator,
-            "fec_denominator": n.fec_denominator,
-            "device_mtu": n.device_mtu,
-            "path_mtu": n.path_mtu,
-            "rate_budget_bps": n.rate_budget_bps,
-            "receive_rate_budget_bps": n.receive_rate_budget_bps,
-            "use_quic_datagram": n.use_quic_datagram,
-            "keepalive_secs": n.keepalive_secs,
-            "idle_timeout_secs": n.idle_timeout_secs,
-            "lane_role": n.lane_role.as_str(),
-            "tx_mux_channels": n.tx_mux_channels,
-            "rx_mux_channels": n.rx_mux_channels,
-            "mux_mapping": match n.mux_mapping {
-                HubMuxMapping::Crc32 => "crc32",
-                HubMuxMapping::ConnectionRoundRobin => "connection-round-robin",
-            },
-        })
-    });
+    let mut fields = peer_assignment_json(info);
+    fields["event"] = "hub_connected".into();
+    fields["assigned_cid"] = format!("{:016x}", info.assigned_cid.0).into();
+    fields["assigned_ssrc"] = format!("{:08x}", info.assigned_ssrc.0).into();
+    fields["negotiated"] = info
+        .negotiated
+        .map(negotiated_debug_json)
+        .unwrap_or_default();
+    fields
+}
+
+/// Compatibility fields for a negotiated profile. Pass the live profile for
+/// status and the original assignment for the immutable connect event.
+pub fn negotiated_debug_json(n: HubNegotiatedProfile) -> serde_json::Value {
     serde_json::json!({
-        "event": "hub_connected",
+        "mode": format!("{:?}", n.mode),
+        "protection": format!("{:?}", n.protection),
+        "compression": format!("{:?}", n.compression),
+        "fec_numerator": n.fec_numerator,
+        "fec_denominator": n.fec_denominator,
+        "device_mtu": n.device_mtu,
+        "path_mtu": n.path_mtu,
+        "rate_budget_bps": n.rate_budget_bps,
+        "receive_rate_budget_bps": n.receive_rate_budget_bps,
+        "use_quic_datagram": n.use_quic_datagram,
+        "keepalive_secs": n.keepalive_secs,
+        "idle_timeout_secs": n.idle_timeout_secs,
+        "lane_role": n.lane_role.as_str(),
+        "tx_mux_channels": n.tx_mux_channels,
+        "rx_mux_channels": n.rx_mux_channels,
+        "mux_mapping": match n.mux_mapping {
+            HubMuxMapping::Crc32 => "crc32",
+            HubMuxMapping::ConnectionRoundRobin => "connection-round-robin",
+        },
+    })
+}
+
+/// Assignment fields shared with the private Android status reader.
+/// Connection IDs and media identifiers belong only to the CLI event.
+pub fn peer_assignment_json(info: &AssignedDebugInfo) -> serde_json::Value {
+    serde_json::json!({
         "peer_id": info.peer_id.0,
         "peer_name": info.peer_name,
-        "assigned_cid": format!("{:016x}", info.assigned_cid.0),
-        "assigned_ssrc": format!("{:08x}", info.assigned_ssrc.0),
         "forced_vni": info.forced_vni.map(Vni::get),
         "domain_id": info.domain_id.map(|d| d.0),
         "vrf_id": info.vrf_id,
         "assigned_ipv4": info.assigned_ipv4.map(|ip| ip.to_string()),
         "assigned_ipv6": info.assigned_ipv6.map(|ip| ip.to_string()),
         "isolated": info.isolated,
-        "negotiated": negotiated,
     })
 }
 

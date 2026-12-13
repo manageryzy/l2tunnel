@@ -116,7 +116,7 @@ impl Handle {
                 let result = hub
                     .measurements
                     .read(
-                        &hub.control(),
+                        hub.control(),
                         MeterSide::Remote,
                         prefix,
                         cursor,

@@ -1,13 +1,12 @@
-use l2tunnel_client_core::carriers::{CoverSession, HubCarrierStatus};
+use l2tunnel_client_core::carriers::CoverSession;
 use l2tunnel_client_core::hub_config::{
     HUB_CONFIG_VERSION, HubAttachment, HubClientFileConfig, HubForwardExit, encode_hex,
 };
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
 use l2tunnel_client_core::service::hub_backend::{
-    HubCommands, HubMeasurements, hub_control_tuning_view,
+    HubClientBackend, HubClientFrame, hub_control_tuning_view,
 };
-use l2tunnel_client_core::service::hub_tests::HubTests;
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
@@ -884,13 +883,6 @@ async fn run(
     result
 }
 
-struct HubSession {
-    measurements: HubMeasurements,
-    connected_at: Instant,
-    control: HubClientControl,
-    tests: HubTests,
-}
-
 struct HubTelemetry {
     started_at: Instant,
     peer: String,
@@ -898,7 +890,7 @@ struct HubTelemetry {
     layer: String,
     privileged: bool,
     generation: AtomicU64,
-    session: Mutex<Option<Arc<HubSession>>>,
+    session: Mutex<Option<Arc<HubClientBackend>>>,
     events: Mutex<Vec<serde_json::Value>>,
     next_event_seq: AtomicU64,
 }
@@ -922,9 +914,9 @@ impl HubTelemetry {
         }));
     }
 
-    fn carrier_view(&self, status: Option<HubCarrierStatus>) -> local::CarrierSwitchView {
+    fn carrier_view(&self, status: Option<&HubClientBackend>) -> local::CarrierSwitchView {
         match status {
-            Some(live) => live.view(self.layer.clone(), self.peer.clone()),
+            Some(live) => live.carrier_switch_view(),
             None => CoverSession::Stopped.hub_view(
                 self.requested_carrier.clone(),
                 self.layer.clone(),
@@ -934,35 +926,93 @@ impl HubTelemetry {
         }
     }
 
-    fn replace_session(&self, next: Option<Arc<HubSession>>) {
+    fn replace_session(&self, next: Option<Arc<HubClientBackend>>) {
         let mut current = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = current.take() {
-            previous.tests.close();
+            previous.tests().close();
         }
         *current = next;
     }
 
-    fn install(&self, control: HubClientControl) -> io::Result<Arc<HubSession>> {
+    fn install(
+        &self,
+        control: HubClientControl,
+        profile: &HubClientFileConfig,
+    ) -> io::Result<Arc<HubClientBackend>> {
         let generation = self
             .generation
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 old.checked_add(1)
             })
             .map_err(|_| io::Error::other("Hub generation exhausted"))?;
-        let live = Arc::new(HubSession {
-            connected_at: Instant::now(),
+        let live = Arc::new(HubClientBackend::new(
             control,
-            tests: HubTests::default(),
-            measurements: HubMeasurements::new(generation.saturating_add(1), true),
-        });
+            profile,
+            self.layer.clone(),
+            true,
+            generation.saturating_add(1),
+        ));
         self.replace_session(Some(Arc::clone(&live)));
         Ok(live)
     }
 
-    fn session(&self) -> Option<Arc<HubSession>> {
+    fn status(&self, frame: Option<&HubClientFrame>) -> local::ServiceStatus {
+        let connected = frame.filter(|f| f.termination.is_none());
+        local::ServiceStatus {
+            phase: if connected.is_some() {
+                "connected"
+            } else {
+                "authenticating"
+            }
+            .into(),
+            operation: None,
+            generation: frame.map(|f| f.generation),
+            terminal: None,
+            next_request_key: Some(1),
+            event_cursor: self.next_event_seq.load(Ordering::Relaxed),
+            listening: None,
+            observation: frame.map(HubClientFrame::to_local_snapshot),
+            profile: None,
+            connected_ms: connected.map(|f| f.elapsed_micros / 1000),
+            terminal_reason: frame.and_then(|f| f.status.exit_reason.clone()),
+            recovery: None,
+        }
+    }
+
+    // The app's original socket reads these extra observation fields. Keep
+    // them at the serialization boundary, outside the daemon's strict DTO.
+    fn status_reply(&self, live: Option<&HubClientBackend>) -> serde_json::Value {
+        use l2tunnel_client_core::hub_config::{negotiated_debug_json, peer_assignment_json};
+        let frame = live.map(HubClientBackend::observe);
+        let hub = frame.as_ref().map(|f| &f.status);
+        let mut reply = serde_json::json!(local::OperationReply {
+            status: Some(self.status(frame.as_ref())),
+            ..local::OperationReply::code(true, "ok", None)
+        });
+        let obs = &mut reply["status"]["observation"];
+        obs["peer"] = serde_json::json!(hub.map_or(&self.peer, |h| &h.peer));
+        obs["layer"] = serde_json::json!(hub.map_or(&self.layer, |h| &h.layer));
+        obs["carrier"] = serde_json::json!(hub.map(|h| &h.carrier));
+        obs["requested_carrier"] = serde_json::json!(self.requested_carrier);
+        obs["udp_cover"] = serde_json::json!(
+            hub.and_then(local::HubStatusSnapshot::udp_cover)
+                .unwrap_or_default()
+        );
+        obs["privileged"] = self.privileged.into();
+        obs["assigned"] = live
+            .map(|s| peer_assignment_json(s.control().assigned_debug_info()))
+            .unwrap_or_default();
+        obs["negotiated"] = frame
+            .and_then(|f| f.negotiated)
+            .map(negotiated_debug_json)
+            .unwrap_or_default();
+        reply
+    }
+
+    fn session(&self) -> Option<Arc<HubClientBackend>> {
         self.session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1113,20 +1163,16 @@ fn parse_hub_tap_mac(text: &str) -> io::Result<[u8; 6]> {
 
 async fn apply_hub_command(
     telemetry: &HubTelemetry,
-    session: Option<&Arc<HubSession>>,
+    session: Option<&Arc<HubClientBackend>>,
     command: local::OperationAction,
 ) -> Result<local::OperationReply, &'static str> {
     let live = session.ok_or("not_running")?;
-    let commands = HubCommands::new(&live.control);
     let mut reply = local::OperationReply::code(true, "ok", None);
     let event = match command {
         local::OperationAction::Metrics {} => {
             let sampled_ms =
                 u64::try_from(telemetry.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let (metrics, meters) = live
-                .measurements
-                .metrics(&live.control, &telemetry.layer, sampled_ms)
-                .ok_or("status_unavailable")?;
+            let (metrics, meters) = live.metrics_view(sampled_ms).ok_or("status_unavailable")?;
             reply.metrics = Some(Box::new(metrics));
             reply.meters = Some(Box::new(meters));
             None
@@ -1138,9 +1184,9 @@ async fn apply_hub_command(
             limit,
         } => {
             let page = live
-                .measurements
+                .measurements()
                 .read(
-                    &live.control,
+                    live.control(),
                     side,
                     &prefix,
                     cursor.as_deref(),
@@ -1151,24 +1197,23 @@ async fn apply_hub_command(
             reply.meters = Some(Box::new(page));
             None
         }
-        local::OperationAction::CarrierSwitch { target } => {
-            commands.switch_carrier(&target).await?;
-            let status = HubCarrierStatus::observe(&live.control);
-            reply.carrier_switch = Some(Box::new(telemetry.carrier_view(Some(status))));
-            Some(("carrier_switch", format!("switched UDP cover to {target}")))
+        change => {
+            reply = live
+                .apply_change(&change, || local::OperationReply {
+                    status: Some(telemetry.status(Some(&live.observe()))),
+                    ..local::OperationReply::code(true, "ok", None)
+                })
+                .await?;
+            match change {
+                local::OperationAction::CarrierSwitch { target } => {
+                    Some(("carrier_switch", format!("switched UDP cover to {target}")))
+                }
+                local::OperationAction::TuningSwitch { .. } => {
+                    Some(("tuning", "applied Hub tuning".to_owned()))
+                }
+                _ => None,
+            }
         }
-        local::OperationAction::TuningSwitch { setting, .. } => {
-            commands.apply_tuning(&setting).await?;
-            Some(("tuning", "applied Hub tuning".to_owned()))
-        }
-        local::OperationAction::RateBudgetSet {
-            send_rate,
-            receive_rate,
-        } => {
-            commands.set_rate_budget(send_rate, receive_rate).await?;
-            None
-        }
-        _ => return Err("unsupported"),
     };
     // A reconnect can replace the session during a peer round trip. Never
     // publish the old session's event or success against its replacement.
@@ -1244,68 +1289,9 @@ async fn serve_hub_local_api(
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let session = t.session();
-                    let ctrl = session.as_ref().map(|session| session.control.clone());
-                    let carrier = ctrl.as_ref().map(HubCarrierStatus::observe);
-                    let cur_carrier = carrier.map_or(t.requested_carrier.as_str(), |c| c.id);
-                    let connected_ms = session.as_ref().filter(|s| s.control.termination().is_none())
-                        .map(|s| u64::try_from(s.connected_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-
+                    let ctrl = session.as_deref().map(HubClientBackend::control);
                     let reply = match action_type {
-                        "status" => {
-                            let (assigned_obs, neg_obs) = if let Some(ref c) = ctrl {
-                                let info = c.assigned_debug_info();
-                                let neg = c.negotiated_profile();
-                                (
-                                    serde_json::json!({
-                                        "peer_id": info.peer_id.0,
-                                        "peer_name": info.peer_name,
-                                        "assigned_ipv4": info.assigned_ipv4.map(|ip| ip.to_string()),
-                                        "assigned_ipv6": info.assigned_ipv6.map(|ip| ip.to_string()),
-                                        "forced_vni": info.forced_vni.map(l2tunnel_vxlan::Vni::get),
-                                        "domain_id": info.domain_id.map(|d| d.0),
-                                        "vrf_id": info.vrf_id,
-                                        "isolated": info.isolated,
-                                    }),
-                                    neg.map(|n| serde_json::json!({
-                                        "mode": format!("{:?}", n.mode),
-                                        "protection": format!("{:?}", n.protection),
-                                        "compression": format!("{:?}", n.compression),
-                                        "fec_numerator": n.fec_numerator,
-                                        "fec_denominator": n.fec_denominator,
-                                        "device_mtu": n.device_mtu,
-                                        "path_mtu": n.path_mtu,
-                                        "rate_budget_bps": n.rate_budget_bps,
-                                        "receive_rate_budget_bps": n.receive_rate_budget_bps,
-                                        "tx_mux_channels": n.tx_mux_channels,
-                                        "rx_mux_channels": n.rx_mux_channels,
-                                        "use_quic_datagram": n.use_quic_datagram,
-                                    })),
-                                )
-                            } else {
-                                (serde_json::Value::Null, None)
-                            };
-                            serde_json::json!({
-                                "version": 5,
-                                "ok": true,
-                                "code": "ok",
-                                "status": {
-                                    "phase": if connected_ms.is_some() { "connected" } else { "authenticating" },
-                                    "next_request_key": 1,
-                                    "event_cursor": t.next_event_seq.load(Ordering::Relaxed),
-                                    "connected_ms": connected_ms,
-                                    "observation": {
-                                        "peer": t.peer,
-                                        "carrier": cur_carrier,
-                                        "requested_carrier": t.requested_carrier,
-                                        "udp_cover": carrier.and_then(|c| c.udp_cover).unwrap_or_default(),
-                                        "layer": t.layer,
-                                        "privileged": t.privileged,
-                                        "assigned": assigned_obs,
-                                        "negotiated": neg_obs,
-                                    }
-                                }
-                            })
-                        }
+                        "status" => t.status_reply(session.as_deref()),
                         "events" => {
                             let after = action.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
                             let events: Vec<serde_json::Value> = t
@@ -1329,14 +1315,14 @@ async fn serve_hub_local_api(
                         }
                         "reconnect" => {
                             t.record_event("reconnect", "reconnect requested via Local API v5");
-                            if let Some(ref c) = ctrl {
+                            if let Some(c) = ctrl {
                                 c.request_shutdown();
                             }
                             let _ = reconn_tx.try_send(());
                             serde_json::json!({ "version": 5, "ok": true, "code": "accepted" })
                         }
                         "carrier_switch_get" => {
-                            let view = t.carrier_view(carrier);
+                            let view = t.carrier_view(session.as_deref());
                             serde_json::json!({
                                 "version": 5,
                                 "ok": true,
@@ -1345,7 +1331,7 @@ async fn serve_hub_local_api(
                             })
                         }
                         "tuning_get" => {
-                            serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl.as_ref())})
+                            serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl)})
                         }
                         "metrics" | "meters_read" | "meters_catalog" | "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
                             let mut canonical = action.clone();
@@ -1371,7 +1357,7 @@ async fn serve_hub_local_api(
                                     | local::OperationAction::TestGet { .. }
                                     | local::OperationAction::TestCancel { .. })) => {
                                     match session.as_ref() {
-                                        Some(live) => live.tests.request(&live.control,command).await,
+                                        Some(live) => live.tests().request(live.control(),command).await,
                                         None => local::OperationReply::code(false,"not_connected",None),
                                     }
                                 }
@@ -1537,7 +1523,7 @@ async fn run_hub(
             }
         };
 
-        let live = telemetry.install(client.control())?;
+        let live = telemetry.install(client.control(), &file_cfg)?;
         telemetry.record_event("connected", &format!("connected to {}", file_cfg.remote));
 
         if !signaled_ready {
@@ -1555,7 +1541,7 @@ async fn run_hub(
             _ = shutdown_rx.wait_for(|stop| *stop) => false,
             Some(()) = reconnect_rx.recv() => true,
             end = attached.forward(&mut client, |counts| {
-                live.measurements.record(counts);
+                live.measurements().record(counts);
             }) => end == HubForwardExit::SessionEnded,
         };
 
@@ -2000,6 +1986,7 @@ mod tests {
     ) -> io::Result<(
         l2tunnel_runtime::hub::HubServer,
         l2tunnel_runtime::hub::HubClient,
+        HubClientFileConfig,
     )> {
         use l2tunnel_client_core::hub_config::{
             HubAddPeerRequest, HubInitRequest, HubPeerL3Config, HubServerFileConfig, add_hub_peer,
@@ -2048,7 +2035,7 @@ mod tests {
             .udp_addr()
             .ok_or_else(|| io::Error::other("loopback UDP missing"))?;
         let client = profile.connection_plan(dir)?.connect().await?;
-        Ok((hub, client))
+        Ok((hub, client, profile))
     }
 
     #[tokio::test]
@@ -2188,9 +2175,9 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let (hub, client) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
-            let live = telemetry.install(client.control())?;
-            live.measurements
+            let (hub, client, profile) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
+            let live = telemetry.install(client.control(), &profile)?;
+            live.measurements()
                 .record(l2tunnel_client_core::hub_config::HubPacketCounts {
                     device_read: 12,
                     device_written: 9,
@@ -2218,6 +2205,22 @@ mod tests {
                 "quic-like"
             );
             assert_eq!(status["status"]["observation"]["udp_cover"], "media-like");
+            let observation = &status["status"]["observation"];
+            assert_eq!(status["status"]["generation"], 1);
+            assert_eq!(observation["epoch"], 1);
+            let projected: local::HubStatusSnapshot =
+                serde_json::from_value(observation["hub"].clone())?;
+            assert_eq!(projected.carrier, "media-like");
+            assert_eq!(projected.peer_name.as_deref(), Some("mobile"));
+            assert_eq!(projected.assigned_ipv4.as_deref(), Some("10.232.9.10"));
+            assert_eq!(projected.outer_connections, Some(1));
+            assert_eq!(projected.control_lane_state.as_deref(), Some("active"));
+            assert_eq!(observation["assigned"]["peer_name"], "mobile");
+            assert!(observation["assigned"].get("assigned_cid").is_none());
+            assert_eq!(
+                observation["negotiated"]["device_mtu"],
+                projected.device_mtu
+            );
             let metrics = call(&sock_path, serde_json::json!({"command":"metrics"})).await?;
             assert_eq!(metrics["metrics"]["carrier"], "media-like");
             let reply: local::OperationReply = serde_json::from_value(metrics)?;
@@ -2261,6 +2264,36 @@ mod tests {
                 .ok_or_else(|| io::Error::other("missing switch response"))?;
             assert_eq!(view.current_cover.as_deref(), Some("tls-like"));
             assert_eq!(view.switches, 2);
+            let wanted = local::TuningSetting {
+                repair: "1/4".into(),
+                device_mtu: 4096,
+                path_mtu: 1400,
+            };
+            let tune = call(
+                &sock_path,
+                serde_json::json!({"command":"tuning_switch","request_key":1,"setting":wanted}),
+            )
+            .await?;
+            let tune: local::OperationReply = serde_json::from_value(tune)?;
+            assert!(tune.confirms_hub_tuning(&wanted), "{}", tune.code);
+            let budget = call(&sock_path, serde_json::json!({"command":"rate_budget_set","send_rate":2500000,"receive_rate":10000000})).await?;
+            let budget: local::OperationReply = serde_json::from_value(budget)?;
+            let after = budget
+                .status
+                .as_ref()
+                .and_then(local::ServiceStatus::active_hub)
+                .ok_or_else(|| {
+                    io::Error::other(format!("no live budget status {}", budget.code))
+                })?;
+            assert_eq!(after.rate_budget_bps, 20_000_000);
+            assert_eq!(after.receive_rate_budget_bps, 80_000_000);
+            assert_eq!(after.carrier, "tls-like");
+            assert_eq!(after.device_mtu, 4096);
+            assert_eq!(after.fec.as_deref(), Some("1/4"));
+            let again = call(&sock_path, serde_json::json!({"command":"status"})).await?;
+            let obs = &again["status"]["observation"];
+            assert_eq!(obs["negotiated"]["receive_rate_budget_bps"], 80_000_000);
+            assert_eq!(obs["hub"], serde_json::to_value(after)?);
             let start = serde_json::json!({"command":"test_start","test":{"kind":"ping","count":3,"interval_ms":100}});
             let accepted = call(&sock_path, start.clone()).await?;
             assert_eq!(accepted["code"], "accepted", "{accepted}");
@@ -2293,11 +2326,11 @@ mod tests {
             let previous = telemetry
                 .session()
                 .ok_or_else(|| io::Error::other("session missing"))?;
-            telemetry.install(client.control())?;
+            telemetry.install(client.control(), &profile)?;
             let closed = previous
-                .tests
+                .tests()
                 .request(
-                    &previous.control,
+                    previous.control(),
                     local::OperationAction::TestGet {
                         id: None,
                         timeout_ms: 0,
@@ -2317,7 +2350,8 @@ mod tests {
 
             // Suspend a request at its peer round trip, then replace the
             // control generation before the old peer can answer.
-            let (next_hub, next_client) = Box::pin(loopback_hub(&dir.join("next"))).await?;
+            let (next_hub, next_client, next_profile) =
+                Box::pin(loopback_hub(&dir.join("next"))).await?;
             let old = telemetry
                 .session()
                 .ok_or_else(|| io::Error::other("missing old session"))?;
@@ -2334,7 +2368,7 @@ mod tests {
                 std::task::Poll::Ready(())
             })
             .await;
-            telemetry.install(next_client.control())?;
+            telemetry.install(next_client.control(), &next_profile)?;
             assert_eq!(pending.await.err(), Some("session_changed"));
             assert_eq!(
                 telemetry.next_event_seq.load(Ordering::Relaxed),
@@ -2349,11 +2383,22 @@ mod tests {
             assert_eq!(fresh["carrier_switch"]["switches"], 0);
             let new_sample = call(&sock_path, read).await?;
             assert_ne!(new_sample["meters"]["generation"], first.generation);
+            let current = call(&sock_path, serde_json::json!({"command":"status"})).await?;
+            assert_eq!(
+                current["status"]["generation"],
+                new_sample["meters"]["generation"]
+            );
+            assert_eq!(
+                current["status"]["observation"]["hub"]["carrier"],
+                "quic-like"
+            );
             assert_eq!(new_sample["meters"]["entries"][0]["value"], 0);
             telemetry.replace_session(None);
             let idle = call(&sock_path, serde_json::json!({"command":"status"})).await?;
             assert_eq!(idle["status"]["phase"], "authenticating");
             assert!(idle["status"]["connected_ms"].is_null());
+            assert!(idle["status"]["generation"].is_null());
+            assert!(idle["status"]["observation"]["hub"].is_null());
             next_client.close().await;
             next_hub.shutdown().await;
             client.close().await;

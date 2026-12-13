@@ -153,6 +153,24 @@ distinguishes a `hub-client` from a `hub-server`. A client reports the
 control lane's effective carrier and negotiated settings. Wire budgets
 use bits per second. The outer connection count is independent of the
 logical MUX widths. A paired peer can have two active lanes.
+The legacy passthrough profile has no negotiated MTUs, MUX widths
+or record epoch. Its MTU fields are zero and its optional MUX and
+epoch fields are absent.
+
+The daemon and the [Android service](../../apps/l2tunnel-android/src/android.rs)
+share the client backend for one authenticated generation. Both return
+`status.observation.hub` for a live client. The private Android status
+socket retains the flat observation fields for older readers, including
+the requested carrier, assignment and negotiated profile. Its extra
+fields remain outside the strict daemon schema. During authentication
+the Android socket reports no effective carrier, active Hub observation
+or connected duration. A new installation starts a new generation.
+
+Inline carrier, MTU/FEC and budget changes return the effective status
+of that generation. Carrier and tuning changes include their updated
+control views. If the session changes during the peer round trip, the
+caller cannot confirm the mutation from its replacement. A test or
+measurement request also belongs to one client generation.
 
 For a server, `carrier` and `local` summarize bound listeners. The last
 runtime sample supplies `configured_peers`, `active_peers`, the number

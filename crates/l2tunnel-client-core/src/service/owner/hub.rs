@@ -68,26 +68,12 @@ pub(super) async fn establish_client(
         return Err(error);
     }
 
-    let control = client.control();
-    let neg_capsule = control
-        .negotiated_profile()
-        .is_some_and(|n| (n.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE) != 0);
-    let carrier_warnings = crate::local::carrier_posture_warnings(
-        &hub_plan.config.carrier,
-        Some(hub_plan.config.remote.port()),
-        hub_plan.config.sni.is_some(),
-        neg_capsule,
-        Some(&hub_plan.config.quic_wire_defense),
-        hub_plan.config.quic_prefer_low_sport,
-    );
     let backend = Arc::new(HubClientBackend::new(
-        control,
-        hub_plan.config.layer.clone(),
-        hub_plan.config.remote,
+        client.control(),
+        &hub_plan.config,
         local_label,
         local_dev.attached(),
         accepted.operation.value(),
-        carrier_warnings,
     ));
 
     let run_backend = Arc::clone(&backend);

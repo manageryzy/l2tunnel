@@ -35,7 +35,8 @@ pub use client::HubConnectionPlan;
 #[cfg(target_os = "linux")]
 pub use connect::{run_hub_connect, run_hub_connect_with_shutdown};
 pub use diagnostics::{
-    assigned_debug_json, hub_termination_json, hub_termination_to_io_result, snapshot_to_json,
+    assigned_debug_json, hub_termination_json, hub_termination_to_io_result, negotiated_debug_json,
+    peer_assignment_json, snapshot_to_json,
 };
 pub use parse::{
     HUB_DEVICE_MTU, HUB_ENGINES, HUB_PATH_MTU, decode_hex, decode_hex_32, encode_hex, parse_cidr,

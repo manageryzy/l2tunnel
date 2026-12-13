@@ -26,16 +26,40 @@ impl Handle {
         }
     }
 
-    pub(super) async fn set_live_rates(&self, send: u64, receive: u64) -> OperationReply {
-        let Some(backend) = self.0.lock().backend.clone() else {
+    pub(super) async fn change_live(&self, action: &OperationAction) -> OperationReply {
+        let owner = self.0.lock().backend.clone();
+        if let Some(backend @ ObservedBackend::HubClient(hub)) = owner.as_ref() {
+            return hub
+                .apply_change(action, || self.live_success(backend))
+                .await
+                .unwrap_or_else(|code| self.reply(false, code));
+        }
+        match action {
+            OperationAction::RateBudgetSet {
+                send_rate,
+                receive_rate,
+            } => self.set_live_rates(owner, *send_rate, *receive_rate).await,
+            OperationAction::CarrierSwitch { target } => {
+                self.switch_live_carrier(owner, target).await
+            }
+            OperationAction::TuningSwitch {
+                request_key,
+                setting,
+            } => self.switch_tuning(owner, *request_key, setting),
+            _ => self.reply(false, "unsupported"),
+        }
+    }
+
+    async fn set_live_rates(
+        &self,
+        owner: Option<ObservedBackend>,
+        send: u64,
+        receive: u64,
+    ) -> OperationReply {
+        let Some(backend) = owner else {
             return self.reply(false, "not_running");
         };
         let result = match &backend {
-            ObservedBackend::HubClient(hub) => hub
-                .commands()
-                .set_rate_budget(send, receive)
-                .await
-                .map(|_| ()),
             ObservedBackend::SecureUdpCommon(common) => common
                 .switcher
                 .set_rate_budget(send, receive)
@@ -57,24 +81,20 @@ impl Handle {
         }
     }
 
-    pub(super) async fn switch_live_carrier(&self, target: &str) -> OperationReply {
-        let backend = self.0.lock().backend.clone();
-        // Hub resolves the target against its own live offer. Preserve the
-        // Common parser's error order for other backends and idle sessions.
-        let parsed = CarrierTarget::parse(target);
-        if parsed.is_none() && !matches!(backend, Some(ObservedBackend::HubClient(_))) {
+    async fn switch_live_carrier(
+        &self,
+        owner: Option<ObservedBackend>,
+        target: &str,
+    ) -> OperationReply {
+        // Preserve Common's error order, including for idle sessions.
+        let Some(parsed) = CarrierTarget::parse(target) else {
             return self.reply(false, "invalid_target");
-        }
-        let Some(backend) = backend else {
+        };
+        let Some(backend) = owner else {
             return self.reply(false, "not_running");
         };
-        let view = match (&backend, parsed) {
-            (ObservedBackend::HubClient(hub), _) => hub
-                .commands()
-                .switch_carrier(target)
-                .await
-                .map(|()| Some(hub.carrier_switch_view())),
-            (ObservedBackend::SecureUdpCommon(common), Some(parsed)) => common
+        let view = match &backend {
+            ObservedBackend::SecureUdpCommon(common) => common
                 .switcher
                 .switch_carrier(parsed)
                 .await
@@ -104,29 +124,19 @@ impl Handle {
         }
     }
 
-    pub(super) async fn switch_tuning(
+    fn switch_tuning(
         &self,
+        backend: Option<ObservedBackend>,
         request_key: u64,
-        setting: local::TuningSetting,
+        setting: &local::TuningSetting,
     ) -> OperationReply {
-        let backend = self.0.lock().backend.clone();
-        if let Some(backend @ ObservedBackend::HubClient(hub)) = backend.as_ref() {
-            if let Err(code) = hub.commands().apply_tuning(&setting).await {
-                return self.reply(false, code);
-            }
-            let mut response = self.live_success(backend);
-            if response.ok {
-                response.tuning = Some(Box::new(hub.tuning_view()));
-            }
-            return response;
-        }
         let Some(key) = RequestKey::new(request_key) else {
             return self.reply(false, "invalid_request_key");
         };
         let Some(ObservedBackend::SecureUdpCommon(common)) = backend else {
             return self.reply(false, "closed");
         };
-        let configuration = match Self::tuning_target(common.frame(), &setting) {
+        let configuration = match Self::tuning_target(common.frame(), setting) {
             Ok(value) => value,
             Err(code) => return self.reply(false, code),
         };

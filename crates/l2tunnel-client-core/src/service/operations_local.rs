@@ -409,17 +409,12 @@ impl Handle {
                 },
                 Err(code) => self.reply(false, code),
             },
-            OperationAction::TuningSwitch {
-                request_key,
-                setting,
-            } => self.switch_tuning(request_key, setting).await,
+            action @ (OperationAction::TuningSwitch { .. }
+            | OperationAction::RateBudgetSet { .. }
+            | OperationAction::CarrierSwitch { .. }) => self.change_live(&action).await,
             action @ (OperationAction::TestStart { .. }
             | OperationAction::TestGet { .. }
             | OperationAction::TestCancel { .. }) => self.test_request(action).await,
-            OperationAction::RateBudgetSet {
-                send_rate,
-                receive_rate,
-            } => self.set_live_rates(send_rate, receive_rate).await,
             OperationAction::ServiceInfo {} => OperationReply {
                 info: Some(self.service_info()),
                 ..self.reply(true, "ok")
@@ -449,7 +444,6 @@ impl Handle {
                 },
                 Err(code) => self.reply(false, code),
             },
-            OperationAction::CarrierSwitch { target } => self.switch_live_carrier(&target).await,
             OperationAction::Connect { request_key } => match key(request_key) {
                 Some(key) => self.accepted(self.connect_retained(key)),
                 None => self.reply(false, "invalid_request_key"),
