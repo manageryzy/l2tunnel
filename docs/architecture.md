@@ -268,7 +268,7 @@ to either adapter. A terminal endpoint failure requires fresh authentication
 in Hub. The [offline comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity.rs)
 shows why the adapters still differ. Hub can finish a delivery when the
 queue takes the packet. Common must retain the native write until completion
-or expiry. See the [workload and measurement limits](implementation-checklist.md#record-owner-costs).
+or expiry. See the [workload and measurement limits](common-hub-migration-evidence.md#record-owner-costs).
 
 Sending Common Swift literals to an uncompressed Hub peer would expose
 the literal tag as part of the Ethernet address. Keep the wire adapter

@@ -428,7 +428,7 @@ For paired Swift FEC sessions, upgrade the client first. When the two
 negotiated path MTUs differ, the current client rejects a single tuning
 request that would overwrite one of them. Reconnect with a common supported
 path MTU before tuning both lanes together. In the [UDP and QUIC loopback
-checks](../implementation-checklist.md#hub-client-interoperability-2026-12-13)
+checks](../common-hub-migration-evidence.md#hub-client-interoperability-2026-12-13)
 the client at `d62e9e2` reported FEC 1/8 on both lanes after a new server
 accepted only the primary change. The downlink retained 1/4 and its original
 MTU. An older client's success message cannot confirm paired convergence.
