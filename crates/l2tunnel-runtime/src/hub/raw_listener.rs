@@ -515,7 +515,7 @@ async fn handle_raw_client(
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(
+    let mut pipeline = HubSessionPipeline::new_with_role(
         mode.packet_layer(),
         negotiated,
         0,
@@ -555,7 +555,7 @@ async fn handle_raw_client(
         active_sess.generation,
         &displaced,
     );
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
@@ -877,7 +877,7 @@ pub async fn connect_hub_raw_packet(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
+    let mut pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     // Allow the userspace TCP engine to flush its ACK of S_CONF, then emit one
     // redundant RFC 793 bare ACK on entry to packet phase so lossy links still
@@ -896,7 +896,7 @@ pub async fn connect_hub_raw_packet(
     let (vport, port_handle) = virtual_port_pair(layer, crate::hub::HUB_PORT_QUEUE_CAPACITY)?;
     let deliver = vport.client_delivery();
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     let task_telemetry = telemetry.clone();
     let send_sock = Arc::clone(&raw_sock);
 

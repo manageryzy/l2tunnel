@@ -308,6 +308,11 @@ struct PeerTelemetryState {
 }
 
 impl SharedPeerTelemetry {
+    pub(super) fn for_port(pipeline: &mut HubSessionPipeline, port: &VirtualPort) -> Self {
+        pipeline.bind_port_counters(port.counters());
+        Self::new(pipeline.negotiated())
+    }
+
     /// Create a new telemetry handle seeded with `negotiated`.
     pub fn new(negotiated: Option<HubNegotiatedProfile>) -> Self {
         Self {

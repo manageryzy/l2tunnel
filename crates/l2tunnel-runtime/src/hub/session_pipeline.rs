@@ -166,7 +166,7 @@ pub struct HubPeerMetrics {
     pub wire_rx_bytes: u64,
     /// Outbound packets dropped (queue full or oversize).
     pub tx_drops: u64,
-    /// Inbound packets dropped (malformed, decrypt error, reassembly timeout).
+    /// Inbound drops include decode errors, reassembly timeouts and port pressure.
     pub rx_drops: u64,
     /// Latest smoothed round-trip time in microseconds (0 before first sample).
     pub rtt_micros: u64,
@@ -1364,6 +1364,7 @@ pub struct HubSessionPipeline {
     probe_turn: bool,
     pacer: RatePacer,
     metrics: HubPeerMetrics,
+    port_counters: Option<std::sync::Arc<super::VirtualPortCounters>>,
     last_rx_micros: u64,
     last_keepalive_tx_micros: u64,
     keepalive_seq: u64,
@@ -1487,6 +1488,7 @@ impl HubSessionPipeline {
             probe_turn: true,
             pacer: RatePacer::new(rate_budget, now_micros),
             metrics,
+            port_counters: None,
             last_rx_micros: now_micros,
             last_keepalive_tx_micros: now_micros,
             keepalive_seq: 0,
@@ -1579,9 +1581,26 @@ impl HubSessionPipeline {
         self.negotiated.is_some()
     }
 
+    // Only built-in delivery paths guarantee that every packet crosses this port.
+    pub(super) fn bind_port_counters(
+        &mut self,
+        counters: std::sync::Arc<super::VirtualPortCounters>,
+    ) {
+        self.port_counters = Some(counters);
+    }
+
     /// Snapshot of all per-peer runtime metrics (including Swift FEC/ARQ counters).
     pub fn metrics(&self) -> HubPeerMetrics {
         let mut m = self.metrics;
+        if let Some(counters) = &self.port_counters {
+            // Decode succeeds before delivery. Count only accepted packets and
+            // fold cumulative drops into the snapshot once, never into the base.
+            let port = counters.snapshot();
+            m.rx_packets = port.rx_from_client_packets;
+            m.rx_bytes = port.rx_from_client_bytes;
+            m.rx_drops = m.rx_drops.saturating_add(port.dropped_ingress_full);
+            m.tx_drops = m.tx_drops.saturating_add(port.dropped_egress_full);
+        }
         if let Some(s) = &self.swift_sender {
             let st = s.stats();
             m.swift_sources = st.sources;

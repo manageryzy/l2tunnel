@@ -295,7 +295,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             else {
                                 continue;
                             };
-                            let Ok(pipeline) = HubSessionPipeline::new_with_role(
+                            let Ok(mut pipeline) = HubSessionPipeline::new_with_role(
                                 mode.packet_layer(),
                                 pend.negotiated,
                                 now_micros,
@@ -340,7 +340,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                                 generation,
                                 &displaced,
                             );
-                            let telemetry = SharedPeerTelemetry::new(pend.negotiated);
+                            let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
                             register_peer_telemetry_lane(
                                 &peer_telemetry,
                                 peer_id,

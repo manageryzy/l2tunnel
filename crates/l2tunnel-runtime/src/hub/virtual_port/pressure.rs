@@ -153,3 +153,28 @@ fn rejected_and_cancelled_commands_refund_both_credits() -> io::Result<()> {
     assert_eq!(sender.stats().dropped_egress_full, 0);
     Ok(())
 }
+
+#[test]
+fn meters_count_only_admitted_payload_and_do_not_accumulate_on_read() -> io::Result<()> {
+    use crate::hub::{HubSessionPipeline, session_runner::SharedPeerTelemetry};
+    let mut pipeline = HubSessionPipeline::new_with_role(PacketLayer::Ip, None, 0, false, 0)?;
+    let (port, _) = peer()?;
+    let _telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &port);
+    let (tx, mut rx) = mpsc::channel(1);
+    let receive = port.server_delivery(HubPeerId(1), tx, None);
+    receive(vec![1; 4096]);
+    receive(vec![2]);
+    let first = pipeline.metrics();
+    assert_eq!(
+        (first.rx_packets, first.rx_bytes, first.rx_drops),
+        (1, 4096, 1)
+    );
+    assert!(rx.try_recv().is_ok());
+    receive(vec![3; 64]);
+    let second = pipeline.metrics();
+    assert_eq!(
+        (second.rx_packets, second.rx_bytes, second.rx_drops),
+        (2, 4160, 1)
+    );
+    Ok(())
+}

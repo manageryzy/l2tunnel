@@ -14,6 +14,8 @@ use l2tunnel_vxlan::vtep::{
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 
+mod pressure;
+
 fn domain_cfg(id: u32, vni: u32) -> SwitchDomainConfig {
     SwitchDomainConfig {
         domain: DomainId(id),

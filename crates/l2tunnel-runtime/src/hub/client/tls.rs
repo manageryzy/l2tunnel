@@ -190,7 +190,7 @@ pub(super) async fn connect_hub_tcp(
     let deliver = vport.client_delivery();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     let task_telemetry = telemetry.clone();
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -382,12 +382,12 @@ async fn connect_hub_tcp_fragmented(
     let negotiated = assigned.negotiated;
     let suite = negotiated.map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
+    let mut pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
     let deliver = vport.client_delivery();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     let task_telemetry = telemetry.clone();
     let (reader, writer) = tokio::io::split(tls_io);
     let task = tokio::spawn(async move {

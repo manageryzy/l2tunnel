@@ -630,6 +630,18 @@ matrix remains a separate pre-release requirement.
   passed including refunds on cancellation, rejection and batch reads.
   All 79 selected Linux Hub tests passed with serial execution.
 
+* FIX-07 / HUB-PAR-02. Built-in sessions now use accepted port payloads
+  for RX totals and include queue pressure in the existing drop fields
+  in both meter paths. External pipeline callbacks retain their existing
+  metrics. A [two-peer UDP test](../crates/l2tunnel-runtime/src/hub/tests/pressure.rs)
+  reproduced a remote reading of zero after 60 queue drops. With Aligned
+  and Packed, a 64-packet burst delivered four ordered 1,000-byte packets
+  to a peer with a 4,096-byte budget. Both meter paths reported 60 drops.
+  The second peer received all eight interleaved packets in order, replied
+  and reported zero drops. A separate ingress test checks accepted bytes
+  and repeated reads. All 81 selected serial Linux Hub tests passed.
+  This uses loopback and an injected TUN with a deterministic burst.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

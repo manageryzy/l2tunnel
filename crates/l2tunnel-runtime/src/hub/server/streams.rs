@@ -162,7 +162,7 @@ pub(super) async fn handle_tcp_client(
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(
+    let mut pipeline = HubSessionPipeline::new_with_role(
         mode.packet_layer(),
         negotiated,
         0,
@@ -199,7 +199,7 @@ pub(super) async fn handle_tcp_client(
         active_sess.generation,
         &displaced,
     );
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
@@ -442,7 +442,7 @@ pub(super) async fn handle_quic_client(
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(
+    let mut pipeline = HubSessionPipeline::new_with_role(
         mode.packet_layer(),
         negotiated,
         0,
@@ -479,7 +479,7 @@ pub(super) async fn handle_quic_client(
         active_sess.generation,
         &displaced,
     );
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,
@@ -678,7 +678,7 @@ pub(super) async fn handle_https_client(
         .and_then(|r| r.get(peer_id).cloned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer removed"))?;
     let crypto = HubDataCrypto::from_root(&mut root, suite)?;
-    let pipeline = HubSessionPipeline::new_with_role(
+    let mut pipeline = HubSessionPipeline::new_with_role(
         mode.packet_layer(),
         negotiated,
         0,
@@ -714,7 +714,7 @@ pub(super) async fn handle_https_client(
     let generation = active_sess.generation;
     let cancel_rx =
         register_peer_cancel_lane(&peer_cancels, peer_id, lane_id, generation, &displaced);
-    let telemetry = SharedPeerTelemetry::new(negotiated);
+    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
     register_peer_telemetry_lane(
         &peer_telemetry,
         peer_id,

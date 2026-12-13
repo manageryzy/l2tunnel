@@ -207,6 +207,10 @@ impl VirtualPort {
         }
     }
 
+    pub(super) fn counters(&self) -> Arc<VirtualPortCounters> {
+        Arc::clone(&self.counters)
+    }
+
     /// Observe port counters.
     pub fn stats(&self) -> VirtualPortStats {
         self.counters.snapshot()
