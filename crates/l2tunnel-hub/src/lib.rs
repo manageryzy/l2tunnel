@@ -1185,6 +1185,34 @@ impl SessionTable {
         out
     }
 
+    /// Record a committed cover change for the authenticated ordinary UDP lane.
+    /// The channel, demultiplexing keys, generation and remote endpoint stay fixed.
+    pub fn record_udp_cover_lane(
+        &mut self,
+        peer_id: HubPeerId,
+        lane_id: HubLaneId,
+        generation: u64,
+        target: ActiveCarrier,
+    ) -> Result<(), HubError> {
+        let entry = self
+            .by_peer_lane
+            .get_mut(&(peer_id, lane_id))
+            .ok_or(HubError::NotFound)?;
+        if entry.generation != generation {
+            return Err(HubError::NotFound);
+        }
+        if entry.channel != HubLaneTransportChannel::UdpDatagram
+            || HubLaneTransportChannel::default_for_carrier(entry.carrier)
+                != HubLaneTransportChannel::UdpDatagram
+            || HubLaneTransportChannel::default_for_carrier(target)
+                != HubLaneTransportChannel::UdpDatagram
+        {
+            return Err(HubError::InvalidConfig);
+        }
+        entry.carrier = target;
+        Ok(())
+    }
+
     /// Record an authenticated packet arrival on a specific outer lane and atomically update its
     /// NAT endpoint (authenticated NAT roaming — must only be called AFTER AEAD decryption succeeds).
     pub fn record_authenticated_roam_lane(
@@ -1540,6 +1568,61 @@ mod tests {
         assert_eq!(https_neg.mode, HubDataPlaneMode::Direct);
         assert_eq!(https_neg.protection, HubProtectionSuite::OuterTransportOnly);
         assert_eq!(https_neg.capabilities & capabilities::TCP_RAW_CAPSULE, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cover_commit_is_scoped_to_one_udp_lane_and_generation() -> Result<(), HubError> {
+        let mut table = SessionTable::new(1)?;
+        let peer = HubPeerId(1);
+        let mut activate = |role, id: u16, carrier| {
+            table
+                .activate_lane(
+                    peer,
+                    role,
+                    SessionCid(u64::from(id)),
+                    SessionSsrc(u32::from(id)),
+                    carrier,
+                    HubLaneTransportChannel::default_for_carrier(carrier),
+                    SocketAddr::from(([127, 0, 0, 1], id)),
+                    100,
+                )
+                .map(|(lane, _)| lane)
+        };
+        let old = activate(HubLaneRole::PairedUplink, 1001, ActiveCarrier::QuicLike)?;
+        let down = activate(HubLaneRole::PairedDownlink, 1002, ActiveCarrier::UdpObfs)?;
+        let up = activate(HubLaneRole::PairedUplink, 1003, ActiveCarrier::QuicLike)?;
+        for (source, target) in [
+            (old, ActiveCarrier::MediaLike),
+            (down, ActiveCarrier::MediaLike),
+            (up, ActiveCarrier::TcpTls),
+            (up, ActiveCarrier::OpenVpnLike),
+        ] {
+            assert!(
+                table
+                    .record_udp_cover_lane(peer, source.lane_id, source.generation, target)
+                    .is_err()
+            );
+        }
+        assert_eq!(table.lookup_by_cid(up.cid), Some(up));
+        table.record_udp_cover_lane(peer, up.lane_id, up.generation, ActiveCarrier::MediaLike)?;
+        let expected = ActiveSession {
+            carrier: ActiveCarrier::MediaLike,
+            ..up
+        };
+        assert_eq!(table.lookup_by_cid(up.cid), Some(expected));
+        assert_eq!(table.lookup_by_ssrc(up.ssrc), Some(expected));
+        assert_eq!(table.lookup_by_cid(down.cid), Some(down));
+        let binding = table.peer_binding(peer).ok_or(HubError::NotFound)?;
+        assert_eq!(binding.control_lane, binding.uplink_data_lane);
+        assert_eq!(
+            binding.control_lane.map(|b| b.carrier),
+            Some(expected.carrier)
+        );
+        assert_eq!(
+            binding.downlink_data_lane.map(|b| b.carrier),
+            Some(down.carrier)
+        );
         Ok(())
     }
 

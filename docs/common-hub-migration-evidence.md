@@ -1522,3 +1522,20 @@ sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b2 \
 python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-budget12
 ```
+
+#### Hub cover ownership, 2026-12-13
+
+Phases 1 and 2, FIX-05 / DGUI-14. At `3208857` the Android Local API
+returned `quic-like` after another control handle had successfully
+switched to `media-like`. Both client lane bindings and the server
+session table retained the original carrier. The [session runner](../crates/l2tunnel-runtime/src/hub/session_runner/turn.rs)
+now publishes each successful cover application and its count before
+completing the request. Every client handle observes that same pair.
+The [server table](../crates/l2tunnel-hub/src/lib.rs) checks the lane,
+generation and ordinary UDP transport before updating its binding.
+Traffic keys, CID, SSRC, channel and remote address remain unchanged.
+
+Linux tests covered stale generations, an independent paired downlink,
+incompatible transports, duplicates, reordered operations, refusal and
+the timeout fence. All three cases passed. See `red-hub13.log` and
+`scope13.log` under `work/common-hub-migration-20261213/`.

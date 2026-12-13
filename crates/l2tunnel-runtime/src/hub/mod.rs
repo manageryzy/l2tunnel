@@ -862,12 +862,13 @@ impl HubClientLaneMeta {
         } else {
             HubLaneState::Active
         };
+        let (carrier, _) = self.telemetry.carrier_status(self.carrier);
         HubLaneBinding {
             lane_id,
             role,
             state,
-            carrier: self.carrier,
-            channel: HubLaneTransportChannel::for_negotiated(self.carrier, negotiated.as_ref()),
+            carrier,
+            channel: HubLaneTransportChannel::for_negotiated(carrier, negotiated.as_ref()),
             remote_addr: self.remote,
             generation: 1,
             cid: self.cid,

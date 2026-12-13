@@ -301,6 +301,8 @@ pub struct SharedPeerTelemetry {
 
 #[derive(Clone, Default)]
 struct PeerTelemetryState {
+    cover: Option<Appearance>,
+    cover_switches: u64,
     metrics: HubPeerMetrics,
     negotiated: Option<HubNegotiatedProfile>,
     flow_recovery: HubUdpFlowRecoverySnapshot,
@@ -317,12 +319,39 @@ impl SharedPeerTelemetry {
     pub fn new(negotiated: Option<HubNegotiatedProfile>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PeerTelemetryState {
+                cover: None,
+                cover_switches: 0,
                 metrics: HubPeerMetrics::default(),
                 negotiated,
                 flow_recovery: HubUdpFlowRecoverySnapshot::default(),
                 termination: None,
             })),
         }
+    }
+
+    fn cover_committed(&self, cover: Appearance) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cover = Some(cover);
+        state.cover_switches = state.cover_switches.saturating_add(1);
+    }
+
+    pub(super) fn carrier_status(
+        &self,
+        initial: super::ActiveCarrier,
+    ) -> (super::ActiveCarrier, u64) {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state
+                .cover
+                .map_or(initial, super::active_carrier_for_appearance),
+            state.cover_switches,
+        )
     }
 
     /// Update metrics & negotiated profile snapshot.
@@ -1834,8 +1863,15 @@ where
                 for pkt in delivered.drain(..) {
                     deliver_packet(pkt);
                 }
+                let lane = pipeline.lane_role().lane_id();
                 let mut switch_cb = |new_app: Appearance| -> bool {
                     if let Some(new_cover) = rebuild_cover(new_app, cid.0, client_cid, ssrc.0) {
+                        let Ok(mut table) = sessions.lock() else { return false; };
+                        if table.record_udp_cover_lane(
+                            peer_id, lane, generation, super::active_carrier_for_appearance(new_app),
+                        ).is_err() {
+                            return false;
+                        }
                         prev_cover = Some(cover);
                         cover = new_cover;
                         true
@@ -3133,17 +3169,19 @@ mod rpc_tests {
     fn duplicated_and_reordered_cover_requests_cannot_reapply_an_old_cover() -> io::Result<()> {
         let mut rpc = ControlRpcState::default();
         let mut pipe = fixture()?;
+        let telemetry = SharedPeerTelemetry::new(pipe.negotiated());
         let mut applied = Vec::new();
         for (req_id, appearance) in [(u32::MAX, 1), (u32::MAX, 1), (1, 2), (1, 3), (u32::MAX, 1)] {
-            rpc.handle_event(
+            rpc.publish_events(
                 1,
-                HubPipelineEvent::CoverSwitch {
+                &mut pipe,
+                &mut vec![HubPipelineEvent::CoverSwitch {
                     req_id,
                     appearance,
                     is_request: true,
                     accepted: true,
-                },
-                &mut pipe,
+                }],
+                &telemetry,
                 &mut |a| {
                     applied.push(a);
                     true
@@ -3151,6 +3189,26 @@ mod rpc_tests {
             );
         }
         assert_eq!(applied, [Appearance::MediaLike, Appearance::TlsLike]);
+        assert_eq!(
+            telemetry.carrier_status(ActiveCarrier::QuicLike),
+            (ActiveCarrier::TlsLike, 2)
+        );
+        rpc.publish_events(
+            2,
+            &mut pipe,
+            &mut vec![HubPipelineEvent::CoverSwitch {
+                req_id: 2,
+                appearance: 3,
+                is_request: true,
+                accepted: true,
+            }],
+            &telemetry,
+            &mut |_| false,
+        );
+        assert_eq!(
+            telemetry.carrier_status(ActiveCarrier::QuicLike),
+            (ActiveCarrier::TlsLike, 2)
+        );
         Ok(())
     }
 

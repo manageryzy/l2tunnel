@@ -300,6 +300,12 @@ impl HubClientControl {
             .await
     }
 
+    /// Effective primary carrier and committed cover requests for this session.
+    /// Every clone observes the same pair, including changes made through other handles.
+    pub fn carrier_status(&self) -> (ActiveCarrier, u64) {
+        self.primary.telemetry.carrier_status(self.primary.carrier)
+    }
+
     /// Switch the active control lane's UDP cover.
     pub async fn switch_udp_cover(
         &self,
