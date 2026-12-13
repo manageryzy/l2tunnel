@@ -1444,6 +1444,33 @@ completions and driver reentry. Windows GNU x86-64 and Android arm64
 Rust checks passed. See `io-split11.log`, `io-debug11.log` and
 `io-cross11.log`. Native platform qualification remains open.
 
+#### Verification at `cca94db`, 2026-12-13
+
+From `04f640b` through `cca94db`, the seven pre-existing tracked edits
+matched the saved binary patch byte for byte. Linux `python3 tools/check.py`
+passed with the same offline, optimized serial settings used at `55b279b`.
+All 544 previous runtime tests ran alongside three new regressions.
+Across invocations Rust reported 3,257 passes, six ignored and no
+failures. Python groups ran 152 (five skipped), 73, 132 and 295 cases.
+The simulator passed 1,895 cases and two subtests.
+
+The release build and both SHA-256 checks passed. Both isolated commands
+exited 1 before the first cell because the host set `no_new_privs`. Both
+namespace inventories were empty. No new classification, speed or
+mixed-version evidence is claimed. See the [proxy compatibility and
+accounting limits](modules/carrier-hardening.md#hardening-controls-implemented).
+No release was cut. Local evidence under `work/common-hub-migration-20261213/`
+includes `inventory11.log`, `check-transport11.log`, `release-transport11.sha256`
+and `labs-transport11.log`.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b1 \
+  --output-dir work/common-hub-migration-20261213/ogfw-transport11
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-transport11
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

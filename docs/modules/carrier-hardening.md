@@ -58,6 +58,16 @@ Rust server-side ECH will be adopted directly once `rustls` adds support.
    - Wired on Hub v2 (`udp_obfs_bind`, `udp_obfs_key`, `HubClientCarrier::UdpObfs`,
      zero cleartext `L2H2`, `0..=64 B` random handshake tail padding) and Common
      (`--carrier udp-obfs --obfs-key|--obfs-key-file` via `UdpBacking`).
+   - Common native and TCP-proxy sessions now retain the same UDP wrapper
+     after membership. At `c61e580` the proxy discarded it. A mixed-version
+     proxy pair may therefore complete setup and then disagree on the first
+     record. Until that pairing is qualified, upgrade both proxy endpoints
+     together. The [handoff regression](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/proxy_guards.rs)
+     covers established records on Linux loopback.
+   - With this option, the accepted UDP payload includes eight bytes
+     outside the Common record. Socket counters include these bytes.
+     The Common record budget still uses the negotiated geometry. Its
+     admission charge alone cannot establish the physical socket rate.
 3. **Genuine QUIC hardening & RFC 7983 STUN multiplexing (`CH-06..CH-08`, `CH-20..CH-21`):**
    - Pure `#![no_std]`, zero-`unsafe` RFC 8489 STUN Binding codec
      (`l2tunnel-cover::stun`): `0x0001` Binding Request, `0x0101` Binding
