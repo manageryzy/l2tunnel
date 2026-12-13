@@ -225,12 +225,7 @@ impl Driver {
                 || installed.reuse.as_ref().is_some_and(Controller::active)
                 || runtime.request.is_some()
                 || runtime.action.is_some()
-                || self
-                    .common_state()
-                    .map_err(|_| ConnectionReuseError::Protocol)?
-                    .peer()
-                    .operation()
-                    .is_some()
+                || self.transaction.peer().operation().is_some()
             {
                 return Err(ConnectionReuseError::Busy);
             }
@@ -245,27 +240,18 @@ impl Driver {
                 return Err(ConnectionReuseError::Invalid);
             }
             let epoch = core::Epoch(self.source_scope.epoch.0);
-            let incarnation = self
-                .common_state()
-                .map_err(|_| ConnectionReuseError::Protocol)?
+            let engine = self
+                .transaction
                 .engine(epoch)
-                .map_err(|_| ConnectionReuseError::Protocol)?
+                .map_err(|_| ConnectionReuseError::Protocol)?;
+            let incarnation = engine
                 .connection_route_incarnation(request.owner)
                 .map_err(|_| ConnectionReuseError::Unsupported)?;
-            if self
-                .common_state()
-                .map_err(|_| ConnectionReuseError::Protocol)?
-                .engine(epoch)
-                .map_err(|_| ConnectionReuseError::Protocol)?
+            if engine
                 .connection_owner_key(request.owner)
                 .map_err(|_| ConnectionReuseError::Invalid)?
                 != Some(request.old_key)
-                || self
-                    .common_state()
-                    .map_err(|_| ConnectionReuseError::Protocol)?
-                    .engine(epoch)
-                    .map_err(|_| ConnectionReuseError::Protocol)?
-                    .connection_claims_key(request.next_key)
+                || engine.connection_claims_key(request.next_key)
             {
                 return Err(ConnectionReuseError::Invalid);
             }
@@ -428,7 +414,7 @@ impl Driver {
                 || command.operation().ticket().attempt <= installed.reuse_attempt
                 || runtime.request.is_some()
                 || runtime.action.is_some()
-                || self.common_state()?.peer().operation().is_some()
+                || self.transaction.peer().operation().is_some()
             {
                 return Err(protocol("stale/conflicting reuse STOP"));
             }
@@ -507,7 +493,7 @@ impl Driver {
                 && self.native.is_empty();
             if external {
                 match self
-                    .common_state_mut()?
+                    .transaction
                     .entry(controller.epoch)?
                     .progress_connection_reuse(
                         &mut controller.state,
@@ -611,7 +597,7 @@ impl Driver {
         if installed.reuse_history_len == 0 {
             return Ok(false);
         }
-        let engine = self.common_state()?.engine(epoch)?;
+        let engine = self.transaction.engine(epoch)?;
         let policy = engine
             .configuration()
             .descriptor()

@@ -166,7 +166,7 @@ impl Driver {
         Ok(self.challenge.is_none()
             && self.pong.is_none()
             && self.control.retained_close_drained()
-            && self.common_state()?.operation_deadline().is_none()
+            && self.transaction.operation_deadline().is_none()
             && runtime.request.is_none()
             && runtime.action.is_none()
             && runtime.outcome.is_none()
@@ -196,8 +196,7 @@ impl Driver {
             self.challenge.is_some(),
             self.pong.is_some(),
             self.control.retained_close_drained(),
-            self.common_state()
-                .is_ok_and(|state| state.operation_deadline().is_some()),
+            self.transaction.operation_deadline().is_some(),
             runtime.request.is_some(),
             runtime.action.is_some(),
             runtime.outcome.is_some(),
@@ -225,7 +224,7 @@ impl Driver {
     ) -> io::Result<(Option<l2tunnel_recovery::SourceId>, bool, bool)> {
         let source = bridge.final_source()?;
         let engine = self
-            .common_state()?
+            .transaction
             .engine(core::Epoch(self.source_scope.epoch.0))?;
         let retired = source
             .map(|source| engine.proxy_source_retired(source).map_err(protocol))

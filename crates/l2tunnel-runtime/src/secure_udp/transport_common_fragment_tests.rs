@@ -277,7 +277,7 @@ fn selected_fragment_groups_use_fresh_records_and_original_udp_before_native_and
                 let epoch = core::Epoch(first.0.epoch.0);
                 let group = fixture.endpoints[0]
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .pending_fragment_group()
                     .ok_or("actual complete group reservation")?;
@@ -354,7 +354,7 @@ fn selected_fragment_groups_use_fresh_records_and_original_udp_before_native_and
                             assert_eq!(
                                 endpoint
                                     .driver
-                                    .common_state()?
+                                    .transaction
                                     .engine(epoch)?
                                     .fragment_statistics()
                                     .ok_or("actual fragment physical counters")?
@@ -413,15 +413,7 @@ fn selected_fragment_groups_use_fresh_records_and_original_udp_before_native_and
                             Err(error) => return Err(error.into()),
                         }
                     }
-                    if originals.len() == 1
-                        && fixture.endpoints.iter().all(|endpoint| {
-                            endpoint.driver.common_state().is_ok_and(|state| {
-                                state
-                                    .engine(state.epoch())
-                                    .is_ok_and(|engine| engine.drained().unwrap_or(false))
-                            })
-                        })
-                    {
+                    if originals.len() == 1 && fixture.active_engines_drained() {
                         done = true;
                         break;
                     }
@@ -590,8 +582,8 @@ fn selected_compact_wire_rolling_fragments_deliver_and_switch_with_strong_feedba
                 for endpoint in &fixture.endpoints {
                     let driver = &endpoint.driver;
                     let actual = driver
-                        .common_state()?
-                        .engine(driver.common_state()?.epoch())?
+                        .transaction
+                        .engine(driver.transaction.epoch())?
                         .fragment_statistics()
                         .ok_or("actual fragment statistics")?;
                     assert!(actual.groups_written > 0);

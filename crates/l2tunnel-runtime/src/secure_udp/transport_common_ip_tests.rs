@@ -239,7 +239,7 @@ async fn retain_source(fixture: &mut Fixture<IpDevice>) -> Result<Captured> {
 
 fn assert_body(fixture: &Fixture<IpDevice>, packet: &[u8], expected: &[u8]) -> Result {
     let endpoint = &fixture.endpoints[0];
-    let state = endpoint.driver.common_state()?;
+    let state = &endpoint.driver.transaction;
     let local = state.current().descriptor().local(mg::Role::Client);
     let (base, packed) = match local.send().profile() {
         c::DirectionProfile::Aligned(config) => (*config, None),
@@ -345,15 +345,7 @@ async fn native_exact(fixture: &mut Fixture<IpDevice>, expected: [Vec<Vec<u8>>; 
                 "duplicate native delivery"
             );
         }
-        if actual == expected
-            && fixture.endpoints.iter().all(|endpoint| {
-                endpoint.driver.common_state().is_ok_and(|state| {
-                    state
-                        .engine(state.epoch())
-                        .is_ok_and(|engine| engine.drained().unwrap_or(false))
-                })
-            })
-        {
+        if actual == expected && fixture.active_engines_drained() {
             done = true;
             break;
         }
@@ -384,7 +376,7 @@ fn selected_ip_tcp_context_loss_delta_replay_and_negotiated_packed_preserve_nati
                     assert_eq!(fixture.switch(packed).await?, core::Epoch(2));
                 }
                 for endpoint in &fixture.endpoints {
-                    let current = endpoint.driver.common_state()?.current();
+                    let current = endpoint.driver.transaction.current();
                     assert_eq!(
                         current
                             .descriptor()
@@ -451,7 +443,7 @@ fn selected_ip_tcp_context_loss_delta_replay_and_negotiated_packed_preserve_nati
                 native_exact(&mut fixture, [vec![], vec![next.clone()]]).await?;
                 for (side, expected) in [3, 1].into_iter().enumerate() {
                     let endpoint = &fixture.endpoints[side];
-                    let state = endpoint.driver.common_state()?;
+                    let state = &endpoint.driver.transaction;
                     let counts = state.engine(state.epoch())?.native_counts()?;
                     assert_eq!(counts.admitted.iter().sum::<u64>(), expected);
                     assert_eq!(counts.prepared.iter().sum::<u64>(), 4 - expected);

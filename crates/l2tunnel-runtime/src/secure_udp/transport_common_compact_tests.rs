@@ -116,10 +116,10 @@ fn hold_output(endpoint: &mut Endpoint, now: u64, expected: engine::EmissionKind
             .driver
             .send_common_user_with(now, |_| Err(io::ErrorKind::WouldBlock.into()))?
     );
-    let epoch = endpoint.driver.common_state()?.epoch();
+    let epoch = endpoint.driver.transaction.epoch();
     let token = endpoint
         .driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .pending_carrier_output()
         .ok_or("actual Compact physical output missing")?;
@@ -274,7 +274,7 @@ fn actual_common_compact_loss_feedback_custody_and_negotiated_packed_switch() ->
         // The reused fixture performs actual Noise/member authentication. Its
         // imported session does not establish this case's catalog-bound H0.
         let mut fixture = Fixture::from_contracts(kind, contracts).await?;
-        let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+        let epoch = fixture.endpoints[0].driver.transaction.epoch();
         let first = frame(40_000, 101);
         let second = frame(40_000, 102);
         fixture.admit(0, &first).await?;
@@ -293,14 +293,14 @@ fn actual_common_compact_loss_feedback_custody_and_negotiated_packed_switch() ->
             engine::EmissionKind::Source(engine::SourceForm::DirectArq))?;
         assert!(matches!(inspect(&later, forward.recovery.arq())?, CompactPacketView::Data { source: SourceId(1), .. }));
         receive_output(&mut fixture.endpoints[1], fixture.now, &later, false).await?;
-        let (feedback_at, feedback_bytes) = fixture.endpoints[1].driver.common_state()?.engine(epoch)?
+        let (feedback_at, feedback_bytes) = fixture.endpoints[1].driver.transaction.engine(epoch)?
             .feedback_opportunity()?.ok_or("actual Compact feedback deadline absent")?;
         fixture.now = fixture.now.max(feedback_at.0);
         let feedback = hold_output(&mut fixture.endpoints[1], fixture.now, engine::EmissionKind::Feedback)?;
         assert_eq!(feedback.plain.len(), feedback_bytes);
         assert!(matches!(inspect(&feedback, forward.recovery.arq())?, CompactPacketView::Feedback(value) if value.prefix == 0));
         receive_output(&mut fixture.endpoints[0], fixture.now, &feedback, true).await?;
-        let retry_at = fixture.endpoints[0].driver.common_state()?.engine(epoch)?
+        let retry_at = fixture.endpoints[0].driver.transaction.engine(epoch)?
             .deadline()?.ok_or("accepted Compact source lost its actual retry wake")?.0;
         fixture.now = fixture.now.max(retry_at);
         let retry = hold_output(&mut fixture.endpoints[0], fixture.now,
@@ -328,8 +328,7 @@ fn actual_common_compact_loss_feedback_custody_and_negotiated_packed_switch() ->
                     Err(error) => return Err(error.into()),
                 }
             }
-            if delivered.len() == 2 && fixture.endpoints.iter().all(|endpoint| endpoint.driver
-                .common_state().is_ok_and(|state| state.engine(state.epoch()).is_ok_and(|engine| engine.drained().unwrap_or(false)))) {
+            if delivered.len() == 2 && fixture.active_engines_drained() {
                 drained = true;
                 break;
             }

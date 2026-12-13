@@ -1242,7 +1242,7 @@ impl Driver {
             return Err(invalid("common retained feedback capacity differs"));
         }
         feedback_input.resize(config.security.max_body_bytes, 0);
-        let owner = reserve_common_state(
+        let transaction = reserve_common_state(
             &contract,
             identity,
             control.transaction_binding()?,
@@ -1336,7 +1336,7 @@ impl Driver {
                     joining: input.joining,
                     outer: input.next_outer,
                     records,
-                    owner: owner::DataOwner::Common(owner),
+                    transaction,
                     common: Some(common),
                     source_scope: data_scope,
                     feedback_scope: data_scope,
@@ -1347,7 +1347,7 @@ impl Driver {
                     buffers,
                     inputs: Some(inputs),
                     envelope_rx: 1,
-                    native: common_native::OutputQueue::Common(native),
+                    native,
                     bucket: Bucket::new(send_rate, burst),
                     reserve,
                     ip,
@@ -1391,7 +1391,7 @@ impl Driver {
     }
 
     pub(super) fn snapshot_common(&self, now: u64, running: bool) -> io::Result<CommonSnapshot> {
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let runtime = self
             .common
             .as_deref()

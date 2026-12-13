@@ -8,8 +8,8 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
         let fixture = Fixture::from_contracts_with_tail(kind, contracts(kind)?, false).await?;
         let [mut a, mut b] = fixture.endpoints;
         let now = clock(a.driver.origin, Instant::now())?;
-        let epoch = a.driver.common_state()?.epoch();
-        let active = a.driver.common_state()?.current();
+        let epoch = a.driver.transaction.epoch();
+        let active = a.driver.transaction.current();
         let local = active
             .descriptor()
             .local(common_contract::mg_role(a.driver.info.role));
@@ -24,13 +24,13 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
             .and_then(|bytes| bytes.checked_add(a.driver.reserve))
             .ok_or("actual Swift wire allowance")?;
         a.driver
-            .common_state_mut()?
+            .transaction
             .entry(epoch)?
             .enqueue_borrowed(engine::Tick(now), &frame(28_811, 17))?;
         // Commit the real Pipeline head before the existing partial-symbol delay.
         // Enqueue alone leaves native bytes in the shared MUX, outside Swift.
         a.driver
-            .common_state_mut()?
+            .transaction
             .entry(epoch)?
             .admit_borrowed(engine::Tick(now))?
             .ok_or("actual Swift native admission")?;
@@ -94,13 +94,13 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
         read_one(&b.socket, &mut b.driver).await?;
         let due = b
             .driver
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .feedback_opportunity()?
             .ok_or("Swift feedback due")?
             .0
             .0;
-        let active = b.driver.common_state()?.current();
+        let active = b.driver.transaction.current();
         let local = active
             .descriptor()
             .local(common_contract::mg_role(b.driver.info.role));
@@ -119,14 +119,14 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
         read_one(socket, &mut a.driver).await?;
         assert_eq!(
             a.driver
-                .common_state_mut()?
+                .transaction
                 .entry(epoch)?
                 .pending_carrier_output()
                 .ok_or("ACK cannot consume pending witness")?
                 .emission(),
             emission
         );
-        assert!(!a.driver.common_state()?.engine(epoch)?.drained()?);
+        assert!(!a.driver.transaction.engine(epoch)?.drained()?);
         let before = a.driver.counters.socket_accepted_packets;
         let observed = if late_observation {
             identity.deadline
@@ -152,7 +152,7 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
         );
         assert!(
             a.driver
-                .common_state_mut()?
+                .transaction
                 .entry(epoch)?
                 .pending_carrier_output()
                 .is_none()

@@ -478,7 +478,7 @@ where
                     Ok::<_, io::Error>((read_native, write_native, interest, wake))
                 })?;
             let mixed = matches!(
-                driver.common_state()?.current().descriptor().profile(),
+                driver.transaction.current().descriptor().profile(),
                 l2tunnel::record_configuration::Profile::Striped { .. }
             );
             let selected = execution
@@ -847,50 +847,48 @@ where
                 .write_failure_snapshot(duration(observed), &mut io::stderr().lock());
         }
         // At most two actual retained shared epochs; no payload or per-packet log.
-        if let Ok(state) = driver.common_state() {
-            for epoch in driver.common_epochs().into_iter().flatten() {
-                if let Ok(engine) = state.engine(epoch)
-                    && let Some((held, service, last_completed)) =
-                        engine.earliest_held_ack_service()
-                {
-                    let first = service.first_due_service;
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "Common held ACK service: role={:?} epoch={} bytes={} held_since_us={} due_us={} expires_us={} last_completed_service_us={:?} first_due_service_us={:?} first_due_service_late_us={:?} blocked={} first_blocked_us={:?} last_blocked_us={:?}",
-                        driver.role(),
-                        epoch.0,
-                        held.bytes,
-                        held.first_created.as_micros(),
-                        held.deadline.as_micros(),
-                        held.expires.as_micros(),
-                        last_completed.map(|at| at.as_micros()),
-                        first.map(|at| at.as_micros()),
-                        first.map(|at| at.saturating_sub(held.deadline).as_micros()),
-                        service.blocked,
-                        service.first_blocked.map(|at| at.as_micros()),
-                        service.last_blocked.map(|at| at.as_micros()),
-                    );
-                }
-                if let Ok(engine) = state.engine(epoch)
-                    && let Some(snapshot) = engine.rolling_expiry_snapshot()
-                {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "Common Rolling lifetime failure: role={:?} epoch={} snapshot={snapshot:?}",
-                        driver.role(),
-                        epoch.0,
-                    );
-                }
-                if let Ok(engine) = state.engine(epoch)
-                    && let Some(snapshot) = engine.compact_retry_failure_snapshot()
-                {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "Common CompactARQ retry failure: role={:?} epoch={} snapshot={snapshot:?}",
-                        driver.role(),
-                        epoch.0,
-                    );
-                }
+        let state = &driver.transaction;
+        for epoch in driver.common_epochs().into_iter().flatten() {
+            if let Ok(engine) = state.engine(epoch)
+                && let Some((held, service, last_completed)) = engine.earliest_held_ack_service()
+            {
+                let first = service.first_due_service;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Common held ACK service: role={:?} epoch={} bytes={} held_since_us={} due_us={} expires_us={} last_completed_service_us={:?} first_due_service_us={:?} first_due_service_late_us={:?} blocked={} first_blocked_us={:?} last_blocked_us={:?}",
+                    driver.role(),
+                    epoch.0,
+                    held.bytes,
+                    held.first_created.as_micros(),
+                    held.deadline.as_micros(),
+                    held.expires.as_micros(),
+                    last_completed.map(|at| at.as_micros()),
+                    first.map(|at| at.as_micros()),
+                    first.map(|at| at.saturating_sub(held.deadline).as_micros()),
+                    service.blocked,
+                    service.first_blocked.map(|at| at.as_micros()),
+                    service.last_blocked.map(|at| at.as_micros()),
+                );
+            }
+            if let Ok(engine) = state.engine(epoch)
+                && let Some(snapshot) = engine.rolling_expiry_snapshot()
+            {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Common Rolling lifetime failure: role={:?} epoch={} snapshot={snapshot:?}",
+                    driver.role(),
+                    epoch.0,
+                );
+            }
+            if let Ok(engine) = state.engine(epoch)
+                && let Some(snapshot) = engine.compact_retry_failure_snapshot()
+            {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Common CompactARQ retry failure: role={:?} epoch={} snapshot={snapshot:?}",
+                    driver.role(),
+                    epoch.0,
+                );
             }
         }
     }
@@ -1830,7 +1828,7 @@ struct Driver {
     joining: member::JoiningTail,
     outer: u32,
     records: record::Records,
-    owner: owner::DataOwner,
+    transaction: owner::ReservedCommonState,
     common: Option<owner::StateCell<common::Runtime>>,
     source_scope: Scope,
     feedback_scope: Scope,
@@ -1841,7 +1839,7 @@ struct Driver {
     buffers: buffers::Buffers,
     inputs: Option<buffers::Inputs>,
     envelope_rx: u64,
-    native: common_native::OutputQueue,
+    native: native_storage::Queue<common_native::CommonNative>,
     bucket: Bucket,
     reserve: usize,
     ip: usize,
@@ -1972,45 +1970,44 @@ impl Driver {
                 "original native output stall deadline",
             ));
         }
-        let transaction_cap = match &self.owner {
-            owner::DataOwner::Common(state) => state
-                .operation_deadline()
-                .into_iter()
-                .chain(
-                    self.common
-                        .as_deref()
-                        .and_then(|r| r.outcome)
-                        .map(common_actions::outcome_deadline),
-                )
-                .chain(
-                    self.common
-                        .as_deref()
-                        .and_then(|r| r.sealed.as_ref())
-                        .map(|pending| duration(pending.deadline)),
-                )
-                .chain(
-                    self.common
-                        .as_deref()
-                        .and_then(|r| r.unsealed.as_ref())
-                        .map(|p| duration(p.deadline)),
-                )
-                .chain(
-                    self.common
-                        .as_deref()
-                        .and_then(|r| r.raw_control.as_ref())
-                        .map(|p| p.deadline.saturating_duration_since(self.origin)),
-                )
-                .chain(
-                    self.common
-                        .as_deref()
-                        .and_then(|r| r.pending_feedback)
-                        .map(|pending| duration(pending.deadline)),
-                )
-                .min(),
-        };
+        let transaction_cap = self
+            .transaction
+            .operation_deadline()
+            .into_iter()
+            .chain(
+                self.common
+                    .as_deref()
+                    .and_then(|r| r.outcome)
+                    .map(common_actions::outcome_deadline),
+            )
+            .chain(
+                self.common
+                    .as_deref()
+                    .and_then(|r| r.sealed.as_ref())
+                    .map(|pending| duration(pending.deadline)),
+            )
+            .chain(
+                self.common
+                    .as_deref()
+                    .and_then(|r| r.unsealed.as_ref())
+                    .map(|p| duration(p.deadline)),
+            )
+            .chain(
+                self.common
+                    .as_deref()
+                    .and_then(|r| r.raw_control.as_ref())
+                    .map(|p| p.deadline.saturating_duration_since(self.origin)),
+            )
+            .chain(
+                self.common
+                    .as_deref()
+                    .and_then(|r| r.pending_feedback)
+                    .map(|pending| duration(pending.deadline)),
+            )
+            .min();
         if transaction_cap.is_some_and(|deadline| duration(now) >= deadline) {
             if std::env::var_os("L2TUNNEL_TRACE_FAILURE").is_some() {
-                let owner::DataOwner::Common(state) = &self.owner;
+                let state = &self.transaction;
                 let runtime = self.common.as_deref();
                 eprintln!(
                     "Common custody expiry: now={now} selected={transaction_cap:?} operation={:?} outcome={:?} sealed={:?} unsealed={:?} raw_control={:?} deferred_feedback={:?}",

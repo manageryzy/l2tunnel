@@ -240,13 +240,7 @@ fn actual_current_udp_repair_extent_loses_source_and_preserves_zero_tail_and_cha
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(error) => return Err(error.into()),
                     }
-                    drained = fixture.endpoints.iter().all(|endpoint| {
-                        endpoint.driver.common_state().is_ok_and(|state| {
-                            state
-                                .engine(state.epoch())
-                                .is_ok_and(|engine| engine.drained().unwrap_or(false))
-                        })
-                    });
+                    drained = fixture.active_engines_drained();
                     if delivered && drained {
                         break;
                     }

@@ -95,7 +95,7 @@ impl Driver {
     fn sample_protocol_buffers(&mut self, now: u64, force: bool) -> bool {
         use crate::buffer_metrics::protocol_buffers::Identity;
         let epochs = self.common_epochs();
-        let owner::DataOwner::Common(state) = &self.owner;
+        let state = &self.transaction;
         let Some(metrics) = self
             .common
             .as_deref_mut()

@@ -60,26 +60,22 @@ fn common_native_delivery_waits_for_real_device_and_drains_before_epoch_retireme
             }
             let a = &fixture.endpoints[0].driver;
             let status = a
-                .common_state()?
-                .engine(a.common_state()?.epoch())?
+                .transaction
+                .engine(a.transaction.epoch())?
                 .native_window_status(l2tunnel::record_engine::Tick(fixture.now))?
                 .ok_or("native delivery owner")?;
             assert_eq!(status.admitted.records, 1);
             assert_eq!(status.flushed_total.records, 1);
             assert_eq!(status.delivered.records, 0);
             assert_eq!(fixture.endpoints[1].driver.counters.native_written, 0);
-            assert!(
-                !a.common_state()?
-                    .engine(a.common_state()?.epoch())?
-                    .drained()?
-            );
+            assert!(!a.transaction.engine(a.transaction.epoch())?.drained()?);
             let mut delivered = false;
             for _ in 0..100 {
                 fixture.turn().await?;
                 let a = &fixture.endpoints[0].driver;
                 let status = a
-                    .common_state()?
-                    .engine(a.common_state()?.epoch())?
+                    .transaction
+                    .engine(a.transaction.epoch())?
                     .native_window_status(l2tunnel::record_engine::Tick(fixture.now))?
                     .ok_or("native delivery owner")?;
                 if status.delivered.records == 1 {

@@ -17,10 +17,7 @@ impl Driver {
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         let before = if let Some(p) = self.common.as_deref().and_then(|r| r.pending_ingress) {
-            Some((
-                p,
-                self.common_state()?.engine(p.epoch)?.statistics().admitted,
-            ))
+            Some((p, self.transaction.engine(p.epoch)?.statistics().admitted))
         } else {
             None
         };
@@ -28,7 +25,7 @@ impl Driver {
         if let Some((p, prior)) = before
             && self.terminal.is_none()
             && self.common.as_deref().and_then(|r| r.pending_ingress) == Some(p)
-            && self.common_state()?.engine(p.epoch)?.statistics().admitted > prior
+            && self.transaction.engine(p.epoch)?.statistics().admitted > prior
         {
             let at = clock(self.origin, sample())?;
             if self.check_expiry(at)? {
@@ -117,7 +114,7 @@ impl Driver {
         Ok(())
     }
     fn service_held_acks(&mut self, now: u64) -> io::Result<()> {
-        let draining = !self.common_state()?.can_admit_data()
+        let draining = !self.transaction.can_admit_data()
             || self
                 .common
                 .as_deref()
@@ -127,11 +124,11 @@ impl Driver {
         let mut next = None;
         let cadence = self.config.work.receive_interval;
         for epoch in self.common_epochs().into_iter().flatten() {
-            match self.common_state_mut()?.entry(epoch)?.service_ingress(
-                engine::Tick(now),
-                draining,
-                work,
-            ) {
+            match self
+                .transaction
+                .entry(epoch)?
+                .service_ingress(engine::Tick(now), draining, work)
+            {
                 Ok(_) => {}
                 Err(record_bank::Error::Engine(engine::Error::Ingress(ack::Error::Expired))) => {
                     self.terminal = Some(StopReason::NativeStall);
@@ -143,7 +140,7 @@ impl Driver {
                 Err(error) => return Err(protocol(error)),
             }
             if let Some(at) = self
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .ingress_wake_at(engine::Tick(now), cadence)
                 .map_err(protocol)?
@@ -169,9 +166,9 @@ impl Driver {
             return Ok(false);
         }
         let epoch = core::Epoch(self.source_scope.epoch.0);
-        let generation = self.common_state_mut()?.entry(epoch)?.generation();
+        let generation = self.transaction.entry(epoch)?.generation();
         let maximum = self
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .configuration()
             .descriptor()
@@ -254,10 +251,10 @@ impl Driver {
             .get(..pending.bytes)
             .ok_or_else(|| protocol("retained native ingress length"))?;
         let blocked = match pending.flow_byte_wait {
-            Some(wait) => wait.still_blocked(self.common_state()?.engine(pending.epoch)?),
+            Some(wait) => wait.still_blocked(self.transaction.engine(pending.epoch)?),
             None => false,
         };
-        let mut entry = self.common_state_mut()?.entry(pending.epoch)?;
+        let mut entry = self.transaction.entry(pending.epoch)?;
         if entry.generation() != pending.generation {
             return Err(protocol("native ingress issuing generation replaced"));
         }
@@ -352,7 +349,7 @@ impl Driver {
         use l2tunnel_pipeline::{Budget, PipelineError};
         let flow_byte_wait =
             if cause == ack::Error::Pipeline(PipelineError::Budget(Budget::FlowBytes)) {
-                self.common_state()?
+                self.transaction
                     .engine(pending.epoch)?
                     .flow_byte_wait(bytes)
             } else {

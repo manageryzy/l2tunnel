@@ -399,7 +399,7 @@ fn rolling_whole_write_resamples_before_next_same_batch_poll() -> Result {
             assert!(
                 endpoint
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .pending_carrier_output()
                     .is_none()

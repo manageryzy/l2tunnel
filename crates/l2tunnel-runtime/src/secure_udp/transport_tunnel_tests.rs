@@ -806,7 +806,7 @@ impl super::Driver {
     fn tunnel_test_mtu(&self) -> std::io::Result<usize> {
         let epoch = super::core::Epoch(self.source_scope.epoch.0);
         Ok(self
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .configuration()
             .descriptor()
@@ -862,7 +862,7 @@ impl super::Driver {
             } else {
                 None
             };
-            let super::owner::DataOwner::Common(state) = &mut self.owner;
+            let state = &mut self.transaction;
             let admitted = match connection_cap {
                 Some(cap) => state
                     .entry(epoch)?

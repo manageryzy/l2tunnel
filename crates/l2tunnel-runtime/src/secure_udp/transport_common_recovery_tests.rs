@@ -62,7 +62,7 @@ fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation(
                 let mut held = None;
                 for _ in 0..100 {
                     fixture.turn_with_held_native(Some(1)).await?;
-                    if let Some(front) = fixture.endpoints[1].driver.native.common()?.front() {
+                    if let Some(front) = fixture.endpoints[1].driver.native.front() {
                         held = Some((*front.metadata(), front.since(), front.bytes().to_vec()));
                         break;
                     }
@@ -81,12 +81,12 @@ fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation(
                     .admit_common(|| Ok(duration(fixture.now)))?;
                 let operation = fixture.endpoints[0]
                     .driver
-                    .common_state()?
+                    .transaction
                     .peer()
                     .operation()
                     .ok_or("real operation absent")?;
                 let session = fixture.endpoints[0].driver.info.binding;
-                let bank = std::ptr::from_ref(fixture.endpoints[0].driver.common_state()?) as usize;
+                let bank = std::ptr::from_ref(&*fixture.endpoints[0].driver.transaction) as usize;
                 let mut refused = false;
                 for _ in 0..16 {
                     fixture.now += 1000;
@@ -167,8 +167,8 @@ fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation(
                 );
                 assert_eq!(driver.records.next_number(Class::User), next_number);
                 assert_eq!(driver.counters.socket_accepted_packets, written);
-                assert_eq!(driver.common_state()?.peer().operation(), Some(operation));
-                assert_eq!(std::ptr::from_ref(driver.common_state()?) as usize, bank);
+                assert_eq!(driver.transaction.peer().operation(), Some(operation));
+                assert_eq!(std::ptr::from_ref(&*driver.transaction) as usize, bank);
                 let rejected_before = driver.counters.replay_rejections;
                 driver.receive_selected(&replay, retry_at, driver.origin + duration(retry_at))?;
                 assert_eq!(driver.counters.replay_rejections, rejected_before + 1);
@@ -232,7 +232,6 @@ fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation(
                 let front = target
                     .driver
                     .native
-                    .common()?
                     .front()
                     .ok_or("old native tuple lost")?;
                 assert_eq!(
@@ -259,8 +258,8 @@ fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation(
                 }
                 let driver = &fixture.endpoints[0].driver;
                 assert_eq!(driver.info.binding, session);
-                assert_eq!(std::ptr::from_ref(driver.common_state()?) as usize, bank);
-                assert_eq!(driver.common_state()?.peer().operation(), Some(operation));
+                assert_eq!(std::ptr::from_ref(&*driver.transaction) as usize, bank);
+                assert_eq!(driver.transaction.peer().operation(), Some(operation));
                 let recovery = driver.snapshot_common(fixture.now, true)?.path_recovery;
                 assert!(!recovery.unavailable);
                 assert_eq!((recovery.send_failures, recovery.resumptions), (2, 1));
@@ -362,8 +361,8 @@ fn same_flow_retry_keeps_original_cap_and_permanent_error_is_terminal() -> Resul
                         .request
                         .is_none()
                 );
-                assert!(driver.common_state()?.peer().operation().is_none());
-                assert_eq!(*driver.common_state()?.current(), contract.initial());
+                assert!(driver.transaction.peer().operation().is_none());
+                assert_eq!(*driver.transaction.current(), contract.initial());
                 let at = driver
                     .common
                     .as_ref()

@@ -62,7 +62,7 @@ fn held_aligned_ciphertext_survives_unrelated_receive_fec_eviction() -> Result {
                     .emission();
                 let kind = emission.kind;
                 let extent = driver
-                    .common_state()?
+                    .transaction
                     .engine(core::Epoch(pending.scope.epoch.0))?
                     .inspect_output_extent(&driver.buffers.frame[..emission.bytes], kind, false)?;
                 let recovery = extent.recovery.ok_or("actual recovery extent missing")?;
@@ -90,8 +90,8 @@ fn held_aligned_ciphertext_survives_unrelated_receive_fec_eviction() -> Result {
             let repair = repair.ok_or("two-source repair was not emitted")?;
             let driver = &mut fixture.endpoints[0].driver;
             driver.receive_selected(&repair, fixture.now, driver.origin + duration(fixture.now))?;
-            let epoch = driver.common_state()?.epoch();
-            let owner = driver.common_state()?.engine(epoch)?;
+            let epoch = driver.transaction.epoch();
+            let owner = driver.transaction.engine(epoch)?;
             let eviction = owner
                 .expiry_deadline()?
                 .ok_or("actual incomplete receive FEC cache missing")?
@@ -142,14 +142,8 @@ fn held_aligned_ciphertext_survives_unrelated_receive_fec_eviction() -> Result {
             let after_eviction = eviction + 1;
             driver.progress_common(after_eviction)?;
             driver.service_common_rolling(after_eviction)?;
-            assert_eq!(
-                driver.common_state()?.engine(epoch)?.expiry_deadline()?,
-                None
-            );
-            assert_eq!(
-                driver.common_state()?.engine(epoch)?.custody_deadline()?,
-                None
-            );
+            assert_eq!(driver.transaction.engine(epoch)?.expiry_deadline()?, None);
+            assert_eq!(driver.transaction.engine(epoch)?.custody_deadline()?, None);
             assert!(!driver.flush_common_wire_with(after_eviction, |_| {
                 Err(io::ErrorKind::WouldBlock.into())
             })?);
@@ -223,7 +217,7 @@ fn held_swift_ciphertext_wakes_at_retry_without_arming_sender_attempt() -> Resul
             let epoch = core::Epoch(driver.source_scope.epoch.0);
             assert!(matches!(
                 driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .configuration()
                     .descriptor()

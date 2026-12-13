@@ -16,7 +16,7 @@ impl Driver {
         if !runtime.contract.on_outer_carrier() && runtime.contract.raw_outer().is_none() {
             return Ok(false);
         }
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let Some(reader) = state.peer().reader(core::Epoch(scope.epoch.0)) else {
             return Ok(false);
         };
@@ -78,7 +78,7 @@ impl Driver {
         }
         let deadline = deadline.min(self.common_original_cap()?);
         let order = self.causal_time(original)?;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         if state
             .entry(core::Epoch(opened.scope.epoch.0))?
             .retain_research_feedback_authenticated_until(

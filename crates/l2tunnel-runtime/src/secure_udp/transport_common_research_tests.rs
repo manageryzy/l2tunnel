@@ -164,7 +164,7 @@ async fn impaired_turn(
                 let emission = token.emission();
                 user = Some(emission.kind);
                 if emission.kind == engine::EmissionKind::Repair {
-                    let configuration = endpoint.driver.common_state()?.current();
+                    let configuration = endpoint.driver.transaction.current();
                     let c::DirectionProfile::Research { config, stream, .. } = configuration
                         .descriptor()
                         .local(common_contract::mg_role(endpoint.driver.info.role))
@@ -281,7 +281,7 @@ fn actual_research_udp_three_policies_recover_loss_reorder_native_pressure_and_s
                 let mut fixture =
                     Fixture::from_contracts(cover::Appearance::QuicLike, contracts).await?;
                 let originals = fixture.endpoints.each_ref().map(|v| v.original);
-                let initial_epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+                let initial_epoch = fixture.endpoints[0].driver.transaction.epoch();
                 let expected = [
                     vec![
                         variable_frame(42, 1024)?,
@@ -328,12 +328,7 @@ fn actual_research_udp_three_policies_recover_loss_reorder_native_pressure_and_s
                         }
                     }
                     if received.each_ref().map(Vec::len) == [3, 3]
-                        && fixture.endpoints.iter().all(|v| {
-                            v.driver.common_state().is_ok_and(|s| {
-                                s.engine(s.epoch())
-                                    .is_ok_and(|e| e.drained().unwrap_or(false))
-                            })
-                        })
+                        && fixture.active_engines_drained()
                     {
                         complete = true;
                         break;
@@ -357,7 +352,7 @@ fn actual_research_udp_three_policies_recover_loss_reorder_native_pressure_and_s
                     expected.sort();
                     received[side].sort();
                     assert_eq!(received[side], expected);
-                    let state = fixture.endpoints[side].driver.common_state()?;
+                    let state = &fixture.endpoints[side].driver.transaction;
                     let owner = state.engine(state.epoch())?;
                     let (sender, receiver) = owner
                         .research_status()
@@ -474,7 +469,7 @@ fn actual_research_udp_wouldblock_keeps_ciphertext_number_token_debit_and_origin
             assert!(
                 endpoint
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(core::Epoch(original.0.epoch.0))?
                     .pending_carrier_output()
                     .is_none()

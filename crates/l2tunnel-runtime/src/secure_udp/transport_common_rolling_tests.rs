@@ -282,7 +282,7 @@ fn actual_rolling_wouldblock_keeps_token_then_whole_udp_loss_recovers_without_re
                 assert!(
                     endpoint
                         .driver
-                        .common_state()?
+                        .transaction
                         .engine(core::Epoch(original.0.epoch.0))?
                         .pending_carrier_output()
                         .is_none()
@@ -391,7 +391,7 @@ fn actual_rolling_late_whole_write_records_physical_fact_and_retires_original_to
             assert!(
                 endpoint
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .pending_carrier_output()
                     .is_none()

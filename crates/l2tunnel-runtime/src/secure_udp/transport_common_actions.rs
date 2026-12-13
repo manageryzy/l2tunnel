@@ -55,7 +55,7 @@ impl Driver {
     }
 
     pub(super) fn transaction_observation(&self) -> io::Result<Option<StateObservation>> {
-        let state = self.common_state()?;
+        let state = &self.transaction;
         Ok(Some((
             state.epoch(),
             state.peer().phase(),
@@ -99,7 +99,7 @@ impl Driver {
             let _ = reply.send(Err(SwitchError::NotCoordinator));
             return Ok(());
         }
-        let owner::DataOwner::Common(state) = &self.owner;
+        let state = &self.transaction;
         if self.terminal.is_some() || now >= self.lease {
             let _ = reply.send(Err(SwitchError::Closed));
             return Ok(());
@@ -150,7 +150,7 @@ impl Driver {
             .common
             .as_deref_mut()
             .ok_or_else(|| protocol("generic admission on legacy runtime"))?;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         if let Some(outcome) = runtime.outcome {
             let operation = outcome_operation(outcome);
             match state.peer().operation() {
@@ -312,14 +312,11 @@ impl Driver {
         self.validate_common_fence()?;
         self.service_common_state(now)?;
         if runtime.action.is_none() {
-            runtime.action = self
-                .common_state_mut()?
-                .take_action()
-                .map(|action| ActionWork {
-                    action,
-                    applied: false,
-                    admitted: None,
-                });
+            runtime.action = self.transaction.take_action().map(|action| ActionWork {
+                action,
+                applied: false,
+                admitted: None,
+            });
         }
         if let Some(mut work) = runtime.action.take() {
             let completed = self.progress_common_action(runtime, &mut work, now);
@@ -336,7 +333,7 @@ impl Driver {
             self.service_common_state(now)?;
         }
         self.validate_common_fence()?;
-        if let Some(outcome) = self.common_state_mut()?.take_outcome() {
+        if let Some(outcome) = self.transaction.take_outcome() {
             if runtime.outcome.is_some() {
                 return Err(protocol(
                     "another actual transaction outcome still owns custody",
@@ -365,7 +362,7 @@ impl Driver {
                     "original outcome custody cap",
                 ));
             }
-            match self.common_state()?.peer().operation() {
+            match self.transaction.peer().operation() {
                 Some(actual) if actual == operation => {}
                 Some(_) => return Err(protocol("held outcome overlaps another actual operation")),
                 None => {
@@ -374,7 +371,7 @@ impl Driver {
                     {
                         let result = match outcome {
                             transactions::Outcome::Retired { .. } => {
-                                let epoch = self.common_state()?.epoch();
+                                let epoch = self.transaction.epoch();
                                 if epoch != operation.ticket().epoch {
                                     return Err(protocol(
                                         "retired outcome differs from actual promoted Bank",
@@ -435,7 +432,7 @@ impl Driver {
     ) -> io::Result<bool> {
         let operation = work.action.operation();
         let old = original_scope(operation);
-        if self.common_state()?.interruption(&work.action).is_some()
+        if self.transaction.interruption(&work.action).is_some()
             && matches!(
                 work.action.event(),
                 transaction::Event::Stage { .. } | transaction::Event::Drain { .. }
@@ -451,7 +448,7 @@ impl Driver {
                 runtime.sent = None;
                 runtime.delivered = None;
             }
-            let owner::DataOwner::Common(state) = &mut self.owner;
+            let state = &mut self.transaction;
             return Ok(state.complete_action(
                 &mut self.control,
                 &mut work.action,
@@ -484,14 +481,14 @@ impl Driver {
                     // Queued originals predate the stopped-ingress barrier. They
                     // must reach their real codecs before its admitted fence.
                     if !self
-                        .common_state()?
+                        .transaction
                         .engine(operation.origin().epoch)?
                         .ingress_empty()
                     {
                         return Ok(false);
                     }
                     if self
-                        .common_state()?
+                        .transaction
                         .engine(operation.origin().epoch)?
                         .queue_usage()
                         .packets
@@ -500,7 +497,7 @@ impl Driver {
                         return Ok(false);
                     }
                     let admitted = Boundary::capture(
-                        self.common_state()?.engine(operation.origin().epoch)?,
+                        self.transaction.engine(operation.origin().epoch)?,
                         NativeOrigin::new(&self.info, old, records::Direction::Send),
                         true,
                     )?;
@@ -516,7 +513,7 @@ impl Driver {
                     .admitted
                     .ok_or_else(|| protocol("common Stage lost fence"))?
                     .fence()?;
-                let owner::DataOwner::Common(state) = &mut self.owner;
+                let state = &mut self.transaction;
                 Ok(state.complete_action(
                     &mut self.control,
                     &mut work.action,
@@ -527,7 +524,7 @@ impl Driver {
             transaction::Event::Drain { local, peer } => {
                 if !work.applied {
                     self.validate_common_fence()?;
-                    let engine = self.common_state()?.engine(operation.origin().epoch)?;
+                    let engine = self.transaction.engine(operation.origin().epoch)?;
                     if !self.control.native_receipts_drained(envelope_scope(old))?
                         || !engine.drained().map_err(protocol)?
                         || !self.native.is_empty()
@@ -574,7 +571,7 @@ impl Driver {
                     .delivered
                     .ok_or_else(|| protocol("common physical witness missing"))?
                     .fence()?;
-                let owner::DataOwner::Common(state) = &mut self.owner;
+                let state = &mut self.transaction;
                 Ok(state.complete_action(
                     &mut self.control,
                     &mut work.action,
@@ -590,7 +587,7 @@ impl Driver {
                     if !self.common_barrier_ready(runtime, old)? {
                         return Ok(false);
                     }
-                    let value = *self.common_state()?.peer().active_config();
+                    let value = *self.transaction.peer().active_config();
                     runtime.contract.resolve(value)?;
                     let target = common_scope(ticket.epoch, &value)?;
                     if self.target != Some(target)
@@ -691,7 +688,7 @@ impl Driver {
         }
     }
     fn complete_common_applied(&mut self, work: &mut ActionWork, now: u64) -> io::Result<bool> {
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         Ok(state.complete_action(
             &mut self.control,
             &mut work.action,
@@ -713,7 +710,7 @@ impl Driver {
         {
             return Ok(false);
         }
-        let engine = self.common_state()?.engine(core::Epoch(old.epoch.0))?;
+        let engine = self.transaction.engine(core::Epoch(old.epoch.0))?;
         if !self.control.native_receipts_drained(envelope_scope(old))?
             || !engine.drained().map_err(protocol)?
         {
@@ -735,7 +732,7 @@ impl Driver {
         Ok(true)
     }
     pub(super) fn validate_common_fence(&self) -> io::Result<()> {
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let (Some(operation), Some(peer)) = (state.peer().operation(), state.peer().peer_fence())
         else {
             return Ok(());
@@ -768,19 +765,9 @@ impl Driver {
         Ok(())
     }
     fn service_common_state(&mut self, now: u64) -> io::Result<()> {
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         state.service(&mut self.control, duration(now))?;
         Ok(())
-    }
-    pub(super) fn common_state(&self) -> io::Result<&transactions::CommonState> {
-        match &self.owner {
-            owner::DataOwner::Common(state) => Ok(state),
-        }
-    }
-    pub(super) fn common_state_mut(&mut self) -> io::Result<&mut transactions::CommonState> {
-        match &mut self.owner {
-            owner::DataOwner::Common(state) => Ok(state),
-        }
     }
 }
 fn original_scope(operation: transaction::Operation) -> Scope {

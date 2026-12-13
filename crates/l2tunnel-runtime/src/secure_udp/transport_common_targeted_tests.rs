@@ -66,7 +66,7 @@ async fn udp_burst_uses_the_exact_credit_earned_before_its_source_poll() -> Resu
     let now = fixture.now;
     let endpoint = &mut fixture.endpoints[0];
     let driver = &mut endpoint.driver;
-    let epoch = driver.common_state()?.epoch();
+    let epoch = driver.transaction.epoch();
     driver.service_common_rolling(now)?;
     driver.bucket.refill(now)?;
     driver
@@ -74,7 +74,7 @@ async fn udp_burst_uses_the_exact_credit_earned_before_its_source_poll() -> Resu
         .charge(driver.bucket.allowance() - driver.reserve)?;
     assert!(!driver.send_common_user_with(now, |_| Err(io::ErrorKind::InvalidData.into()))?);
     let cost = driver
-        .common_state()?
+        .transaction
         .engine(epoch)?
         .ready_rolling_data_wire_bytes()?
         .ok_or("ready Packed original")?;
@@ -135,8 +135,8 @@ async fn udp_read_pressure_returns_to_the_existing_targeted_receive_grant() -> R
     let now = fixture.now;
     let driver = &mut fixture.endpoints[1].driver;
     let before = driver
-        .common_state()?
-        .engine(driver.common_state()?.epoch())?
+        .transaction
+        .engine(driver.transaction.epoch())?
         .rolling_ingress_status()
         .ok_or("queue")?;
     assert_eq!(before.packets, 3);
@@ -144,8 +144,8 @@ async fn udp_read_pressure_returns_to_the_existing_targeted_receive_grant() -> R
     driver.service_common_rolling(now)?;
     assert!(
         driver
-            .common_state()?
-            .engine(driver.common_state()?.epoch())?
+            .transaction
+            .engine(driver.transaction.epoch())?
             .rolling_ingress_status()
             .ok_or("serviced queue")?
             .packets
@@ -235,7 +235,7 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
             let mut fixture = Fixture::from_contracts(kind, contracts_targeted(kind)?).await?;
             let a = tcp_golden("initial")?;
             let b = tcp_golden("new_static_context")?;
-            let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+            let epoch = fixture.endpoints[0].driver.transaction.epoch();
             fixture.admit(0, &a).await?;
             let original = transmit_source(&mut fixture, rolling::SourceId(0))?;
             assert_eq!(read_datagram(&fixture, 1).await?, original);
@@ -264,7 +264,7 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
             fixture.now += 20_000;
             let before = fixture.endpoints[0]
                 .driver
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .rolling_repair_budget()
                 .ok_or("sender budget")?;
@@ -305,7 +305,7 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
             assert_eq!(
                 sender
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .rolling_repair_budget(),
                 Some(requested)
@@ -320,7 +320,7 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
             );
             let after = sender
                 .driver
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .rolling_repair_budget()
                 .ok_or("charged")?;
@@ -350,14 +350,15 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
                 }
                 if fixture.endpoints.iter().all(|e| {
                     e.driver
-                        .common_state()
-                        .is_ok_and(|s| s.engine(epoch).is_ok_and(|x| x.drained().unwrap_or(false)))
+                        .transaction
+                        .engine(epoch)
+                        .is_ok_and(|engine| engine.drained().unwrap_or(false))
                 }) {
                     break;
                 }
             }
             for e in &fixture.endpoints {
-                assert!(e.driver.common_state()?.engine(epoch)?.drained()?);
+                assert!(e.driver.transaction.engine(epoch)?.drained()?);
                 assert_eq!((e.socket.local_addr()?, e.socket.peer_addr()?), e.original);
             }
             assert_eq!(extra, [filler]);
@@ -369,13 +370,13 @@ fn protected_udp_targeted_gap_retries_retained_original_and_charges_local_mux_pr
 async fn one_targeted_sender_grant_crosses_multiple_physical_accepts_but_not_would_block() -> Result
 {
     let mut fixture = queued_targeted_sender().await?;
-    let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+    let epoch = fixture.endpoints[0].driver.transaction.epoch();
     let sender = &mut fixture.endpoints[0];
     let now = fixture.now;
     assert!(
         sender
             .driver
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .rolling_repair_budget()
             .ok_or("targeted sender")?
@@ -449,12 +450,12 @@ async fn one_targeted_sender_grant_crosses_multiple_physical_accepts_but_not_wou
 async fn queued_targeted_sender() -> Result<Fixture> {
     let kind = cover::Appearance::QuicLike;
     let mut fixture = Fixture::from_contracts(kind, contracts_targeted(kind)?).await?;
-    let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+    let epoch = fixture.endpoints[0].driver.transaction.epoch();
     // Retain a prepared source and queue later sealed sources before this turn.
     for i in 0..5 {
         fixture.admit(0, &frame(41_001, 70 + i)).await?;
         let sender = &mut fixture.endpoints[0];
-        let mut entry = sender.driver.common_state_mut()?.entry(epoch)?;
+        let mut entry = sender.driver.transaction.entry(epoch)?;
         assert!(entry.admit_borrowed(engine::Tick(fixture.now))?.is_some());
         fixture.now += 10_000;
         sender.driver.service_common_rolling(fixture.now)?;
@@ -508,7 +509,7 @@ async fn deferred_whole_receipt_retires_original_without_using_an_ended_turn_or_
             deadline: id.deadline,
         };
         let fresh = driver
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .rolling_repair_budget()
             .ok_or("targeted sender")?
@@ -562,7 +563,7 @@ async fn deferred_whole_receipt_retires_original_without_using_an_ended_turn_or_
         let runtime = driver.common.as_ref().ok_or("runtime")?;
         assert!(runtime.sealed.is_none());
         assert_eq!(runtime.rolling_work_used, used);
-        let engine = driver.common_state()?.engine(epoch)?;
+        let engine = driver.transaction.engine(epoch)?;
         assert!(engine.pending_carrier_output().is_none());
         assert_eq!(
             engine

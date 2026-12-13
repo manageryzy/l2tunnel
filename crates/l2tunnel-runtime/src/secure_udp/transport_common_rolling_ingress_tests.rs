@@ -147,10 +147,10 @@ fn actual_common_wire_ingress_retains_burst_replay_and_drains_before_switch() ->
                     endpoint.driver.origin + duration(now),
                 )?;
             }
-            let epoch = endpoint.driver.common_state()?.epoch();
+            let epoch = endpoint.driver.transaction.epoch();
             let queued = endpoint
                 .driver
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .rolling_ingress_status()
                 .ok_or("actual input queue")?;
@@ -176,7 +176,7 @@ fn actual_common_wire_ingress_retains_burst_replay_and_drains_before_switch() ->
             assert_eq!(
                 endpoint
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .rolling_ingress_status(),
                 Some(queued)
@@ -184,7 +184,7 @@ fn actual_common_wire_ingress_retains_burst_replay_and_drains_before_switch() ->
             endpoint.driver.service_common_rolling(now)?;
             let held = endpoint
                 .driver
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .rolling_ingress_status()
                 .ok_or("actual held input")?;

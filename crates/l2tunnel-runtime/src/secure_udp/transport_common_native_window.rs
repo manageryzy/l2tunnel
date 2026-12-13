@@ -8,7 +8,7 @@ impl Driver {
             return Ok(());
         }
         for epoch in self.common_epochs().into_iter().flatten() {
-            let record = self.common_state()?.engine(epoch)?;
+            let record = self.transaction.engine(epoch)?;
             let config = record.configuration();
             let send = config
                 .descriptor()
@@ -29,7 +29,7 @@ impl Driver {
         }
         self.configure_common_native_receipts()?;
         for epoch in self.common_epochs().into_iter().flatten() {
-            let record = self.common_state()?.engine(epoch)?;
+            let record = self.transaction.engine(epoch)?;
             let Some(delivery) = record.pending_native_delivery() else {
                 continue;
             };
@@ -49,12 +49,12 @@ impl Driver {
                 true,
             )?;
             if accepted.is_some() {
-                self.common_state_mut()?
+                self.transaction
                     .entry(epoch)?
                     .native_delivery_queued(delivery)
                     .map_err(protocol)?;
                 let width = self
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .configuration()
                     .descriptor()
@@ -81,7 +81,7 @@ impl Driver {
             return Err(protocol("native delivery has no registered Common scope"));
         }
         let epoch = core::Epoch(scope.epoch.0);
-        let owner = self.common_state()?.engine(epoch)?;
+        let owner = self.transaction.engine(epoch)?;
         if common_actions::common_scope(epoch, owner.configuration())? != scope {
             return Err(protocol("native delivery configuration differs"));
         }
@@ -93,7 +93,7 @@ impl Driver {
         };
         // This is the original whole control-message dispatch observation. It
         // is not a source ACK or an asserted remote clock/network RTT sample.
-        self.common_state_mut()?
+        self.transaction
             .entry(epoch)?
             .accept_native_delivery(engine::Tick(now), engine::Tick(now), id)
             .map_err(protocol)

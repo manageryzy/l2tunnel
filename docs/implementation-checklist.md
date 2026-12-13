@@ -1024,6 +1024,21 @@ writes. Runtime all-target all-feature Clippy passed with warnings denied.
 These checks cover the bank charge and its original external subtotal.
 Complete external resource qualification remains open.
 
+#### Common driver ownership, 2026-12-13
+
+Phase 6, FIX-07 / CTS-02. The [driver](../crates/l2tunnel-runtime/src/secure_udp/transport.rs)
+now holds the reserved transaction state and typed native queue directly.
+The StateCell allocation remains fallible and accounted. Only the single-case
+enums and infallible accessors disappeared. The generation lookup, queue
+lease, original write deadline and transaction deadlines remain checked.
+Seven fixtures share the same active-engine drain predicate. Tests that
+check a specific epoch or outstanding feedback still make those checks.
+
+Linux passed the full `secure_udp::transport::` filter (167/167) and runtime
+all-target all-feature Clippy. Windows GNU x86-64 and Android arm64 Rust
+checks passed. Device qualification remains open. Inspection of the existing
+write path exposed an independent transient-error handling issue.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

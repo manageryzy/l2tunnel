@@ -23,16 +23,14 @@ impl Driver {
         transfer: Option<&GateTransfer>,
         epochs: [Option<core::Epoch>; 2],
     ) -> io::Result<()> {
-        if !self.common_state()?.engine(epoch)?.uses_near8_sender() {
+        if !self.transaction.engine(epoch)?.uses_near8_sender() {
             return Ok(());
         }
         let mut ordinary = 0_usize;
         let mut primary = transfer.is_some_and(|t| t.epoch == epoch && t.primary);
         for owner in epochs.into_iter().flatten() {
-            if let Some((bytes, first)) = self
-                .common_state()?
-                .engine(owner)?
-                .ordinary_fragment_backlog()
+            if let Some((bytes, first)) =
+                self.transaction.engine(owner)?.ordinary_fragment_backlog()
             {
                 let just_written = transfer
                     .filter(|t| t.epoch == owner)
@@ -72,7 +70,7 @@ impl Driver {
             }
             primary |= scope.epoch.0 == epoch.0 && token.is_some_and(|t| t.owns_first_original());
         }
-        self.common_state_mut()?
+        self.transaction
             .entry(epoch)?
             .observe_near8_capacity(
                 engine::Tick(now),
@@ -116,7 +114,7 @@ impl Driver {
         if opened.class == Class::Control {
             return Ok(opened.authenticated && !opened.feedback);
         }
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let Some(reader) = state.peer().reader(core::Epoch(opened.scope.epoch.0)) else {
             return Ok(false);
         };
@@ -233,7 +231,7 @@ impl Driver {
                 self.rolling_step_with_ack_checkpoints(epoch, &mut now, work, &mut sample)?
                     .map(|(generation, step)| (generation, step, work))
             } else {
-                self.common_state_mut()?
+                self.transaction
                     .entry(epoch)?
                     .tick(engine::Tick(now))
                     .map_err(protocol)?;
@@ -241,7 +239,7 @@ impl Driver {
             };
             if let Some((generation, step, granted)) = step {
                 let visits = if step.source_handed || step.native_progress {
-                    Some(self.common_state()?.engine(epoch)?.native_scan_visits())
+                    Some(self.transaction.engine(epoch)?.native_scan_visits())
                 } else {
                     None
                 };
@@ -288,7 +286,7 @@ impl Driver {
         // can become due during an already active receive equation.
         const SLICES: usize = 8;
         let previous_feedback = if self.next_held_ack_service().is_some() {
-            self.common_state()?
+            self.transaction
                 .engine(epoch)?
                 .targeted_decode_feedback_ready()
         } else {
@@ -303,7 +301,7 @@ impl Driver {
         } else {
             work
         };
-        let mut entry = self.common_state_mut()?.entry(epoch)?;
+        let mut entry = self.transaction.entry(epoch)?;
         let generation = entry.generation();
         let mut first = entry
             .step_with_receive_budget(engine::Tick(*now), work, quantum)
@@ -337,7 +335,7 @@ impl Driver {
                     remaining.metadata = remaining.metadata.min(quantum.metadata);
                 }
                 let Some(next) = self
-                    .common_state_mut()?
+                    .transaction
                     .entry(epoch)?
                     .continue_rolling_decode(engine::Tick(*now), remaining)
                     .map_err(protocol)?
@@ -371,7 +369,7 @@ impl Driver {
         }
     }
     pub(super) fn native_deliverable(&self) -> io::Result<bool> {
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let runtime = self
             .common
             .as_deref()
@@ -384,9 +382,7 @@ impl Driver {
         }))
     }
     pub(super) fn common_epochs(&self) -> [Option<core::Epoch>; 2] {
-        let Ok(state) = self.common_state() else {
-            return [None, None];
-        };
+        let state = &self.transaction;
         let active = state.peer().active_epoch();
         let other = state.peer().operation().map(|op| {
             if op.origin().epoch == active {
@@ -431,7 +427,7 @@ impl Driver {
     /// input slot. Recheck at the existing three-quarter queue pressure mark.
     fn targeted_udp_receive_headroom(&self, remaining: u64) -> io::Result<u64> {
         let mut room = remaining;
-        let state = self.common_state()?;
+        let state = &self.transaction;
         for epoch in self.common_epochs().into_iter().flatten() {
             let engine = state.engine(epoch)?;
             let local = engine
@@ -467,7 +463,7 @@ impl Driver {
         {
             return Ok(false);
         }
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let engine = state.engine(core::Epoch(self.source_scope.epoch.0))?;
         let policy = engine
             .configuration()
@@ -541,7 +537,7 @@ impl Driver {
         };
         let epoch = core::Epoch(self.source_scope.epoch.0);
         let maximum = self
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .configuration()
             .descriptor()
@@ -582,7 +578,7 @@ impl Driver {
                 Ok::<_, io::Error>((clock(self.origin, received)?, clock(self.origin, deadline)?))
             })
             .transpose()?;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         if let Some((received, deadline)) = proxy_timing {
             state
                 .entry(epoch)?
@@ -645,7 +641,7 @@ impl Driver {
                 break;
             }
             let scope = {
-                let state = self.common_state()?;
+                let state = &self.transaction;
                 let reader = state
                     .peer()
                     .reader(epoch)
@@ -655,12 +651,7 @@ impl Driver {
                 }
                 common_actions::record_scope(reader.scope)
             };
-            if self
-                .common_state()?
-                .engine(epoch)?
-                .pending_native()
-                .is_some()
-            {
+            if self.transaction.engine(epoch)?.pending_native().is_some() {
                 continue;
             }
             let index = (epoch.0 % 2) as usize;
@@ -673,8 +664,8 @@ impl Driver {
                 continue;
             }
             let origin = NativeOrigin::new(&self.info, scope, records::Direction::Receive);
-            let owner::DataOwner::Common(state) = &mut self.owner;
-            let Some(mut lease) = self.native.common_mut()?.acquire() else {
+            let state = &mut self.transaction;
+            let Some(mut lease) = self.native.acquire() else {
                 if let Some(metrics) = self
                     .common
                     .as_deref_mut()
@@ -775,7 +766,7 @@ impl Driver {
         }
         self.service_due_acks(before)?;
         self.validate_common_fence()?;
-        let Some(packet) = self.native.common()?.front() else {
+        let Some(packet) = self.native.front() else {
             return Ok(false);
         };
         let metadata = *packet.metadata();
@@ -787,7 +778,7 @@ impl Driver {
             records::Direction::Receive,
         );
         let pending = self
-            .common_state()?
+            .transaction
             .engine(epoch)?
             .pending_native()
             .ok_or_else(|| protocol("common physical token lost pending Engine"))?;
@@ -799,7 +790,7 @@ impl Driver {
                 "common physical origin/identity/deadline mismatch",
             ));
         }
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         if state
             .entry(epoch)?
             .pending_native()
@@ -822,7 +813,7 @@ impl Driver {
             let rx_bytes = packet.bytes().len() as u64;
             let rx_channel = metadata.identity.channel_index();
             let rx_flow = {
-                let owner::DataOwner::Common(state) = &self.owner;
+                let state = &self.transaction;
                 state
                     .engine(epoch)
                     .ok()
@@ -830,7 +821,7 @@ impl Driver {
             };
             // Whole device acceptance is irreversible. Commit the actual token,
             // recycle bytes and count it before sampling a possibly failing clock.
-            let owner::DataOwner::Common(state) = &mut self.owner;
+            let state = &mut self.transaction;
             let committed = state
                 .entry(epoch)?
                 .commit_native(engine::Tick(before), metadata.token)
@@ -843,7 +834,7 @@ impl Driver {
                 .native_write_batch_packets
                 .saturating_add(1);
             committed?;
-            let visits = self.common_state()?.engine(epoch)?.native_scan_visits();
+            let visits = self.transaction.engine(epoch)?.native_scan_visits();
             let runtime = self
                 .common
                 .as_deref_mut()
@@ -951,7 +942,7 @@ impl Driver {
                 continue;
             };
             let (scope, allow_data) = {
-                let state = self.common_state()?;
+                let state = &self.transaction;
                 let reader = state
                     .peer()
                     .reader(epoch)
@@ -969,14 +960,14 @@ impl Driver {
             };
             // Session receiver credit gates data only; feedback stays eligible.
             let has_demand = if allow_data {
-                let owner::DataOwner::Common(state) = &self.owner;
+                let state = &self.transaction;
                 !state.engine(epoch)?.drained().map_err(protocol)?
             } else {
                 false
             };
             let allow_data = allow_data && self.credit_gate(number.0, now, has_demand)?;
             let available = self.bucket.allowance().saturating_sub(self.reserve);
-            let owner::DataOwner::Common(state) = &mut self.owner;
+            let state = &mut self.transaction;
             // Existing queued originals are serviced after new native ingress has
             // stopped, before Stage can capture its immutable admitted fence.
             for _ in 0..self.config.work.native_read_batch {
@@ -1048,7 +1039,7 @@ impl Driver {
                     .common
                     .as_deref_mut()
                     .ok_or_else(|| protocol("common witness owner"))?;
-                let owner::DataOwner::Common(state) = &mut self.owner;
+                let state = &mut self.transaction;
                 let mut entry = state.entry(epoch)?;
                 let Some(emission) = entry
                     .poll_with_feedback_overhead(
@@ -1077,7 +1068,7 @@ impl Driver {
             };
             let compact_feedback = emission.kind == engine::EmissionKind::Feedback;
             let mut deadline = self
-                .common_state()?
+                .transaction
                 .operation_deadline()
                 .map(|d| u64::try_from(d.as_micros()).map_err(invalid))
                 .transpose()?
@@ -1087,7 +1078,7 @@ impl Driver {
             // outgoing custody. Preserve only genuine terminal owner caps here.
             if carrier.is_some()
                 && let Some(original) = self
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .custody_deadline()
                     .map_err(protocol)?
@@ -1144,7 +1135,7 @@ impl Driver {
                 if unit.index != 0 || unit.count != 1 {
                     return Err(protocol("Common final EOF is not one actual unit"));
                 }
-                let owner::DataOwner::Common(state) = &self.owner;
+                let state = &self.transaction;
                 let source = state
                     .engine(epoch)?
                     .proxy_output_source(&self.buffers.frame[..emission.bytes])
@@ -1166,7 +1157,7 @@ impl Driver {
                         .as_ref()
                         .and_then(|token| token.rolling_data_label()),
                     || {
-                        let owner::DataOwner::Common(state) = &self.owner;
+                        let state = &self.transaction;
                         Some((
                             state.engine(epoch).ok()?,
                             &self.buffers.frame[..emission.bytes],
@@ -1175,7 +1166,7 @@ impl Driver {
                 );
             }
             if let Some(trace) = runtime.compact_arq_trace.as_mut() {
-                let owner::DataOwner::Common(state) = &self.owner;
+                let state = &self.transaction;
                 let packet = if fragment.is_none() {
                     state.engine(epoch).ok().and_then(|engine| {
                         trace.inspect(
@@ -1208,7 +1199,7 @@ impl Driver {
                         kind: emission.kind,
                         fragmented: fragment.is_some(),
                         extent: {
-                            let owner::DataOwner::Common(state) = &self.owner;
+                            let state = &self.transaction;
                             state.engine(epoch).ok().and_then(|engine| {
                                 engine
                                     .inspect_output_extent(
@@ -1824,7 +1815,7 @@ impl Driver {
         // This method is reached only after the sole Records opener and route
         // check; short unkeyed data is deliberately outside authenticated traces.
         let trace_packet = if opened.authenticated {
-            let owner::DataOwner::Common(state) = &self.owner;
+            let state = &self.transaction;
             self.common
                 .as_deref_mut()
                 .and_then(|r| r.compact_arq_trace.as_mut())
@@ -1888,7 +1879,7 @@ impl Driver {
             return Ok(());
         }
         let epoch = core::Epoch(opened.scope.epoch.0);
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let Some(reader) = state.peer().reader(epoch) else {
             self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
             self.trace_user_admission(opened, now, reverse_trace::Admission::Refused);
@@ -1978,7 +1969,7 @@ impl Driver {
         }
         if queued_rolling_input
             && let Some(cap) = self
-                .common_state()?
+                .transaction
                 .operation_deadline()
                 .into_iter()
                 .chain(
@@ -1992,7 +1983,7 @@ impl Driver {
             original_deadline =
                 original_deadline.min(u64::try_from(cap.as_micros()).map_err(invalid)?);
         }
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         let mut entry = state.entry(epoch)?;
         let accepted = if queued_rolling_input || raw_connection {
             entry.accept_authenticated_until(
@@ -2185,7 +2176,7 @@ impl Driver {
         }
         for epoch in self.common_epochs().into_iter().flatten() {
             if let Some(at) = self
-                .common_state()?
+                .transaction
                 .engine(epoch)?
                 .ingress_wake_at(engine::Tick(now), self.config.work.receive_interval)
                 .map_err(protocol)?
@@ -2248,7 +2239,7 @@ impl Driver {
                 .map(|at| add(at, self.config.native.stall_timeout))
                 .transpose()?,
             self.next_report,
-            self.common_state()?
+            self.transaction
                 .next_deadline()
                 .map(|d| u64::try_from(d.as_micros()).map_err(invalid))
                 .transpose()?,
@@ -2277,7 +2268,7 @@ impl Driver {
             );
         }
         for epoch in self.common_epochs().into_iter().flatten() {
-            let engine = self.common_state()?.engine(epoch)?;
+            let engine = self.transaction.engine(epoch)?;
             if engine.work_pending().map_err(protocol)? {
                 work_ready = true;
                 wake = wake.min(now);
@@ -2333,7 +2324,7 @@ impl Driver {
                 continue;
             }
             if self
-                .common_state()?
+                .transaction
                 .peer()
                 .reader(epoch)
                 .is_some_and(|reader| reader.disposition != transaction::ReadDisposition::Staged)
@@ -2438,7 +2429,7 @@ impl Driver {
         }
         let mut deadline = deadline.min(self.lease);
         if let Some(cap) = self
-            .common_state()?
+            .transaction
             .operation_deadline()
             .into_iter()
             .chain(runtime.outcome.map(common_actions::outcome_deadline))
@@ -2516,7 +2507,7 @@ impl Driver {
             ));
         }
         let epoch = core::Epoch(pending.scope.epoch.0);
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let reader = state
             .peer()
             .reader(epoch)
@@ -2528,7 +2519,7 @@ impl Driver {
             .physical_arrival
             .map(|at| self.causal_time(at))
             .transpose()?;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         let runtime = self
             .common
             .as_deref_mut()

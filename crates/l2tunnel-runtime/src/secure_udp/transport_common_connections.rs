@@ -169,7 +169,7 @@ impl Driver {
             .as_deref()
             .ok_or_else(|| protocol("Common input owner missing"))?;
         if let Some(at) = self
-            .common_state()?
+            .transaction
             .operation_deadline()
             .into_iter()
             .chain(runtime.outcome.map(common_actions::outcome_deadline))
@@ -182,7 +182,7 @@ impl Driver {
 
     pub(super) fn connection_scope(&self, scope: Scope) -> io::Result<bool> {
         Ok(self
-            .common_state()?
+            .transaction
             .peer()
             .reader(core::Epoch(scope.epoch.0))
             .is_some_and(|reader| {
@@ -195,7 +195,7 @@ impl Driver {
 
     pub(super) fn raw_connection_deadline(&self, scope: Scope, received: u64) -> io::Result<u64> {
         let reader = self
-            .common_state()?
+            .transaction
             .peer()
             .reader(core::Epoch(scope.epoch.0))
             .ok_or_else(|| protocol("raw ACK Reader missing"))?;
@@ -290,7 +290,7 @@ impl Driver {
             }
             let epoch = core::Epoch(pending.scope.epoch.0);
             let reader = self
-                .common_state()?
+                .transaction
                 .peer()
                 .reader(epoch)
                 .ok_or_else(|| protocol("raw ACK retained Reader missing"))?;
@@ -345,7 +345,7 @@ impl Driver {
             );
             input.retried = input.retried.saturating_add(1);
             runtime.observation_dirty = true;
-            let owner::DataOwner::Common(state) = &mut self.owner;
+            let state = &mut self.transaction;
             match state.entry(epoch)?.accept_authenticated_until(
                 engine::Tick(pending.received),
                 engine::Tick(now),

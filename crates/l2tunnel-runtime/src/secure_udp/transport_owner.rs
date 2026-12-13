@@ -2,11 +2,6 @@
 
 use super::{io, transactions};
 
-// The current State has one explicitly charged, fallible reservation.
-pub(super) enum DataOwner {
-    Common(ReservedCommonState),
-}
-
 /// One fallibly reserved State; no mutation of the backing vector is exposed.
 pub(super) struct StateCell<S> {
     values: Vec<S>,

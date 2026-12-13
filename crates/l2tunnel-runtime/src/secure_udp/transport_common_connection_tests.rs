@@ -304,15 +304,7 @@ fn original_udp_sixteen_compact_owners_lossy_raw_ack_and_native_pressure_keep_cu
             for _ in 0..500 {
                 fixture.turn().await?;
                 recovered.extend(native(&mut fixture.endpoints[1], fixture.now).await?);
-                if recovered == vec![expected[0].clone()]
-                    && fixture.endpoints.iter().all(|endpoint| {
-                        endpoint.driver.common_state().is_ok_and(|state| {
-                            state
-                                .engine(state.epoch())
-                                .is_ok_and(|owner| owner.drained().unwrap_or(false))
-                        })
-                    })
-                {
+                if recovered == vec![expected[0].clone()] && fixture.active_engines_drained() {
                     break;
                 }
             }
@@ -339,10 +331,10 @@ fn original_udp_sixteen_compact_owners_lossy_raw_ack_and_native_pressure_keep_cu
             let first = raw(&mut fixture, false).await?;
             {
                 let target = &mut fixture.endpoints[0];
-                let epoch = target.driver.common_state()?.epoch();
+                let epoch = target.driver.transaction.epoch();
                 let width = target
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .configuration()
                     .descriptor()
@@ -359,7 +351,7 @@ fn original_udp_sixteen_compact_owners_lossy_raw_ack_and_native_pressure_keep_cu
                 }
                 let held = target
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .pending_native()
                     .ok_or("actual raw owner native pressure")?;
@@ -461,7 +453,7 @@ fn original_udp_sixteen_compact_owners_lossy_raw_ack_and_native_pressure_keep_cu
             );
             let counts = target
                 .driver
-                .common_state()?
+                .transaction
                 .engine(snapshot.epoch)?
                 .native_counts()?;
             assert!(

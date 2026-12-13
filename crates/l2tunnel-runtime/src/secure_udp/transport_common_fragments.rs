@@ -21,7 +21,7 @@ impl Driver {
         allow_data: bool,
         available: usize,
     ) -> io::Result<Option<(engine::Emission, record_bank::FragmentOutputToken, u64)>> {
-        let actual = self.common_state()?.engine(epoch)?;
+        let actual = self.transaction.engine(epoch)?;
         let policy = actual
             .fragment_policy()
             .ok_or_else(|| protocol("fragment scheduler lacks actual selected owner"))?;
@@ -37,7 +37,7 @@ impl Driver {
             wire_bytes: available,
         };
         let before = budget;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         let runtime = self
             .common
             .as_deref_mut()
@@ -108,7 +108,7 @@ impl Driver {
         if carrier.is_none() && fragment.is_none() {
             return Ok(None);
         }
-        let mut entry = self.common_state_mut()?.entry(core::Epoch(scope.epoch.0))?;
+        let mut entry = self.transaction.entry(core::Epoch(scope.epoch.0))?;
         let generation = entry.generation();
         let complete_data = if let Some(token) = fragment {
             let receipt = match order {
@@ -165,7 +165,7 @@ impl Driver {
         if generation != Some(owner) {
             return Ok(());
         }
-        let mut entry = self.common_state_mut()?.entry(core::Epoch(scope.epoch.0))?;
+        let mut entry = self.transaction.entry(core::Epoch(scope.epoch.0))?;
         if entry.generation() != owner {
             return Err(protocol("rolling sender grant lost issuing generation"));
         }
@@ -201,7 +201,7 @@ impl Driver {
     ) -> io::Result<bool> {
         let order = self.causal_time(original)?;
         let epoch = core::Epoch(opened.scope.epoch.0);
-        let state = self.common_state()?;
+        let state = &self.transaction;
         let Some(reader) = state.peer().reader(epoch) else {
             return Ok(false);
         };
@@ -238,7 +238,7 @@ impl Driver {
                 .channels(),
         );
         let cap = self.common_original_cap()?;
-        let owner::DataOwner::Common(state) = &mut self.owner;
+        let state = &mut self.transaction;
         let accepted = state
             .entry(epoch)?
             .accept_fragment_authenticated_ordered_until(
@@ -294,7 +294,7 @@ impl Driver {
         original: Instant,
     ) -> io::Result<()> {
         let policy = self
-            .common_state()?
+            .transaction
             .engine(core::Epoch(opened.scope.epoch.0))?
             .fragment_policy()
             .ok_or_else(|| protocol("fragment feedback selection missing"))?;
@@ -359,22 +359,17 @@ impl Driver {
     /// Bounded actual completed-body retries, with independent feedback serviced first.
     pub(super) fn retry_common_fragment_inputs(&mut self, now: u64) -> io::Result<()> {
         for epoch in self.common_epochs().into_iter().flatten() {
-            if self
-                .common_state()?
-                .engine(epoch)?
-                .fragment_policy()
-                .is_none()
-            {
+            if self.transaction.engine(epoch)?.fragment_policy().is_none() {
                 continue;
             }
             let count = self
-                .common_state_mut()?
+                .transaction
                 .entry(epoch)?
                 .retry_fragment_inputs(engine::Tick(now))
                 .map_err(protocol)?;
             if count != 0 {
                 let width = usize::from(
-                    self.common_state()?
+                    self.transaction
                         .engine(epoch)?
                         .configuration()
                         .descriptor()
@@ -399,7 +394,7 @@ impl Driver {
         epoch: core::Epoch,
         logical_bytes: usize,
     ) -> io::Result<Option<usize>> {
-        let Some(policy) = self.common_state()?.engine(epoch)?.fragment_policy() else {
+        let Some(policy) = self.transaction.engine(epoch)?.fragment_policy() else {
             return Ok(None);
         };
         let framing = if self.info.role == security::Role::Initiator {

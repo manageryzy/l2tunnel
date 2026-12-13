@@ -89,7 +89,7 @@ fn transmit_source(fixture: &mut Fixture, expected: rolling::SourceId) -> Result
         ));
         let local = endpoint
             .driver
-            .common_state()?
+            .transaction
             .current()
             .descriptor()
             .local(common_contract::mg_role(endpoint.driver.info.role));
@@ -171,7 +171,7 @@ fn actual_common_silent_tail_rearms_native_after_bounded_short_preview() -> Resu
                 endpoint.driver.counters.native_backpressure_drops,
                 before.native_backpressure_drops
             );
-            let epoch = endpoint.driver.common_state()?.epoch();
+            let epoch = endpoint.driver.transaction.epoch();
             // Arrival only stages decoding. The one-byte GF/preview turns must
             // rearm native delivery even if the socket remains silent.
             assert_eq!(
@@ -196,7 +196,7 @@ fn actual_common_silent_tail_rearms_native_after_bounded_short_preview() -> Resu
                 if !endpoint.driver.native.is_empty() {
                     let pending = endpoint
                         .driver
-                        .common_state()?
+                        .transaction
                         .engine(epoch)?
                         .pending_native()
                         .ok_or("actual native token")?;
@@ -227,12 +227,8 @@ fn actual_common_silent_tail_rearms_native_after_bounded_short_preview() -> Resu
                 before.native_backpressure_drops
             );
             assert!(endpoint.driver.native.is_empty() && endpoint.driver.terminal.is_none());
-            assert_eq!(endpoint.driver.common_state()?.epoch(), epoch);
-            let counts = endpoint
-                .driver
-                .common_state()?
-                .engine(epoch)?
-                .native_counts()?;
+            assert_eq!(endpoint.driver.transaction.epoch(), epoch);
+            let counts = endpoint.driver.transaction.engine(epoch)?.native_counts()?;
             assert_eq!(counts.prepared.iter().sum::<u64>(), 1);
             assert_eq!(counts.committed.iter().sum::<u64>(), 1);
             assert_eq!(

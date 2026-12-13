@@ -42,12 +42,12 @@ async fn actual_udp_metrics_require_receipt_identity_and_preserve_late_acceptanc
             buffer_path.clone(),
         )?);
         let now = clock(a.driver.origin, Instant::now())?;
-        let epoch = a.driver.common_state()?.epoch();
+        let epoch = a.driver.transaction.epoch();
         a.driver
-            .common_state_mut()?
+            .transaction
             .entry(epoch)?
             .enqueue_borrowed(engine::Tick(now), &frame(28_802, 92))?;
-        let active = a.driver.common_state()?.current();
+        let active = a.driver.transaction.current();
         let local = active
             .descriptor()
             .local(common_contract::mg_role(a.driver.info.role));
@@ -223,12 +223,12 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
     // No simulated fixture turns have run: use the sole real clock origin for
     // both preparation and the actual carrier acceptance timestamp below.
     let now = clock(a.driver.origin, Instant::now())?;
-    let epoch = a.driver.common_state()?.epoch();
+    let epoch = a.driver.transaction.epoch();
     a.driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .enqueue_borrowed(engine::Tick(now), &frame(28_801, 91))?;
-    let active = a.driver.common_state()?.current();
+    let active = a.driver.transaction.current();
     let local = active
         .descriptor()
         .local(common_contract::mg_role(a.driver.info.role));
@@ -264,7 +264,7 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
             pending.deadline,
         )
     };
-    let original_usage = a.driver.common_state()?.usage();
+    let original_usage = a.driver.transaction.usage();
     let original_charges = (a.driver.counters.wire_packets, a.driver.counters.wire_bytes);
     let next_user = a.driver.records.next_number(Class::User);
     let mut socket_owner: carrier::IoOwner = carrier::IoOwner::from(a.socket);
@@ -292,7 +292,7 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
     read_one(&b.socket, &mut b.driver).await?;
     let feedback_at = b
         .driver
-        .common_state()?
+        .transaction
         .engine(epoch)?
         .feedback_opportunity()?
         .ok_or("actual receiver feedback opportunity")?
@@ -335,7 +335,7 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
         a.driver.common.as_ref().and_then(|r| r.pending_feedback),
         Some(saved)
     );
-    assert!(!a.driver.common_state()?.engine(epoch)?.drained()?);
+    assert!(!a.driver.transaction.engine(epoch)?.drained()?);
     // A genuine independent management Ping is accepted while User input waits.
     let nonce = 91;
     let now = clock(b.driver.origin, Instant::now())?;
@@ -389,12 +389,12 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
     assert!(runtime.sealed.is_none());
     assert_eq!(runtime.feedback_input.as_ptr(), input_pointer);
     assert_eq!(&runtime.feedback_input[..saved.bytes], exact_input);
-    assert_eq!(a.driver.common_state()?.usage(), original_usage);
+    assert_eq!(a.driver.transaction.usage(), original_usage);
     // This receipt releases its actual source/feedback dependency. Remaining
     // native-context records are not falsely treated as a drained generation.
     assert!(
         a.driver
-            .common_state_mut()?
+            .transaction
             .entry(epoch)?
             .pending_carrier_output()
             .is_none()
@@ -430,7 +430,7 @@ async fn actual_common_protocol_buffers_sample_real_engine_before_terminal_freez
     ));
     let mut observer = crate::buffer_metrics::Observer::for_test(a.driver.origin, path.clone())?;
     let role = common_contract::mg_role(a.driver.info.role);
-    let current = a.driver.common_state()?.current();
+    let current = a.driver.transaction.current();
     let expected_digest = current.digest()?;
     observer.configure_protocol_buffers(1, role)?;
     let local = current.descriptor().local(role);
@@ -445,9 +445,9 @@ async fn actual_common_protocol_buffers_sample_real_engine_before_terminal_freez
         .buffer_metrics = Some(observer);
     let now = clock(a.driver.origin, Instant::now())?.max(a.driver.bucket.ready_at(needed)?);
     a.driver.sample_common_buffers(now);
-    let epoch = a.driver.common_state()?.epoch();
+    let epoch = a.driver.transaction.epoch();
     a.driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .enqueue_borrowed(engine::Tick(now + 1), &frame(28_880, 71))?;
     // Enqueue retains a MUX item. The production send path must actually admit
@@ -459,7 +459,7 @@ async fn actual_common_protocol_buffers_sample_real_engine_before_terminal_freez
     );
     let first = a
         .driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .pending_carrier_output()
         .ok_or("actual first recovery emission")?;
@@ -545,7 +545,7 @@ async fn dropped_common_future_samples_live_protocol_and_management_before_owner
         std::process::id()
     ));
     let role = common_contract::mg_role(a.driver.info.role);
-    let current = a.driver.common_state()?.current();
+    let current = a.driver.transaction.current();
     let local = current.descriptor().local(role);
     let needed = common_contract::maximum_body(local.send(), local.receive())?
         .checked_add(a.driver.config.control.wire_overhead)
@@ -564,9 +564,9 @@ async fn dropped_common_future_samples_live_protocol_and_management_before_owner
         .ok_or("Common owner")?
         .buffer_metrics = Some(observer);
     a.driver.sample_common_buffers(now);
-    let epoch = a.driver.common_state()?.epoch();
+    let epoch = a.driver.transaction.epoch();
     a.driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .enqueue_borrowed(engine::Tick(now), &frame(28_881, 72))?;
     a.driver.progress_common(now)?;
@@ -576,7 +576,7 @@ async fn dropped_common_future_samples_live_protocol_and_management_before_owner
     );
     assert!(
         a.driver
-            .common_state_mut()?
+            .transaction
             .entry(epoch)?
             .pending_carrier_output()
             .is_some()
@@ -716,7 +716,7 @@ async fn actual_common_swift_buffers_preserve_channels_and_terminal_sampling() -
     let kind = cover::Appearance::QuicLike;
     let fixture = Fixture::from_contracts_with_tail(kind, contracts(kind)?, false).await?;
     let [mut a, _b] = fixture.endpoints;
-    let current = a.driver.common_state()?.current();
+    let current = a.driver.transaction.current();
     let role = common_contract::mg_role(a.driver.info.role);
     let local = current.descriptor().local(role);
     let l2tunnel::record_configuration::DirectionProfile::Swift(send) = local.send().profile()
@@ -751,9 +751,9 @@ async fn actual_common_swift_buffers_preserve_channels_and_terminal_sampling() -
         .buffer_metrics = Some(observer);
     let now = clock(a.driver.origin, Instant::now())?.max(a.driver.bucket.ready_at(needed)?);
     a.driver.sample_common_buffers(now);
-    let epoch = a.driver.common_state()?.epoch();
+    let epoch = a.driver.transaction.epoch();
     a.driver
-        .common_state_mut()?
+        .transaction
         .entry(epoch)?
         .enqueue_borrowed(engine::Tick(now + 1), &frame(28_881, 73))?;
     a.driver.bucket.refill(now + 2)?;
@@ -854,7 +854,7 @@ async fn observed_actual_selection_preserves_shutdown_request_and_alternating_io
     let (contracts, _) = super::compact::selected_compact(kind)?;
     let fixture = Fixture::from_contracts_with_tail(kind, contracts, false).await?;
     let [mut a, b] = fixture.endpoints;
-    let current = a.driver.common_state()?.current();
+    let current = a.driver.transaction.current();
     let mut socket: carrier::IoOwner = carrier::IoOwner::from(a.socket);
     b.socket.send(b"readiness fixture").await?;
     let carrier::IoOwner::Udp(udp) = &socket else {

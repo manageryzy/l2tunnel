@@ -218,7 +218,7 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                 let due = start + 5000;
                 let expires = start + 20000;
                 let driver = &mut fixture.endpoints[0].driver;
-                let epoch = driver.common_state()?.epoch();
+                let epoch = driver.transaction.epoch();
                 let pending_feedback = if waiting_feedback {
                     // Commit a distinct short equation and physically select
                     // its feedback. The carrier does not confirm this output.
@@ -228,7 +228,7 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                         .ok_or("missing runtime")?
                         .witnesses
                         .clone();
-                    let mut entry = driver.common_state_mut()?.entry(epoch)?;
+                    let mut entry = driver.transaction.entry(epoch)?;
                     let mut prior = [2, 1, 4, 0, 0, 0];
                     entry.accept_authenticated(
                         engine::Tick(start),
@@ -265,19 +265,16 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                 let mut repair = vec![0; 1027];
                 repair[..3].copy_from_slice(&[2, 2, 8]);
                 let preceding = due - 1682;
-                driver
-                    .common_state_mut()?
-                    .entry(epoch)?
-                    .accept_authenticated(
-                        engine::Tick(preceding),
-                        25,
-                        engine::EmissionKind::Repair,
-                        &mut repair,
-                    )?;
-                assert!(driver.common_state()?.engine(epoch)?.has_targeted_decode());
+                driver.transaction.entry(epoch)?.accept_authenticated(
+                    engine::Tick(preceding),
+                    25,
+                    engine::EmissionKind::Repair,
+                    &mut repair,
+                )?;
+                assert!(driver.transaction.engine(epoch)?.has_targeted_decode());
                 assert_eq!(
                     driver
-                        .common_state()?
+                        .transaction
                         .engine(epoch)?
                         .targeted_decode_feedback_ready(),
                     Some(waiting_feedback)
@@ -286,7 +283,7 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                     // The previous driver spent its entire direction grant before
                     // sampling the held ACK again, 34 us beyond its original cap.
                     driver
-                        .common_state_mut()?
+                        .transaction
                         .entry(epoch)?
                         .step(engine::Tick(preceding), grant)?;
                     assert_eq!(
@@ -310,9 +307,9 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                     })?;
                     assert!(checkpoints > 0);
                     assert_eq!(last, due - 1);
-                    let entry = driver.common_state_mut()?.entry(epoch)?;
+                    let entry = driver.transaction.entry(epoch)?;
                     assert_eq!(entry.pending_carrier_output(), Some(token));
-                    let owner = driver.common_state()?.engine(epoch)?;
+                    let owner = driver.transaction.engine(epoch)?;
                     assert_eq!(
                         owner
                             .ingress_snapshot()
@@ -334,7 +331,7 @@ fn pending_decode_yields_to_original_ack_within_one_directional_grant() -> Resul
                     assert_eq!(ticks.next(), None);
                     result
                 };
-                let engine = driver.common_state()?.engine(epoch)?;
+                let engine = driver.transaction.engine(epoch)?;
                 let ack = engine.ingress_snapshot().ok_or("ingress observation")?;
                 if expire {
                     assert_eq!(
@@ -398,7 +395,7 @@ fn protocol_stage_boundaries_service_original_ack_or_expire_it() -> Result {
                 }
                 assert!(read(&mut fixture, &mut input, &packet(101)).await?);
                 let driver = &mut fixture.endpoints[0].driver;
-                let epoch = driver.common_state()?.epoch();
+                let epoch = driver.transaction.epoch();
                 let start = fixture.now;
                 let due = start + u64::try_from(policy().interval.as_micros())?;
                 let limit = start + u64::try_from(policy().max_hold.as_micros())?;
@@ -421,10 +418,10 @@ fn protocol_stage_boundaries_service_original_ack_or_expire_it() -> Result {
                     let error = result.err().ok_or("missed original ACK expiry")?;
                     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
                     assert_eq!(error.to_string(), "original held ACK ingress deadline");
-                    assert!(!driver.common_state()?.engine(epoch)?.ingress_empty());
+                    assert!(!driver.transaction.engine(epoch)?.ingress_empty());
                 } else {
                     assert_eq!(result?, due);
-                    assert!(driver.common_state()?.engine(epoch)?.ingress_empty());
+                    assert!(driver.transaction.engine(epoch)?.ingress_empty());
                     assert_eq!(
                         driver.service_common_protocol_stages(
                             due,
@@ -463,14 +460,8 @@ fn physical_device_write_services_opposite_ack_when_it_becomes_due() -> Result {
             let start = fixture.now;
             let due = start + u64::try_from(policy().interval.as_micros())?;
             let endpoint = &mut fixture.endpoints[0];
-            let epoch = endpoint.driver.common_state()?.epoch();
-            assert!(
-                !endpoint
-                    .driver
-                    .common_state()?
-                    .engine(epoch)?
-                    .ingress_empty()
-            );
+            let epoch = endpoint.driver.transaction.epoch();
+            assert!(!endpoint.driver.transaction.engine(epoch)?.ingress_empty());
             let before = endpoint.driver.counters.native_written;
             let mut ticks = [start, due].into_iter();
             let mut ready = tokio::time::timeout(
@@ -488,13 +479,7 @@ fn physical_device_write_services_opposite_ack_when_it_becomes_due() -> Result {
             );
             assert_eq!(ticks.next(), None);
             assert_eq!(endpoint.driver.counters.native_written, before + 1);
-            assert!(
-                endpoint
-                    .driver
-                    .common_state()?
-                    .engine(epoch)?
-                    .ingress_empty()
-            );
+            assert!(endpoint.driver.transaction.engine(epoch)?.ingress_empty());
             let mut delivered = [0; 513];
             let len = endpoint.host.recv(&mut delivered)?;
             assert_eq!(&delivered[..len], payload.as_slice());
@@ -518,16 +503,16 @@ fn busy_carrier_progress_flushes_due_ack_before_next_outer_turn() -> Result {
             }
             assert!(read(&mut fixture, &mut input, &packet(101)).await?);
             let driver = &mut fixture.endpoints[0].driver;
-            let epoch = driver.common_state()?.epoch();
+            let epoch = driver.transaction.epoch();
             let due = fixture.now + u64::try_from(policy().interval.as_micros())?;
             assert_eq!(
                 driver.common.as_ref().and_then(|r| r.next_ack_service),
                 Some(due)
             );
             driver.progress_common(due - 1)?;
-            assert!(!driver.common_state()?.engine(epoch)?.ingress_empty());
+            assert!(!driver.transaction.engine(epoch)?.ingress_empty());
             driver.progress_common(due)?;
-            assert!(driver.common_state()?.engine(epoch)?.ingress_empty());
+            assert!(driver.transaction.engine(epoch)?.ingress_empty());
             assert_eq!(
                 driver.common.as_ref().and_then(|r| r.next_ack_service),
                 None
@@ -690,11 +675,11 @@ fn real_benchmark_ingress_retains_refused_duplicate_and_drains_before_negotiated
             let duplicate = packet(101);
             assert!(read(&mut fixture, &mut inputs[0], &first).await?);
             assert!(read(&mut fixture, &mut inputs[0], &advancing).await?);
-            let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+            let epoch = fixture.endpoints[0].driver.transaction.epoch();
             assert!(
                 !fixture.endpoints[0]
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .drained()?
             );
@@ -722,12 +707,12 @@ fn real_benchmark_ingress_retains_refused_duplicate_and_drains_before_negotiated
             assert!(
                 fixture.endpoints[0]
                     .driver
-                    .common_state_mut()?
+                    .transaction
                     .entry(epoch)?
                     .enqueue_borrowed(l2tunnel::record_engine::Tick(fixture.now), &first)
                     .is_err()
             );
-            let before = fixture.endpoints[0].driver.common_state()?.usage();
+            let before = fixture.endpoints[0].driver.transaction.usage();
             let (sender, mut result) = oneshot::channel();
             fixture.endpoints[0]
                 .driver
@@ -758,9 +743,8 @@ fn real_benchmark_ingress_retains_refused_duplicate_and_drains_before_negotiated
                 }
                 if answer.is_some()
                     && fixture.endpoints.iter().all(|endpoint| {
-                        endpoint.driver.common_state().is_ok_and(|state| {
-                            state.peer().operation().is_none() && state.can_admit_data()
-                        })
+                        let state = &endpoint.driver.transaction;
+                        state.peer().operation().is_none() && state.can_admit_data()
                     })
                 {
                     settled = true;
@@ -782,7 +766,7 @@ fn real_benchmark_ingress_retains_refused_duplicate_and_drains_before_negotiated
                     .pending_ingress
                     .is_none()
             );
-            let state = fixture.endpoints[0].driver.common_state()?;
+            let state = &fixture.endpoints[0].driver.transaction;
             let installed = state
                 .engine(state.epoch())?
                 .ingress_snapshot()

@@ -351,6 +351,15 @@ impl Fixture {
 }
 
 impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
+    fn active_engines_drained(&self) -> bool {
+        self.endpoints.iter().all(|endpoint| {
+            let state = &endpoint.driver.transaction;
+            state
+                .engine(state.epoch())
+                .is_ok_and(|engine| engine.drained().unwrap_or(false))
+        })
+    }
+
     async fn turn(&mut self) -> Result {
         self.turn_with_held_native(None).await
     }
@@ -448,7 +457,7 @@ impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
             let driver = &self.endpoints[side].driver;
             Ok(usize::from(
                 driver
-                    .common_state()?
+                    .transaction
                     .current()
                     .descriptor()
                     .direction(common_contract::mg_role(driver.info.role))
@@ -479,13 +488,7 @@ impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
                 }
             }
             if actual.each_ref().map(Vec::len) == expected.each_ref().map(Vec::len)
-                && self.endpoints.iter().all(|endpoint| {
-                    endpoint.driver.common_state().is_ok_and(|state| {
-                        state
-                            .engine(state.epoch())
-                            .is_ok_and(|engine| engine.drained().unwrap_or(false))
-                    })
-                })
+                && self.active_engines_drained()
             {
                 done = true;
                 break;
@@ -502,8 +505,8 @@ impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
             let driver = &self.endpoints[side].driver;
             assert!(driver.native.is_empty());
             let counts = driver
-                .common_state()?
-                .engine(driver.common_state()?.epoch())?
+                .transaction
+                .engine(driver.transaction.epoch())?
                 .native_counts()?;
             assert_eq!(counts.prepared, counts.committed);
             assert!(counts.committed.iter().any(|value| *value > 0));
@@ -533,7 +536,7 @@ impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
             }
             if answer.is_some()
                 && self.endpoints.iter().all(|endpoint| {
-                    let owner::DataOwner::Common(state) = &endpoint.driver.owner;
+                    let state = &endpoint.driver.transaction;
                     state.peer().operation().is_none()
                         && state.can_admit_data()
                         && endpoint.driver.records.additional_data().is_none()
@@ -630,7 +633,7 @@ fn held_common_physical_token_blocks_real_switch_and_preserves_original_native_a
                 let mut held = None;
                 for _ in 0..100 {
                     fixture.turn_with_held_native(Some(1)).await?;
-                    if let Some(front) = fixture.endpoints[1].driver.native.common()?.front() {
+                    if let Some(front) = fixture.endpoints[1].driver.native.front() {
                         held = Some((*front.metadata(), front.since(), front.bytes().to_vec()));
                         break;
                     }
@@ -663,7 +666,6 @@ fn held_common_physical_token_blocks_real_switch_and_preserves_original_native_a
                 let front = fixture.endpoints[1]
                     .driver
                     .native
-                    .common()?
                     .front()
                     .ok_or("held tuple lost")?;
                 assert_eq!(front.metadata().token, metadata.token);
@@ -710,10 +712,10 @@ fn common_sealed_user_wouldblock_retains_exact_bytes_number_scope_and_single_deb
                 let wire_packets = endpoint.driver.counters.wire_packets;
                 let blocked = |_: &[u8]| Err(io::Error::from(io::ErrorKind::WouldBlock));
                 assert!(!endpoint.driver.send_common_user_with(now, blocked)?);
-                let epoch = endpoint.driver.common_state()?.epoch();
+                let epoch = endpoint.driver.transaction.epoch();
                 let carrier = endpoint
                     .driver
-                    .common_state_mut()?
+                    .transaction
                     .entry(epoch)?
                     .pending_carrier_output()
                     .ok_or("actual Swift carrier witness missing")?;
@@ -1007,18 +1009,11 @@ fn common_original_operation_cap_guards_physical_write_and_preserves_late_succes
                     let endpoint = &mut fixture.endpoints[1];
                     let operation = endpoint
                         .driver
-                        .common_state()?
+                        .transaction
                         .peer()
                         .operation()
                         .ok_or("actual operation missing")?;
-                    assert!(
-                        endpoint
-                            .driver
-                            .common_state()?
-                            .peer()
-                            .peer_fence()
-                            .is_some()
-                    );
+                    assert!(endpoint.driver.transaction.peer().peer_fence().is_some());
                     assert!(
                         endpoint.driver.challenge.is_none(),
                         "actual matching Pong must settle before exact cap test"
@@ -1049,7 +1044,7 @@ fn common_original_operation_cap_guards_physical_write_and_preserves_late_succes
                     assert_eq!(endpoint.driver.terminal, Some(StopReason::PolicyTimeout));
                     let engine = endpoint
                         .driver
-                        .common_state()?
+                        .transaction
                         .engine(operation.origin().epoch)?;
                     let counts = engine.native_counts()?;
                     if late_success {

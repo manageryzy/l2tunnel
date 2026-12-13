@@ -265,8 +265,8 @@ fn selected_compact_wire_genuine_setup_original_udp_bytes_feedback_and_switch() 
                     assert_eq!(a.driver.live.last_verified_micros, verified);
                     assert!(
                         !a.driver
-                            .common_state()?
-                            .engine(a.driver.common_state()?.epoch())?
+                            .transaction
+                            .engine(a.driver.transaction.epoch())?
                             .drained()?
                     );
                     let b = &mut fixture.endpoints[1];
@@ -417,7 +417,7 @@ fn mixed_selected(
 async fn reject_migrated_feedback_confusion(fixture: &mut Fixture) -> Result {
     use l2tunnel::record_configuration::Profile;
     use l2tunnel::record_engine::EmissionKind;
-    let selected = fixture.endpoints[0].driver.common_state()?.current();
+    let selected = fixture.endpoints[0].driver.transaction.current();
     let mut feedback = vec![2; 128];
     let bytes = match selected.descriptor().profile() {
         Profile::Aligned { .. } | Profile::Packed { .. } => l2tunnel_recovery::PacketView::Ack {
@@ -443,8 +443,8 @@ async fn reject_migrated_feedback_confusion(fixture: &mut Fixture) -> Result {
     let target = &fixture.endpoints[0].driver;
     assert_eq!(
         target
-            .common_state()?
-            .engine(target.common_state()?.epoch())?
+            .transaction
+            .engine(target.transaction.epoch())?
             .inspect_peer(&feedback)?,
         EmissionKind::Feedback
     );
@@ -481,8 +481,8 @@ async fn reject_migrated_feedback_confusion(fixture: &mut Fixture) -> Result {
         let verified = target.driver.live.last_verified_micros;
         let drained = target
             .driver
-            .common_state()?
-            .engine(target.driver.common_state()?.epoch())?
+            .transaction
+            .engine(target.driver.transaction.epoch())?
             .drained()?;
         assert_eq!(receive(target, fixture.now).await?, wire);
         assert_eq!(target.driver.counters.rejected_packets, rejected + 1);
@@ -490,8 +490,8 @@ async fn reject_migrated_feedback_confusion(fixture: &mut Fixture) -> Result {
         assert_eq!(
             target
                 .driver
-                .common_state()?
-                .engine(target.driver.common_state()?.epoch())?
+                .transaction
+                .engine(target.driver.transaction.epoch())?
                 .drained()?,
             drained
         );
@@ -534,8 +534,8 @@ fn selected_compact_wire_mixed_algorithms_switch_and_deliver_original_udp() -> R
                             .ok_or("actual compact runtime")?;
                         assert_eq!(runtime.contract.compact_wire().protection, protection);
                         assert!(runtime.compact_feedback_number.is_some());
-                        assert_eq!(*endpoint.driver.common_state()?.current(), target);
-                        assert_eq!(endpoint.driver.common_state()?.epoch(), epoch);
+                        assert_eq!(*endpoint.driver.transaction.current(), target);
+                        assert_eq!(endpoint.driver.transaction.epoch(), epoch);
                         assert_eq!(
                             (endpoint.socket.local_addr()?, endpoint.socket.peer_addr()?),
                             endpoint.original

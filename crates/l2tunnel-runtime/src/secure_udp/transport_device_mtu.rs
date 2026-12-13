@@ -8,7 +8,7 @@
 //! to a larger size has completed, and return to the current entry's size
 //! after an aborted switch. The protocol library stays free of OS handles:
 //! the loop awaits the setter between turns.
-use super::{Driver, common_contract, owner};
+use super::{Driver, common_contract};
 use l2tunnel::record_configuration::Configuration;
 use l2tunnel_device::PacketLayer;
 use std::future::Future;
@@ -166,7 +166,7 @@ impl Driver {
     pub(super) fn device_mtu_due(&mut self) -> Option<(Arc<dyn DeviceMtu>, u32)> {
         let gate = self.device_mtu.as_deref_mut()?;
         let runtime = self.common.as_deref()?;
-        let owner::DataOwner::Common(state) = &self.owner;
+        let state = &self.transaction;
         let busy = state.peer().operation().is_some()
             || runtime.request.is_some()
             || state.awaiting_admission();

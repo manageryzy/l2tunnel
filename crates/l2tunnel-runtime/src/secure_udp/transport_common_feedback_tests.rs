@@ -6,11 +6,7 @@ type Counts = (Vec<u64>, Vec<u64>, Vec<u64>);
 
 fn old_counts(fixture: &Fixture, epoch: core::Epoch) -> Result<[Counts; 2]> {
     let collect = |endpoint: &Endpoint| -> Result<Counts> {
-        let counts = endpoint
-            .driver
-            .common_state()?
-            .engine(epoch)?
-            .native_counts()?;
+        let counts = endpoint.driver.transaction.engine(epoch)?.native_counts()?;
         Ok((
             counts.admitted.to_vec(),
             counts.prepared.to_vec(),
@@ -149,12 +145,14 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                         }
                     }
                     if fixture.endpoints.iter().all(|endpoint| {
-                        endpoint.driver.common_state().is_ok_and(|state| {
-                            state.engine(epoch).is_ok_and(|engine| {
+                        endpoint
+                            .driver
+                            .transaction
+                            .engine(epoch)
+                            .is_ok_and(|engine| {
                                 engine.drained().unwrap_or(false)
                                     && engine.feedback_opportunity().is_ok_and(|at| at.is_none())
                             })
-                        })
                     }) && delivered.iter().all(|packets| packets.len() == 1)
                     {
                         drained = true;
@@ -187,10 +185,7 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                                 .records
                                 .additional_data()
                                 .is_some_and(|r| r.scope == old)
-                            && endpoint
-                                .driver
-                                .common_state()
-                                .is_ok_and(|state| state.engine(epoch).is_ok())
+                            && endpoint.driver.transaction.engine(epoch).is_ok()
                     });
                     if retained.is_some() {
                         break;
@@ -208,11 +203,11 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                     let endpoint = &fixture.endpoints[receiver];
                     assert_eq!(endpoint.driver.bucket.burst, burst);
                     assert_eq!(endpoint.driver.source_scope.epoch.0, target_epoch.0);
-                    assert!(endpoint.driver.common_state()?.engine(epoch)?.drained()?);
+                    assert!(endpoint.driver.transaction.engine(epoch)?.drained()?);
                     assert!(
                         endpoint
                             .driver
-                            .common_state()?
+                            .transaction
                             .engine(epoch)?
                             .feedback_opportunity()?
                             .is_none()
@@ -265,7 +260,7 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                     let endpoint = &mut fixture.endpoints[receiver];
                     endpoint.driver.collect_common_native(fixture.now)?;
                     assert!(endpoint.driver.native.is_empty());
-                    let engine = endpoint.driver.common_state()?.engine(epoch)?;
+                    let engine = endpoint.driver.transaction.engine(epoch)?;
                     assert!(engine.drained()?);
                     let (at, bytes) = engine
                         .feedback_opportunity()?
@@ -277,7 +272,7 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                     let required = full_wire + endpoint.driver.reserve;
                     let original_cap = endpoint
                         .driver
-                        .common_state()?
+                        .transaction
                         .operation_deadline()
                         .ok_or("promoted generation lost original operation cap")?;
                     // Management copies may have consumed the new bucket's
@@ -295,14 +290,14 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                     fixture.now = ready;
                     assert!(endpoint.driver.bucket.allowance() >= required);
                     assert_eq!(
-                        endpoint.driver.common_state()?.operation_deadline(),
+                        endpoint.driver.transaction.operation_deadline(),
                         Some(original_cap)
                     );
                     assert_eq!(endpoint.driver.bucket.burst, burst);
                     assert_eq!(
                         endpoint
                             .driver
-                            .common_state()?
+                            .transaction
                             .engine(epoch)?
                             .feedback_opportunity()?,
                         Some((at, bytes))

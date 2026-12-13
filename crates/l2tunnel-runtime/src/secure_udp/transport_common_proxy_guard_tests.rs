@@ -104,17 +104,17 @@ async fn proxy_local_switch_refuses_same_configuration_without_new_generation() 
     ];
     let mut fixture = Fixture::from_contracts(cover::Appearance::QuicLike, contracts).await?;
     let endpoint = &mut fixture.endpoints[0];
-    let current = *endpoint.driver.common_state()?.current();
-    let epoch = endpoint.driver.common_state()?.epoch();
-    let before = endpoint.driver.common_state()?.usage();
+    let current = *endpoint.driver.transaction.current();
+    let epoch = endpoint.driver.transaction.epoch();
+    let before = endpoint.driver.transaction.usage();
     let (reply, mut result) = oneshot::channel();
     endpoint
         .driver
         .request_common(fixture.now, current, reply)?;
     assert_eq!(result.try_recv()?, Err(SwitchError::Invalid));
-    assert_eq!(endpoint.driver.common_state()?.epoch(), epoch);
-    assert_eq!(endpoint.driver.common_state()?.usage(), before);
-    assert!(endpoint.driver.common_state()?.peer().operation().is_none());
+    assert_eq!(endpoint.driver.transaction.epoch(), epoch);
+    assert_eq!(endpoint.driver.transaction.usage(), before);
+    assert!(endpoint.driver.transaction.peer().operation().is_none());
     assert!(
         endpoint
             .driver

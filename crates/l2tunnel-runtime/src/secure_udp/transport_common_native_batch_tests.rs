@@ -62,12 +62,7 @@ fn common_native_batch_refills_actual_aligned_backlog_with_original_custody() ->
             assert_eq!(endpoint.driver.config.work.native_write_batch, 2);
             assert_eq!(endpoint.driver.counters.native_written, 0);
             assert_eq!(endpoint.driver.native.len(), 1);
-            let first = endpoint
-                .driver
-                .native
-                .common()?
-                .front()
-                .ok_or("first native")?;
+            let first = endpoint.driver.native.front().ok_or("first native")?;
             let token = first.metadata().token;
             let deadline = first.metadata().deadline;
             let bytes = first.bytes().to_vec();
@@ -114,12 +109,7 @@ fn common_native_batch_refills_actual_aligned_backlog_with_original_custody() ->
                     1
                 );
             }
-            let held = endpoint
-                .driver
-                .native
-                .common()?
-                .front()
-                .ok_or("blocked native")?;
+            let held = endpoint.driver.native.front().ok_or("blocked native")?;
             assert_eq!(held.metadata().token, token);
             assert_eq!(held.metadata().deadline, deadline);
             assert_eq!(held.bytes(), bytes);

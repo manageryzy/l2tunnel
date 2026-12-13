@@ -71,9 +71,12 @@ DataFeedback semantics are not silently enabled by these types.
 `Preparation<record_configuration::Configuration>` and the pure `record_bank`
 virgin guard together. Validate full session/role/endpoints/lane, source Scope,
 checked next epoch, target digest, original expiry, unchanged envelope, duplex
-and each direction's native format before constructing a target. A Plan uses
-the full128-bit session, exact global role/epoch, immutable directional geometry
-and native-stall policy; public labels confer no authentication.
+and each direction's native format before constructing a target. EngineSettings computes catalog, initial and switch storage from the full
+128-bit session context, role, epoch, immutable geometry and native-stall
+policy. Catalog sizing uses a placeholder session and excludes diagnostics.
+BankPlan binds the live identity, selected settings and admitted inventory.
+Initial construction reuses that inventory, including the selected feedback
+overhead. Switching recomputes the plan for the target configuration and epoch.
 
 Prepare constructs the actual complete reserved Engine. The same injected-time
 resampling and read-only Peer/Owner revalidation precede semantic admission.
@@ -155,21 +158,21 @@ device is opened once. This is finite loopback/socket service integration,
 not privileged TAP/TUN, a full loss/failure/reconnect matrix, remote deployment,
 native performance or platform qualification; CTS-07 retains its full scope.
 
-The actual single native queue selects either exact Swift or Common metadata.
+The Driver holds a fallibly allocated CommonState and a single
+[typed queue](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs).
+Each queue entry holds the native origin, Bank token, profile identity and
+deadline. Looking up an epoch can still fail after a generation retires.
 Common native event totals do not coerce context-bearing Aligned RecordIds or
 fabricate a contiguous receipt. The retained sealed User slot holds exact bytes,
 scope, generation, packet number, original cap and one wire debit across socket
 WouldBlock, independently of existing fixed Control output.
 
-Existing Swift64 record DTOs and strict local APIv3 remain Swift typed. No Common
-1304-byte value is truncated into their304-byte schema. The subsequent [Common APIv4](common-client-api.md) carries complete status,
-catalog and keyed operations through the same actual Handle/Run, with finite
-original-UDP/local-socket cross-profile evidence. CLI selection uses the same
-Prepared factories; external CLI/device qualification remains open. Complete resource
-preallocation is observable as false: actual Bank/native/control reservations and
-the external scalar subtotal do not prove universal nested allocator admission.
-Fresh-DH runtime integration, retained-state recovery, other carriers and full
-SW-11/fault/resource/native/platform gates remain open.
+The historical Swift64 DTOs used a 304-byte configuration. The subsequent
+[Common API v4](common-client-api.md) carries complete status, the catalog and
+keyed operations through the same Handle and Run. See [implementation
+status](../implementation-status.md) for current local API and carrier support.
+Complete resource preallocation remains false. Bank, native and control
+reservations plus the external subtotal cover only the accounted owners.
 
 Retained old readers can owe feedback after complete data drain. A separate
 bounded-feedback correction preserves full existing canonical blocks and exact

@@ -77,10 +77,10 @@ fn actual_udp_rolling_three_copies_survive_first_loss_early_feedback_and_mode_sw
                 let original = frame(40_000, 96);
                 fixture.admit(0, &original).await?;
                 let first_at = retain_first_source(&mut fixture)?;
-                let epoch = fixture.endpoints[0].driver.common_state()?.epoch();
+                let epoch = fixture.endpoints[0].driver.transaction.epoch();
                 let held = fixture.endpoints[0]
                     .driver
-                    .common_state_mut()?
+                    .transaction
                     .entry(epoch)?
                     .pending_carrier_output()
                     .ok_or("actual first copy token")?;
@@ -311,7 +311,7 @@ fn actual_udp_rolling_three_copies_survive_first_loss_early_feedback_and_mode_sw
                                     sender.driver.counters.rejected_packets,
                                     before.rejected_packets
                                 );
-                                assert!(!sender.driver.common_state()?.engine(epoch)?.drained()?);
+                                assert!(!sender.driver.transaction.engine(epoch)?.drained()?);
                                 assert_eq!(
                                     sender.driver.counters.socket_accepted_packets,
                                     initial.socket_accepted_packets + 2
@@ -354,11 +354,11 @@ fn actual_udp_rolling_three_copies_survive_first_loss_early_feedback_and_mode_sw
                     }
                     if native.len() == 1
                         && fixture.endpoints.iter().all(|endpoint| {
-                            endpoint.driver.common_state().is_ok_and(|state| {
-                                state
-                                    .engine(epoch)
-                                    .is_ok_and(|e| e.drained().unwrap_or(false))
-                            })
+                            endpoint
+                                .driver
+                                .transaction
+                                .engine(epoch)
+                                .is_ok_and(|engine| engine.drained().unwrap_or(false))
                         })
                     {
                         drained = true;
@@ -370,7 +370,7 @@ fn actual_udp_rolling_three_copies_survive_first_loss_early_feedback_and_mode_sw
                 assert_eq!(fixture.endpoints[1].driver.counters.native_written, 1);
                 let counts = fixture.endpoints[1]
                     .driver
-                    .common_state()?
+                    .transaction
                     .engine(epoch)?
                     .native_counts()?;
                 assert_eq!(counts.prepared.iter().sum::<u64>(), 1);
@@ -379,7 +379,7 @@ fn actual_udp_rolling_three_copies_survive_first_loss_early_feedback_and_mode_sw
                 assert_eq!(
                     fixture.endpoints[0]
                         .driver
-                        .common_state()?
+                        .transaction
                         .engine(epoch)?
                         .statistics()
                         .admitted,
