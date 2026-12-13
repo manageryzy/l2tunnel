@@ -99,6 +99,9 @@ protocol crates remain independent of Tokio, OS handles, clocks and privileges.
   key. Bound event history and subscription queues; use event cursors plus a full
   snapshot to recover dropped events. UI disconnect must not implicitly cancel
   a running tunnel or an operation already accepted by the service.
+  [Android change results](modules/local-operations.md#android-change-results)
+  cover reconnect and tuning. General configuration apply and event-gap
+  recovery remain open.
 - [ ] [CL-05] Define crash-safe desired/applied configuration revisions and a
   single writer per service instance. Track peer transaction ID, current/staged
   epoch, digest, drain progress and commit certainty. A possible remote COMMIT

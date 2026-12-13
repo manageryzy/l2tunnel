@@ -68,6 +68,9 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
   - `R` readiness signal.
 - **Control plane (`LocalApiV5Client`):** Length-delimited Local API v5 JSON
   over the app-private Unix socket (`filesDir/run/service.sock`, mode `0700`).
+  Stats & Logs follows [reconnect and tuning results](../../docs/modules/local-operations.md#android-change-results).
+  Pending, cancelled and unknown outcomes remain distinct from confirmed
+  connections and settings.
 - **Key sealing (`KeystoreSecretStore`):** AES-256-GCM envelope encryption
   under `AndroidKeyStore`; ephemeral runtime staging is zeroed and scrubbed
   immediately upon Rust readiness `R` or tunnel stop.
@@ -89,7 +92,7 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
 
 ## Build & Test
 
-Requires Rust Android targets (`aarch64-linux-android`,
+Run from the repository root with Python 3, the Rust Android targets (`aarch64-linux-android`,
 `x86_64-linux-android`), Android SDK 35, Android NDK 27+, and JDK 17–21:
 
 ```sh
@@ -102,6 +105,11 @@ ANDROID_HOME="$HOME/Android/Sdk" gradle testDebugUnitTest assembleDebug
 ```
 
 ---
+
+The packaging script reads Cargo's resolved target directory, including
+`CARGO_TARGET_DIR`. Set `ANDROID_JNI_DIR` only when staging both libraries
+for a separate build. Gradle normally packages `app/src/main/jniLibs/`.
+Running Gradle alone can package a previous Rust build.
 
 ## Qualification Boundary
 

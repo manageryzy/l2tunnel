@@ -20,7 +20,7 @@ internal val LIVE_RATE_RANGE = 125_000L..1_250_000_000L
 object LocalApiV5Codec {
     const val VERSION: Int = 5
     const val REQUEST_LIMIT: Int = 4096
-    const val RESPONSE_LIMIT: Int = 65536
+    const val RESPONSE_LIMIT: Int = 32768
 
     fun encodeRequest(action: JSONObject): ByteArray {
         val envelope = JSONObject()
@@ -87,7 +87,7 @@ object LocalApiV5Codec {
             ok = ok,
             code = code,
             phase = status?.optString("phase", "unknown") ?: "unknown",
-            nextRequestKey = status?.let { optLongOrNull(it, "next_request_key") },
+            nextRequestKey = status?.integer("next_request_key")?.takeIf { it in 1L until (1L shl 52) },
             terminalReason = status?.optString("terminal_reason", "")?.ifEmpty { null },
             peer = lane?.text("peer") ?: observation?.text("peer"),
             carrier = carrier,
@@ -445,30 +445,7 @@ class LocalApiV5Client(
     fun tuningGet(): TuningViewSnapshot? =
         LocalApiV5Codec.parseTuning(request(JSONObject().put("command", "tuning_get")))
 
-    fun tuningSwitch(setting: TuningSettingSnapshot): String {
-        val key = status().nextRequestKey
-            ?: throw IOException("Local API v5 status did not supply next_request_key")
-        return request(
-            JSONObject()
-                .put("command", "tuning_switch")
-                .put("request_key", key)
-                .put(
-                    "setting",
-                    JSONObject()
-                        .put("repair", setting.repair)
-                        .put("device_mtu", setting.deviceMtu)
-                        .put("path_mtu", setting.pathMtu),
-                ),
-        ).let(LocalApiV5Codec::requireChangeReply)
-    }
-
-    fun rateBudgetSet(sendBytesPerSec: Long, receiveBytesPerSec: Long): String =
-        request(
-            JSONObject()
-                .put("command", "rate_budget_set")
-                .put("send_rate", sendBytesPerSec)
-                .put("receive_rate", receiveBytesPerSec),
-        ).let(LocalApiV5Codec::requireChangeReply)
+    internal val changes = LocalChanges(::request)
 
     fun testStartPing(count: Int = 5, intervalMs: Int = 150): TunnelTestSnapshot =
         LocalApiV5Codec.requireTestReply(
@@ -539,13 +516,6 @@ class LocalApiV5Client(
                     .put("timeout_ms", 0),
             ),
         )
-
-    fun reconnect(): JSONObject {
-        val key = status().nextRequestKey
-            ?: throw IOException("Local API v5 status did not supply next_request_key")
-        return request(JSONObject().put("command", "reconnect").put("request_key", key))
-            .also { LocalApiV5Codec.requireChangeReply(it) }
-    }
 
     fun disconnect(): JSONObject {
         val key = status().nextRequestKey

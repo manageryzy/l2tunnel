@@ -20,10 +20,11 @@ setting separately. A missing combination requires another selection.
 
 * Common P2P advertises the active record family's catalog choices. Manual
   plans can still switch when `live` is false. Acceptance starts a keyed
-  operation. Watch that operation for completion.
+  operation. Android [follows the result](local-operations.md#android-change-results)
+  and reports the confirmed epoch in Stats & Logs.
 * Hub clients advertise presets that fit the negotiated lanes. The daemon
-  returns the peer-confirmed setting inline. The CLI checks that the Hub
-  client reports the requested repair and both MTUs. A missing or mismatched
+  returns the peer-confirmed setting inline. The CLI and Android check
+  that the active Hub client reports the requested repair and both MTUs. A missing or mismatched
   confirmation leaves the outcome unknown. Check `tune show` before retrying.
   See [paired update limits](multi-client-hub.md#hub-v2-transition-limits).
 * Speed budgets use bytes/s in both directions at the local API. Hub

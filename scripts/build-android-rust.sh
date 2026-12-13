@@ -15,7 +15,11 @@ fi
 
 NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
 API_LEVEL="${ANDROID_API_LEVEL:-26}"
-JNI_DIR="$ROOT/clients/android/app/src/main/jniLibs"
+JNI_DIR="${ANDROID_JNI_DIR:-$ROOT/clients/android/app/src/main/jniLibs}"
+# Cargo resolves environment and config overrides. A different target
+# directory can contain an older binary with the very same filename.
+TARGET_DIR="$(cargo metadata --locked --no-deps --format-version=1 \
+    --manifest-path "$ROOT/Cargo.toml" | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 
 build_abi() {
     local rust_target="$1"
@@ -41,7 +45,7 @@ build_abi() {
             -p l2tunnel-android --bin l2tunnel-android-service
 
     mkdir -p "$JNI_DIR/$abi_dir"
-    cp "$ROOT/target/$rust_target/release/l2tunnel-android-service" \
+    cp "$TARGET_DIR/$rust_target/release/l2tunnel-android-service" \
        "$JNI_DIR/$abi_dir/libl2tunnel_android_service.so"
     "$NDK_BIN/llvm-strip" "$JNI_DIR/$abi_dir/libl2tunnel_android_service.so"
     ls -lh "$JNI_DIR/$abi_dir/libl2tunnel_android_service.so"

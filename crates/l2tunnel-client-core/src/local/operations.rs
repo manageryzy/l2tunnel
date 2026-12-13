@@ -745,6 +745,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_change_examples_match_v5_commands_and_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The Android JVM suite replays these same local loopback replies.
+        let examples: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../clients/android/app/src/test/resources/local-changes-v5.json"
+        ))?;
+        for name in ["reconnect", "common", "hub"] {
+            let example = &examples[name];
+            let command = |field: &str| -> Result<OperationAction, serde_json::Error> {
+                let action: OperationAction = serde_json::from_value(example[field].clone())?;
+                assert_eq!(serde_json::to_value(&action)?, example[field]);
+                Ok(action)
+            };
+            let reply = |field: &str| -> Result<OperationReply, serde_json::Error> {
+                let value: OperationReply = serde_json::from_value(example[field].clone())?;
+                assert_eq!(serde_json::to_value(&value)?, example[field]);
+                assert_eq!(value.version, OPERATIONS_VERSION);
+                assert!(value.ok);
+                Ok(value)
+            };
+            let done = reply("completed")?;
+            let submit = command("submit")?;
+            if name == "hub" {
+                let OperationAction::TuningSwitch { setting, .. } = submit else {
+                    return Err("expected inline Hub tuning".into());
+                };
+                assert!(done.confirms_hub_tuning(&setting));
+                continue;
+            }
+            let key = match submit {
+                OperationAction::Reconnect { request_key } if name == "reconnect" => request_key,
+                OperationAction::TuningSwitch { request_key, .. } if name == "common" => {
+                    request_key
+                }
+                _ => return Err("unexpected Android submission".into()),
+            };
+            let start = reply("accepted")?;
+            assert!(start.service.is_some());
+            assert_eq!(start.service, done.service);
+            assert_eq!(
+                command("wait")?,
+                OperationAction::OperationWait {
+                    operation: key,
+                    timeout_ms: 2000,
+                    service: start.service,
+                }
+            );
+            let pending = start.operation.ok_or("missing acceptance")?;
+            let completed = done.operation.ok_or("missing completion")?;
+            assert_eq!((pending.id, completed.id), (key, key));
+            assert_eq!(pending.kind, completed.kind);
+            assert!(pending.result.is_none());
+            assert!(matches!(
+                (name, completed.result),
+                ("reconnect", Some(OperationResult::Connected { .. }))
+                    | ("common", Some(OperationResult::CommonCommitted { .. }))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn requests_are_strict_and_version_bound() {
         let request: OperationRequest = serde_json::from_str(
             r#"{"version":5,"action":{"command":"operation_wait","operation":3,"timeout_ms":100,"service":"00000000000000ff"}}"#,

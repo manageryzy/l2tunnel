@@ -12,6 +12,32 @@ import java.io.IOException
 
 class LocalApiV5CodecTest {
     @Test
+    fun enforcesTheRustV5ResponseLimitBeforeDecoding() {
+        fun read(size: Int): JSONObject {
+            val body = "{}".padEnd(size).toByteArray()
+            val wire = ByteArrayOutputStream()
+            java.io.DataOutputStream(wire).apply {
+                writeInt(body.size)
+                write(body)
+            }
+            return LocalApiV5Codec.readFrame(ByteArrayInputStream(wire.toByteArray()))
+        }
+        assertEquals(0, read(32768).length())
+        assertTrue(runCatching { read(32769) }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun advisoryKeysMustBeExactRequestOrdinals() {
+        fun key(raw: Any): Long? {
+            val status = JSONObject().put("next_request_key", raw)
+            return LocalApiV5Codec.parseStatus(JSONObject().put("status", status)).nextRequestKey
+        }
+        assertEquals(1L, key(1))
+        assertEquals((1L shl 52) - 1, key((1L shl 52) - 1))
+        for (raw in listOf(0, -1, 1.5, "1", 1L shl 52)) assertEquals(null, key(raw))
+    }
+
+    @Test
     fun tuningRequiresExplicitSettingsAndBoundsTheCatalog() {
         val row = JSONObject("""{"repair":"off","device_mtu":1500,"path_mtu":1500}""")
         val rows = org.json.JSONArray().put(row)

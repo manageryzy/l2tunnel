@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -107,7 +108,7 @@ class L2TunnelVpnService : VpnService() {
 
     private var broker: FdBrokerServer? = null
     private var childProcess: ManagedNativeProcess? = null
-    private var apiClient: LocalApiV5Client? = null
+    @Volatile private var apiClient: LocalApiV5Client? = null
     private var apiSocketFile: File? = null
     private var ephemeralRuntimeDir: File? = null
     private var pollJob: Job? = null
@@ -133,7 +134,7 @@ class L2TunnelVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                triggerReconnect("User reconnect")
+                triggerReconnect("manual")
                 return START_STICKY
             }
             ACTION_SWITCH_COVER -> {
@@ -287,7 +288,6 @@ class L2TunnelVpnService : VpnService() {
                     } else {
                         "Unprivileged VpnService"
                     },
-                    events = _uiState.value.events,
                 ),
             )
 
@@ -456,7 +456,7 @@ class L2TunnelVpnService : VpnService() {
                 if (networkCoordinator.onNetworkAvailable(network.networkHandle, SystemClock.elapsedRealtime())) {
                     Log.i(TAG, "Default network changed; scheduling bounded Local API v5 reconnect")
                     appendEvent("android", "Default network changed; triggering bounded reconnect")
-                    triggerReconnect("Network transition")
+                    triggerReconnect("network change")
                 }
             }
 
@@ -623,17 +623,7 @@ class L2TunnelVpnService : VpnService() {
     }
 
     private fun triggerReconnect(reason: String) {
-        val client = apiClient ?: return
-        serviceScope.launch {
-            try {
-                client.reconnect()
-                appendEvent("android", "Submitted reconnect ($reason)")
-                Log.i(TAG, "Submitted Local API v5 reconnect ($reason)")
-            } catch (e: Exception) {
-                appendEvent("android", "Reconnect failed: ${e.message}")
-                Log.w(TAG, "Reconnect request failed ($reason): ${e.message}")
-            }
-        }
+        requestChange("Reconnect ($reason)", LocalChange.Reconnect)
     }
 
     private fun triggerCarrierSwitch(target: String) {
@@ -658,28 +648,23 @@ class L2TunnelVpnService : VpnService() {
     private fun triggerTuningSwitch(setting: TuningSettingSnapshot) {
         val tuning = _uiState.value.tuning ?: return
         if (setting == tuning.current || setting !in tuning.entries) return
-        requestChange("Tuning ${setting.repair} MTU ${setting.deviceMtu}/${setting.pathMtu}") {
-            it.tuningSwitch(setting)
-        }
+        requestChange("Tuning ${setting.repair} MTU ${setting.deviceMtu}/${setting.pathMtu}", LocalChange.Tune(setting))
     }
 
     private fun triggerRateBudget(sendBytes: Long, receiveBytes: Long) {
         if (sendBytes !in LIVE_RATE_RANGE || receiveBytes !in LIVE_RATE_RANGE) return
-        requestChange("Budget $sendBytes/$receiveBytes B/s") { it.rateBudgetSet(sendBytes, receiveBytes) }
+        requestChange("Budget $sendBytes/$receiveBytes B/s", LocalChange.Budget(sendBytes, receiveBytes))
     }
 
-    private fun requestChange(label: String, change: (LocalApiV5Client) -> String) {
+    private fun requestChange(label: String, change: LocalChange) {
         val token = sessionToken.get()
         val client = apiClient ?: return
-        fun current() = sessionToken.get() == token && active.get() && apiClient === client
         serviceScope.launch {
-            if (!current() || _uiState.value.phase != "connected") return@launch
-            val message = try {
-                "$label request returned ${change(client)}"
-            } catch (e: Exception) {
-                "$label request failed (${e.message})"
+            fun current() = isActive && sessionToken.get() == token && active.get() && apiClient === client
+            if (change != LocalChange.Reconnect && _uiState.value.phase != "connected") return@launch
+            client.changes.run(change, ::current) { message ->
+                if (current()) appendEvent("android", "$label $message")
             }
-            if (current()) appendEvent("android", message)
         }
     }
 
@@ -824,7 +809,6 @@ class L2TunnelVpnService : VpnService() {
                     headline = reason,
                     detail = detail,
                     profileName = activeProfile?.profileDir?.name,
-                    events = _uiState.value.events,
                 ),
             )
         }
@@ -841,9 +825,7 @@ class L2TunnelVpnService : VpnService() {
 
     private fun appendEvent(source: String, message: String) {
         val entry = UiEventEntry(System.currentTimeMillis(), source, message)
-        val current = _uiState.value
-        val next = (current.events + entry).takeLast(MAX_EVENT_ENTRIES)
-        _uiState.value = current.copy(events = next)
+        _uiState.update { it.copy(events = (it.events + entry).takeLast(MAX_EVENT_ENTRIES)) }
     }
 
     private fun formatHeadline(st: ServiceStatusSnapshot): String {
@@ -916,7 +898,8 @@ class L2TunnelVpnService : VpnService() {
     }
 
     private fun publishState(state: VpnUiState) {
-        _uiState.value = state
+        // A status poll may have started before an operation completed.
+        _uiState.update { state.copy(events = it.events) }
     }
 
     companion object {

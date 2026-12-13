@@ -183,6 +183,29 @@ fields remain outside the strict daemon schema. During authentication
 the Android socket reports no effective carrier, active Hub observation
 or connected duration. A new installation starts a new generation.
 
+#### Android change results
+
+The [Android client](../../clients/android/app/src/main/java/dev/l2tunnel/android/LocalChanges.kt)
+uses one operation reader for reconnect on both modes and Common live
+tuning. Stats & Logs reports the accepted ID and then the retained result.
+Reconnect can finish as a connect when the service is idle. A successful
+result identifies the generation it connected. Common tuning reports
+the committed epoch. Neither result implies that the session is still
+active. The dashboard keeps reading current status separately.
+
+The reader allows one keyed change at a time. It pins the service instance,
+request key and operation kind. Each wait asks for at most two seconds.
+It stops starting waits after 125 seconds or 64 waits. Those bounds limit
+the observer only. If a wait loses its reply, the client tries one
+`operation_get` for the same identity. A lost submission has an unknown
+outcome. The reader never resubmits a mutation or sends cancellation
+on timeout. It ignores late replies after Android replaces the client.
+
+Hub tuning uses [inline confirmation](live-tuning.md#client-controls)
+for the same active generation. Budget updates remain unkeyed. The
+[shared examples](../../clients/android/app/src/test/resources/local-changes-v5.json)
+exercise the Rust v5 types and the Android reader.
+
 #### Android Hub lifecycle
 
 The app-private Hub API shares the [local server](../../crates/l2tunnel-client-core/src/local/transport.rs)

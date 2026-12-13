@@ -2098,3 +2098,85 @@ classification, physical Android, Windows execution and remote CI
 remain unverified here. No release was cut. Local receipts include
 `check-recovery20.log`, `recovery20.sources.sha256`,
 `release-recovery20.sha256` and `labs-recovery20.log`.
+
+#### Android operation results, 2026-12-13
+
+Phases 2, 3 and 6, FIX-07, FIX-12 and CL-04, following `e86b8dc`.
+[Android](../clients/android/app/src/main/java/dev/l2tunnel/android/LocalChanges.kt)
+now follows the actual retained result of a Common or Hub reconnect
+and a Common live-tuning change. The [UI](../clients/android/app/src/main/java/dev/l2tunnel/android/L2TunnelVpnService.kt)
+reports the operation and its outcome in Stats & Logs. Android
+separately polls the current effective settings. Event updates preserve
+messages that arrive while a status poll is publishing its snapshot.
+Legacy Hub submissions without operation metadata remain unconfirmed.
+
+The observer pins the instance, key and kind. If an acknowledged wait
+loses its reply, it reads the same ID once before resuming bounded waits.
+A lost submission or unverifiable reply leaves the outcome unknown.
+The UI never resends a mutation in response to a lost reply. Hub tuning
+checks the exact repair and MTUs on the same active client generation.
+Rate budgets use inline acknowledgements and the displayed rates still
+come from status. See the [limits](modules/local-operations.md#android-change-results).
+
+The Rust v5 server limits replies to 32,768 bytes. Android previously
+accepted twice that limit and coerced invalid advisory keys. Two tests
+failed before correction (`clientred21.log`) and passed afterward
+(`clientgreen21.log`). The reader now accepts integer request keys from
+1 through `2^52 - 1`.
+
+The [shared v5 examples](../clients/android/app/src/test/resources/local-changes-v5.json)
+come from the Linux loopback Aligned catalog, Hub TLS reconnect and
+Hub UDP tuning tests. Temporary capture statements were removed after
+`trace21rust.log`. The examples normalize the service IDs, Hub peer
+port and wait duration. The fixture includes a complete Common configuration.
+The [Rust test](../crates/l2tunnel-client-core/src/local/operations.rs)
+round-trips the commands and replies through the actual v5 types and
+checks the result variants and Hub confirmation. The [JVM tests](../clients/android/app/src/test/java/dev/l2tunnel/android/LocalChangesTest.kt)
+exercise the app request path with scripted socket replies. They also
+cover timeout/completion races, restart, expiry, setup cancellation,
+late results, refusal and lost reads. These are host tests.
+
+The first `python3 tools/check.py` run failed one runtime timing assertion
+in `hostile_oversized_input_is_quiet_bounded_and_original_deadline_wins`
+(`check-client21.log`). The expected deadline error was observed, then
+the elapsed-time check exceeded its 200 ms allowance after the joined
+receive and sender tasks. The same test binary passed ten consecutive
+runs at 2.01 to 2.03 seconds (`deadline21.log`). The cause of the delay
+is unconfirmed. The timing assertion and runtime remain unchanged.
+
+The unchanged rerun passed `python3 tools/check.py` with formatting,
+Clippy, 3,291 Rust tests (six ignored), 653 Python tests (five skipped)
+and 1,895 simulator tests plus two subtests. Rust tests ran serially at
+opt-level 1 with debug assertions and overflow checks. Windows GUI and
+Android ARM64 compiler checks passed. The only retained Rust changes
+in this checkpoint are test code. The prior privileged lab limitations
+still apply.
+
+The [Android packaging script](../scripts/build-android-rust.sh) previously
+read from the root `target` even when Cargo built elsewhere. Both checked
+out ABI caches predated the operation API. The script now uses Cargo
+metadata and accepts an isolated `ANDROID_JNI_DIR`. With the following
+settings it built both ABIs from this working tree, including its seven
+pre-existing patches, without replacing the old local binaries.
+
+```sh
+out="$PWD/work/common-hub-migration-20261213/apk21"
+CARGO_TARGET_DIR="$out/cargo" ANDROID_JNI_DIR="$out/project/app/src/main/jniLibs" \
+  CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=8 bash scripts/build-android-rust.sh
+```
+
+A separate copy of the current app sources used those staged libraries.
+Gradle 8.14.3 and JDK 21 ran
+`gradle --offline --no-daemon --max-workers=4 :app:testDebugUnitTest --rerun :app:assembleDebug`
+in that copy. All 65 JVM tests passed across seven suites with zero
+skips. Gradle reported deprecations for Gradle 9. Android Build Tools
+35.0.0 `apksigner verify --verbose` verified the v2 debug signature.
+Both packaged ELF architectures and byte contents matched fresh NDK
+stripping of the respective Cargo outputs and differed from the older
+cache. No emulator, physical Android, native Windows or remote CI run
+was performed. No release was cut.
+
+Local receipts under `work/common-hub-migration-20261213/` include
+`rustfixture21.log`, `check-client21b.log`, `native21.log`,
+`apkbuild21.log`, `apkverify21log.log`, `apk21/app-debug.sha256`,
+`apk21/prebuilt.sha256`, `apk21/staged.sha256` and `client21.sources.sha256`.
