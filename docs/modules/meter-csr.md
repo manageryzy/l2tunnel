@@ -224,12 +224,25 @@ its `unreported` list then names the missing paths.
 
 ## Clients
 
+Local API v5 advertises a readable register table separately from the
+session metrics view. The desktop Statistics page can open with either.
+The [service](../../crates/l2tunnel-client-core/src/service/meters_local.rs)
+selects the peer query by the live backend.
+
+| Running backend | Local table | Remote read |
+| --- | --- | --- |
+| Common | Published runtime table | In-band `MetersV1` request |
+| Hub client | Hub session counters | Hub control request to the server |
+| Hub server | Hub server counters | `remote_unavailable` |
+| TCP proxy | Published proxy table, even without session metrics | `remote_unavailable` |
+
 - CLI: `l2tunnelctl meters read [--remote] PREFIX`, `meters catalog [PREFIX]`,
   and `meters watch [--remote] PREFIX` showing rates and histogram percentiles.
   `stats show|watch` is unchanged and reads the derived `metrics` view.
-- GUI: the Statistics page ([DGUI-09](desktop-gui.md)) gains Buffers,
-  Recovery, Carrier and Flows views with separate lane, channel and flow
-  tables, local and remote columns, percentiles and bounded client history.
+- The desktop [Statistics page](desktop-gui.md) offers peer selection
+  for observed Common and Hub client sessions. Manual reads and automatic
+  refresh use the local table when the peer selection becomes unavailable.
+  Remaining views and collectors are tracked under MCSR-12.
 - `tools/fake_local_service.py` serves a simulated CSR, labelled FAKE, for
   GUI/CLI development.
 

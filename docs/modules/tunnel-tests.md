@@ -164,7 +164,8 @@ field, which older clients never request.
 - `test_start {test}`: `test` is `{kind:"speed", direction:"upload"|
   "download", streams, duration_ms}` or `{kind:"ping", count,
   interval_ms}`. Replies `accepted` with the test state. It is refused with
-  `busy`, `not_connected`, `invalid_test` or `unsupported`.
+  `busy`, `not_connected`, `invalid_test` or `unsupported`. Hub can also
+  refuse a valid Common request under the [Hub limits](#hub-v2-service-tests).
 - `test_get {id?, timeout_ms}`: the latest test, or test `id`. It waits at
   most `timeout_ms` (≤ the wait limit) for completion.
 - `test_cancel {id}`.
@@ -183,10 +184,10 @@ CLI: `l2tunnelctl test speed [--download] [--streams N] [--seconds S]
 `l2tunnelctl test status [ID]` and `l2tunnelctl test cancel ID` (CLI watches
 until completion by default; `--detach` returns immediately after start).
 
-GUI: a "Test the tunnel" card on the Connection page with speed test
-(Upload/Download, streams, duration, Start/Cancel, Average/Last 1 s/Peak/
-Transferred metric tiles, progress bar, and live throughput chart) and ping
-test (probes, interval, Start/Cancel, round-trip times, and loss).
+The CLI defaults to one flow for ten seconds. On the desktop, the
+Connection page keeps Common stream and duration preferences while a Hub
+session is active. It presents Hub aggregate throughput and confirmed
+echoes separately from Common TCP samples and ICMP loss.
 
 ## Tasks
 

@@ -1330,6 +1330,39 @@ Linux `cargo test -p l2tunnel-desktop-ui --lib -- test_panel meters statistics`
 passed five tests, including an AccessKit click after a capability change.
 Strict package Clippy passed. No display or device qualification.
 
+#### Service verification at `55b279b`, 2026-12-13
+
+The changes from `b4b81ce` through `55b279b` cover Hub test ownership,
+Android and desktop controls, live service replies and meter access.
+The status and module guides distinguish the two test protocols and
+the available tables. The local working tree included the seven prior
+runtime and Swift edits.
+
+* `python3 tools/check.py` passed under the offline Python environment
+  and serial Rust settings used at `a27035d` (test optimization level 1,
+  assertions and overflow checks enabled). Rust reported 3,254 passes
+  across invocations, six ignored and no failures. The Python groups
+  ran 152 (five skipped), 73, 132 and 295 tests. The simulator passed
+  1,895 tests and two subtests.
+* Final `cargo check` runs for Windows GNU x86-64 and Android arm64
+  passed. These checks and the JVM tests do not qualify native devices.
+* Both release binaries built and their SHA-256 checks passed. Both
+  labs exited 1 before running any cell because the host set
+  `no_new_privs`. Both namespace inventories were empty. There is no
+  new classification or throughput evidence. No release was cut.
+* Local logs under `work/common-hub-migration-20261213/` include
+  `bridge-live10.log`, `android-jvmjdk10.log`, `live-final10.log`,
+  `meters-final10.log`, `targets-final10.log`, `check-service10.log`,
+  `release-service10.sha256` and `labs-service10.log`.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a9 \
+  --output-dir work/common-hub-migration-20261213/ogfw-service10
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-service10
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
