@@ -857,6 +857,40 @@ python3 tools/benchmark_protocol_matrix.py \
   status assertion passed. All-target all-feature client-core Clippy and
   Windows GNU and Android arm64 Rust target checks passed.
 
+#### Verification at `1ac17a4`, 2026-12-13
+
+* `python3 tools/check.py` passed on Linux with the seven pre-existing
+  edits present. The offline test build used optimization level 1, debug
+  assertions, overflow checks and one Rust test thread. Formatting, Clippy,
+  documentation and CLI checks passed. The [final local log](../work/common-hub-migration-20261213/check-isolated6.log)
+  records 3,214 passing Rust test executions, six ignored, 1,895 simulator
+  tests and two subtests. The Common outage case passed in both final
+  workspace runs. The penultimate run timed out reaping the silent helper
+  in `tools.test_proxy_measured_native_smoke`. Five direct reruns and the
+  full standalone run passed without changing either timeout. The earlier
+  failures coincided with release builds. Their cause is unconfirmed.
+* Both Linux release binaries were rebuilt from the working tree and
+  matched `work/common-hub-migration-20261213/release-recovery6.sha256`.
+  The lab commands below each exited 1 before running a cell because
+  `no_new_privs` prevented sudo elevation. Both network namespace
+  inventories were empty. Classification and throughput remain unverified.
+  No release was cut and neither live delivery adapter was removed.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a5 \
+  --output-dir work/common-hub-migration-20261213/ogfw-recovery6
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-recovery6
+```
+
+The [Hub client](../crates/l2tunnel-runtime/src/hub/client.rs) still
+has eight initiator paths, including fragmented TCP/TLS and the raw
+bridge. The next phase 4 step is to share client setup and check that
+the direct and paired APIs respect a single setup deadline, including
+cleanup after an interrupted second lane. Preserve the socket protector,
+carrier-specific retries, assignment checks and legacy offers.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

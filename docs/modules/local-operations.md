@@ -77,6 +77,16 @@ Framing, peer UID checks, socket ownership and the 4096-byte request bound are
 unchanged. Version-5 replies use the 32768-byte bound. The transport decodes the
 request version first and then the strict typed request for that version.
 
+When automatic recovery is enabled, Common and Hub clients expose the
+[same retry state](../../crates/l2tunnel-client-core/src/service/recovery.rs)
+through `status.recovery`. During backoff, `active` is true and
+`next_retry_ms` gives the remaining wait. During fresh authentication,
+`active` stays true and `next_retry_ms` is absent. A successful attempt
+publishes the new generation and increments `total_recoveries` together.
+An exhausted attempt reports `active = false` and the service reports
+`terminal_reason = "recovery_exhausted"`. Automatic attempts have no
+user request key or operation entry.
+
 `{"version":5,"action":{"command":NAME,...}}` with `deny_unknown_fields`:
 
 | Command | Fields | Reply |

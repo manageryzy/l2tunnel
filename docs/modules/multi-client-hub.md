@@ -123,6 +123,17 @@ listener. Use the Common proxy profile for that operation.
        L3, TAP-Windows6 L2, driverless VXLAN L2, Hub Server), and Android
        (`l2tunnel-android` Local API v5 Hub backend + Kotlin UI/ShareURI
        support for the client carrier inventory above and driverless VXLAN L2).
+   - The [server admission path](../../crates/l2tunnel-runtime/src/hub/server/admission.rs)
+     verifies that membership and Noise identify the same peer. The fabric
+     checks the membership generation again when attaching the lane. A
+     revoked and re-added peer must start a new handshake even when its
+     configured record is unchanged. A kick disconnects active lanes and
+     keeps the membership. Revocation removes the membership and its PSK.
+   - TCP/TLS, QUIC, HTTPS and raw listeners each admit up to 128 pending
+     setups. A single deadline covers acceptance through final confirmation.
+     Established sessions release their setup slots. Shutdown interrupts
+     pending I/O and joins the handlers. The raw bridge waits separately
+     for acknowledgement after writing confirmation.
    - **Recoverable UDP handshake & per-stage telemetry:** `connect_hub_udp`
      retries `M1 -> M2` and `C_CONF -> S_CONF` with bounded deadline-driven
      exponential backoff, while the hub caches `M2` and bounded authenticated
