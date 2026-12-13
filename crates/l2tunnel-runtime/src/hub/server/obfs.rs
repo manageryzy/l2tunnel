@@ -24,18 +24,14 @@ pub(super) async fn run_udp_obfs_demux_loop(
         peer_id: HubPeerId,
         cid: SessionCid,
         ssrc: SessionSsrc,
-        remote_addr: SocketAddr,
         negotiated: Option<HubNegotiatedProfile>,
-        m1_digest: [u8; 32],
-        m2_wire: Vec<u8>,
-        created: Instant,
     }
 
     let origin = Instant::now();
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut open_buf = vec![0u8; MAX_HUB_DATAGRAM];
-    let mut pending: HashMap<[u8; 16], PendingObfsHandshake> = HashMap::new();
-    let mut completed: HashMap<[u8; 16], CompletedUdpConfirmation> = HashMap::new();
+    let mut obfs_cache =
+        Handshakes::<PendingObfsHandshake>::new(&socket, &udp_stats, &sessions, handshake_timeout);
     let mut seen_m1 = SeenM1Cache::default();
     let mut routes = DatagramRoutes::default();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
@@ -49,13 +45,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                 }
             }
             _ = sweep.tick() => {
-                let before = pending.len();
-                pending.retain(|_, p| p.created.elapsed() < handshake_timeout);
-                let expired = before.saturating_sub(pending.len());
-                if expired > 0 {
-                    udp_stats.handshakes_expired.fetch_add(expired as u64, Ordering::Relaxed);
-                }
-                completed.retain(|_, c| c.created.elapsed() < handshake_timeout);
+                obfs_cache.expire(Instant::now());
             }
             recv_res = socket.recv_from(&mut rx_buf) => {
                 let Ok((n, src_addr)) = recv_res else {
@@ -75,8 +65,6 @@ pub(super) async fn run_udp_obfs_demux_loop(
                         routes.forward(DatagramId::Cid(cid), src_addr, protected, &udp_stats);
                     }
                     obfs_carrier::OpenedObfsPacket::Handshake(body) => {
-                        pending.retain(|_, p| p.created.elapsed() < handshake_timeout);
-                        completed.retain(|_, c| c.created.elapsed() < handshake_timeout);
                         if body.len() < 21 || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC {
                             udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -87,30 +75,11 @@ pub(super) async fn run_udp_obfs_demux_loop(
                         let payload = &body[21..];
 
                         if msg_kind == HUB_MSG_M1 {
-                            udp_stats.m1_received.fetch_add(1, Ordering::Relaxed);
-                            let m1_digest = policy_digest_from_metadata(payload);
-                            if let Some(existing) = pending.get(&sess_bytes) {
-                                if existing.m1_digest == m1_digest && existing.remote_addr == src_addr {
-                                    if socket.send_to(&existing.m2_wire, src_addr).await.is_ok() {
-                                        udp_stats.m1_replayed.fetch_add(1, Ordering::Relaxed);
-                                        udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                                }
+                            let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                            if !obfs_cache.begin(request).await {
                                 continue;
                             }
-                            let per_ip_count = pending
-                                .values()
-                                .filter(|p| p.remote_addr.ip() == src_addr.ip())
-                                .count();
-                            if completed.contains_key(&sess_bytes)
-                                || pending.len() >= MAX_PENDING_HANDSHAKES_TOTAL
-                                || per_ip_count >= MAX_PENDING_HANDSHAKES_PER_IP
-                            {
-                                udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
+                            let m1_digest = request.digest;
                             let session_id = SessionId(sess_bytes);
                             let deadline = Time(now_micros.saturating_add(
                                 u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000),
@@ -227,41 +196,16 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             let Ok(m2_wire) = obfs_carrier::seal_obfs_handshake(&obfs, &resp_body) else {
                                 continue;
                             };
-                            if socket.send_to(&m2_wire, src_addr).await.is_ok() {
-                                udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                            }
-                            pending.insert(
-                                sess_bytes,
-                                PendingObfsHandshake {
-                                    responder,
-                                    peer_id,
-                                    cid: assigned_cid,
-                                    ssrc: assigned_ssrc,
-                                    remote_addr: src_addr,
-                                    negotiated: negotiated_profile,
-                                    m1_digest,
-                                    m2_wire,
-                                    created: Instant::now(),
-                                },
-                            );
+                            obfs_cache.respond(request, m2_wire, PendingObfsHandshake {
+                                responder,
+                                peer_id,
+                                cid: assigned_cid,
+                                ssrc: assigned_ssrc,
+                                negotiated: negotiated_profile,
+                            }).await;
                         } else if msg_kind == HUB_MSG_C_CONF {
-                            udp_stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
-                            let c_conf_digest = policy_digest_from_metadata(payload);
-                            if let Some(done) = completed.get(&sess_bytes) {
-                                if done.c_conf_digest == c_conf_digest
-                                    && done.remote_addr == src_addr
-                                    && done.is_current(&sessions)
-                                    && socket.send_to(&done.s_conf_wire, src_addr).await.is_ok()
-                                {
-                                    udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
-                                    udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                }
-                                continue;
-                            }
-                            let Some(mut pend) = pending.remove(&sess_bytes) else {
-                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                            let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                            let Some(mut pend) = obfs_cache.confirm(request).await else {
                                 continue;
                             };
                             if pend.responder.read_confirmation(Time(now_micros), payload).is_err() {
@@ -312,7 +256,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                                 udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let lane_id = guard.key.lane_id;
+                            let key = guard.key;
                             let generation = guard.key.generation;
                             let ingress_rx = routes.bind(
                                 [DatagramId::Cid(pend.cid.0)],
@@ -365,21 +309,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             sconf_body.extend_from_slice(&sess_bytes);
                             sconf_body.extend_from_slice(&sconf_buf[..fs.bytes]);
                             if let Ok(s_conf_wire) = obfs_carrier::seal_obfs_handshake(&obfs, &sconf_body) {
-                                if socket.send_to(&s_conf_wire, src_addr).await.is_ok() {
-                                    udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                }
-                                completed.insert(
-                                    sess_bytes,
-                                    CompletedUdpConfirmation {
-                                        c_conf_digest,
-                                        s_conf_wire,
-                                        peer_id,
-                                        lane_id,
-                                        generation,
-                                        remote_addr: src_addr,
-                                        created: Instant::now(),
-                                    },
-                                );
+                                obfs_cache.complete(request, s_conf_wire, key).await;
                             }
                         } else {
                             udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);

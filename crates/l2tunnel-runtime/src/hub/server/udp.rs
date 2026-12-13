@@ -88,10 +88,16 @@ pub(super) async fn run_udp_demux_loop(
     let clock_origin = Instant::now();
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut wire_buf = vec![0u8; MAX_HUB_DATAGRAM];
-    let mut pending: BTreeMap<[u8; 16], PendingUdpHandshake> = BTreeMap::new();
-    let mut completed: BTreeMap<[u8; 16], CompletedUdpConfirmation> = BTreeMap::new();
-    let mut pending_ovpn: BTreeMap<[u8; 16], PendingOpenVpnHandshake> = BTreeMap::new();
-    let mut completed_ovpn: BTreeMap<[u8; 16], CompletedUdpConfirmation> = BTreeMap::new();
+    let mut bare =
+        Handshakes::<PendingUdpHandshake>::new(&socket, &udp_stats, &sessions, handshake_timeout);
+    let mut openvpn = Handshakes::<PendingOpenVpnHandshake>::new(
+        &socket,
+        &udp_stats,
+        &sessions,
+        handshake_timeout,
+    );
+    let mut sweep = tokio::time::interval(Duration::from_secs(1));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seen_m1 = SeenM1Cache::default();
     let mut ovpn_wire_buf = Vec::with_capacity(2048);
     let mut routes = DatagramRoutes::default();
@@ -103,6 +109,11 @@ pub(super) async fn run_udp_demux_loop(
                 if *shutdown.borrow() {
                     break;
                 }
+            }
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                bare.expire(now);
+                openvpn.expire(now);
             }
             recv_res = socket.recv_from(&mut rx_buf) => {
                 let Ok((first_len, first_src)) = recv_res else {
@@ -212,8 +223,6 @@ pub(super) async fn run_udp_demux_loop(
                                         }
                                         continue;
                                     }
-                                    pending_ovpn.retain(|_, p| p.created.elapsed() < handshake_timeout);
-                                    completed_ovpn.retain(|_, c| c.created.elapsed() < handshake_timeout);
                                     if body.len() < 21 || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC {
                                         udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);
                                         continue;
@@ -223,27 +232,11 @@ pub(super) async fn run_udp_demux_loop(
                                     sess_bytes.copy_from_slice(&body[5..21]);
                                     let payload = &body[21..];
                                     if msg_kind == HUB_MSG_M1 {
-                                        udp_stats.m1_received.fetch_add(1, Ordering::Relaxed);
-                                        let m1_digest = policy_digest_from_metadata(payload);
-                                        if let Some(existing) = pending_ovpn.get(&sess_bytes) {
-                                            if existing.m1_digest == m1_digest
-                                                && existing.remote_addr == src_addr
-                                            {
-                                                if socket.send_to(&existing.m2_wire, src_addr).await.is_ok() {
-                                                    udp_stats.m1_replayed.fetch_add(1, Ordering::Relaxed);
-                                                    udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                            } else {
-                                                udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                                            }
+                                        let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                                        if !openvpn.begin(request).await {
                                             continue;
                                         }
-                                        if completed_ovpn.contains_key(&sess_bytes)
-                                            || pending_ovpn.len() >= MAX_PENDING_HANDSHAKES_TOTAL
-                                        {
-                                            udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                                            continue;
-                                        }
+                                        let m1_digest = request.digest;
                                         let session_id = SessionId(sess_bytes);
                                         let deadline = Time(now_micros.saturating_add(
                                             u64::try_from(handshake_timeout.as_micros()).unwrap_or(10_000_000),
@@ -273,7 +266,7 @@ pub(super) async fn run_udp_demux_loop(
                                         let assigned_cid = SessionCid(u64::from_be_bytes(cid_raw).max(1));
                                         let Ok((assigned_ssrc, ovpn_pid)) = routes.openvpn_ssrc(
                                             random_bytes::<4>,
-                                            |id| pending_ovpn.values().any(|p| p.ovpn_pid == id),
+                                            |id| openvpn.pending().any(|p| p.ovpn_pid == id),
                                         ) else {
                                             udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                                             continue;
@@ -380,46 +373,21 @@ pub(super) async fn run_udp_demux_loop(
                                         .is_ok()
                                         {
                                             let m2_wire = ovpn_wire_buf.clone();
-                                            if socket.send_to(&m2_wire, src_addr).await.is_ok() {
-                                                udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            pending_ovpn.insert(
-                                                sess_bytes,
-                                                PendingOpenVpnHandshake {
-                                                    responder,
-                                                    session_id,
-                                                    peer_id,
-                                                    cid: assigned_cid,
-                                                    ssrc: assigned_ssrc,
-                                                    ovpn_pid,
-                                                    server_sid,
-                                                    client_sid: sender_sid,
-                                                    remote_addr: src_addr,
-                                                    negotiated: negotiated_profile,
-                                                    m1_digest,
-                                                    m2_wire,
-                                                    created: Instant::now(),
-                                                },
-                                            );
+                                            openvpn.respond(request, m2_wire, PendingOpenVpnHandshake {
+                                                responder,
+                                                peer_id,
+                                                cid: assigned_cid,
+                                                ssrc: assigned_ssrc,
+                                                negotiated: negotiated_profile,
+                                                session_id,
+                                                ovpn_pid,
+                                                server_sid,
+                                                client_sid: sender_sid,
+                                            }).await;
                                         }
                                     } else if msg_kind == HUB_MSG_C_CONF {
-                                        udp_stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
-                                        let c_conf_digest = policy_digest_from_metadata(payload);
-                                        if let Some(done) = completed_ovpn.get(&sess_bytes) {
-                                            if done.c_conf_digest == c_conf_digest
-                                                && done.remote_addr == src_addr
-                                                && done.is_current(&sessions)
-                                                && socket.send_to(&done.s_conf_wire, src_addr).await.is_ok()
-                                            {
-                                                udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
-                                                udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                            } else {
-                                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            continue;
-                                        }
-                                        let Some(mut pend) = pending_ovpn.remove(&sess_bytes) else {
-                                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                                        let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                                        let Some(mut pend) = openvpn.confirm(request).await else {
                                             continue;
                                         };
                                         if pend.responder.read_confirmation(Time(now_micros), payload).is_err() {
@@ -470,7 +438,7 @@ pub(super) async fn run_udp_demux_loop(
                                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         };
-                                        let lane_id = guard.key.lane_id;
+                                        let key = guard.key;
                                         let generation = guard.key.generation;
                                         let ingress_rx = routes.bind(
                                             [DatagramId::OpenVpn(pend.ovpn_pid)],
@@ -535,21 +503,7 @@ pub(super) async fn run_udp_demux_loop(
                                         .is_ok()
                                         {
                                             let s_conf_wire = ovpn_wire_buf.clone();
-                                            completed_ovpn.insert(
-                                                sess_bytes,
-                                                CompletedUdpConfirmation {
-                                                    c_conf_digest,
-                                                    s_conf_wire: s_conf_wire.clone(),
-                                                    peer_id,
-                                                    lane_id,
-                                                    generation,
-                                                    remote_addr: src_addr,
-                                                    created: Instant::now(),
-                                                },
-                                            );
-                                            if socket.send_to(&s_conf_wire, src_addr).await.is_ok() {
-                                                udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                            }
+                                            openvpn.complete(request, s_conf_wire, key).await;
                                         }
                                     }
                                 }
@@ -569,17 +523,6 @@ pub(super) async fn run_udp_demux_loop(
                         }
                         continue;
                     }
-
-                    // Handshake phase: prune stale pending & confirmation-replay entries first.
-                    let before_pending = pending.len();
-                    pending.retain(|_, p| p.created.elapsed() < handshake_timeout);
-                    let expired = before_pending.saturating_sub(pending.len());
-                    if expired > 0 {
-                        udp_stats
-                            .handshakes_expired
-                            .fetch_add(u64::try_from(expired).unwrap_or(u64::MAX), Ordering::Relaxed);
-                    }
-                    completed.retain(|_, c| c.created.elapsed() < handshake_timeout);
 
                     let bootstrap_cover = match cover_for_session(appearance, 0, 0, 0, 0) {
                         Ok(c) => c,
@@ -610,40 +553,12 @@ pub(super) async fn run_udp_demux_loop(
                     let payload = &body[21..];
 
                     if msg_kind == HUB_MSG_M1 {
-                        udp_stats.m1_received.fetch_add(1, Ordering::Relaxed);
-                        let m1_digest = policy_digest_from_metadata(payload);
-                        if let Some(existing) = pending.get(&sess_bytes) {
-                            if existing.m1_digest == m1_digest && existing.remote_addr == src_addr {
-                                match socket.send_to(&existing.m2_wire, src_addr).await {
-                                    Ok(_) => {
-                                        udp_stats.m1_replayed.fetch_add(1, Ordering::Relaxed);
-                                        udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                                        HubUdpStats::observe_max(
-                                            &udp_stats.tx_max_datagram_bytes,
-                                            existing.m2_wire.len(),
-                                        );
-                                    }
-                                    Err(_) => {
-                                        udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            } else {
-                                udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                            }
+                        let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                        if !bare.begin(request).await {
                             continue;
                         }
-                        if completed.contains_key(&sess_bytes) {
-                            udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        let per_ip_pending = pending
-                            .values()
-                            .filter(|p| p.remote_addr.ip() == src_addr.ip())
-                            .count();
-                        if pending.len() >= MAX_PENDING_HANDSHAKES_TOTAL
-                            || per_ip_pending >= MAX_PENDING_HANDSHAKES_PER_IP
-                            || payload.len() < 12
-                        {
+                        let m1_digest = request.digest;
+                        if payload.len() < 12 {
                             udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -802,62 +717,20 @@ pub(super) async fn run_udp_demux_loop(
                         };
                         if let Ok(n) = reply_cover.encode(meta, &resp_body, &mut wire_buf) {
                             let m2_wire = wire_buf[..n].to_vec();
-                            match socket.send_to(&m2_wire, src_addr).await {
-                                Ok(_) => {
-                                    udp_stats.m2_sent.fetch_add(1, Ordering::Relaxed);
-                                    HubUdpStats::observe_max(&udp_stats.tx_max_datagram_bytes, n);
-                                }
-                                Err(_) => {
-                                    udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            pending.insert(
-                                sess_bytes,
-                                PendingUdpHandshake {
-                                    responder,
-                                    session_id,
-                                    peer_id,
-                                    appearance,
-                                    cid: assigned_cid,
-                                    ssrc: assigned_ssrc,
-                                    client_cid,
-                                    remote_addr: src_addr,
-                                    negotiated: negotiated_profile,
-                                    m1_digest,
-                                    m2_wire,
-                                    created: Instant::now(),
-                                },
-                            );
+                            bare.respond(request, m2_wire, PendingUdpHandshake {
+                                responder,
+                                peer_id,
+                                cid: assigned_cid,
+                                ssrc: assigned_ssrc,
+                                negotiated: negotiated_profile,
+                                session_id,
+                                appearance,
+                                client_cid,
+                            }).await;
                         }
                     } else if msg_kind == HUB_MSG_C_CONF {
-                        udp_stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
-                        let c_conf_digest = policy_digest_from_metadata(payload);
-                        if let Some(done) = completed.get(&sess_bytes) {
-                            let still_active = done.is_current(&sessions);
-                            if done.c_conf_digest == c_conf_digest
-                                && done.remote_addr == src_addr
-                                && still_active
-                            {
-                                match socket.send_to(&done.s_conf_wire, src_addr).await {
-                                    Ok(_) => {
-                                        udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
-                                        udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                        HubUdpStats::observe_max(
-                                            &udp_stats.tx_max_datagram_bytes,
-                                            done.s_conf_wire.len(),
-                                        );
-                                    }
-                                    Err(_) => {
-                                        udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            } else {
-                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                            }
-                            continue;
-                        }
-                        let Some(mut pend) = pending.remove(&sess_bytes) else {
-                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                        let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
+                        let Some(mut pend) = bare.confirm(request).await else {
                             continue;
                         };
                         if pend
@@ -930,7 +803,7 @@ pub(super) async fn run_udp_demux_loop(
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let lane_id = guard.key.lane_id;
+                        let key = guard.key;
                         let generation = guard.key.generation;
                         let ingress_rx = routes.bind(
                             [DatagramId::Cid(pend.cid.0), DatagramId::Ssrc(pend.ssrc.0)],
@@ -972,36 +845,7 @@ pub(super) async fn run_udp_demux_loop(
                         };
                         if let Ok(n) = sess_cover.encode(meta, &conf_body, &mut wire_buf) {
                             let s_conf_wire = wire_buf[..n].to_vec();
-                            completed.retain(|_, c| !(c.peer_id == peer_id && c.lane_id == lane_id));
-                            if completed.len() >= MAX_PENDING_HANDSHAKES_TOTAL
-                                && let Some(oldest_key) = completed
-                                    .iter()
-                                    .min_by_key(|(_, v)| v.created)
-                                    .map(|(k, _)| *k)
-                            {
-                                completed.remove(&oldest_key);
-                            }
-                            completed.insert(
-                                sess_bytes,
-                                CompletedUdpConfirmation {
-                                    c_conf_digest,
-                                    s_conf_wire: s_conf_wire.clone(),
-                                    peer_id,
-                                    lane_id,
-                                    generation,
-                                    remote_addr: src_addr,
-                                    created: Instant::now(),
-                                },
-                            );
-                            match socket.send_to(&s_conf_wire, src_addr).await {
-                                Ok(_) => {
-                                    udp_stats.s_conf_sent.fetch_add(1, Ordering::Relaxed);
-                                    HubUdpStats::observe_max(&udp_stats.tx_max_datagram_bytes, n);
-                                }
-                                Err(_) => {
-                                    udp_stats.tx_send_errors.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
+                            bare.complete(request, s_conf_wire, key).await;
                         }
                     }
                 }

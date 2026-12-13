@@ -3,11 +3,13 @@
 use super::*;
 
 mod datagrams;
+mod handshakes;
 mod obfs;
 mod streams;
 mod udp;
 
 use datagrams::{DatagramId, DatagramRoutes};
+use handshakes::{Handshakes, Request as HandshakeRequest};
 use obfs::run_udp_obfs_demux_loop;
 use streams::{handle_https_client, handle_quic_client, handle_tcp_client};
 use udp::run_udp_demux_loop;
@@ -21,11 +23,7 @@ struct PendingOpenVpnHandshake {
     ovpn_pid: u32,
     server_sid: [u8; 8],
     client_sid: [u8; 8],
-    remote_addr: SocketAddr,
     negotiated: Option<HubNegotiatedProfile>,
-    m1_digest: [u8; 32],
-    m2_wire: Vec<u8>,
-    created: Instant,
 }
 
 struct PendingUdpHandshake {
@@ -36,33 +34,7 @@ struct PendingUdpHandshake {
     cid: SessionCid,
     ssrc: SessionSsrc,
     client_cid: u64,
-    remote_addr: SocketAddr,
     negotiated: Option<HubNegotiatedProfile>,
-    m1_digest: [u8; 32],
-    m2_wire: Vec<u8>,
-    created: Instant,
-}
-
-/// Bounded confirmation replay entry retained after `C_CONF` activates a session,
-/// so a lost `S_CONF` can be retransmitted idempotently without creating a second session.
-struct CompletedUdpConfirmation {
-    c_conf_digest: [u8; 32],
-    s_conf_wire: Vec<u8>,
-    peer_id: HubPeerId,
-    lane_id: HubLaneId,
-    generation: u64,
-    remote_addr: SocketAddr,
-    created: Instant,
-}
-
-impl CompletedUdpConfirmation {
-    fn is_current(&self, sessions: &Mutex<SessionTable>) -> bool {
-        sessions.lock().ok().is_some_and(|guard| {
-            guard
-                .get_peer_lane(self.peer_id, self.lane_id)
-                .is_some_and(|s| s.generation == self.generation)
-        })
-    }
 }
 
 /// The unique owner, independent of cloned API handles. Dropping a join

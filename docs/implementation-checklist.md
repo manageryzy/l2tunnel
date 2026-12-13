@@ -720,6 +720,19 @@ python3 tools/benchmark_protocol_matrix.py \
   selected Linux Hub tests passed, including the collision and exhaustion
   unit cases. The forced-ID loopback test used a mock TUN.
 
+* Phases 1 and 4, FIX-05 / FIX-07. The three UDP formats now use one
+  [handshake cache implementation](../crates/l2tunnel-runtime/src/hub/server/handshakes.rs)
+  with independent tables. Each allows eight pending requests per source
+  IP and 128 total, plus 128 cached confirmations with one entry per
+  peer lane. OpenVPN-like setup previously omitted the per-IP bound.
+  OpenVPN-like and obfuscated UDP confirmations previously relied on time
+  alone to limit retention. Idle sweeps and request-time checks now expire
+  both stages. Matching duplicates replay original bytes without refreshing
+  the deadline. The [tests](../crates/l2tunnel-runtime/src/hub/server/handshakes/tests.rs)
+  check actual UDP replay bytes, source and digest mismatches, replaced
+  generations, capacity eviction and exact expiry. All 89 selected serial
+  Linux Hub tests passed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
