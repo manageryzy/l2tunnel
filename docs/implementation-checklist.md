@@ -742,6 +742,44 @@ python3 tools/benchmark_protocol_matrix.py \
   separate. Runtime all-target all-feature Clippy and 89 serial Linux Hub
   tests passed. The forced SSRC collision test passed again after this move.
 
+#### Hub datagram verification at `ddb12b4`, 2026-12-13
+
+* FIX-05 / FIX-07 / FIX-11 / FIX-12. On Linux, `python3 tools/check.py`
+  passed with offline dependencies, serial Rust tests, test optimization
+  level 1, debug assertions and overflow checks enabled. Formatting and
+  Clippy passed. There were 3,203 passing Rust test executions, six
+  ignored, 1,895 passing simulator tests and two passing subtests. The
+  working tree included seven pre-existing edits. Separately, all 86
+  selected Hub runtime tests passed on a clean archive of `ddb12b4`.
+  Windows GNU x86-64 and Android arm64 Rust target checks passed.
+  Device operation remains unverified.
+* Archived `d62e9e2` and `ddb12b4` passed all 384 single-lane Hub
+  loopback cases across all four client/server version pairs. Each
+  mock layer (TAP and TUN) exercised six profile requests on QuicLike,
+  OpenVpnLike, UdpObfs, MediaLike, TlsLike, StunLike, TCP/TLS and QUIC.
+  Checks covered byte-exact bidirectional delivery, asymmetric rates and
+  remote meters for negotiated sessions, plus live tuning for Swift FEC.
+  Each layer had 184 exact selections and eight expected Direct fallbacks
+  from Swift on TCP/TLS without a [raw capsule](../crates/l2tunnel-hub/src/transport_profile.rs).
+  Four additional old-client/new-server Swift interruption and reconnect
+  cases passed on mock TUN over UDP and QUIC. The [local replay notes](../work/common-hub-migration-20261213/mixed5/README.md)
+  cover inputs and hashes. This matrix excludes paired lanes, HTTPS/H2,
+  raw packets and native devices.
+* Rebuilt both Linux release binaries and verified their hashes against
+  `work/common-hub-migration-20261213/release-udp5.sha256`. Both lab
+  commands below exited 1 before any cells ran. The host's
+  `no_new_privs` flag prevented sudo elevation. Namespace lists were
+  empty before and after. Classification and throughput remain unverified.
+  Keep the separate live adapters pending native qualification.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a3 \
+  --output-dir work/common-hub-migration-20261213/ogfw-udp5
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-udp5
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
