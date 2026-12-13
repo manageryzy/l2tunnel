@@ -82,7 +82,6 @@ pub(super) async fn establish_client(
     );
     let backend = Arc::new(HubClientBackend::new(
         control,
-        hub_plan.config.carrier.clone(),
         hub_plan.config.layer.clone(),
         hub_plan.config.remote,
         local_label,

@@ -1242,6 +1242,64 @@ async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available(
             .await
             .err()
             .map(|e| e.kind());
+        let original = crate::carriers::HubCarrierStatus::observe(&control);
+        assert_eq!(original.id, name);
+        assert_eq!(original.switches, 0);
+        assert_eq!(original.udp_cover, (name == "quic-like").then_some(name));
+        if name == "quic-like" {
+            let backend = crate::service::hub_backend::HubClientBackend::new(
+                control.clone(),
+                "tun".into(),
+                udp,
+                "headless".into(),
+                1,
+                Vec::new(),
+            );
+            let id = control.assigned_debug_info().peer_id;
+            for (index, target) in [
+                Appearance::MediaLike,
+                Appearance::TlsLike,
+                Appearance::StunLike,
+                Appearance::QuicLike,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name =
+                    l2tunnel_runtime::secure_udp::transport::CarrierTarget::from_appearance(target)
+                        .as_str();
+                let active = super::parse_hub_carrier(name)?;
+                client
+                    .switch_udp_cover(target, Duration::from_secs(3))
+                    .await?;
+                let view = backend.carrier_switch_view();
+                assert_eq!(view.switches, index as u64 + 1);
+                assert_eq!(view.current_cover.as_deref(), Some(name));
+                assert_eq!(backend.hub_status().carrier, name);
+                let snapshot = server.snapshot().await?;
+                assert_eq!(
+                    snapshot
+                        .active_sessions
+                        .iter()
+                        .find(|s| s.peer_id == id)
+                        .map(|s| s.carrier),
+                    Some(active)
+                );
+                for lanes in [
+                    client.lane_binding(),
+                    control.lane_binding(),
+                    snapshot.peer_bindings[&id],
+                ] {
+                    for binding in [
+                        lanes.control_lane,
+                        lanes.uplink_data_lane,
+                        lanes.downlink_data_lane,
+                    ] {
+                        assert_eq!(binding.map(|b| b.carrier), Some(active));
+                    }
+                }
+            }
+        }
         observed.push((name, scope, count, kind));
         client.close().await;
     }

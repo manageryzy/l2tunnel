@@ -1,4 +1,4 @@
-use l2tunnel_client_core::carriers::CoverSession;
+use l2tunnel_client_core::carriers::{CoverSession, HubCarrierStatus};
 use l2tunnel_client_core::hub_config::{
     HUB_CONFIG_VERSION, HubAttachment, HubClientFileConfig, HubForwardExit, encode_hex,
 };
@@ -33,7 +33,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -883,15 +883,15 @@ async fn run(
 }
 
 struct HubSession {
+    connected_at: Instant,
     control: HubClientControl,
     tests: HubTests,
 }
 
 struct HubTelemetry {
     started_at: Instant,
-    connected: AtomicBool,
     peer: String,
-    carrier: Mutex<String>,
+    requested_carrier: String,
     layer: String,
     privileged: bool,
     tx_bytes: AtomicU64,
@@ -899,7 +899,6 @@ struct HubTelemetry {
     rx_packets: AtomicU64,
     tun_read: AtomicU64,
     tun_written: AtomicU64,
-    cover_switches: AtomicU64,
     session: Mutex<Option<Arc<HubSession>>>,
     events: Mutex<Vec<serde_json::Value>>,
     next_event_seq: AtomicU64,
@@ -924,11 +923,16 @@ impl HubTelemetry {
         }));
     }
 
-    fn current_carrier(&self) -> String {
-        self.carrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn carrier_view(&self, status: Option<HubCarrierStatus>) -> local::CarrierSwitchView {
+        match status {
+            Some(live) => live.view(self.layer.clone(), self.peer.clone()),
+            None => CoverSession::Stopped.hub_view(
+                self.requested_carrier.clone(),
+                self.layer.clone(),
+                self.peer.clone(),
+                0,
+            ),
+        }
     }
 
     fn set_session(&self, control: Option<HubClientControl>) {
@@ -941,6 +945,7 @@ impl HubTelemetry {
         }
         *current = control.map(|control| {
             Arc::new(HubSession {
+                connected_at: Instant::now(),
                 control,
                 tests: HubTests::default(),
             })
@@ -1098,33 +1103,48 @@ fn parse_hub_tap_mac(text: &str) -> io::Result<[u8; 6]> {
 
 async fn apply_hub_command(
     telemetry: &HubTelemetry,
-    control: Option<&HubClientControl>,
+    session: Option<&Arc<HubSession>>,
     command: local::OperationAction,
-) -> Result<(), &'static str> {
-    let commands = HubCommands::new(control.ok_or("not_running")?);
-    match command {
+) -> Result<local::OperationReply, &'static str> {
+    let live = session.ok_or("not_running")?;
+    let commands = HubCommands::new(&live.control);
+    let mut reply = local::OperationReply::code(true, "ok", None);
+    let event = match command {
         local::OperationAction::CarrierSwitch { target } => {
             commands.switch_carrier(&target).await?;
-            telemetry.record_event("carrier_switch", &format!("switched UDP cover to {target}"));
-            *telemetry
-                .carrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
-            telemetry.cover_switches.fetch_add(1, Ordering::Relaxed);
+            let status = HubCarrierStatus::observe(&live.control);
+            reply.carrier_switch = Some(Box::new(telemetry.carrier_view(Some(status))));
+            Some(("carrier_switch", format!("switched UDP cover to {target}")))
         }
         local::OperationAction::TuningSwitch { setting, .. } => {
             commands.apply_tuning(&setting).await?;
-            telemetry.record_event("tuning", "applied Hub tuning");
+            Some(("tuning", "applied Hub tuning".to_owned()))
         }
         local::OperationAction::RateBudgetSet {
             send_rate,
             receive_rate,
         } => {
             commands.set_rate_budget(send_rate, receive_rate).await?;
+            None
         }
         _ => return Err("unsupported"),
+    };
+    // A reconnect can replace the session during a peer round trip. Never
+    // publish the old session's event or success against its replacement.
+    let current = telemetry
+        .session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !current
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, live))
+    {
+        return Err("session_changed");
     }
-    Ok(())
+    if let Some((kind, detail)) = event {
+        telemetry.record_event(kind, &detail);
+    }
+    Ok(reply)
 }
 
 async fn serve_hub_local_api(
@@ -1182,11 +1202,13 @@ async fn serve_hub_local_api(
                         .or_else(|| action.get("type"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let connected = t.connected.load(Ordering::Relaxed);
                     let elapsed_ms = u64::try_from(t.started_at.elapsed().as_millis()).unwrap_or(0);
-                    let cur_carrier = t.current_carrier();
                     let session = t.session();
                     let ctrl = session.as_ref().map(|session| session.control.clone());
+                    let carrier = ctrl.as_ref().map(HubCarrierStatus::observe);
+                    let cur_carrier = carrier.map_or(t.requested_carrier.as_str(), |c| c.id);
+                    let connected_ms = session.as_ref().filter(|s| s.control.termination().is_none())
+                        .map(|s| u64::try_from(s.connected_at.elapsed().as_millis()).unwrap_or(u64::MAX));
 
                     let reply = match action_type {
                         "status" => {
@@ -1227,14 +1249,15 @@ async fn serve_hub_local_api(
                                 "ok": true,
                                 "code": "ok",
                                 "status": {
-                                    "phase": if connected { "connected" } else { "authenticating" },
+                                    "phase": if connected_ms.is_some() { "connected" } else { "authenticating" },
                                     "next_request_key": 1,
                                     "event_cursor": t.next_event_seq.load(Ordering::Relaxed),
-                                    "connected_ms": if connected { Some(elapsed_ms) } else { None },
+                                    "connected_ms": connected_ms,
                                     "observation": {
                                         "peer": t.peer,
                                         "carrier": cur_carrier,
-                                        "udp_cover": cur_carrier,
+                                        "requested_carrier": t.requested_carrier,
+                                        "udp_cover": carrier.and_then(|c| c.udp_cover).unwrap_or_default(),
                                         "layer": t.layer,
                                         "privileged": t.privileged,
                                         "assigned": assigned_obs,
@@ -1360,9 +1383,7 @@ async fn serve_hub_local_api(
                             serde_json::json!({ "version": 5, "ok": true, "code": "accepted" })
                         }
                         "carrier_switch_get" => {
-                            let view = CoverSession::hub(ctrl.as_ref()).hub_view(
-                                cur_carrier, t.layer.clone(), t.peer.clone(), t.cover_switches.load(Ordering::Relaxed),
-                            );
+                            let view = t.carrier_view(carrier);
                             serde_json::json!({
                                 "version": 5,
                                 "ok": true,
@@ -1388,8 +1409,8 @@ async fn serve_hub_local_api(
                                         None => local::OperationReply::code(false,"not_connected",None),
                                     }
                                 }
-                                Ok(command) => match apply_hub_command(&t,ctrl.as_ref(),command).await {
-                                    Ok(()) => local::OperationReply::code(true,"ok",None),
+                                Ok(command) => match apply_hub_command(&t,session.as_ref(),command).await {
+                                    Ok(reply) => reply,
                                     Err(code) => local::OperationReply::code(false,code,None),
                                 },
                                 Err(_) => local::OperationReply::code(false,match action_type {
@@ -1452,9 +1473,8 @@ async fn run_hub(
     }
     let telemetry = Arc::new(HubTelemetry {
         started_at: Instant::now(),
-        connected: AtomicBool::new(false),
         peer: file_cfg.remote.to_string(),
-        carrier: Mutex::new(file_cfg.carrier.clone()),
+        requested_carrier: file_cfg.carrier.clone(),
         layer: file_cfg.layer.clone(),
         privileged: is_effective_root(),
         tx_bytes: AtomicU64::new(0),
@@ -1462,7 +1482,6 @@ async fn run_hub(
         rx_packets: AtomicU64::new(0),
         tun_read: AtomicU64::new(0),
         tun_written: AtomicU64::new(0),
-        cover_switches: AtomicU64::new(0),
         session: Mutex::new(None),
         events: Mutex::new(Vec::new()),
         next_event_seq: AtomicU64::new(0),
@@ -1535,7 +1554,6 @@ async fn run_hub(
                 c
             }
             Err(e) => {
-                telemetry.connected.store(false, Ordering::Relaxed);
                 telemetry.set_session(None);
                 telemetry.record_event("connect_error", &e.to_string());
                 if !signaled_ready {
@@ -1557,7 +1575,6 @@ async fn run_hub(
         };
 
         telemetry.set_session(Some(client.control()));
-        telemetry.connected.store(true, Ordering::Relaxed);
         telemetry.record_event("connected", &format!("connected to {}", file_cfg.remote));
 
         if !signaled_ready {
@@ -1587,7 +1604,6 @@ async fn run_hub(
             }) => end == HubForwardExit::SessionEnded,
         };
 
-        telemetry.connected.store(false, Ordering::Relaxed);
         telemetry.set_session(None);
         client.close().await;
         if !want_reconnect {
@@ -2094,17 +2110,15 @@ mod tests {
         let sock_path = dir.join("service.sock");
         let telemetry = Arc::new(HubTelemetry {
             peer: "198.51.100.10:4433".into(),
-            carrier: Mutex::new("quic-like".into()),
+            requested_carrier: "quic-like".into(),
             layer: "tap".into(),
             privileged: true,
             started_at: std::time::Instant::now(),
-            connected: AtomicBool::new(true),
             tx_bytes: AtomicU64::new(4096),
             tx_packets: AtomicU64::new(12),
             rx_packets: AtomicU64::new(9),
             tun_read: AtomicU64::new(12),
             tun_written: AtomicU64::new(9),
-            cover_switches: AtomicU64::new(0),
             session: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             next_event_seq: AtomicU64::new(0),
@@ -2146,7 +2160,8 @@ mod tests {
 
         let st = call(&sock_path, serde_json::json!({"command": "status"})).await?;
         assert_eq!(st["ok"], serde_json::json!(true));
-        assert_eq!(st["status"]["phase"], serde_json::json!("connected"));
+        assert_eq!(st["status"]["phase"], "authenticating");
+        assert!(st["status"]["connected_ms"].is_null());
         assert_eq!(
             st["status"]["observation"]["peer"],
             serde_json::json!("198.51.100.10:4433")
@@ -2219,6 +2234,41 @@ mod tests {
         {
             let (hub, client) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
             telemetry.set_session(Some(client.control()));
+            // Another handle can switch the same session without this API initiating it.
+            client
+                .control()
+                .switch_udp_cover(
+                    l2tunnel_cover::Appearance::MediaLike,
+                    std::time::Duration::from_secs(3),
+                )
+                .await?;
+            let switched = call(
+                &sock_path,
+                serde_json::json!({"command":"carrier_switch_get"}),
+            )
+            .await?;
+            assert_eq!(switched["carrier_switch"]["current_cover"], "media-like");
+            assert_eq!(switched["carrier_switch"]["switches"], 1);
+            let status = call(&sock_path, serde_json::json!({"command":"status"})).await?;
+            assert_eq!(status["status"]["phase"], "connected");
+            assert_eq!(
+                status["status"]["observation"]["requested_carrier"],
+                "quic-like"
+            );
+            assert_eq!(status["status"]["observation"]["udp_cover"], "media-like");
+            let metrics = call(&sock_path, serde_json::json!({"command":"metrics"})).await?;
+            assert_eq!(metrics["metrics"]["carrier"], "media-like");
+            let switch = call(
+                &sock_path,
+                serde_json::json!({"command":"carrier_switch", "target":"tls-like"}),
+            )
+            .await?;
+            let reply: local::OperationReply = serde_json::from_value(switch)?;
+            let view = reply
+                .carrier_switch
+                .ok_or_else(|| io::Error::other("missing switch response"))?;
+            assert_eq!(view.current_cover.as_deref(), Some("tls-like"));
+            assert_eq!(view.switches, 2);
             let start = serde_json::json!({"command":"test_start","test":{"kind":"ping","count":3,"interval_ms":100}});
             let accepted = call(&sock_path, start.clone()).await?;
             assert_eq!(accepted["code"], "accepted", "{accepted}");
@@ -2272,7 +2322,45 @@ mod tests {
             )
             .await?;
             assert_eq!(unknown["code"], "unknown_test");
+
+            // Suspend a request at its peer round trip, then replace the
+            // control generation before the old peer can answer.
+            let (next_hub, next_client) = Box::pin(loopback_hub(&dir.join("next"))).await?;
+            let old = telemetry
+                .session()
+                .ok_or_else(|| io::Error::other("missing old session"))?;
+            let event_count = telemetry.next_event_seq.load(Ordering::Relaxed);
+            let mut pending = Box::pin(apply_hub_command(
+                &telemetry,
+                Some(&old),
+                local::OperationAction::CarrierSwitch {
+                    target: "quic-like".into(),
+                },
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            telemetry.set_session(Some(next_client.control()));
+            assert_eq!(pending.await.err(), Some("session_changed"));
+            assert_eq!(
+                telemetry.next_event_seq.load(Ordering::Relaxed),
+                event_count
+            );
+            let fresh = call(
+                &sock_path,
+                serde_json::json!({"command":"carrier_switch_get"}),
+            )
+            .await?;
+            assert_eq!(fresh["carrier_switch"]["current_cover"], "quic-like");
+            assert_eq!(fresh["carrier_switch"]["switches"], 0);
             telemetry.set_session(None);
+            let idle = call(&sock_path, serde_json::json!({"command":"status"})).await?;
+            assert_eq!(idle["status"]["phase"], "authenticating");
+            assert!(idle["status"]["connected_ms"].is_null());
+            next_client.close().await;
+            next_hub.shutdown().await;
             client.close().await;
             hub.shutdown().await;
         }

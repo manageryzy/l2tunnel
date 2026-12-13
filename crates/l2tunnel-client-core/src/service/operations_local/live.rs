@@ -70,6 +70,7 @@ impl Handle {
         };
         let view = match (&backend, parsed) {
             (ObservedBackend::HubClient(hub), _) => hub
+                .commands()
                 .switch_carrier(target)
                 .await
                 .map(|()| Some(hub.carrier_switch_view())),

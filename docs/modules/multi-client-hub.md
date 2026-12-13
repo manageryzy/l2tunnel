@@ -33,6 +33,15 @@ These are configuration and local API contracts. Negotiation determines the
 actual channel and record mode. Device permissions and native platform
 qualification remain separate.
 
+The primary lane owns the effective UDP cover and the session switch
+count. The daemon and Android use the same [live observation](../../crates/l2tunnel-client-core/src/carriers.rs)
+even when a different control handle initiated the change. A fresh
+session starts with its own carrier and zero switches. On a paired
+connection a primary cover change leaves the downlink alone. Hub
+applies an acknowledged change on the existing lane. Common uses a
+standby UDP socket and a probe. Both expose the enabled targets and
+refusal reasons through `carrier_switch_get`.
+
 The [engine list](../../crates/l2tunnel-client-core/src/hub_config/parse.rs)
 contains `swift-fec`, `swift-arq`, `direct`, `aligned`, `packed` and
 `legacy`. The default Swift FEC setting uses the HTTPS carrier's Direct

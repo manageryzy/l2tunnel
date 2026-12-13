@@ -3,7 +3,7 @@
 //! `rate_budget`, `carrier_switch`, `tests`, `sessions`), and Desktop/CLI frontends.
 
 use super::hub_tests::HubTests;
-use crate::carriers::CoverSession;
+use crate::carriers::{CoverSession, HubCarrierStatus};
 use crate::hub_config::{
     HUB_DEVICE_MTU, HUB_PATH_MTU, HubClientFileConfig, HubServerFileConfig, parse_fec_ratio,
 };
@@ -163,13 +163,11 @@ fn format_protection(suite: HubProtectionSuite) -> &'static str {
 /// Live multi-client Hub client backend owned by the daemon service.
 pub(crate) struct HubClientBackend {
     control: HubClientControl,
-    carrier: Mutex<String>,
     layer: String,
     remote: SocketAddr,
     local_label: String,
     generation: u64,
     started: Instant,
-    cover_switches: AtomicU64,
     device_read_packets: AtomicU64,
     device_written_packets: AtomicU64,
     carrier_warnings: Vec<String>,
@@ -340,7 +338,6 @@ impl<'a> HubCommands<'a> {
 impl HubClientBackend {
     pub(crate) fn new(
         control: HubClientControl,
-        carrier: String,
         layer: String,
         remote: SocketAddr,
         local_label: String,
@@ -349,13 +346,11 @@ impl HubClientBackend {
     ) -> Self {
         Self {
             control,
-            carrier: Mutex::new(carrier),
             layer,
             remote,
             local_label,
             generation,
             started: Instant::now(),
-            cover_switches: AtomicU64::new(0),
             device_read_packets: AtomicU64::new(0),
             device_written_packets: AtomicU64::new(0),
             carrier_warnings,
@@ -393,11 +388,8 @@ impl HubClientBackend {
         self.control.clone()
     }
 
-    pub(crate) fn current_carrier(&self) -> String {
-        self.carrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn current_carrier(&self) -> String {
+        HubCarrierStatus::observe(&self.control).id.to_owned()
     }
 
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
@@ -553,22 +545,8 @@ impl HubClientBackend {
     }
 
     pub(crate) fn carrier_switch_view(&self) -> CarrierSwitchView {
-        CoverSession::hub(Some(&self.control)).hub_view(
-            self.current_carrier(),
-            self.local_label.clone(),
-            self.remote.to_string(),
-            self.cover_switches.load(Ordering::Relaxed),
-        )
-    }
-
-    pub(crate) async fn switch_carrier(&self, target: &str) -> Result<(), &'static str> {
-        self.commands().switch_carrier(target).await?;
-        *self
-            .carrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = target.to_owned();
-        self.cover_switches.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        HubCarrierStatus::observe(&self.control)
+            .view(self.local_label.clone(), self.remote.to_string())
     }
 
     pub(crate) fn commands(&self) -> HubCommands<'_> {

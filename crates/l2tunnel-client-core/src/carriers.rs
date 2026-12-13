@@ -25,6 +25,14 @@ impl Carrier {
         CARRIERS.iter().copied().find(|c| c.id == id)
     }
 
+    /// Resolve a negotiated Hub lane using the same identifiers as the profile parser.
+    pub fn from_hub(active: ActiveCarrier) -> Option<Self> {
+        CARRIERS
+            .iter()
+            .copied()
+            .find(|carrier| carrier.hub == active)
+    }
+
     /// Whether the Hub client requires a trusted certificate.
     pub const fn hub_requires_ca(self) -> bool {
         matches!(
@@ -107,6 +115,38 @@ pub const CARRIER_IDS: [&str; CARRIERS.len()] = {
     }
     ids
 };
+
+/// Carrier and counter from one runtime observation of the primary Hub lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubCarrierStatus {
+    /// Effective profile identifier including the selected ordinary UDP appearance.
+    pub id: &'static str,
+    /// Ordinary UDP appearance. Separate transports have no live UDP cover.
+    pub udp_cover: Option<&'static str>,
+    /// Successful cover requests committed during this session.
+    pub switches: u64,
+    scope: CoverSession,
+}
+
+impl HubCarrierStatus {
+    /// Read the session that owns the actual lane, including switches by other handles.
+    pub fn observe(control: &HubClientControl) -> Self {
+        let (active, switches) = control.carrier_status();
+        let carrier = Carrier::from_hub(active);
+        Self {
+            id: carrier.map_or("unknown", |c| c.id),
+            udp_cover: carrier.filter(|c| c.cover().is_some()).map(|c| c.id),
+            switches,
+            scope: CoverSession::hub(Some(control)),
+        }
+    }
+
+    /// Project this observation to the Local API without reading the lane again.
+    pub fn view(self, local: String, peer: String) -> CarrierSwitchView {
+        self.scope
+            .hub_view(self.id.into(), local, peer, self.switches)
+    }
+}
 
 /// Operation scope observed on the current control lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,7 +262,13 @@ mod tests {
         let manifest = include_str!(
             "../../../clients/android/app/src/main/java/dev/l2tunnel/android/ProfileManifest.kt"
         );
+        let covers: Vec<_> = CARRIERS
+            .iter()
+            .filter(|c| c.cover().is_some())
+            .map(|c| c.id)
+            .collect();
         for (field, expected) in [
+            ("SUPPORTED_COVERS", covers.as_slice()),
             ("SUPPORTED_HUB_CARRIERS", CARRIER_IDS.as_slice()),
             (
                 "SUPPORTED_HUB_ENGINES",
@@ -268,6 +314,7 @@ mod tests {
             );
             for (idx, c) in choices.iter().enumerate() {
                 assert_eq!(parse_hub_carrier(&c.id)?, CARRIERS[idx].hub);
+                assert_eq!(Carrier::from_hub(CARRIERS[idx].hub), Some(CARRIERS[idx]));
                 assert!(!CARRIER_IDS[..idx].contains(&c.id.as_str()));
                 assert_eq!(c.available, session.target(&c.id).is_some());
                 assert_eq!(c.available, c.reason.is_none());

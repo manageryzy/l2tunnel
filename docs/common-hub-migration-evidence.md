@@ -1539,3 +1539,23 @@ Linux tests covered stale generations, an independent paired downlink,
 incompatible transports, duplicates, reordered operations, refusal and
 the timeout fence. All three cases passed. See `red-hub13.log` and
 `scope13.log` under `work/common-hub-migration-20261213/`.
+
+#### Hub service carrier views, 2026-12-13
+
+Phases 2 and 3, FIX-05 / FIX-12 / DGUI-14. The daemon and Android now
+use [one carrier observation](../crates/l2tunnel-client-core/src/carriers.rs)
+instead of maintaining their own mutable carrier and switch count.
+The [Android bridge](../apps/l2tunnel-android/src/android.rs) reports
+the configured carrier separately, derives connected time from the
+current session and checks the session again after a peer operation.
+A replaced session cannot publish a stale successful reply or event.
+
+The Linux-hosted Android socket case passed after the change, including
+a command suspended across session replacement. After a test import
+correction, all five focused client-core cases passed. A real loopback
+pair switched through each ordinary UDP cover and compared client and
+server session bindings, daemon views and counts. OpenVPN-like and
+wrapped Hub UDP stayed ineligible. See `clients13.log`, `core13b.log`,
+`clippy13.log` and `targets13.log`. Strict package Clippy and Windows
+GNU x86-64 and Android arm64 Rust checks passed. Native execution remains
+open.
