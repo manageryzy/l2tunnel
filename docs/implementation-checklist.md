@@ -1380,6 +1380,20 @@ with the optimized serial settings above. Local receipts are
 `paths11.tsv`, `comparison11.log` and `test-layout11.log` under
 `work/common-hub-migration-20261213/`.
 
+#### Common driver modules, 2026-12-13
+
+Phase 4, FIX-07. The public `secure_udp::transport` types and private
+Driver remain at the same paths. The [event loop](../crates/l2tunnel-runtime/src/secure_udp/transport/driver.rs),
+[validation and digests](../crates/l2tunnel-runtime/src/secure_udp/transport/config.rs),
+[expiry and control](../crates/l2tunnel-runtime/src/secure_udp/transport/session_control.rs),
+[receive dispatch](../crates/l2tunnel-runtime/src/secure_udp/transport/receive.rs)
+and [UDP send path](../crates/l2tunnel-runtime/src/secure_udp/transport/send.rs)
+are separate modules on that same owner. The root fell from 2,783 to 586
+lines. Against `04f640b` all 64 function bodies matched after accounting
+for visibility and signature formatting. All 544 runtime test names
+matched and the same 190 Common tests passed. Strict runtime Clippy passed
+with all targets and features. See `driver-bodies11.log` and `test-driver11.log`.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
