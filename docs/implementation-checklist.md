@@ -707,6 +707,19 @@ python3 tools/benchmark_protocol_matrix.py \
   The moved codec passed the same vectors and tagged boundary checks.
   All 12 Hub library tests and 84 selected Linux Hub runtime tests passed.
 
+* Phase 4, FIX-07 / HUB-PAR-02. Consolidated the listener indexes into
+  [typed datagram routes](../crates/l2tunnel-runtime/src/hub/server/datagrams.rs).
+  A plain UDP replacement previously removed an unrelated OpenVPN route
+  if the two 32-bit SSRCs shared their low 24 bits. A temporary archive of
+  `fc9a7e7` with SSRCs `0x11123456` and `0x22123456` timed out. Changing
+  the latter to `0x22123457` passed. The original collision passed with
+  the new dispatch code, including control and user traffic after reconnect.
+  Each route follows the registered worker's cancellation signal. Worker
+  queue admission precedes payload copying. OpenVPN ID selection checks
+  active and pending projections and stops after eight draws. All 86
+  selected Linux Hub tests passed, including the collision and exhaustion
+  unit cases. The forced-ID loopback test used a mock TUN.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

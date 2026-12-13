@@ -94,11 +94,7 @@ pub(super) async fn run_udp_demux_loop(
     let mut completed_ovpn: BTreeMap<[u8; 16], CompletedUdpConfirmation> = BTreeMap::new();
     let mut seen_m1 = SeenM1Cache::default();
     let mut ovpn_wire_buf = Vec::with_capacity(2048);
-    // Lock-free local demux tables owned exclusively by the demux loop (zero SessionTable lock per packet!).
-    let mut active_by_peer: BTreeMap<(HubPeerId, HubLaneId), UdpPeerHandle> = BTreeMap::new();
-    let mut active_by_cid: HashMap<u64, UdpPeerHandle> = HashMap::new();
-    let mut active_by_ssrc: HashMap<u32, UdpPeerHandle> = HashMap::new();
-    let mut active_by_ovpn_pid: HashMap<u32, UdpPeerHandle> = HashMap::new();
+    let mut routes = DatagramRoutes::default();
 
     loop {
         tokio::select! {
@@ -184,23 +180,7 @@ pub(super) async fn run_udp_demux_loop(
                         if let Some(ovpn) = openvpn_carrier::peek_openvpn_udp(datagram) {
                             match ovpn {
                                 openvpn_carrier::PeekedOpenVpn::Data { peer_id24, .. } => {
-                                    if let Some(handle) = active_by_ovpn_pid.get(&peer_id24) {
-                                        if handle.ingress_tx.try_send((src_addr, datagram.to_vec())).is_err()
-                                            && handle.ingress_tx.is_closed()
-                                        {
-                                            let cid_rm = handle.cid.0;
-                                            let ssrc_rm = handle.ssrc.0;
-                                            let opid_rm = handle.ovpn_pid;
-                                            let pid_rm = handle.peer_id;
-                                            let lane_rm = handle.lane_id;
-                                            active_by_cid.remove(&cid_rm);
-                                            active_by_ssrc.remove(&ssrc_rm);
-                                            active_by_ovpn_pid.remove(&opid_rm);
-                                            active_by_peer.remove(&(pid_rm, lane_rm));
-                                        }
-                                    } else {
-                                        udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
-                                    }
+                                    routes.forward(DatagramId::OpenVpn(peer_id24), src_addr, datagram, &udp_stats);
                                 }
                                 openvpn_carrier::PeekedOpenVpn::Ack { .. } => {
                                     // Standard OpenVPN P_ACK_V1 acknowledging P_CONTROL_HARD_RESET_SERVER_V2.
@@ -289,11 +269,15 @@ pub(super) async fn run_udp_demux_loop(
                                             continue;
                                         };
                                         let Ok(cid_raw) = random_bytes::<8>() else { continue; };
-                                        let Ok(ssrc_raw) = random_bytes::<4>() else { continue; };
                                         let Ok(server_sid) = random_bytes::<8>() else { continue; };
                                         let assigned_cid = SessionCid(u64::from_be_bytes(cid_raw).max(1));
-                                        let assigned_ssrc = SessionSsrc(u32::from_be_bytes(ssrc_raw).max(1));
-                                        let ovpn_pid = openvpn_carrier::ovpn_peer_id24(assigned_ssrc.0);
+                                        let Ok((assigned_ssrc, ovpn_pid)) = routes.openvpn_ssrc(
+                                            random_bytes::<4>,
+                                            |id| pending_ovpn.values().any(|p| p.ovpn_pid == id),
+                                        ) else {
+                                            udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        };
                                         let mut resolved_peer: Option<HubPeerId> = None;
                                         let mut negotiated_profile: Option<HubNegotiatedProfile> = None;
                                         let mut parsed_offer: Option<HubClientOffer> = None;
@@ -480,7 +464,7 @@ pub(super) async fn run_udp_demux_loop(
                                             remote_addr: src_addr,
                                             now_micros,
                                         };
-                                        let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                                        let Ok((vport, RegisteredLane {guard, cancel_rx, telemetry})) =
                                             register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
                                         else {
                                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
@@ -488,30 +472,11 @@ pub(super) async fn run_udp_demux_loop(
                                         };
                                         let lane_id = guard.key.lane_id;
                                         let generation = guard.key.generation;
-                                        let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
-                                        for old_sess in &displaced {
-                                            if let Some(old) = active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id)) {
-                                                active_by_cid.remove(&old.cid.0);
-                                                active_by_ssrc.remove(&old.ssrc.0);
-                                                active_by_ovpn_pid.remove(&old.ovpn_pid);
-                                            }
-                                        }
-                                        if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
-                                            active_by_cid.remove(&old.cid.0);
-                                            active_by_ssrc.remove(&old.ssrc.0);
-                                            active_by_ovpn_pid.remove(&old.ovpn_pid);
-                                        }
-                                        let peer_handle = UdpPeerHandle {
-                                            peer_id,
-                                            lane_id,
-                                            cid: pend.cid,
-                                            ssrc: pend.ssrc,
-                                            ovpn_pid: pend.ovpn_pid,
-                                            ingress_tx,
-                                        };
-                                        active_by_ovpn_pid.insert(pend.ovpn_pid, peer_handle.clone());
-                                        active_by_peer.insert((peer_id, lane_id), peer_handle);
-
+                                        let ingress_rx = routes.bind(
+                                            [DatagramId::OpenVpn(pend.ovpn_pid)],
+                                            &cancel_rx,
+                                            vport.capacity(),
+                                        );
 
                                         // Spawn OpenVPN-like per-peer worker.
                                         let s_sock = Arc::clone(&socket);
@@ -596,26 +561,9 @@ pub(super) async fn run_udp_demux_loop(
                     };
 
                     if phase == CoverPhase::Established {
-                        // Lock-free O(1) established UDP demux by CID or SSRC!
-                        let handle_opt = if let Some(cid) = cid_opt {
-                            active_by_cid.get(&cid)
-                        } else if let Some(ssrc) = ssrc_opt {
-                            active_by_ssrc.get(&ssrc)
-                        } else {
-                            None
-                        };
-                        if let Some(handle) = handle_opt {
-                            if handle.ingress_tx.try_send((src_addr, datagram.to_vec())).is_err()
-                                && handle.ingress_tx.is_closed()
-                            {
-                                let cid_rm = handle.cid.0;
-                                let ssrc_rm = handle.ssrc.0;
-                                let pid_rm = handle.peer_id;
-                                let lane_rm = handle.lane_id;
-                                active_by_cid.remove(&cid_rm);
-                                active_by_ssrc.remove(&ssrc_rm);
-                                active_by_peer.remove(&(pid_rm, lane_rm));
-                            }
+                        let id = cid_opt.map(DatagramId::Cid).or_else(|| ssrc_opt.map(DatagramId::Ssrc));
+                        if let Some(id) = id {
+                            routes.forward(id, src_addr, datagram, &udp_stats);
                         } else {
                             udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
                         }
@@ -976,7 +924,7 @@ pub(super) async fn run_udp_demux_loop(
                             remote_addr: src_addr,
                             now_micros,
                         };
-                        let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                        let Ok((vport, RegisteredLane {guard, cancel_rx, telemetry})) =
                             register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
                         else {
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
@@ -984,33 +932,11 @@ pub(super) async fn run_udp_demux_loop(
                         };
                         let lane_id = guard.key.lane_id;
                         let generation = guard.key.generation;
-                        let (ingress_tx, ingress_rx) =
-                            mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
-                        for old_sess in &displaced {
-                            if let Some(old) =
-                                active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id))
-                            {
-                                active_by_cid.remove(&old.cid.0);
-                                active_by_ssrc.remove(&old.ssrc.0);
-                                active_by_ovpn_pid.remove(&old.ovpn_pid);
-                            }
-                        }
-                        if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
-                            active_by_cid.remove(&old.cid.0);
-                            active_by_ssrc.remove(&old.ssrc.0);
-                            active_by_ovpn_pid.remove(&old.ovpn_pid);
-                        }
-                        let peer_handle = UdpPeerHandle {
-                            peer_id,
-                            lane_id,
-                            cid: pend.cid,
-                            ssrc: pend.ssrc,
-                            ovpn_pid: openvpn_carrier::ovpn_peer_id24(pend.ssrc.0),
-                            ingress_tx,
-                        };
-                        active_by_cid.insert(pend.cid.0, peer_handle.clone());
-                        active_by_ssrc.insert(pend.ssrc.0, peer_handle.clone());
-                        active_by_peer.insert((peer_id, lane_id), peer_handle);
+                        let ingress_rx = routes.bind(
+                            [DatagramId::Cid(pend.cid.0), DatagramId::Ssrc(pend.ssrc.0)],
+                            &cancel_rx,
+                            vport.capacity(),
+                        );
 
                         spawn_udp_peer_worker(
                             Arc::clone(&socket),

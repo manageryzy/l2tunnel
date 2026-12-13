@@ -37,8 +37,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
     let mut pending: HashMap<[u8; 16], PendingObfsHandshake> = HashMap::new();
     let mut completed: HashMap<[u8; 16], CompletedUdpConfirmation> = HashMap::new();
     let mut seen_m1 = SeenM1Cache::default();
-    let mut active_by_cid: HashMap<u64, UdpPeerHandle> = HashMap::new();
-    let mut active_by_peer: HashMap<(HubPeerId, HubLaneId), UdpPeerHandle> = HashMap::new();
+    let mut routes = DatagramRoutes::default();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -73,11 +72,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
 
                 match opened {
                     obfs_carrier::OpenedObfsPacket::Data { cid, protected } => {
-                        if let Some(handle) = active_by_cid.get(&cid) {
-                            let _ = handle.ingress_tx.try_send((src_addr, protected.to_vec()));
-                        } else {
-                            udp_stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
-                        }
+                        routes.forward(DatagramId::Cid(cid), src_addr, protected, &udp_stats);
                     }
                     obfs_carrier::OpenedObfsPacket::Handshake(body) => {
                         pending.retain(|_, p| p.created.elapsed() < handshake_timeout);
@@ -311,7 +306,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                                 remote_addr: src_addr,
                                 now_micros,
                             };
-                            let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                            let Ok((vport, RegisteredLane {guard, cancel_rx, telemetry})) =
                                 register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
                             else {
                                 udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
@@ -319,28 +314,11 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             };
                             let lane_id = guard.key.lane_id;
                             let generation = guard.key.generation;
-                            let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
-                            for old_sess in &displaced {
-                                if let Some(old) =
-                                    active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id))
-                                {
-                                    active_by_cid.remove(&old.cid.0);
-                                }
-                            }
-                            if let Some(old) = active_by_peer.remove(&(peer_id, lane_id)) {
-                                active_by_cid.remove(&old.cid.0);
-                            }
-                            let peer_handle = UdpPeerHandle {
-                                peer_id,
-                                lane_id,
-                                cid: pend.cid,
-                                ssrc: pend.ssrc,
-                                ovpn_pid: 0,
-                                ingress_tx,
-                            };
-                            active_by_cid.insert(pend.cid.0, peer_handle.clone());
-                            active_by_peer.insert((peer_id, lane_id), peer_handle);
-
+                            let ingress_rx = routes.bind(
+                                [DatagramId::Cid(pend.cid.0)],
+                                &cancel_rx,
+                                vport.capacity(),
+                            );
 
                             let s_sock = Arc::clone(&socket);
                             let s_obfs = Arc::clone(&obfs);

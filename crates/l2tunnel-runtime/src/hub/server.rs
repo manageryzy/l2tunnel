@@ -2,23 +2,15 @@
 
 use super::*;
 
+mod datagrams;
 mod obfs;
 mod streams;
 mod udp;
 
+use datagrams::{DatagramId, DatagramRoutes};
 use obfs::run_udp_obfs_demux_loop;
 use streams::{handle_https_client, handle_quic_client, handle_tcp_client};
 use udp::run_udp_demux_loop;
-
-#[derive(Clone)]
-struct UdpPeerHandle {
-    peer_id: HubPeerId,
-    lane_id: HubLaneId,
-    cid: SessionCid,
-    ssrc: SessionSsrc,
-    ovpn_pid: u32,
-    ingress_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
-}
 
 struct PendingOpenVpnHandshake {
     responder: HubResponder,

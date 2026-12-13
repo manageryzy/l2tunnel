@@ -45,7 +45,6 @@ pub(crate) struct LaneRequest {
 
 pub(super) struct RegisteredLane {
     pub guard: LaneGuard,
-    pub displaced: Vec<ActiveSession>,
     pub cancel_rx: watch::Receiver<bool>,
     pub telemetry: SharedPeerTelemetry,
 }
@@ -235,7 +234,6 @@ impl LaneRegistry {
                     key: session.into(),
                     cleanup: Some(cleanup),
                 },
-                displaced,
                 cancel_rx,
                 telemetry,
             })
