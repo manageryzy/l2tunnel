@@ -1777,3 +1777,33 @@ passed. Local logs and hashes are in `work/common-hub-migration-20261213/`
 (`check-meters16.log`, `meters16.sources.sha256`). Rust tests ran serially
 at opt-level 1 with debug assertions and overflow checks. No runtime,
 transport or wire change. No privileged, physical device or CI run.
+
+#### Meter catalog and rates, 2026-12-13
+
+Phases 2 and 4, FIX-07 / MCSR-01 / MCSR-10 / MCSR-11 / MCSR-12.
+At `3d3c937` the catalog returned no descriptor for
+`runtime.wire.hub.sent_packets` (`catred16.log`). All 22 meter-library
+unit tests passed after appending the Hub roots (`catunits16.log`).
+The [catalog](../crates/l2tunnel-meters/src/catalog.rs) keeps its v1
+schema and previous indices. A new `Unit::BitsPerSecond` distinguishes
+the negotiated Hub budgets from byte rates. Downstream Rust code with
+exhaustive matches on `Unit` needs to handle this variant.
+
+The daemon and Android bridge share the [catalog pager](../crates/l2tunnel-client-core/src/local/meters.rs).
+The CLI and desktop use the rate calculation in the same module.
+The pager examines each candidate directly. Previously it scanned
+the prefix list from the beginning for every candidate. The desktop
+keeps each register's observation time when a later page arrives.
+CLI watches also use measured elapsed time, independently of the
+requested sleep interval. Gauges, absent descriptors and decreasing
+counters produce no rate. No Hub transport or meter wire format changed.
+
+Linux `python3 tools/check.py` passed with 3,273 Rust tests (six
+ignored), Python groups of 152 (five skipped), 73, 132 and 301, and
+1,895 simulator tests plus two subtests. This includes the CLI watch,
+desktop pagination, service scopes and Android private socket tests.
+Rust tests ran serially at opt-level 1 with debug assertions and
+overflow checks. Locked offline `cargo check` passed for the Windows
+GNU x86-64 GUI and Android ARM64. Local receipts include
+`work/common-hub-migration-20261213/check-metertypes16.log` and
+`catalog-meters16.sources.sha256`. No privileged, native device or CI run.

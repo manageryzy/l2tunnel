@@ -3,8 +3,7 @@
 //! runtime published with its snapshot; nothing is estimated.
 use super::*;
 use crate::local::{
-    METER_PAGE_BYTES, METER_PAGE_LIMIT, MeterCatalogPage, MeterDescriptor, MeterEntry, MeterPage,
-    MeterSide, entry_bytes,
+    METER_PAGE_BYTES, MeterCatalogPage, MeterEntry, MeterPage, MeterSide, entry_bytes,
 };
 
 impl ObservedBackend {
@@ -169,45 +168,14 @@ impl Handle {
         cursor: Option<u32>,
         limit: u16,
     ) -> Result<MeterCatalogPage, &'static str> {
-        if limit == 0 || limit > METER_PAGE_LIMIT {
-            return Err("invalid_limit");
-        }
-        if l2tunnel_meters::path::validate_prefix(prefix).is_err() {
-            return Err("invalid_prefix");
-        }
-        let start = cursor.unwrap_or(0) as usize;
-        let mut entries = Vec::new();
-        let mut bytes = 0_usize;
-        let mut next = None;
-        for (index, descriptor) in l2tunnel_meters::catalog::descriptors()
-            .iter()
-            .enumerate()
-            .skip(start)
-        {
-            if !l2tunnel_meters::catalog::under(prefix)
-                .any(|candidate| std::ptr::eq(candidate, descriptor))
-            {
-                continue;
-            }
-            let cost = descriptor.pattern.len() + 160;
-            if entries.len() == usize::from(limit) || bytes + cost > METER_PAGE_BYTES {
-                next = u32::try_from(index).ok();
-                break;
-            }
-            bytes += cost;
-            entries.push(MeterDescriptor::of(descriptor));
-        }
-        Ok(MeterCatalogPage {
-            version: l2tunnel_meters::catalog::VERSION,
-            entries,
-            next,
-        })
+        MeterCatalogPage::read(prefix, cursor, limit)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::METER_PAGE_LIMIT;
 
     #[test]
     fn local_pages_respect_limit_and_cursor() -> Result<(), Box<dyn std::error::Error>> {

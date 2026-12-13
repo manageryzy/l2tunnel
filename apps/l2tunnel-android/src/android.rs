@@ -1347,7 +1347,7 @@ async fn serve_hub_local_api(
                         "tuning_get" => {
                             serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl.as_ref())})
                         }
-                        "metrics" | "meters_read" | "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
+                        "metrics" | "meters_read" | "meters_catalog" | "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
                             let mut canonical = action.clone();
                             if let Some(obj) = canonical.as_object_mut()
                                 && let Some(alias) = obj.remove("type") {
@@ -1358,6 +1358,15 @@ async fn serve_hub_local_api(
                                 obj.entry("limit").or_insert(serde_json::json!(64));
                             }
                             let result = match serde_json::from_value::<local::OperationAction>(canonical) {
+                                Ok(local::OperationAction::MetersCatalog {prefix, cursor, limit}) => {
+                                    match local::MeterCatalogPage::read(&prefix, cursor, limit) {
+                                        Ok(page) => local::OperationReply {
+                                            meter_catalog: Some(Box::new(page)),
+                                            ..local::OperationReply::code(true, "ok", None)
+                                        },
+                                        Err(code) => local::OperationReply::code(false, code, None),
+                                    }
+                                }
                                 Ok(command @ (local::OperationAction::TestStart { .. }
                                     | local::OperationAction::TestGet { .. }
                                     | local::OperationAction::TestCancel { .. })) => {
@@ -1371,7 +1380,7 @@ async fn serve_hub_local_api(
                                     Err(code) => local::OperationReply::code(false,code,None),
                                 },
                                 Err(_) => local::OperationReply::code(false,match action_type {
-                                    "metrics" | "meters_read" => "invalid_request",
+                                    "metrics" | "meters_read" | "meters_catalog" => "invalid_request",
                                     "rate_budget_set" => "invalid_rate",
                                     "carrier_switch" => "invalid_target",
                                     "tuning_switch" => "invalid_setting",
@@ -2115,6 +2124,19 @@ mod tests {
 
         let metrics = call(&sock_path, serde_json::json!({"command": "metrics"})).await?;
         assert_eq!(metrics["code"], "not_running");
+        let query =
+            serde_json::json!({"command":"meters_catalog","prefix":"hub.rate_budget","limit":1});
+        let catalog = call(&sock_path, query).await?;
+        assert_eq!(
+            catalog["meter_catalog"]["entries"][0]["unit"],
+            "bits_per_second"
+        );
+        let bad = call(
+            &sock_path,
+            serde_json::json!({"command":"meters_catalog","limit":0}),
+        )
+        .await?;
+        assert_eq!(bad["code"], "invalid_limit");
 
         let view = call(&sock_path, serde_json::json!({"command":"tuning_get"})).await?;
         let tuning: local::TuningView = serde_json::from_value(view["tuning"].clone())?;

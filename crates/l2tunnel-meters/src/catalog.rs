@@ -115,6 +115,8 @@ pub enum Unit {
     Micros,
     /// Bytes per second.
     BytesPerSecond,
+    /// Bits per second, as negotiated by Hub peers.
+    BitsPerSecond,
     /// Enumerated code.
     Code,
 }
@@ -129,6 +131,7 @@ impl Unit {
             Self::Packets => "packets",
             Self::Micros => "us",
             Self::BytesPerSecond => "bytes_per_second",
+            Self::BitsPerSecond => "bits_per_second",
             Self::Code => "code",
         }
     }
@@ -961,6 +964,93 @@ pub const ROOTS: &[Root] = &[
             gauge("rtt_us", Unit::Micros),
         ])]
     ),
+    // Append Hub roots to preserve every existing v1 catalog cursor.
+    // "hub" describes pipeline frames and is deliberately outside {lane}.
+    root!(
+        "runtime.wire.hub",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Counters(&[
+            counter("sent_packets", Unit::Packets),
+            counter("sent_bytes", Unit::Bytes),
+            counter("received_packets", Unit::Packets),
+            counter("received_bytes", Unit::Bytes),
+        ])]
+    ),
+    root!(
+        "hub",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Directional(&[
+            counter("packets", Unit::Packets),
+            counter("bytes", Unit::Bytes),
+            counter("drops", Unit::Packets),
+        ])]
+    ),
+    root!(
+        "hub.rate_budget",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Counters(&[gauge("bps", Unit::BitsPerSecond)])]
+    ),
+    root!(
+        "hub.receive_rate_budget",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Counters(&[gauge("bps", Unit::BitsPerSecond)])]
+    ),
+    root!(
+        "hub.mtu",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Counters(&[
+            gauge("device", Unit::Bytes),
+            gauge("path", Unit::Bytes),
+        ])]
+    ),
+    root!(
+        "hub.record",
+        [],
+        "MCSR-11",
+        Recovery,
+        &[Block::Counters(&[gauge("epoch", Unit::Count)])]
+    ),
+    root!(
+        "hub.mux",
+        [],
+        "MCSR-11",
+        Mux,
+        &[Block::Counters(&[
+            gauge("tx_channels", Unit::Count),
+            gauge("rx_channels", Unit::Count),
+            counter("admitted_packets", Unit::Packets),
+        ])]
+    ),
+    root!(
+        "swift",
+        [],
+        "MCSR-11",
+        Recovery,
+        &[Block::Counters(&[gauge("rtt_us", Unit::Micros)])]
+    ),
+    root!(
+        "swift.fec",
+        [],
+        "MCSR-11",
+        Recovery,
+        &[Block::Counters(&[
+            counter("sources", Unit::Count),
+            counter("repairs", Unit::Count),
+            counter("retransmits", Unit::Count),
+            counter("recovered", Unit::Count),
+            counter("duplicates", Unit::Count),
+        ])]
+    ),
 ];
 
 /// One expanded catalog pattern.
@@ -1128,18 +1218,24 @@ pub fn lookup(path: &str) -> Option<&'static Descriptor> {
         .find(|descriptor| matches(&descriptor.pattern, path))
 }
 
-/// Patterns under a query prefix. A pattern is listed when some instance of
-/// it could lie under `prefix`.
-pub fn under(prefix: &str) -> impl Iterator<Item = &'static Descriptor> + '_ {
-    descriptors().iter().filter(move |descriptor| {
+impl Descriptor {
+    /// Whether an instance of this pattern could lie under the given prefix.
+    pub fn under(&self, prefix: &str) -> bool {
         if prefix.is_empty() {
             return true;
         }
-        let mut pattern = descriptor.pattern.split('.');
+        let mut pattern = self.pattern.split('.');
         prefix
             .split('.')
             .all(|segment| pattern.next().is_some_and(|p| segment_matches(p, segment)))
-    })
+    }
+}
+
+/// Patterns under a query prefix, in stable catalog order.
+pub fn under(prefix: &str) -> impl Iterator<Item = &'static Descriptor> + '_ {
+    descriptors()
+        .iter()
+        .filter(move |descriptor| descriptor.under(prefix))
 }
 
 #[cfg(test)]
@@ -1205,6 +1301,40 @@ mod tests {
         );
         assert!(lookup("runtime.static.replay.wait.queue_full.max_us").is_none());
         assert!(lookup("bp14.ingress.lane0.refusals").is_none());
+    }
+
+    #[test]
+    fn hub_meter_units_and_lane_boundaries() {
+        for (path, kind, unit) in [
+            ("runtime.wire.hub.sent_packets", Kind::Counter, "packets"),
+            ("runtime.wire.hub.received_bytes", Kind::Counter, "bytes"),
+            ("hub.rate_budget.bps", Kind::Gauge, "bits_per_second"),
+            (
+                "hub.receive_rate_budget.bps",
+                Kind::Gauge,
+                "bits_per_second",
+            ),
+            ("hub.rx.drops", Kind::Counter, "packets"),
+            ("hub.tx.bytes", Kind::Counter, "bytes"),
+            ("hub.mux.tx_channels", Kind::Gauge, "count"),
+            ("hub.mux.admitted_packets", Kind::Counter, "packets"),
+            ("hub.mtu.device", Kind::Gauge, "bytes"),
+            ("hub.record.epoch", Kind::Gauge, "count"),
+            ("swift.fec.duplicates", Kind::Counter, "count"),
+            ("swift.rtt_us", Kind::Gauge, "us"),
+        ] {
+            assert_eq!(
+                lookup(path).map(|d| (d.kind, d.unit.as_str())),
+                Some((kind, unit)),
+                "{path}"
+            );
+        }
+        assert_eq!(under("runtime.wire.hub").count(), 4);
+        assert_eq!(under("hub.tx").count(), 3);
+        assert_eq!(under("hub.rx").count(), 3);
+        assert!(lookup("runtime.wire.hub.accepted_bytes").is_none());
+        assert!(lookup("runtime.wire.lane0.received_bytes").is_none());
+        assert!(lookup("udp.socket.hub.socket_drops").is_none());
     }
 
     #[test]

@@ -159,17 +159,20 @@ mux.flow42.rx.bytes                                          = 1048576
 
 ### Values and kinds
 
-Every register is a u64. A static catalog gives each path pattern a kind and
-unit: `gauge`, `capacity`, `high_water`, `counter` or `duration_us`, plus
-histogram buckets. Counters and durations only grow within one session
-generation. A generation change restarts every series, so rates are the
-difference between two reads with the same session generation, which every
-reply carries.
+Every register holds a u64. The [static catalog](../../crates/l2tunnel-meters/src/catalog.rs)
+gives each pattern a kind (`gauge`, `capacity`, `high_water`, `counter`,
+`duration`, `bucket` or `state`) and a unit. Hub budgets use
+`bits_per_second`. The selected rates in `metrics` use bytes per second.
+The CLI and desktop [rate calculation](../../crates/l2tunnel-client-core/src/local/meters.rs)
+uses counters and durations from the same service, generation and side.
+It uses each register's page time. A decrease, a repeated timestamp or an
+unknown path leaves the rate unavailable. Gauges such as RTT, MTU and
+channel count have values only.
 
-An absent path means this profile does not report that meter. A catalog
-entry can also mark a meter as `unavailable` with a reason (for example
-provider-private Quinn queue occupancy), and such a meter is never reported
-as zero. This replaces today's `unreported` list.
+Absence means the profile does not report a register. A catalog entry
+can also mark a meter as `unavailable` with a reason, for example a
+provider-private Quinn queue. The `metrics.unreported` list separately
+identifies incomplete groups in the summary.
 
 ### Waits
 
@@ -191,17 +194,21 @@ instants, and the reply says so; it is not a global atomic snapshot.
 
 ## Local management API
 
-Two read-only actions are added beside `metrics`, following the versioning
-rule in [local operations](local-operations.md):
+[Local API v5](local-operations.md) exposes both read-only actions.
 
 | Action | Fields | Reply |
-|---|---|---|
-| `meters_read` | `side` (`local`/`remote`), `prefix`, optional `cursor`, `limit` (1..=256) | `meters{side, generation, sampled_ms, age_ms, entries[{path, value}], next?}`; codes `not_running`, `invalid_limit`, `invalid_prefix`, `invalid_cursor`, `busy`, `peer_timeout`, `peer_malformed`, `remote_unavailable` |
-| `meters_catalog` | `prefix`, optional `cursor`, `limit` (1..=256) | `meter_catalog{version, entries[{pattern, kind, unit, state, reason?}], next?}` |
+| --- | --- | --- |
+| `meters_read` | `side` (`local` or `remote`), `prefix`, optional last path, `limit` (1 through 256) | `meters` carries the side, generation, service time, optional age, ordered entries and optional next path. |
+| `meters_catalog` | `prefix`, optional pattern index, `limit` (1 through 256) | `meter_catalog` carries the version, entries with pattern, kind, unit, family, row, state and optional reason, and the next index when more entries match. |
 
-Replies stay within the existing local reply limit, so a large prefix pages
-through `cursor`. `metrics` keeps its schema but is computed from CSR paths;
-its `unreported` list then names the missing paths.
+The daemon and Android bridge serve the same catalog even without a
+live session. The Hub roots follow the existing v1 patterns, preserving
+their absolute indices. `runtime.wire.hub` covers exactly four frame
+counts and byte totals. Only Common uses `runtime.wire.{lane}`.
+The `hub.{dir}` pattern accepts `tx` and `rx` for inner traffic. The
+catalog also describes Hub rates, MTUs, epoch, MUX widths, admissions,
+RTT and Swift counts. A catalog match describes a possible measurement.
+Use `meters_read` to check availability in the running session.
 
 ## Common in-band remote read
 

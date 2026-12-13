@@ -835,7 +835,7 @@ fn meters_paging_rates_and_action_results_work() {
 
     let mut model = Model::default();
     model.attach("/run/x/api.sock");
-    let cmds = model.refresh_meters(MeterSide::Local, "flow_control".into(), None);
+    let cmds = model.refresh_meters(MeterSide::Local, "hub".into(), None);
     assert_eq!(cmds.len(), 1);
     assert!(model.meters_loading());
     let mut first = reply("ok", 7);
@@ -845,25 +845,25 @@ fn meters_paging_rates_and_action_results_work() {
         sampled_ms: 1_000,
         age_ms: Some(12),
         entries: vec![MeterEntry {
-            path: "flow_control.tx.accepted".into(),
+            path: "hub.tx.packets".into(),
             value: 100,
         }],
-        next: Some("flow_control.tx.accepted".into()),
+        next: Some("hub.tx.packets".into()),
     }));
     model.handle(Message::Query {
         attach: 1,
         query: Query::Meters {
             side: MeterSide::Local,
-            prefix: "flow_control".into(),
+            prefix: "hub".into(),
             cursor: None,
         },
         result: Ok(Box::new(first)),
     });
     assert_eq!(model.meters().map(|page| page.entries.len()), Some(1));
-    assert_eq!(model.meter_rate("flow_control.tx.accepted", 100), None);
+    assert_eq!(model.meter_rate("hub.tx.packets", 100), None);
 
     // Second read 2 seconds later yields per-second rate.
-    let _ = model.refresh_meters(MeterSide::Local, "flow_control".into(), None);
+    let _ = model.refresh_meters(MeterSide::Local, "hub".into(), None);
     let mut second = reply("ok", 7);
     second.meters = Some(Box::new(MeterPage {
         side: MeterSide::Local,
@@ -871,7 +871,7 @@ fn meters_paging_rates_and_action_results_work() {
         sampled_ms: 3_000,
         age_ms: Some(5),
         entries: vec![MeterEntry {
-            path: "flow_control.tx.accepted".into(),
+            path: "hub.tx.packets".into(),
             value: 150,
         }],
         next: None,
@@ -880,15 +880,50 @@ fn meters_paging_rates_and_action_results_work() {
         attach: 1,
         query: Query::Meters {
             side: MeterSide::Local,
-            prefix: "flow_control".into(),
+            prefix: "hub".into(),
             cursor: None,
         },
         result: Ok(Box::new(second)),
     });
-    assert_eq!(
-        model.meter_rate("flow_control.tx.accepted", 150),
-        Some(25.0)
+    assert_eq!(model.meter_rate("hub.tx.packets", 150), Some(25.0));
+
+    let page = |sampled_ms, generation, path: &str, value, next: Option<&str>| MeterPage {
+        side: MeterSide::Local,
+        generation,
+        sampled_ms,
+        age_ms: None,
+        entries: vec![MeterEntry {
+            path: path.into(),
+            value,
+        }],
+        next: next.map(str::to_owned),
+    };
+    let service = Some(ServiceId(7));
+    model.install_meter_page(
+        service,
+        None,
+        page(4000, 3, "hub.mtu.device", 1500, Some("hub.mtu.device")),
     );
+    model.install_meter_page(
+        service,
+        Some("hub.mtu.device"),
+        page(5000, 3, "hub.tx.packets", 200, None),
+    );
+    assert_eq!(model.meter_rate("hub.tx.packets", 200), Some(25.0));
+    model.install_meter_page(
+        service,
+        None,
+        page(6000, 3, "hub.mtu.device", 4096, Some("hub.mtu.device")),
+    );
+    assert_eq!(model.meter_rate("hub.mtu.device", 4096), None);
+    model.install_meter_page(
+        service,
+        Some("hub.mtu.device"),
+        page(7000, 4, "hub.tx.packets", 250, None),
+    );
+    assert!(model.meters_error().is_some());
+    assert_eq!(model.meters().map(|p| p.entries.len()), Some(1));
+    assert_eq!(model.meter_rate("hub.tx.packets", 250), None);
 
     // Action refusal is exposed for modals to stay open and display inline.
     let mut refused = OperationReply::code(false, "invalid_profile", Some(ServiceId(7)));

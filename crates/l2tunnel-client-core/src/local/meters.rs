@@ -53,6 +53,51 @@ pub struct MeterPage {
     pub next: Option<String>,
 }
 
+/// One register with the identity and time of its own page. Successive
+/// pages of a single read can be sampled at different times.
+#[derive(Clone, Copy, Debug)]
+pub struct MeterReading {
+    service: Option<super::ServiceId>,
+    side: MeterSide,
+    generation: u64,
+    sampled_ms: u64,
+    /// The reported value, including measured zeroes.
+    pub value: u64,
+}
+
+impl MeterReading {
+    /// Bind the register to the service and session that produced it.
+    pub fn new(service: Option<super::ServiceId>, page: &MeterPage, value: u64) -> Self {
+        Self {
+            service,
+            side: page.side,
+            generation: page.generation,
+            sampled_ms: page.sampled_ms,
+            value,
+        }
+    }
+
+    /// Difference across one advancing series. Missing or reset counters
+    /// do not provide a rate interval.
+    pub fn rate_since(self, path: &str, previous: Self) -> Option<f64> {
+        use l2tunnel_meters::catalog::{Kind, lookup};
+        if self.service != previous.service
+            || self.side != previous.side
+            || self.generation != previous.generation
+            || self.sampled_ms <= previous.sampled_ms
+        {
+            return None;
+        }
+        let delta = self.value.checked_sub(previous.value)?;
+        match lookup(path)?.kind {
+            Kind::Counter | Kind::Duration => {
+                Some(delta as f64 * 1000.0 / (self.sampled_ms - previous.sampled_ms) as f64)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One catalog pattern.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +130,44 @@ pub struct MeterCatalogPage {
     /// Cursor (the next pattern index) when more patterns match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u32>,
+}
+
+impl MeterCatalogPage {
+    /// Select one page by absolute pattern index. The service and Android
+    /// bridge can both serve the static catalog without a live session.
+    pub fn read(prefix: &str, cursor: Option<u32>, limit: u16) -> Result<Self, &'static str> {
+        if limit == 0 || limit > METER_PAGE_LIMIT {
+            return Err("invalid_limit");
+        }
+        if l2tunnel_meters::path::validate_prefix(prefix).is_err() {
+            return Err("invalid_prefix");
+        }
+        let start = cursor.unwrap_or(0) as usize;
+        let mut entries = Vec::new();
+        let mut bytes = 0_usize;
+        let mut next = None;
+        for (index, descriptor) in l2tunnel_meters::catalog::descriptors()
+            .iter()
+            .enumerate()
+            .skip(start)
+        {
+            if !descriptor.under(prefix) {
+                continue;
+            }
+            let cost = descriptor.pattern.len() + 160;
+            if entries.len() == usize::from(limit) || bytes + cost > METER_PAGE_BYTES {
+                next = u32::try_from(index).ok();
+                break;
+            }
+            bytes += cost;
+            entries.push(MeterDescriptor::of(descriptor));
+        }
+        Ok(MeterCatalogPage {
+            version: l2tunnel_meters::catalog::VERSION,
+            entries,
+            next,
+        })
+    }
 }
 
 impl MeterDescriptor {
@@ -133,6 +216,88 @@ pub fn check_request(prefix: &str, cursor: Option<&str>, limit: u16) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hub_meter_catalog_walk_preserves_absolute_cursors() -> Result<(), &'static str> {
+        let all = l2tunnel_meters::catalog::descriptors();
+        for prefix in [
+            "",
+            "hub",
+            "hub.rx",
+            "runtime.wire.hub",
+            "runtime.wire.lane0",
+            "swift.fec",
+            "unknown",
+        ] {
+            let mut cursor = None;
+            let mut actual = Vec::new();
+            loop {
+                let page = MeterCatalogPage::read(prefix, cursor, 2)?;
+                assert!(page.entries.len() <= 2);
+                actual.extend(page.entries);
+                let Some(next) = page.next else { break };
+                assert!(next > cursor.unwrap_or(0));
+                assert!(all[next as usize].under(prefix));
+                cursor = Some(next);
+            }
+            let expected = l2tunnel_meters::catalog::under(prefix)
+                .map(MeterDescriptor::of)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{prefix}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hub_meter_rates_require_an_advancing_counter_in_one_series() {
+        use crate::local::ServiceId;
+        let before = MeterReading {
+            service: Some(ServiceId(8)),
+            side: MeterSide::Remote,
+            generation: 3,
+            sampled_ms: 1000,
+            value: 10,
+        };
+        let after = MeterReading {
+            sampled_ms: 2600,
+            value: 42,
+            ..before
+        };
+        let path = "hub.tx.packets";
+        assert_eq!(after.rate_since(path, before), Some(20.0));
+        for name in [
+            "hub.rate_budget.bps",
+            "hub.mtu.device",
+            "swift.rtt_us",
+            "unknown",
+        ] {
+            assert_eq!(after.rate_since(name, before), None);
+        }
+        for stale in [
+            MeterReading {
+                side: MeterSide::Local,
+                ..before
+            },
+            MeterReading {
+                service: Some(ServiceId(9)),
+                ..before
+            },
+            MeterReading {
+                generation: 2,
+                ..before
+            },
+            MeterReading {
+                sampled_ms: 2600,
+                ..before
+            },
+            MeterReading {
+                value: 43,
+                ..before
+            },
+        ] {
+            assert_eq!(after.rate_since(path, stale), None);
+        }
+    }
 
     #[test]
     fn requests_are_checked() {

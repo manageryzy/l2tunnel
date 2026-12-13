@@ -26,6 +26,7 @@ fn registers(m: &HubPeerMetrics, scope: Scope) -> Option<Table> {
     let mut table = Table::new(Limits::for_entries(48, 48)).ok()?;
     let mut put = |name, value| table.put_str(name, value).ok();
     if let Scope::Client { elapsed_us, .. } | Scope::Server { elapsed_us } = scope {
+        put("meta.version", l2tunnel_meters::catalog::VERSION)?;
         put("meta.sampled_us", elapsed_us)?;
     }
     if let Scope::Client {
@@ -293,6 +294,10 @@ mod tests {
             swift_duplicates: 23,
             record_epoch: 4,
             tx_mux_channels: 2,
+            rx_mux_channels: 4,
+            device_mtu: 1500,
+            path_mtu: 1400,
+            rtt_micros: 42,
             ..Default::default()
         };
         let local = build_hub_meter_table(&m, 0, 2, 51);
@@ -307,6 +312,9 @@ mod tests {
             assert!(t.matching("runtime.device", None).next().is_none());
         }
         for t in [&local, &server, &remote] {
+            for (path, _) in t.matching("", None) {
+                assert!(l2tunnel_meters::catalog::lookup(path).is_some(), "{path}");
+            }
             assert_eq!(t.get("runtime.wire.hub.received_bytes"), Some(99));
             assert_eq!(t.get("hub.tx.drops"), Some(3));
             assert_eq!(t.get("hub.rx.drops"), Some(2));

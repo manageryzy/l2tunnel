@@ -1,8 +1,9 @@
 //! `meters read|catalog|watch`: the meter CSR over the local API
 //! (`docs/modules/meter-csr.md`, MCSR-11).
 use super::{Exit, Output, Usage, exchange, note, refused, unavailable as failed, usage};
-use crate::local::{METER_PAGE_LIMIT, MeterEntry, MeterPage, MeterSide, OperationAction};
-use l2tunnel_meters::catalog::{self, Kind};
+use crate::local::{
+    METER_PAGE_LIMIT, MeterPage, MeterReading, MeterSide, OperationAction, ServiceId,
+};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -137,6 +138,9 @@ fn header(out: &mut dyn Write, page: &MeterPage) -> std::io::Result<()> {
     )
 }
 
+type Readings = BTreeMap<String, MeterReading>;
+type Series = (Option<ServiceId>, u64);
+
 /// Every page under `prefix`; `Err` is the exit already reported.
 async fn read_all(
     socket: &PathBuf,
@@ -146,10 +150,10 @@ async fn read_all(
     limit: u16,
     all: bool,
     print: bool,
-) -> Result<(u64, Vec<MeterEntry>), Exit> {
+) -> Result<(Series, Readings), Exit> {
     let mut cursor: Option<String> = None;
-    let mut entries = Vec::new();
-    let mut generation = None;
+    let mut entries = Readings::new();
+    let mut identity = None;
     for _ in 0..PAGE_BOUND {
         let action = OperationAction::MetersRead {
             side,
@@ -166,12 +170,13 @@ async fn read_all(
             note("service replied without meters");
             return Err(Exit::Failed);
         };
-        if generation.is_some_and(|value| value != page.generation) {
-            note("the session generation changed while paging; read again");
+        let series = (reply.service, page.generation);
+        if page.side != side || identity.is_some_and(|value| value != series) {
+            note("The service, session or meter side changed while paging. Read again.");
             return Err(Exit::Failed);
         }
-        let first = generation.is_none();
-        generation = Some(page.generation);
+        let first = identity.is_none();
+        identity = Some(series);
         if print {
             output.reply(&reply, |out| {
                 if first {
@@ -188,16 +193,23 @@ async fn read_all(
             note("service returned a non-advancing cursor");
             return Err(Exit::Failed);
         }
-        entries.extend(page.entries.iter().cloned());
+        if !print {
+            entries.extend(page.entries.iter().map(|entry| {
+                (
+                    entry.path.clone(),
+                    MeterReading::new(reply.service, page, entry.value),
+                )
+            }));
+        }
         match (&page.next, all) {
             (Some(next), true) => cursor = Some(next.clone()),
             (Some(next), false) => {
                 if print {
                     note(format!("more registers follow {next}; add --all"));
                 }
-                return Ok((page.generation, entries));
+                return Ok((series, entries));
             }
-            (None, _) => return Ok((page.generation, entries)),
+            (None, _) => return Ok((series, entries)),
         }
     }
     note("page bound reached");
@@ -257,29 +269,24 @@ async fn catalog(socket: &PathBuf, output: &Output, prefix: String, limit: u16, 
 /// One watch line per register or wait block. Counters and durations show
 /// per-second rates against the previous read of the same generation;
 /// histograms show p50/p99 of the waits completed in the interval.
-pub(super) fn watch_lines(
-    previous: Option<&BTreeMap<String, u64>>,
-    current: &BTreeMap<String, u64>,
-    seconds: f64,
-) -> Vec<String> {
+pub(super) fn watch_lines(previous: Option<&Readings>, current: &Readings) -> Vec<String> {
     let mut lines = Vec::new();
     let mut histograms: BTreeMap<&str, [u64; l2tunnel_meters::wait::BUCKETS]> = BTreeMap::new();
-    for (path, value) in current {
+    for (path, reading) in current {
+        let value = reading.value;
         if let Some((base, bucket)) = path.rsplit_once(".hist.b")
             && let Ok(index) = bucket.parse::<usize>()
             && index < l2tunnel_meters::wait::BUCKETS
         {
-            let before = previous.and_then(|map| map.get(path)).copied().unwrap_or(0);
+            let before = previous
+                .and_then(|map| map.get(path))
+                .map_or(0, |r| r.value);
             histograms.entry(base).or_default()[index] = value.saturating_sub(before);
             continue;
         }
-        let kind = catalog::lookup(path).map(|descriptor| descriptor.kind);
-        match (kind, previous.and_then(|map| map.get(path))) {
-            (Some(Kind::Counter | Kind::Duration), Some(before)) if seconds > 0.0 => {
-                let rate = value.saturating_sub(*before) as f64 / seconds;
-                lines.push(format!("{path} = {value} ({rate:.1}/s)"));
-            }
-            _ => lines.push(format!("{path} = {value}")),
+        match previous.and_then(|map| reading.rate_since(path, *map.get(path)?)) {
+            Some(rate) => lines.push(format!("{path} = {value} ({rate:.1}/s)")),
+            None => lines.push(format!("{path} = {value}")),
         }
     }
     for (base, counts) in histograms {
@@ -326,11 +333,11 @@ async fn run(socket: &PathBuf, output: &Output, query: Query) -> Exit {
             interval,
             count,
         } => {
-            let mut previous: Option<(u64, BTreeMap<String, u64>)> = None;
+            let mut previous: Option<(Series, Readings)> = None;
             let mut taken = 0_u64;
             loop {
                 // Boxed: these futures nest the exchange future.
-                let (generation, entries) = match Box::pin(read_all(
+                let (series, current) = match Box::pin(read_all(
                     socket,
                     output,
                     side,
@@ -344,22 +351,19 @@ async fn run(socket: &PathBuf, output: &Output, query: Query) -> Exit {
                     Ok(value) => value,
                     Err(exit) => return exit,
                 };
-                let current: BTreeMap<String, u64> = entries
-                    .into_iter()
-                    .map(|entry| (entry.path, entry.value))
-                    .collect();
+                let (_, generation) = series;
                 if !output.json {
                     let before = previous
                         .as_ref()
-                        .filter(|(value, _)| *value == generation)
+                        .filter(|(value, _)| *value == series)
                         .map(|(_, map)| map);
                     let mut out = std::io::stdout().lock();
                     let _written = writeln!(out, "— {} generation {generation}", side_name(side));
-                    for line in watch_lines(before, &current, interval as f64) {
+                    for line in watch_lines(before, &current) {
                         let _written = writeln!(out, "{line}");
                     }
                 }
-                previous = Some((generation, current));
+                previous = Some((series, current));
                 taken += 1;
                 if count.is_some_and(|count| taken >= count) {
                     return Exit::Completed;
@@ -428,13 +432,35 @@ mod tests {
         now.insert(format!("{base}.occupancy_bytes"), 50);
         now.insert(format!("{base}.wait.queue_full.hist.b03"), 6);
         now.insert(format!("{base}.wait.queue_full.hist.b10"), 1);
-        let lines = watch_lines(Some(&before), &now, 2.0);
+        before.insert("runtime.wire.hub.sent_bytes".into(), 12);
+        now.insert("runtime.wire.hub.sent_bytes".into(), 112);
+        before.insert("hub.mtu.device".into(), 1500);
+        now.insert("hub.mtu.device".into(), 4096);
+        let readings = |values: BTreeMap<String, u64>, sampled_ms| {
+            let page = MeterPage {
+                side: MeterSide::Local,
+                generation: 1,
+                sampled_ms,
+                age_ms: None,
+                entries: Vec::new(),
+                next: None,
+            };
+            values
+                .into_iter()
+                .map(|(path, value)| (path, MeterReading::new(None, &page, value)))
+                .collect::<Readings>()
+        };
+        let before = readings(before, 1000);
+        let now = readings(now, 3000);
+        let lines = watch_lines(Some(&before), &now);
+        assert!(lines.contains(&"runtime.wire.hub.sent_bytes = 112 (50.0/s)".to_owned()));
+        assert!(lines.contains(&"hub.mtu.device = 4096".to_owned()));
         assert!(lines.contains(&format!("{base}.refusals = 30 (10.0/s)")));
         assert!(lines.contains(&format!("{base}.occupancy_bytes = 50")));
         assert!(lines.contains(&format!(
             "{base}.wait.queue_full waits: p50 ≤ 15 µs, p99 ≤ 2047 µs"
         )));
-        let first = watch_lines(None, &now, 2.0);
+        let first = watch_lines(None, &now);
         assert!(first.contains(&format!("{base}.refusals = 30")));
     }
 }

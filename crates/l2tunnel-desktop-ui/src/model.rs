@@ -7,9 +7,10 @@ use l2tunnel_client_core::local::keys::KeyReference;
 use l2tunnel_client_core::local::tunnel_test::{TestRequest, TestState};
 use l2tunnel_client_core::local::{
     CarrierSwitchView, DeviceChange, DeviceState, EventBody, EventState, Feature, MeterPage,
-    MeterSide, Metrics, OperationReply, OperationResult, OperationState, ProfileChange,
-    ProfileEntry, ProfileSummary, RouteChange, RouteState, ServiceId, ServiceInfo, ServiceStatus,
-    SessionState, SocksFlows, SocksSettings, SocksStatus, TerminalState, TuningSetting, TuningView,
+    MeterReading, MeterSide, Metrics, OperationReply, OperationResult, OperationState,
+    ProfileChange, ProfileEntry, ProfileSummary, RouteChange, RouteState, ServiceId, ServiceInfo,
+    ServiceStatus, SessionState, SocksFlows, SocksSettings, SocksStatus, TerminalState,
+    TuningSetting, TuningView,
 };
 use l2tunnel_client_core::secure_udp::common_status::CanonicalConfiguration;
 use std::collections::{BTreeMap, VecDeque};
@@ -465,7 +466,8 @@ pub struct Model {
     carrier_switch_error: Option<String>,
     /// Latest CSR meter page, previous snapshot for rates, and error state.
     meters: Option<MeterPage>,
-    meters_prev: Option<(MeterSide, u64, u64, BTreeMap<String, u64>)>,
+    meter_rates: BTreeMap<String, (MeterReading, Option<f64>)>,
+    meters_prev: BTreeMap<String, MeterReading>,
     meters_request: Option<(MeterSide, String)>,
     meters_error: Option<String>,
     /// Last action completion result so modal forms know whether to close or show an error.
@@ -651,7 +653,8 @@ impl Model {
         self.rate_budget_busy = false;
         self.rate_budget_error = None;
         self.meters = None;
-        self.meters_prev = None;
+        self.meter_rates.clear();
+        self.meters_prev.clear();
         self.meters_request = None;
         self.meters_error = None;
         self.socks = None;
@@ -796,7 +799,8 @@ impl Model {
         }
         if self.meters_request.as_ref() != Some(&(side, prefix.clone())) {
             self.meters = None;
-            self.meters_prev = None;
+            self.meter_rates.clear();
+            self.meters_prev.clear();
             self.meters_error = None;
         }
         self.meters_request = Some((side, prefix.clone()));
@@ -823,18 +827,53 @@ impl Model {
     /// Per-second rate of register `path` against the previous snapshot of the
     /// same side and session generation, when monotonically advancing.
     pub fn meter_rate(&self, path: &str, value: u64) -> Option<f64> {
-        let current = self.meters.as_ref()?;
-        let (side, generation, prev_ms, prev_map) = self.meters_prev.as_ref()?;
-        if *side != current.side
-            || *generation != current.generation
-            || current.sampled_ms <= *prev_ms
-        {
-            return None;
+        self.meter_rates
+            .get(path)
+            .filter(|(sample, _)| sample.value == value)?
+            .1
+    }
+
+    fn install_meter_page(
+        &mut self,
+        service: Option<ServiceId>,
+        cursor: Option<&str>,
+        page: MeterPage,
+    ) {
+        if let Some(cursor) = cursor {
+            if !self.meters.as_ref().is_some_and(|prior| {
+                prior.next.as_deref() == Some(cursor)
+                    && prior.side == page.side
+                    && prior.generation == page.generation
+            }) || page.next.as_deref().is_some_and(|next| next <= cursor)
+            {
+                self.meters_error =
+                    Some("Session or cursor changed. Read from the first page.".into());
+                return;
+            }
+        } else {
+            self.meters_prev = std::mem::take(&mut self.meter_rates)
+                .into_iter()
+                .map(|(path, (sample, _))| (path, sample))
+                .collect();
+            self.meters = None;
         }
-        let before = prev_map.get(path)?;
-        let delta = value.checked_sub(*before)?;
-        let seconds = (current.sampled_ms - *prev_ms) as f64 / 1000.0;
-        (seconds > 0.0).then_some(delta as f64 / seconds)
+        self.meters_error = None;
+        for entry in &page.entries {
+            let current = MeterReading::new(service, &page, entry.value);
+            let rate = self
+                .meters_prev
+                .get(&entry.path)
+                .and_then(|old| current.rate_since(&entry.path, *old));
+            self.meter_rates.insert(entry.path.clone(), (current, rate));
+        }
+        if let Some(existing) = &mut self.meters {
+            existing.entries.extend(page.entries);
+            existing.next = page.next;
+            existing.sampled_ms = page.sampled_ms;
+            existing.age_ms = page.age_ms;
+        } else {
+            self.meters = Some(page);
+        }
     }
     /// Consume the latest completion result for `action`, if it matches.
     pub fn take_action_result(&mut self, action: Action) -> Option<Result<String, String>> {
@@ -1349,6 +1388,12 @@ impl Model {
                             .status
                             .as_ref()
                             .map(|status| (status.phase.clone(), status.generation));
+                        if restarted {
+                            self.meters = None;
+                            self.meter_rates.clear();
+                            self.meters_prev.clear();
+                            self.metrics = None;
+                        }
                         if restarted || previous_state != next_state {
                             need_info = true;
                         }
@@ -1527,36 +1572,19 @@ impl Model {
                             if reply.ok
                                 && let Some(page) = reply.meters
                             {
-                                let page = *page;
-                                self.meters_error = None;
-                                if cursor.is_some()
-                                    && let Some(existing) = &mut self.meters
-                                    && existing.side == page.side
-                                    && existing.generation == page.generation
+                                if page.side == side
+                                    && (self.service.is_none() || reply.service == self.service)
                                 {
-                                    existing.entries.extend(page.entries);
-                                    existing.next = page.next;
-                                    existing.sampled_ms = page.sampled_ms;
-                                    existing.age_ms = page.age_ms;
+                                    self.install_meter_page(
+                                        reply.service,
+                                        cursor.as_deref(),
+                                        *page,
+                                    );
                                 } else {
-                                    if let Some(previous) = &self.meters
-                                        && previous.side == page.side
-                                        && previous.generation == page.generation
-                                        && page.sampled_ms > previous.sampled_ms
-                                    {
-                                        let snapshot = previous
-                                            .entries
-                                            .iter()
-                                            .map(|entry| (entry.path.clone(), entry.value))
-                                            .collect();
-                                        self.meters_prev = Some((
-                                            previous.side,
-                                            previous.generation,
-                                            previous.sampled_ms,
-                                            snapshot,
-                                        ));
-                                    }
-                                    self.meters = Some(page);
+                                    self.meters_error = Some(
+                                        "Service or meter side changed. Refresh the session."
+                                            .into(),
+                                    );
                                 }
                             } else if !reply.ok {
                                 self.meters_error = Some(match reply.code.as_str() {
