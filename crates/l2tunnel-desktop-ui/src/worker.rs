@@ -369,11 +369,21 @@ async fn act(
             .await
         }
         (Action::Tune, Some(Payload::Tune(setting))) => {
-            client::submit(path, None, |request_key| OperationAction::TuningSwitch {
+            let result = client::submit(path, None, |request_key| OperationAction::TuningSwitch {
                 request_key,
-                setting,
+                setting: setting.clone(),
             })
-            .await
+            .await;
+            if let Ok(Submitted { reply, .. }) = &result
+                && reply.ok
+                && reply.operation.is_none()
+                && !reply.confirms_hub_tuning(&setting)
+            {
+                return ActionOutcome::Failed(
+                    "tuning outcome unknown. Refresh the current setting".into(),
+                );
+            }
+            result
         }
         (Action::Device, Some(Payload::Device(change))) => {
             client::submit(path, None, |request_key| OperationAction::Device {

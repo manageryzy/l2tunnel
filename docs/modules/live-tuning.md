@@ -10,6 +10,34 @@ Packed catalog entries, and authenticated live speed-budget tuning
 caps (1 Mbit/s..=10 Gbit/s), pacing bursts, credit ceilings, and runtime work
 batches live on both peers without reconnecting.
 
+## Client controls
+
+The [v5 daemon](local-operations.md) accepts the same setting from
+`l2tunnelctl tune set` and the desktop Connection page. Android uses the
+same fields with its local service. Both graphical clients stage edits,
+enable Apply for an exact alternative in `entries` and show the observed
+setting separately. A missing combination requires another selection.
+
+* Common P2P advertises the active record family's catalog choices. Manual
+  plans can still switch when `live` is false. Acceptance starts a keyed
+  operation. Watch that operation for completion.
+* Hub clients advertise presets that fit the negotiated lanes. The daemon
+  returns the peer-confirmed setting inline. The CLI checks that the Hub
+  client reports the requested repair and both MTUs. A missing or mismatched
+  confirmation leaves the outcome unknown. Check `tune show` before retrying.
+  See [paired update limits](multi-client-hub.md#hub-v2-transition-limits).
+* Speed budgets use bytes/s in both directions at the local API. Hub
+  status uses bits/s. Editing one direction preserves the exact other
+  rate when representable. Desktop requires two whole-byte rates. Android
+  requires an explicit preset for a missing or unrepresentable direction.
+  Unequal Hub budgets require directional support on every configured lane.
+  A requested cap is neither a throughput measurement nor a guarantee of
+  the effective cap.
+
+The qualification receipts above cover Common. The [client regression
+evidence](../common-hub-migration-evidence.md#live-settings-across-clients-2026-12-13)
+describes the scope of the later Hub and UI checks.
+
 ## Owner request (2026-11-24)
 
 "our hot protocol switch are configured static, but a want detiled control

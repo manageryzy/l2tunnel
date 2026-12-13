@@ -950,6 +950,141 @@ fn socks5_panel_refresh_apply_and_statistics_meters_and_export_clicks() -> Resul
     Ok(())
 }
 
+fn observe(model: &mut Model, snapshot: local::Snapshot) -> Result<(), String> {
+    let mut status = model.status().cloned().ok_or("missing status")?;
+    status.observation = Some(snapshot);
+    let mut reply = base_reply(7);
+    reply.status = Some(status);
+    let _ = model.handle(Message::Status {
+        attach: 1,
+        start_follower: false,
+        result: Ok(Box::new(reply)),
+    });
+    Ok(())
+}
+
+fn hub_snapshot(role: &str) -> Result<local::Snapshot, String> {
+    let mut snap = crate::fixture::snapshot(1, [0x42; 32], Some(1))
+        .map_err(|e| format!("fixture snapshot: {e}"))?;
+    snap.common = None;
+    snap.hub = Some(
+        serde_json::from_value(serde_json::json!({
+            "role": role, "carrier": "udp", "layer": "tun", "local": "tun0", "peer": "office",
+            "record_epoch": 1, "fec": "off", "device_mtu": 1500, "path_mtu": 1400,
+            "rate_budget_bps": 100_000_000, "receive_rate_budget_bps": 60_345_680
+        }))
+        .map_err(|e| e.to_string())?,
+    );
+    Ok(snap)
+}
+
+#[test]
+fn hub_tuning_discards_superseded_reads_and_handles_a_single_alternative() -> Result<(), String> {
+    let mut harness = HeadlessHarness::new();
+    let mut model = online_model("connected", Some("office"));
+    let server = hub_snapshot("hub-server")?;
+    assert_eq!(server.wire_budget_bytes(), None);
+    observe(&mut model, server)?;
+    assert!(model.refresh_tuning().is_empty());
+    let mut snapshot = hub_snapshot("hub-client")?;
+    let mut fractional = snapshot.clone();
+    fractional
+        .hub
+        .as_mut()
+        .ok_or("missing hub")?
+        .rate_budget_bps = 1_000_001;
+    assert_eq!(fractional.wire_budget_bytes(), None);
+    observe(&mut model, snapshot.clone())?;
+    assert_eq!(model.refresh_tuning().len(), 1);
+    // MTU changes need not change the Hub generation or record epoch.
+    snapshot.hub.as_mut().ok_or("missing hub")?.device_mtu = 4096;
+    observe(&mut model, snapshot)?;
+    assert!(model.refresh_tuning().is_empty());
+    let next = model.handle(Message::Query {
+        attach: 1,
+        query: Query::Tuning,
+        result: Err("obsolete failure".into()),
+    });
+    assert!(model.tuning_error().is_none());
+    assert!(next.iter().any(|cmd| matches!(
+        cmd,
+        Command::Query {
+            query: Query::Tuning,
+            ..
+        }
+    )));
+    let current = local::TuningSetting {
+        repair: "off".into(),
+        device_mtu: 4096,
+        path_mtu: 1400,
+    };
+    let target = local::TuningSetting {
+        repair: "1/8".into(),
+        ..current.clone()
+    };
+    let mut reply = base_reply(7);
+    reply.tuning = Some(Box::new(local::TuningView {
+        live: true,
+        current: Some(current),
+        repair: vec!["1/8".into()],
+        device_mtu: vec![4096],
+        path_mtu: vec![1400],
+        entries: vec![target.clone()],
+        device: None,
+    }));
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::Tuning,
+        result: Ok(Box::new(reply)),
+    });
+    let mut state = UiState::default();
+    let _ = harness.click_button("Off (ARQ only)", &mut model, &mut state, Page::Connection)?;
+    let commands =
+        harness.click_button("Apply tuning", &mut model, &mut state, Page::Connection)?;
+    assert!(commands.iter().any(|cmd| matches!(cmd,
+        Command::Act { action: Action::Tune, payload: Some(Payload::Tune(setting)), .. } if *setting == target
+    )));
+    observe(&mut model, hub_snapshot("hub-server")?)?;
+    assert!(model.tuning().is_none());
+    Ok(())
+}
+
+#[test]
+fn editing_one_rate_preserves_the_other_exactly() -> Result<(), String> {
+    let mut snap = crate::fixture::snapshot(1, [0x42; 32], Some(1))
+        .map_err(|e| format!("fixture snapshot: {e}"))?;
+    let common = snap.common.as_mut().ok_or("missing common")?;
+    common.send_rate = Some(12_500_000);
+    common.receive_rate = Some(7_543_210);
+    for snapshot in [snap, hub_snapshot("hub-client")?] {
+        let mut harness = HeadlessHarness::new();
+        let mut model = online_model("connected", Some("office"));
+        observe(&mut model, snapshot)?;
+        let mut state = UiState::default();
+        state.tune.session = model.session_key();
+        state.tune.upload_mbps = Some(200);
+        let commands =
+            harness.click_button("Apply budget", &mut model, &mut state, Page::Connection)?;
+        assert!(
+            commands.iter().any(|c| matches!(
+                c,
+                Command::Query {
+                    query: Query::RateBudgetSet {
+                        send_rate: 25_000_000,
+                        receive_rate: 7_543_210
+                    },
+                    ..
+                }
+            )),
+            "unexpected budget {commands:?}"
+        );
+        assert!(model.rate_budget_busy());
+        let _ = model.attach("/run/other/api.sock");
+        assert!(!model.rate_budget_busy());
+    }
+    Ok(())
+}
+
 #[test]
 fn connection_live_carrier_switch_tuning_speed_budget_and_catalog_hot_switch_clicks()
 -> Result<(), String> {
@@ -1021,6 +1156,7 @@ fn connection_live_carrier_switch_tuning_speed_budget_and_catalog_hot_switch_cli
     });
 
     // Populate live tuning choices (FEC off / 1/8, device MTU 1500, path MTU 1500 / 1300).
+    let _ = model.refresh_tuning();
     let cur_setting = local::TuningSetting {
         repair: "off".into(),
         device_mtu: 1500,

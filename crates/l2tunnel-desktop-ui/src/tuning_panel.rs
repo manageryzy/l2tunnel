@@ -3,13 +3,14 @@
 //! the path MTU of the running session. The service lists what the
 //! session's authenticated catalog allows and resolves the chosen setting;
 //! this panel never builds catalog entries itself.
-use crate::model::{Command, Model};
+use crate::model::{Command, Model, TuningKey};
 use eframe::egui;
 use l2tunnel_client_core::local::{TuningSetting, TuningView};
 
 /// The setting being edited, before Apply.
 #[derive(Clone, Debug, Default)]
 pub struct TuneForm {
+    pub(crate) session: Option<TuningKey>,
     /// Chosen setting; `None` shows the current one.
     pub chosen: Option<TuningSetting>,
     /// Last repair rate chosen, restored when FEC is turned back on.
@@ -67,9 +68,16 @@ pub fn show(
     form: &mut TuneForm,
     connected: bool,
 ) -> Vec<Command> {
+    let session = model.session_key();
+    if form.session != session {
+        *form = TuneForm {
+            session,
+            ..TuneForm::default()
+        };
+    }
     let mut commands = model.refresh_tuning();
     ui.add_space(4.0);
-    let Some(view) = model.tuning().cloned() else {
+    let Some(mut view) = model.tuning().cloned() else {
         if !connected {
             ui.weak("Connect first; tuning choices come from the running session.");
         } else if let Some(error) = model.tuning_error().map(str::to_owned) {
@@ -103,6 +111,17 @@ pub fn show(
         commands.extend(speed_budget(ui, model, form, connected));
         return commands;
     };
+    // A negotiated setting can be outside the suggested presets. Include
+    // it in the controls for Reset without adding a reachable target.
+    if !view.repair.contains(&current.repair) {
+        view.repair.push(current.repair.clone());
+    }
+    if !view.device_mtu.contains(&current.device_mtu) {
+        view.device_mtu.push(current.device_mtu);
+    }
+    if !view.path_mtu.contains(&current.path_mtu) {
+        view.path_mtu.push(current.path_mtu);
+    }
     if form.chosen.as_ref() == Some(&current) {
         form.chosen = None;
     }
@@ -129,25 +148,25 @@ pub fn show(
                             "off".to_owned()
                         };
                     }
+                }
+                if fec && rates.len() > 1 {
+                    egui::ComboBox::from_id_salt("tuning-repair")
+                        .selected_text(words(&chosen.repair))
+                        .show_ui(ui, |ui| {
+                            for rate in &rates {
+                                if ui
+                                    .selectable_label(chosen.repair == *rate, words(rate))
+                                    .clicked()
+                                {
+                                    edited = true;
+                                    chosen.repair = (*rate).to_owned();
+                                    form.rate = Some((*rate).to_owned());
+                                }
+                            }
+                        });
+                } else if can_toggle {
                     if fec {
-                        if rates.len() > 1 {
-                            egui::ComboBox::from_id_salt("tuning-repair")
-                                .selected_text(words(&chosen.repair))
-                                .show_ui(ui, |ui| {
-                                    for rate in &rates {
-                                        if ui
-                                            .selectable_label(chosen.repair == *rate, words(rate))
-                                            .clicked()
-                                        {
-                                            edited = true;
-                                            chosen.repair = (*rate).to_owned();
-                                            form.rate = Some((*rate).to_owned());
-                                        }
-                                    }
-                                });
-                        } else {
-                            ui.weak(format!("· {}", words(&chosen.repair)));
-                        }
+                        ui.weak(format!("· {}", words(&chosen.repair)));
                     }
                 } else {
                     ui.label(words(&chosen.repair));
@@ -238,7 +257,7 @@ pub fn show(
     let changed = chosen != current;
     form.chosen = changed.then(|| chosen.clone());
     let ok = reachable(&view, &chosen);
-    if view.entries.len() > 1 {
+    if view.entries.iter().any(|entry| entry != &current) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let ready = connected && !model.busy() && changed && ok;
@@ -272,8 +291,9 @@ pub fn show(
     commands
 }
 
-/// Interactive live speed-budget controls (Upload & Download wire caps in Mbit/s),
-/// applied to both peers over the authenticated control channel.
+const BYTES_PER_MBIT: u64 = 125_000;
+
+/// Edit directional wire caps. The peer still checks negotiated support.
 fn speed_budget(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -281,36 +301,34 @@ fn speed_budget(
     connected: bool,
 ) -> Vec<Command> {
     let mut commands = Vec::new();
-    let Some(common) = model
-        .status()
-        .and_then(|s| s.observation.as_ref())
-        .and_then(|o| o.common.as_ref())
-    else {
+    let Some(snapshot) = model.status().and_then(|s| s.observation.as_ref()) else {
         return commands;
     };
-    let (Some(cur_send_bps), Some(cur_recv_bps)) = (common.send_rate, common.receive_rate) else {
+    let Some((send, receive)) = snapshot.wire_budget_bytes() else {
+        if snapshot
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.role == "hub-client")
+        {
+            ui.weak("Live budget editing requires two negotiated rates in whole bytes/s.");
+        }
         return commands;
     };
-    let credit = common.credit;
-    let to_mbps = |bytes_per_sec: u64| -> u32 {
-        let mbps = bytes_per_sec.saturating_mul(8).saturating_add(500_000) / 1_000_000;
+    let credit = snapshot.common.as_ref().and_then(|c| c.credit);
+    let display = |bytes: u64| -> u32 {
+        let mbps = bytes.saturating_add(BYTES_PER_MBIT / 2) / BYTES_PER_MBIT;
         u32::try_from(mbps).unwrap_or(10_000).clamp(1, 10_000)
     };
-    let cur_up = to_mbps(cur_send_bps);
-    let cur_down = to_mbps(cur_recv_bps);
-    if form.upload_mbps == Some(cur_up) {
-        form.upload_mbps = None;
-    }
-    if form.download_mbps == Some(cur_down) {
-        form.download_mbps = None;
-    }
-    let mut up = form.upload_mbps.unwrap_or(cur_up);
-    let mut down = form.download_mbps.unwrap_or(cur_down);
+    let mut up = form.upload_mbps.unwrap_or_else(|| display(send));
+    let mut down = form.download_mbps.unwrap_or_else(|| display(receive));
 
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
     ui.strong("Speed budget");
+    ui.weak(format!(
+        "Effective upload / download  {send} / {receive} B/s"
+    ));
     egui::Grid::new("tuning-speed-budget")
         .num_columns(2)
         .spacing([16.0, 6.0])
@@ -318,19 +336,29 @@ fn speed_budget(
             ui.label("Upload / Download cap");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Up");
-                ui.add(
-                    egui::DragValue::new(&mut up)
-                        .range(1..=10_000)
-                        .speed(5.0)
-                        .suffix(" Mb/s"),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut up)
+                            .range(1..=10_000)
+                            .speed(5.0)
+                            .suffix(" Mb/s"),
+                    )
+                    .changed()
+                {
+                    form.upload_mbps = Some(up);
+                }
                 ui.label("Down");
-                ui.add(
-                    egui::DragValue::new(&mut down)
-                        .range(1..=10_000)
-                        .speed(5.0)
-                        .suffix(" Mb/s"),
-                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut down)
+                            .range(1..=10_000)
+                            .speed(5.0)
+                            .suffix(" Mb/s"),
+                    )
+                    .changed()
+                {
+                    form.download_mbps = Some(down);
+                }
             });
             ui.end_row();
 
@@ -346,16 +374,25 @@ fn speed_budget(
                     ("1 Gb/s sym", 1_000, 1_000),
                 ] {
                     if ui.small_button(label).clicked() {
-                        up = u;
-                        down = d;
+                        form.upload_mbps = Some(u);
+                        form.download_mbps = Some(d);
                     }
                 }
             });
             ui.end_row();
         });
 
-    form.upload_mbps = (up != cur_up).then_some(up);
-    form.download_mbps = (down != cur_down).then_some(down);
+    // Only explicit edits are whole Mbit/s. Rounding the untouched value
+    // changes the peer's cap on every unrelated update.
+    let bytes = |mbps: u32| u64::from(mbps) * BYTES_PER_MBIT;
+    let send_rate = form.upload_mbps.map_or(send, bytes);
+    let receive_rate = form.download_mbps.map_or(receive, bytes);
+    if send_rate == send {
+        form.upload_mbps = None;
+    }
+    if receive_rate == receive {
+        form.download_mbps = None;
+    }
     let dirty = form.upload_mbps.is_some() || form.download_mbps.is_some();
     let busy = model.rate_budget_busy();
 
@@ -368,8 +405,6 @@ fn speed_budget(
             egui::Button::new("Apply budget")
         };
         if ui.add_enabled(ready, btn).clicked() {
-            let send_rate = u64::from(up).saturating_mul(125_000);
-            let receive_rate = u64::from(down).saturating_mul(125_000);
             commands.extend(model.set_rate_budget(send_rate, receive_rate));
         }
         if dirty && !busy && ui.button("Reset").clicked() {
@@ -393,7 +428,7 @@ fn speed_budget(
     }
     if let Some(warning) = credit
         .as_ref()
-        .and_then(|credit| clamped_udp_buffer_warning(cur_send_bps.max(cur_recv_bps), credit))
+        .and_then(|credit| clamped_udp_buffer_warning(send.max(receive), credit))
     {
         ui.add_space(4.0);
         ui.colored_label(ui.visuals().warn_fg_color, warning);

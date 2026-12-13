@@ -17,7 +17,8 @@ pub fn unsent(error: &io::Error) -> bool {
 /// A submitted operation and the key it used.
 #[derive(Debug)]
 pub struct Submitted {
-    /// Request key used; retrying with it reattaches to the same operation.
+    /// Request key used. Only keyed operations allow reattachment.
+    /// Hub tuning completes inline without an operation ID.
     pub key: u64,
     /// Service reply (accepted or refused).
     pub reply: OperationReply,
@@ -33,7 +34,7 @@ pub enum SubmitFailure {
     /// The service offers no request key (it is closed).
     NoKey,
     /// The submission may have reached the service; its outcome is unknown.
-    /// Retrying with `key` replays the original acceptance.
+    /// Only keyed operations replay the original acceptance with `key`.
     OutcomeUnknown {
         /// Key of the possibly accepted submission.
         key: u64,

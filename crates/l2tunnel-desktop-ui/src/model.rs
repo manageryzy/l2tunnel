@@ -385,6 +385,31 @@ pub struct View {
     pub connect_label: &'static str,
 }
 
+// Hub FEC and MTU can change without a record switch. The outer snapshot
+// epoch is the Hub generation, not the negotiated record epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TuningSource {
+    Common {
+        generation: u64,
+        epoch: Option<u64>,
+    },
+    Hub {
+        generation: u64,
+        epoch: Option<u32>,
+        fec: Option<String>,
+        device_mtu: u16,
+        path_mtu: u16,
+        connections: Option<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TuningKey {
+    attach: u64,
+    service: Option<ServiceId>,
+    source: TuningSource,
+}
+
 /// GUI state.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -422,9 +447,9 @@ pub struct Model {
     catalog_for: Option<(u64, [u8; 32])>,
     catalog_error: Option<String>,
     target: Option<CanonicalConfiguration>,
-    /// Live-tuning controls and the (generation, epoch) they were read for.
+    /// Live-tuning controls and the session they were read for.
     tuning: Option<TuningView>,
-    tuning_for: Option<(u64, Option<u64>)>,
+    tuning_for: Option<TuningKey>,
     tuning_error: Option<String>,
     /// Live speed-budget update in flight and last error.
     rate_budget_busy: bool,
@@ -623,6 +648,8 @@ impl Model {
         self.tuning = None;
         self.tuning_for = None;
         self.tuning_error = None;
+        self.rate_budget_busy = false;
+        self.rate_budget_error = None;
         self.meters = None;
         self.meters_prev = None;
         self.meters_request = None;
@@ -685,28 +712,43 @@ impl Model {
     pub fn tune(&mut self, setting: TuningSetting) -> Vec<Command> {
         self.submit(Action::Tune, Some(Payload::Tune(setting)))
     }
-    /// The live session's (generation, epoch), when connected.
-    fn session_key(&self) -> Option<(u64, Option<u64>)> {
-        self.status
-            .as_ref()
-            .and_then(|status| status.observation.as_ref())
-            .and_then(|observation| observation.common.as_ref())
-            .map(|common| (common.generation, common.epoch))
-    }
-    /// Read the live-tuning controls when they belong to another session or
-    /// epoch than the live one.
-    pub fn refresh_tuning(&mut self) -> Vec<Command> {
-        let Some(key) = self.session_key() else {
-            self.tuning = None;
-            self.tuning_for = None;
-            self.tuning_error = None;
-            return Vec::new();
+    pub(crate) fn session_key(&self) -> Option<TuningKey> {
+        let status = self.status.as_ref().filter(|s| s.phase == "connected")?;
+        let snapshot = status.observation.as_ref()?;
+        let source = match (&snapshot.common, &snapshot.hub) {
+            (Some(common), None) => TuningSource::Common {
+                generation: common.generation,
+                epoch: common.epoch,
+            },
+            (None, Some(hub)) if hub.role == "hub-client" => TuningSource::Hub {
+                generation: snapshot.epoch,
+                epoch: hub.record_epoch,
+                fec: hub.fec.clone(),
+                device_mtu: hub.device_mtu,
+                path_mtu: hub.path_mtu,
+                connections: hub.outer_connections,
+            },
+            _ => return None,
         };
-        if self.tuning_for == Some(key) {
+        Some(TuningKey {
+            attach: self.attach,
+            service: self.service,
+            source,
+        })
+    }
+    /// Cache only one session's choices. Keep the original key on a pending
+    /// read until its response can be discarded or accepted.
+    pub fn refresh_tuning(&mut self) -> Vec<Command> {
+        let key = self.session_key();
+        if self.tuning_for == key || self.tuning_loading() {
             return Vec::new();
         }
-        self.tuning_for = Some(key);
+        self.tuning = None;
+        self.tuning_for = key;
         self.tuning_error = None;
+        if self.tuning_for.is_none() {
+            return Vec::new();
+        }
         self.query(Query::Tuning)
     }
     /// Manually retry loading live-tuning controls for the current session.
@@ -719,14 +761,14 @@ impl Model {
     pub fn tuning(&self) -> Option<&TuningView> {
         self.tuning.as_ref().filter(|_| {
             self.session_key()
-                .is_some_and(|key| self.tuning_for == Some(key))
+                .is_some_and(|key| self.tuning_for.as_ref() == Some(&key))
         })
     }
     /// Why live-tuning controls could not be read for the live session.
     pub fn tuning_error(&self) -> Option<&str> {
         self.tuning_error.as_deref().filter(|_| {
             self.session_key()
-                .is_some_and(|key| self.tuning_for == Some(key))
+                .is_some_and(|key| self.tuning_for.as_ref() == Some(&key))
         })
     }
     /// Whether a live-tuning query is currently in flight.
@@ -1349,6 +1391,9 @@ impl Model {
                     .iter()
                     .position(|waiting| std::mem::discriminant(waiting) == kind)
                     .map(|index| self.again.remove(index));
+                if matches!(query, Query::Tuning) && self.tuning_for != self.session_key() {
+                    return self.refresh_tuning();
+                }
                 let reply = match result {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -1556,25 +1601,13 @@ impl Model {
                             self.history.push(Sample::of(service.0, metrics));
                         }
                     }
-                    Query::RateBudgetSet {
-                        send_rate,
-                        receive_rate,
-                    } => {
+                    Query::RateBudgetSet { .. } => {
                         self.rate_budget_busy = false;
                         if reply.ok {
                             self.rate_budget_error = None;
-                            if reply.status.is_some() {
-                                self.status = reply.status;
-                            }
-                            let up = crate::stats::rate_text(
-                                crate::stats::Rate::SentBits,
-                                Some(send_rate as f64 * 8.0),
-                            );
-                            let down = crate::stats::rate_text(
-                                crate::stats::Rate::SentBits,
-                                Some(receive_rate as f64 * 8.0),
-                            );
-                            let msg = format!("Speed budget updated: Up {up} · Down {down}");
+                            // A peer can clamp either requested rate. Only display
+                            // effective values from the next status observation.
+                            let msg = "Budget request acknowledged. Refreshing rates…".to_owned();
                             self.notice = msg.clone();
                             self.append(msg);
                             let mut next = self.refresh(false);
@@ -1757,6 +1790,10 @@ impl Model {
                         let id = dash(reply.operation.as_ref().map(|state| state.id));
                         let message = if action == Action::Cancel {
                             format!("Cancellation requested for operation {id}")
+                        } else if action == Action::Tune && reply.operation.is_none() {
+                            self.tuning_for = None;
+                            self.tuning = None;
+                            "Tuning acknowledged. Refreshing settings…".to_owned()
                         } else if action == Action::Switch {
                             self.target = None;
                             format!("Operation {id} accepted (switch)")

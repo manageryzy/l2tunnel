@@ -521,6 +521,22 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         })
         .await;
     assert!(tuned.ok, "live tuning failed: {tuned:?}");
+    let request = TuningSetting {
+        repair: "1/4".into(),
+        device_mtu: 4096,
+        path_mtu: 1400,
+    };
+    assert!(tuned.confirms_hub_tuning(&request));
+    assert!(!tuned.confirms_hub_tuning(&TuningSetting {
+        device_mtu: 1500,
+        ..request.clone()
+    }));
+    let mut incomplete = tuned.clone();
+    incomplete.tuning = None;
+    assert!(!incomplete.confirms_hub_tuning(&request));
+    incomplete.tuning = tuned.tuning.clone();
+    incomplete.status = None;
+    assert!(!incomplete.confirms_hub_tuning(&request));
     let tuning = tuned
         .tuning
         .ok_or_else(|| io::Error::other("missing tuning view"))?;
@@ -530,6 +546,51 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
     assert_eq!(confirmed.device_mtu, 4096);
     assert!(tuning.entries.contains(&confirmed));
     assert_eq!(tuning.path_mtu, [1400]);
+
+    // The grouped CLI must accept synchronous Hub confirmation without
+    // waiting on a Common operation id. Exercise the actual v5 socket.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let socket = dir.join("api.sock");
+        let server = crate::local::Server::bind(&socket)?;
+        let served = cli_handle.clone();
+        let task = tokio::spawn(async move { server.serve_service(served).await });
+        let exit = tokio::task::spawn_blocking(move || {
+            crate::cli::main_entry(
+                [
+                    "tune",
+                    "set",
+                    "--repair",
+                    "1/8",
+                    "--watch",
+                    "3",
+                    "--control-socket",
+                    &socket.to_string_lossy(),
+                ]
+                .map(str::to_owned),
+            )
+        })
+        .await
+        .map_err(io::Error::other)?;
+        task.abort();
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let after = cli_handle
+            .operations_request(OperationRequest::new(OperationAction::TuningGet {}))
+            .await;
+        let effective = after
+            .tuning
+            .and_then(|view| view.current)
+            .ok_or_else(|| io::Error::other("missing effective CLI setting"))?;
+        assert_eq!(
+            effective,
+            TuningSetting {
+                repair: "1/8".into(),
+                ..confirmed
+            }
+        );
+    }
 
     let rb = cli_handle
         .operations_request(OperationRequest {

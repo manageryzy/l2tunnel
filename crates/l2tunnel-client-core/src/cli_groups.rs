@@ -104,7 +104,8 @@ pub(super) const HELP: &str =
                              choices of each control and every reachable setting)
   tune set [--repair off|N/D] [--device-mtu N] [--path-mtu N] [--request-key K]
            [--watch SECONDS | --detach]
-      (hot switch to the setting; controls not given keep their current value)
+      (omitted controls keep their current value. Common supports keyed watch and
+       detach. Hub waits for peer confirmation and has no operation ID.)
   tune budget --symmetric MBPS | --upload MBPS --download MBPS   (1..=10000 Mbit/s;
       live authenticated wire speed-budget update on both peers without reconnecting)
   plan tune --input BASE.json --output OUT.json --device-mtu N --path-mtu M [--repair off|N/D] [--force]
@@ -1120,12 +1121,17 @@ async fn execute(parsed: Parsed) -> Exit {
         {
             Ok(reply) if reply.ok => {
                 output.reply(&reply, |out| {
-                    writeln!(
-                        out,
-                        "speed budget updated: up {} Mbit/s, down {} Mbit/s",
-                        budget.send_rate / 125_000,
-                        budget.receive_rate / 125_000
-                    )
+                    match reply
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.observation.as_ref())
+                        .and_then(local::Snapshot::wire_budget_bytes)
+                    {
+                        Some((up, down)) => {
+                            writeln!(out, "effective budget {up} B/s up, {down} B/s down")
+                        }
+                        None => writeln!(out, "budget acknowledged, effective rates unavailable"),
+                    }
                 });
                 Exit::Completed
             }
@@ -1438,9 +1444,13 @@ async fn execute(parsed: Parsed) -> Exit {
                 }
                 Err(local::client::SubmitFailure::OutcomeUnknown { key, error }) => {
                     note(format!("submission failed: {error}"));
-                    note(format!(
-                        "outcome unknown; retry with --request-key {key} to reattach"
-                    ));
+                    if matches!(action, Submission::Tune(_)) {
+                        note("tuning outcome unknown. Check tune show before retrying");
+                    } else {
+                        note(format!(
+                            "outcome unknown; retry with --request-key {key} to reattach"
+                        ));
+                    }
                     return Exit::Unknown;
                 }
             };
@@ -1448,7 +1458,19 @@ async fn execute(parsed: Parsed) -> Exit {
                 return refused(&output, &reply);
             }
             let Some(operation) = reply.operation.as_ref() else {
-                note("service accepted without an operation view");
+                if let Submission::Tune(setting) = &action
+                    && reply.confirms_hub_tuning(setting)
+                {
+                    output.reply(&reply, |out| {
+                        writeln!(out, "Hub confirmed {}", tune::setting_text(setting))
+                    });
+                    return Exit::Completed;
+                }
+                if matches!(action, Submission::Tune(_)) {
+                    note("tuning outcome unknown. Check tune show before retrying");
+                } else {
+                    note("service accepted without an operation view");
+                }
                 return Exit::Unknown;
             };
             let id = operation.id;

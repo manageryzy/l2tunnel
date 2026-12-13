@@ -118,7 +118,7 @@ pub(super) async fn resolve(socket: &PathBuf, partial: Partial) -> Result<Tuning
     })
 }
 
-fn setting_text(setting: &TuningSetting) -> String {
+pub(super) fn setting_text(setting: &TuningSetting) -> String {
     format!(
         "repair {}, device MTU {}, path MTU {}",
         setting.repair, setting.device_mtu, setting.path_mtu
@@ -131,9 +131,9 @@ pub(super) fn write_view(out: &mut dyn Write, view: &TuningView) -> io::Result<(
         out,
         "catalog: {}",
         if view.live {
-            "generated from this client's live-tuning choices"
+            "live tuning choices"
         } else {
-            "the plan's own entries"
+            "session settings"
         }
     )?;
     match &view.current {

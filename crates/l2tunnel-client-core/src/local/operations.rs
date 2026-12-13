@@ -263,10 +263,10 @@ pub enum OperationAction {
     /// The live session's tuning controls: current setting and choices
     /// (docs/modules/live-tuning.md, decision 10).
     TuningGet {},
-    /// Hot-switch the live session to `setting`; the service resolves it to
-    /// the exact member of the session's authenticated catalog.
+    /// Submit a Common catalog operation or request synchronous Hub tuning.
     TuningSwitch {
-        /// Nonzero sequential service idempotency key.
+        /// Common uses a nonzero sequential key. Hub accepts the same
+        /// request shape but does not create a replayable operation.
         request_key: u64,
         /// The wanted setting.
         setting: super::TuningSetting,

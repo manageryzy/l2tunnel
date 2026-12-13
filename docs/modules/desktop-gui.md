@@ -180,12 +180,13 @@ Three-card layout:
    effective carrier, active protocol descriptor, and current upload/download
    plan speed budget.
 2. **Protocol & Live tuning card**:
-   - **Live tuning**: FEC toggle, repair-rate picker, and inner device MTU /
-     outer path MTU pickers resolved by `tuning_get` / `tuning_switch` across
-     Swift, Aligned, and Packed catalog entries.
-   - **Speed budget**: Upload and Download Mbit/s inputs (`1..=10000 Mbit/s`)
-     plus quick presets (symmetric 50 / 100 / 250 / 500 Mb/s / 1 Gb/s and
-     asymmetric presets), applied live on both peers via `rate_budget_set`.
+   - [Live tuning](live-tuning.md#client-controls) offers FEC, device MTU
+     and path MTU choices from the Common catalog or Hub client presets.
+     Apply requires the complete selection to be listed. The Hub server
+     has no single client setting to edit.
+   - Upload and download accept 1 through 10,000 Mbit/s. Presets set both
+     directions. An individual edit preserves the other cap in bytes/s.
+     The effective values come from status after the request.
    - **Protocol catalog**: human-readable entries from the negotiated session
      catalog (up to 64 members) with hot switch (`switch_common_configuration`)
      and collapsible session details.
@@ -313,8 +314,8 @@ queries; everything that changes state is a keyed operation.
 | Connect / Reconnect / Disconnect / Cancel | `service connect\|reconnect\|disconnect`, `operation cancel` | existing | implemented |
 | Connection: catalog, hot switch | `config catalog`, `config switch` | `catalog`, `switch_common_configuration` | implemented |
 | Connection: live carrier / UDP cover switch | `carrier show`, `carrier switch --target quic-like\|media-like\|tls-like` | `carrier_switch_get`, `carrier_switch` | implemented (UDP Common make-before-break standby socket + cover migration over `ProfileTag::CarrierSwitchV1`; `tcp`/`quic` shown disabled with explicit TLS-credential reason) |
-| Connection: live FEC/MTU tuning | `tune show`, `tune set` | `tuning_get`, `tuning_switch` | implemented (Swift, Aligned, Packed) |
-| Connection: live speed budget | `tune budget --symmetric MBPS \| --upload MBPS --download MBPS` | `rate_budget_set` | implemented (Common sessions, 1 Mbit/s..=10 Gbit/s; warns when kernel clamps `SO_RCVBUF`/`SO_SNDBUF`) |
+| Connection: live FEC/MTU tuning | `tune show`, `tune set` | `tuning_get`, `tuning_switch` | implemented for Common Swift, Aligned and Packed, plus negotiated Hub client choices |
+| Connection: live speed budget | `tune budget --symmetric MBPS \| --upload MBPS --download MBPS` | `rate_budget_set` | implemented for Common and Hub clients, 1 Mbit/s through 10 Gbit/s. Common can warn about clamped UDP buffers. |
 | Connection: tunnel speed & ping tests | `test speed\|ping\|status\|cancel` | `test_start`, `test_get`, `test_cancel` | implemented (Common TUN sessions) |
 | Connect with profile | `service connect\|reconnect --profile NAME` | keyed `profile_connect{name, replace}` | implemented (daemon, including TCP-proxy profiles) |
 | Devices | `device list\|create\|configure\|delete` | `device_list`; keyed `device{change}` (`op`: `create`, `configure`, `delete`) | implemented and CAP_NET_ADMIN private-namespace tested on Linux (`--state-dir`) |

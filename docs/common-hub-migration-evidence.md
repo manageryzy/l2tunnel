@@ -1604,3 +1604,29 @@ sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b3 \
 python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-cover13
 ```
+
+#### Live settings across clients, 2026-12-13
+
+Phases 2 and 3, FIX-12, LT-05 and DGUI-05. The v5 schema and wire
+protocols are unchanged. The failures reproduced at `ce2ca51` with
+only the relevant regression added to each client.
+
+* [CLI and service](../crates/l2tunnel-client-core/src/hub_config/tests.rs).
+  The loopback Hub client completed a switch but the CLI exited 5 because
+  it expected an operation ID. The CLI now exits 0 after confirming
+  repair 1/8 and the unchanged 4096/1400 MTUs through a private v5 socket.
+  The shared [reply check](../crates/l2tunnel-client-core/src/local/tuning.rs)
+  rejects mismatched or incomplete confirmation. Common still returns a
+  keyed operation. Its FEC switch, wait and refusal tests passed.
+* [Desktop](../crates/l2tunnel-desktop-ui/src/gui_tests.rs). Editing upload
+  previously submitted 7,500,000 B/s for a 7,543,210 B/s download. Both
+  Common and Hub fixtures now preserve the exact value. The desktop
+  queries Hub client tuning, discards superseded reads and allows a
+  single alternative outside the current setting. The Hub server has
+  no single peer to edit.
+
+The focused Linux runs passed four client-core tests and all 56 headless
+desktop tests. Windows GNU x86-64 with the GUI enabled and Android
+ARM64 passed offline Rust cross-checks. Neither target was executed.
+Local logs in `work/common-hub-migration-20261213/` include `clired14.log`,
+`deskred14.log`, `focused14run.log` and `cross14run.log`.
