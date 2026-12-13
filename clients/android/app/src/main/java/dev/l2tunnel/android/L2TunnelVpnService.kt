@@ -82,6 +82,7 @@ data class VpnUiState(
     val recoveryMaxAttempts: Int = 0,
     val tuning: TuningViewSnapshot? = null,
     val tunnelTest: TunnelTestSnapshot? = null,
+    val hubSession: Boolean = false,
     val meters: List<MeterEntrySnapshot> = emptyList(),
     val history: List<TelemetrySample> = emptyList(),
     val events: List<UiEventEntry> = emptyList(),
@@ -166,7 +167,7 @@ class L2TunnelVpnService : VpnService() {
             }
             ACTION_TEST_SPEED -> {
                 val direction = intent.getStringExtra(EXTRA_TEST_DIRECTION) ?: "download"
-                val streams = intent.getIntExtra(EXTRA_TEST_STREAMS, 4)
+                val streams = intent.getIntExtra(EXTRA_TEST_STREAMS, if (_uiState.value.hubSession) 1 else 4)
                 val durationMs = intent.getIntExtra(EXTRA_TEST_DURATION_MS, 4000)
                 triggerTestSpeed(direction, streams, durationMs)
                 return START_STICKY
@@ -595,6 +596,7 @@ class L2TunnelVpnService : VpnService() {
                                 recoveryMaxAttempts = st.recovery?.maxAttempts ?: 0,
                                 tuning = tuning,
                                 tunnelTest = testState,
+                                hubSession = st.hubSession,
                                 meters = meters,
                                 history = updatedHistory,
                             ),
@@ -674,9 +676,7 @@ class L2TunnelVpnService : VpnService() {
         serviceScope.launch {
             try {
                 val snap = client.testStartPing(count = count)
-                if (snap != null) {
-                    publishState(_uiState.value.copy(tunnelTest = snap))
-                }
+                publishState(_uiState.value.copy(tunnelTest = snap))
                 appendEvent("android", "Started in-process tunnel ping ($count probes)")
             } catch (e: Exception) {
                 appendEvent("android", "Tunnel ping start failed: ${e.message}")
@@ -689,9 +689,7 @@ class L2TunnelVpnService : VpnService() {
         serviceScope.launch {
             try {
                 val snap = client.testStartSpeed(direction, streams, durationMs)
-                if (snap != null) {
-                    publishState(_uiState.value.copy(tunnelTest = snap))
-                }
+                publishState(_uiState.value.copy(tunnelTest = snap))
                 appendEvent("android", "Started in-process tunnel $direction test ($streams streams)")
             } catch (e: Exception) {
                 appendEvent("android", "Tunnel speed start failed: ${e.message}")
@@ -704,10 +702,8 @@ class L2TunnelVpnService : VpnService() {
         serviceScope.launch {
             try {
                 val snap = client.testCancel(id)
-                if (snap != null) {
-                    publishState(_uiState.value.copy(tunnelTest = snap))
-                }
-                appendEvent("android", "Cancelled tunnel test #$id")
+                publishState(_uiState.value.copy(tunnelTest = snap))
+                appendEvent("android", "Tunnel test #$id is ${snap.state}")
             } catch (e: Exception) {
                 appendEvent("android", "Tunnel test cancel failed: ${e.message}")
             }

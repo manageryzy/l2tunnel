@@ -1280,6 +1280,19 @@ in a separate joined task and boxes large replies on the default stack.
 The [test contract](modules/tunnel-tests.md#hub-v2-service-tests) records
 the timing, measurement and cancellation limits.
 
+#### Android Hub test dispatch, 2026-12-13
+
+Phase 3, CL-38 / FIX-12 / TT-03 / TT-04. The Android service replaced
+its independent JSON test tasks with the typed Hub test owner. Session
+replacement closes the previous owner. Android selects a single flow on
+Hub, keeps four TCP streams on Common and reports refused actions as
+errors. The Linux Android bridge fixture connects a Hub peer, sends
+framed local API requests and verifies replies, stale IDs, refusal and
+cancellation on replacement. Eight Rust tests and Clippy passed. The
+offline Gradle `:app:testDebugUnitTest` run with the Android JDK passed
+39 JVM tests. Windows GNU x86-64 and Android arm64 Rust checks passed.
+No native Android deployment or VPN measurement was performed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

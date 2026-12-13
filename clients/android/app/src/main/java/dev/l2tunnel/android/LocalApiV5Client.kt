@@ -88,6 +88,7 @@ object LocalApiV5Codec {
             receiveRateBytesPerSec = common?.let { optLongOrNull(it, "receive_rate") } ?: hubBytes("receive_rate_budget_bps"),
             eventCursor = status?.optLong("event_cursor", 0L) ?: 0L,
             recovery = recovery,
+            hubSession = hub != null || observation?.optJSONObject("assigned") != null,
         )
     }
 
@@ -162,6 +163,9 @@ object LocalApiV5Codec {
             deviceMtu = obj.optInt("device_mtu", 1500),
             pathMtu = obj.optInt("path_mtu", 1500),
         )
+
+    fun requireTestReply(reply: JSONObject): TunnelTestSnapshot =
+        parseTunnelTest(reply) ?: throw IOException(reply.optString("code", "Missing tunnel test result"))
 
     fun parseTunnelTest(reply: JSONObject): TunnelTestSnapshot? {
         if (!reply.optBoolean("ok", false)) return null
@@ -255,6 +259,7 @@ data class ServiceStatusSnapshot(
     val receiveRateBytesPerSec: Long? = null,
     val eventCursor: Long = 0L,
     val recovery: RecoverySnapshot?,
+    val hubSession: Boolean = false,
 )
 
 data class MetricsSnapshot(
@@ -388,8 +393,8 @@ class LocalApiV5Client(
                 .put("receive_rate", receiveBytesPerSec),
         )
 
-    fun testStartPing(count: Int = 5, intervalMs: Int = 150): TunnelTestSnapshot? =
-        LocalApiV5Codec.parseTunnelTest(
+    fun testStartPing(count: Int = 5, intervalMs: Int = 150): TunnelTestSnapshot =
+        LocalApiV5Codec.requireTestReply(
             request(
                 JSONObject()
                     .put("command", "test_start")
@@ -407,8 +412,8 @@ class LocalApiV5Client(
         direction: String = "download",
         streams: Int = 4,
         durationMs: Int = 4000,
-    ): TunnelTestSnapshot? =
-        LocalApiV5Codec.parseTunnelTest(
+    ): TunnelTestSnapshot =
+        LocalApiV5Codec.requireTestReply(
             request(
                 JSONObject()
                     .put("command", "test_start")
@@ -431,8 +436,8 @@ class LocalApiV5Client(
         return LocalApiV5Codec.parseTunnelTest(request(req))
     }
 
-    fun testCancel(id: Long): TunnelTestSnapshot? =
-        LocalApiV5Codec.parseTunnelTest(
+    fun testCancel(id: Long): TunnelTestSnapshot =
+        LocalApiV5Codec.requireTestReply(
             request(JSONObject().put("command", "test_cancel").put("id", id)),
         )
 

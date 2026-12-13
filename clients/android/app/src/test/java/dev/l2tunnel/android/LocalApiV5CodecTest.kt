@@ -17,6 +17,7 @@ class LocalApiV5CodecTest {
             val negotiated = JSONObject().put("rate_budget_bps", 1000000).put("receive_rate_budget_bps", 24000000)
             val status = JSONObject().put("observation", JSONObject().put(source, negotiated))
             val view = LocalApiV5Codec.parseStatus(JSONObject().put("status", status).put("ok", true))
+            assertTrue(view.hubSession)
             assertEquals(125000L, view.sendRateBytesPerSec)
             assertEquals(3000000L, view.receiveRateBytesPerSec)
         }
@@ -57,6 +58,7 @@ class LocalApiV5CodecTest {
         )
         val status = LocalApiV5Codec.parseStatus(replyJson)
         assertTrue(status.ok)
+        assertFalse(status.hubSession)
         assertEquals("connected", status.phase)
         assertEquals(4L, status.nextRequestKey)
         assertEquals("198.51.100.10:24461", status.peer)
@@ -65,6 +67,11 @@ class LocalApiV5CodecTest {
         assertNotNull(status.recovery)
         assertFalse(status.recovery!!.active)
         assertEquals(1L, status.recovery!!.totalRecoveries)
+    }
+
+    @Test(expected = IOException::class)
+    fun refusedTestIsNotReportedAsStarted() {
+        LocalApiV5Codec.requireTestReply(JSONObject().put("ok", false).put("code", "unsupported_streams"))
     }
 
     @Test(expected = IOException::class)

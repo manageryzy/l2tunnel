@@ -341,8 +341,13 @@ private fun TunnelTestCard(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
+            val streams = if (state.hubSession) 1 else 4
             Text(
-                text = "Runs authenticated ICMP ping or 4-stream TCP speed tests inside the encrypted tunnel without touching host routing.",
+                text = if (state.hubSession) {
+                    "Measures Hub echo round trips and single-flow throughput on the control lane."
+                } else {
+                    "Runs ICMP ping and four-stream TCP tests inside the tunnel without changing host routes."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -362,7 +367,7 @@ private fun TunnelTestCard(
                     Text("Ping (5)")
                 }
                 Button(
-                    onClick = { onTestSpeed("download", 4, 4000) },
+                    onClick = { onTestSpeed("download", streams, 4000) },
                     enabled = connected && !testRunning,
                     modifier = Modifier
                         .weight(1f)
@@ -371,7 +376,7 @@ private fun TunnelTestCard(
                     Text("Download")
                 }
                 FilledTonalButton(
-                    onClick = { onTestSpeed("upload", 4, 4000) },
+                    onClick = { onTestSpeed("upload", streams, 4000) },
                     enabled = connected && !testRunning,
                     modifier = Modifier
                         .weight(1f)

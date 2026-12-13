@@ -5,6 +5,7 @@ use l2tunnel_client_core::hub_config::{
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
 use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_control_tuning_view};
+use l2tunnel_client_core::service::hub_tests::HubTests;
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
@@ -881,6 +882,11 @@ async fn run(
     result
 }
 
+struct HubSession {
+    control: HubClientControl,
+    tests: HubTests,
+}
+
 struct HubTelemetry {
     started_at: Instant,
     connected: AtomicBool,
@@ -894,11 +900,9 @@ struct HubTelemetry {
     tun_read: AtomicU64,
     tun_written: AtomicU64,
     cover_switches: AtomicU64,
-    control: Mutex<Option<HubClientControl>>,
+    session: Mutex<Option<Arc<HubSession>>>,
     events: Mutex<Vec<serde_json::Value>>,
     next_event_seq: AtomicU64,
-    test_state: Mutex<Option<serde_json::Value>>,
-    next_test_id: AtomicU64,
 }
 
 impl HubTelemetry {
@@ -927,8 +931,24 @@ impl HubTelemetry {
             .clone()
     }
 
-    fn control(&self) -> Option<HubClientControl> {
-        self.control
+    fn set_session(&self, control: Option<HubClientControl>) {
+        let mut current = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = current.take() {
+            previous.tests.close();
+        }
+        *current = control.map(|control| {
+            Arc::new(HubSession {
+                control,
+                tests: HubTests::default(),
+            })
+        });
+    }
+
+    fn session(&self) -> Option<Arc<HubSession>> {
+        self.session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1165,7 +1185,8 @@ async fn serve_hub_local_api(
                     let connected = t.connected.load(Ordering::Relaxed);
                     let elapsed_ms = u64::try_from(t.started_at.elapsed().as_millis()).unwrap_or(0);
                     let cur_carrier = t.current_carrier();
-                    let ctrl = t.control();
+                    let session = t.session();
+                    let ctrl = session.as_ref().map(|session| session.control.clone());
 
                     let reply = match action_type {
                         "status" => {
@@ -1352,135 +1373,33 @@ async fn serve_hub_local_api(
                         "tuning_get" => {
                             serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl.as_ref())})
                         }
-                        "carrier_switch" | "tuning_switch" | "rate_budget_set" => {
+                        "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
                             let mut canonical = action.clone();
                             if let Some(obj) = canonical.as_object_mut()
                                 && let Some(alias) = obj.remove("type") {
                                 obj.entry("command").or_insert(alias);
                             }
                             let result = match serde_json::from_value::<local::OperationAction>(canonical) {
-                                Ok(command) => apply_hub_command(&t,ctrl.as_ref(),command).await,
-                                Err(_) => Err(match action_type {
+                                Ok(command @ (local::OperationAction::TestStart { .. }
+                                    | local::OperationAction::TestGet { .. }
+                                    | local::OperationAction::TestCancel { .. })) => {
+                                    match session.as_ref() {
+                                        Some(live) => live.tests.request(&live.control,command).await,
+                                        None => local::OperationReply::code(false,"not_connected",None),
+                                    }
+                                }
+                                Ok(command) => match apply_hub_command(&t,ctrl.as_ref(),command).await {
+                                    Ok(()) => local::OperationReply::code(true,"ok",None),
+                                    Err(code) => local::OperationReply::code(false,code,None),
+                                },
+                                Err(_) => local::OperationReply::code(false,match action_type {
                                     "rate_budget_set" => "invalid_rate",
                                     "carrier_switch" => "invalid_target",
-                                    _ => "invalid_setting",
-                                })
+                                    "tuning_switch" => "invalid_setting",
+                                    _ => "invalid_test",
+                                },None),
                             };
-                            match result {
-                                Ok(()) => serde_json::json!({"version":5,"ok":true,"code":"ok"}),
-                                Err(code) => serde_json::json!({"version":5,"ok":false,"code":code}),
-                            }
-                        }
-                        "test_start" => {
-                            let test = action.get("test").cloned().unwrap_or(serde_json::Value::Null);
-                            let kind = test.get("kind").and_then(|v| v.as_str()).unwrap_or("ping");
-                            match ctrl.clone() {
-                                Some(c) => {
-                                    let id = t.next_test_id.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let initial = serde_json::json!({
-                                        "id": id,
-                                        "kind": kind,
-                                        "state": "running",
-                                        "elapsed_ms": 0,
-                                        "bytes": 0,
-                                        "bits_per_second": 0,
-                                        "samples": [],
-                                    });
-                                    *t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(initial.clone());
-                                    let t_bg = Arc::clone(&t);
-                                    let kind_owned = kind.to_owned();
-                                    tokio::spawn(async move {
-                                        if kind_owned == "ping" {
-                                            let count = test.get("count").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 30) as u32;
-                                            match c.tunnel_ping(count, Duration::from_secs(15)).await {
-                                                Ok(r) => {
-                                                    let done = serde_json::json!({
-                                                        "id": id,
-                                                        "kind": "ping",
-                                                        "state": "completed",
-                                                        "elapsed_ms": 0,
-                                                        "bytes": 0,
-                                                        "bits_per_second": 0,
-                                                        "samples": [],
-                                                        "ping": {
-                                                            "sent": r.sent,
-                                                            "received": r.received,
-                                                            "min_us": r.min_rtt_micros,
-                                                            "avg_us": r.avg_rtt_micros,
-                                                            "max_us": r.max_rtt_micros,
-                                                        }
-                                                    });
-                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-                                                }
-                                                Err(e) => {
-                                                    let fail = serde_json::json!({
-                                                        "id": id,
-                                                        "kind": "ping",
-                                                        "state": "failed",
-                                                        "error": e.to_string(),
-                                                    });
-                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fail);
-                                                }
-                                            }
-                                        } else {
-                                            let dir = test.get("direction").and_then(|v| v.as_str()).unwrap_or("upload");
-                                            let dur_ms = test.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(3000).clamp(500, 15_000);
-                                            match c.tunnel_speed_test(dir == "upload", Duration::from_millis(dur_ms), Duration::from_millis(dur_ms + 5000)).await {
-                                                Ok(r) => {
-                                                    let done = serde_json::json!({
-                                                        "id": id,
-                                                        "kind": "speed",
-                                                        "state": "completed",
-                                                        "direction": dir,
-                                                        "elapsed_ms": r.elapsed_micros / 1000,
-                                                        "bytes": r.bytes,
-                                                        "bits_per_second": r.bps,
-                                                        "samples": [r.bps],
-                                                    });
-                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-                                                }
-                                                Err(e) => {
-                                                    let fail = serde_json::json!({
-                                                        "id": id,
-                                                        "kind": "speed",
-                                                        "state": "failed",
-                                                        "error": e.to_string(),
-                                                    });
-                                                    *t_bg.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fail);
-                                                }
-                                            }
-                                        }
-                                    });
-                                    serde_json::json!({
-                                        "version": 5,
-                                        "ok": true,
-                                        "code": "accepted",
-                                        "test": { "test": initial }
-                                    })
-                                }
-                                None => serde_json::json!({ "version": 5, "ok": false, "code": "not_connected" }),
-                            }
-                        }
-                        "test_get" => {
-                            let st = t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                            serde_json::json!({
-                                "version": 5,
-                                "ok": true,
-                                "code": "ok",
-                                "test": { "test": st }
-                            })
-                        }
-                        "test_cancel" => {
-                            let mut g = t.test_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(obj) = g.as_mut().and_then(|v| v.as_object_mut()) {
-                                obj.insert("state".into(), serde_json::json!("cancelled"));
-                            }
-                            serde_json::json!({
-                                "version": 5,
-                                "ok": true,
-                                "code": "ok",
-                                "test": { "test": g.clone() }
-                            })
+                            serde_json::to_value(result).unwrap_or_else(|_|serde_json::json!({"version":5,"ok":false,"code":"internal_error"}))
                         }
                         "disconnect" => {
                             let _ = stop_tx.send(true);
@@ -1544,11 +1463,9 @@ async fn run_hub(
         tun_read: AtomicU64::new(0),
         tun_written: AtomicU64::new(0),
         cover_switches: AtomicU64::new(0),
-        control: Mutex::new(None),
+        session: Mutex::new(None),
         events: Mutex::new(Vec::new()),
         next_event_seq: AtomicU64::new(0),
-        test_state: Mutex::new(None),
-        next_test_id: AtomicU64::new(0),
     });
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::channel::<()>(4);
@@ -1619,10 +1536,7 @@ async fn run_hub(
             }
             Err(e) => {
                 telemetry.connected.store(false, Ordering::Relaxed);
-                *telemetry
-                    .control
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                telemetry.set_session(None);
                 telemetry.record_event("connect_error", &e.to_string());
                 if !signaled_ready {
                     let _ = shutdown_tx.send(true);
@@ -1642,10 +1556,7 @@ async fn run_hub(
             }
         };
 
-        *telemetry
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.control());
+        telemetry.set_session(Some(client.control()));
         telemetry.connected.store(true, Ordering::Relaxed);
         telemetry.record_event("connected", &format!("connected to {}", file_cfg.remote));
 
@@ -1677,10 +1588,7 @@ async fn run_hub(
         };
 
         telemetry.connected.store(false, Ordering::Relaxed);
-        *telemetry
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        telemetry.set_session(None);
         client.close().await;
         if !want_reconnect {
             break 'reconnect;
@@ -2115,6 +2023,63 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    async fn loopback_hub(
+        dir: &Path,
+    ) -> io::Result<(
+        l2tunnel_runtime::hub::HubServer,
+        l2tunnel_runtime::hub::HubClient,
+    )> {
+        use l2tunnel_client_core::hub_config::{
+            HubAddPeerRequest, HubInitRequest, HubPeerL3Config, HubServerFileConfig, add_hub_peer,
+            init_hub_bundle,
+        };
+        let bind = "127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .map_err(io::Error::other)?;
+        init_hub_bundle(&HubInitRequest {
+            output_dir: dir.to_owned(),
+            mode: "l3-shared-tun".into(),
+            client_to_client: "disabled".into(),
+            noise_profile: "ik".into(),
+            udp_bind: Some(bind),
+            tcp_bind: None,
+            quic_bind: None,
+            raw_bind: None,
+            udp_obfs_bind: None,
+            https_bind: None,
+            vxlan_bind: None,
+            domains: vec![],
+            host_tuns: vec![],
+        })?;
+        let peer = add_hub_peer(&HubAddPeerRequest {
+            hub_dir: dir.to_owned(),
+            name: "mobile".into(),
+            carrier: "quic-like".into(),
+            remote: std::net::SocketAddr::new(bind.ip(), 1),
+            device: None,
+            l2: None,
+            l3: Some(HubPeerL3Config {
+                allowed_ips: vec!["10.232.9.10/32".into()],
+                assigned_ipv4: Some(std::net::Ipv4Addr::new(10, 232, 9, 10)),
+                assigned_ipv6: None,
+                vrf_id: 0,
+                routing_link_local_allow: false,
+            }),
+            per_peer_device: None,
+            sni: None,
+        })?;
+        let (config, fabric) =
+            HubServerFileConfig::load(&peer.server_config)?.build_runtime(dir)?;
+        let hub = l2tunnel_runtime::hub::HubServer::start(config, fabric).await?;
+        let mut profile = HubClientFileConfig::load(&peer.client_config)?;
+        profile.remote = hub
+            .udp_addr()
+            .ok_or_else(|| io::Error::other("loopback UDP missing"))?;
+        let client = profile.connection_plan(dir)?.connect().await?;
+        Ok((hub, client))
+    }
+
     #[tokio::test]
     async fn hub_local_api_v5_responds_to_command_status_metrics_and_disconnect() -> io::Result<()>
     {
@@ -2140,11 +2105,9 @@ mod tests {
             tun_read: AtomicU64::new(12),
             tun_written: AtomicU64::new(9),
             cover_switches: AtomicU64::new(0),
-            control: Mutex::new(None),
+            session: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             next_event_seq: AtomicU64::new(0),
-            test_state: Mutex::new(None),
-            next_test_id: AtomicU64::new(0),
         });
         let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
         let (reconn_tx, _reconn_rx) = tokio::sync::mpsc::channel(4);
@@ -2210,6 +2173,31 @@ mod tests {
         assert!(tuning.entries.is_empty());
         for (action, code) in [
             (
+                serde_json::json!({"command":"test_start","test":{"kind":"bogus"}}),
+                "invalid_test",
+            ),
+            (
+                serde_json::json!({"command":"test_start","test":{"kind":"ping","count":4}}),
+                "invalid_test",
+            ),
+            (serde_json::json!({"command":"test_cancel"}), "invalid_test"),
+            (
+                serde_json::json!({"command":"test_get","id":"bad"}),
+                "invalid_test",
+            ),
+            (
+                serde_json::json!({"command":"test_start","test":{"kind":"ping","count":4,"interval_ms":100}}),
+                "not_connected",
+            ),
+            (
+                serde_json::json!({"command":"test_get","id":9}),
+                "not_connected",
+            ),
+            (
+                serde_json::json!({"command":"test_cancel","id":9}),
+                "not_connected",
+            ),
+            (
                 serde_json::json!({"command":"rate_budget_set","send_rate":125000}),
                 "invalid_rate",
             ),
@@ -2225,6 +2213,68 @@ mod tests {
             let response = call(&sock_path, action).await?;
             assert_eq!(response["code"], code);
             assert_eq!(response["ok"], false);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let (hub, client) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
+            telemetry.set_session(Some(client.control()));
+            let start = serde_json::json!({"command":"test_start","test":{"kind":"ping","count":3,"interval_ms":100}});
+            let accepted = call(&sock_path, start.clone()).await?;
+            assert_eq!(accepted["code"], "accepted", "{accepted}");
+            let id = accepted["test"]["test"]["id"]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("missing test ID"))?;
+            let wrong = call(
+                &sock_path,
+                serde_json::json!({"command":"test_cancel","id":id+1}),
+            )
+            .await?;
+            assert_eq!(wrong["code"], "unknown_test");
+            let done = call(
+                &sock_path,
+                serde_json::json!({"command":"test_get","id":id,"timeout_ms":5000}),
+            )
+            .await?;
+            let report: local::OperationReply = serde_json::from_value(done)?;
+            let ping = report
+                .test
+                .and_then(|r| r.test)
+                .and_then(|r| r.ping)
+                .ok_or_else(|| io::Error::other("missing ping report"))?;
+            assert_eq!(ping.received, 3);
+            assert_eq!(ping.rtts_us.len(), 3);
+
+            let refused = call(&sock_path,serde_json::json!({"command":"test_start","test":{"kind":"speed","direction":"download","streams":4,"duration_ms":4000}})).await?;
+            assert_eq!(refused["code"], "unsupported_streams");
+            let accepted = call(&sock_path, start).await?;
+            let previous = telemetry
+                .session()
+                .ok_or_else(|| io::Error::other("session missing"))?;
+            telemetry.set_session(Some(client.control()));
+            let closed = previous
+                .tests
+                .request(
+                    &previous.control,
+                    local::OperationAction::TestGet {
+                        id: None,
+                        timeout_ms: 0,
+                    },
+                )
+                .await;
+            assert_eq!(
+                closed.test.and_then(|r| r.test).map(|r| r.state),
+                Some(local::tunnel_test::TestPhase::Cancelled)
+            );
+            let unknown = call(
+                &sock_path,
+                serde_json::json!({"command":"test_get","id":accepted["test"]["test"]["id"]}),
+            )
+            .await?;
+            assert_eq!(unknown["code"], "unknown_test");
+            telemetry.set_session(None);
+            client.close().await;
+            hub.shutdown().await;
         }
 
         let disc = call(
