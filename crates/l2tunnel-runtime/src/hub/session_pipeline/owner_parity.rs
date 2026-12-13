@@ -70,6 +70,7 @@ fn configuration(profile: &HubNegotiatedProfile) -> TestResult<config::Configura
     )?)
 }
 
+mod swift;
 mod workload;
 
 fn hub_owner(profile: &HubNegotiatedProfile, role: Role, epoch: u32) -> TestResult<HubRecordOwner> {
@@ -300,10 +301,21 @@ fn frame(id: u8, len: usize) -> Vec<u8> {
 }
 
 fn negotiate(mode: HubDataPlaneMode) -> TestResult<HubNegotiatedProfile> {
+    negotiate_with(mode, HubCompression::None)
+}
+
+fn negotiate_with(
+    mode: HubDataPlaneMode,
+    compression: HubCompression,
+) -> TestResult<HubNegotiatedProfile> {
     let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+    offer.preferred_compression = compression;
     offer.preferred_mode = mode;
-    offer.fec_numerator = 0;
-    offer.fec_denominator = 1;
+    (offer.fec_numerator, offer.fec_denominator) = match mode {
+        HubDataPlaneMode::SwiftFec => (1, 3),
+        HubDataPlaneMode::SwiftArq => (0, 3),
+        _ => (0, 1),
+    };
     offer.tx_mux_channels = 1;
     offer.rx_mux_channels = 1;
     let profile = HubNegotiatedProfile::negotiate(
@@ -315,6 +327,7 @@ fn negotiate(mode: HubDataPlaneMode) -> TestResult<HubNegotiatedProfile> {
     )
     .ok_or("Hub negotiation")?;
     assert_eq!(profile.mode, mode);
+    assert_eq!(profile.compression, compression);
     Ok(profile)
 }
 
@@ -454,68 +467,4 @@ fn aligned_shared_owner_offline_trace() -> TestResult {
 #[test]
 fn packed_shared_owner_offline_trace() -> TestResult {
     trace(HubDataPlaneMode::Packed)
-}
-
-// A legacy Hub receiver expects the first byte of an uncompressed packet
-// to be the destination MAC. Expose the exact extra byte it would see if
-// we substituted Common Swift packing behind its unchanged wire envelope.
-#[test]
-fn swift_owner_requires_explicit_header_compatibility() -> TestResult {
-    use l2tunnel_swift::{header, records};
-    for mode in [HubDataPlaneMode::SwiftArq, HubDataPlaneMode::SwiftFec] {
-        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
-        offer.preferred_mode = mode;
-        offer.preferred_compression = HubCompression::None;
-        offer.fec_numerator = u16::from(mode == HubDataPlaneMode::SwiftFec);
-        offer.fec_denominator = 3;
-        offer.tx_mux_channels = 1;
-        offer.rx_mux_channels = 1;
-        let profile = HubNegotiatedProfile::negotiate(
-            Some(&offer),
-            &HubServerTransportPolicy::default(),
-            0,
-            ActiveCarrier::QuicLike,
-            None,
-        )
-        .ok_or("Swift negotiation")?;
-        assert_eq!(profile.mode, mode);
-        assert_eq!(profile.compression, HubCompression::None);
-        let codec = swift_config_for(&profile, 1)?;
-        let config = records::Config {
-            codec,
-            channels: 1,
-            layer: records::Layer::Ethernet,
-            max_native: codec.max_packet - header::MAX_EXPANSION,
-        };
-        let mut candidate = records::Engine::new(config)?;
-        let mut peer = records::Engine::new(config)?;
-        let mut hub = HubSessionPipeline::new(PacketLayer::Ethernet, Some(profile), 0)?;
-        let mut legacy = HubSessionPipeline::new(PacketLayer::Ethernet, Some(profile), 0)?;
-        let mut mixed = HubSessionPipeline::new(PacketLayer::Ethernet, Some(profile), 0)?;
-        let mut packet = frame(17, 101);
-        packet[12..14].copy_from_slice(&[0x88, 0xb5]); // deterministic literal
-        assert!(hub.enqueue_inner_packet(0, &packet));
-        assert_eq!(candidate.offer(0, &packet)?, records::Admission::Accepted);
-        let mut wire = hub.poll_outbound(1000).ok_or("missing Swift source")?.bytes;
-        assert_eq!(wire[0], TAG_SWIFT_DATA);
-        let seed = records::RecordNumber(u64::from_be_bytes(wire[1..9].try_into()?));
-        let mut body = candidate
-            .poll(1000, seed, true)?
-            .ok_or("missing candidate source")?
-            .to_vec();
-        assert_ne!(wire[9..], body);
-        let mut delivered = Vec::new();
-        legacy.on_wire_payload(1000, &wire, true, &mut delivered, &mut Vec::new());
-        assert_eq!(delivered.as_slice(), std::slice::from_ref(&packet));
-        wire.truncate(9);
-        wire.extend_from_slice(&body);
-        delivered.clear();
-        mixed.on_wire_payload(1000, &wire, true, &mut delivered, &mut Vec::new());
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0][0], 0);
-        assert_eq!(delivered[0][1..], packet);
-        peer.accept(1000, seed, &mut body)?;
-        assert_eq!(peer.pop()?, Some(packet.as_slice()));
-    }
-    Ok(())
 }

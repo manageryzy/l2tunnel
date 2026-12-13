@@ -53,7 +53,9 @@ The parent gates remain open.
 The [offline comparison](common-hub-migration-evidence.md#record-owner-costs)
 found higher CPU costs for the Common adapter. Compare native completion,
 blocked peers and carrier throughput before replacing Hub's adapter. Swift
-ARQ and FEC have different literal framing across the modes.
+ARQ and FEC match on [one literal subset](common-hub-migration-evidence.md#swift-record-compatibility-2026-12-13).
+Keep packet framing separate. A Common context update can be dropped
+by a Hub LZ4 receiver, and untagged Hub can deliver an extra byte.
 
 ### Hub client interoperability, 2026-12-13
 

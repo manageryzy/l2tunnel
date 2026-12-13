@@ -2180,3 +2180,35 @@ Local receipts under `work/common-hub-migration-20261213/` include
 `rustfixture21.log`, `check-client21b.log`, `native21.log`,
 `apkbuild21.log`, `apkverify21log.log`, `apk21/app-debug.sha256`,
 `apk21/prebuilt.sha256`, `apk21/staged.sha256` and `client21.sources.sha256`.
+
+#### Swift record compatibility, 2026-12-13
+
+Phase 5, FIX-07. Keep the Swift packet codecs separate. Both paths
+already use the same Swift sender and receiver. The [offline comparison](../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity/swift.rs)
+uses independent Hub session pipelines and Common Swift record engines.
+It checks one Ethernet channel, Hub UDP geometry and the initial record
+epoch before covering and sealing. Each matched sender and receiver
+delivered its own original frame in all three controls.
+
+| Input to the two encoders | Effect of placing the Common body inside the Hub envelope |
+| --- | --- |
+| 512-byte literal, Hub compression disabled | Hub delivered the extra zero tag as the first byte of the destination MAC. |
+| Same compressible frame, Hub LZ4 enabled | Hub emitted a different body. Its receiver accepted the Common zero-tagged literal and delivered the original frame. |
+| First 60-byte IPv4/TCP frame, Hub LZ4 enabled | Common tag 1 establishes a header context. Hub tried LZ4 decoding, delivered nothing and counted one drop. |
+
+The formats do agree on the tested 60-byte non-IP literals under Hub
+LZ4. In each of four traces, 100 such frames crossed the record boundary.
+ARQ and FEC each ran once clean and once with source one lost and source
+two held until the third datagram arrived. The first feedback poll was
+at 5 ms. The test compares readiness at the sampled times, data seeds,
+body and feedback bytes, delivery order and Swift counters. It requires
+an ARQ retransmission or a source recovered by FEC on the lossy runs,
+and checks final Common drain. This subset cannot justify sharing the
+whole packet codec. Keep Hub framing outside any future shared scheduling
+work. No production code, wire contract or live owner changed.
+
+All eight focused owner tests passed on Linux with
+`cargo test --workspace --all-features --locked --offline --lib -- hub::session_pipeline::owner_parity`.
+They also passed in the separate source archive without local patches.
+The retained logs are `swift22b.log` and `isolated22b.log` under
+`work/common-hub-migration-20261213/`.
