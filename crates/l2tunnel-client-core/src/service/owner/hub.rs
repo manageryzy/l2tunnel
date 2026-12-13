@@ -14,6 +14,7 @@ use std::time::Duration;
 /// Ask both lanes to exit even if a control or test handle outlives the
 /// service. On abrupt owner cancellation only the signal can be guaranteed.
 fn stop_client(backend: &HubClientBackend) {
+    backend.stop.notify_one();
     backend.tests().close();
     backend.control().request_shutdown();
 }
@@ -47,12 +48,96 @@ pub(super) async fn establish_client(
     hub_plan: Arc<HubClientPlan>,
 ) -> io::Result<Active> {
     setup::stage(shared, accepted.operation, SetupStage::Configuration);
+    #[cfg(unix)]
+    let connection = match plan.hosted() {
+        Some(host) => host.connection.clone(),
+        None => hub_plan.config.connection_plan(&hub_plan.base_dir)?,
+    };
+    #[cfg(not(unix))]
     let connection = hub_plan.config.connection_plan(&hub_plan.base_dir)?;
     let _layer = connection.layer();
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::Attachment);
-    let (local_dev, local_label) = if let Some(vxlan) = HubAttachment::vxlan(&hub_plan.config)? {
+    let (mut local_dev, local_label) = {
+        #[cfg(unix)]
+        if let Some(host) = plan.hosted() {
+            let lease = Arc::clone(&host.device)
+                .try_lock_owned()
+                .map_err(|_| io::Error::other("hosted Hub device still in use"))?;
+            (
+                ClientDevice::Retained(lease, host.ready.clone()),
+                hub_plan.config.layer.clone(),
+            )
+        } else {
+            open_device(plan, &hub_plan, _layer).await?
+        }
+        #[cfg(not(unix))]
+        open_device(plan, &hub_plan, _layer).await?
+    };
+    check(deadline)?;
+
+    setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
+    #[cfg(unix)]
+    let connect =
+        connection.connect_with_socket_protector(plan.hosted().and_then(|h| h.protector.clone()));
+    #[cfg(not(unix))]
+    let connect = connection.connect();
+    let client = connect.await.inspect_err(|_| {
+        setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+    })?;
+    if let Err(error) = check(deadline) {
+        client.close().await;
+        return Err(error);
+    }
+
+    let backend = Arc::new(HubClientBackend::new(
+        client.control(),
+        &hub_plan.config,
+        local_label,
+        local_dev.device().attached(),
+        accepted.operation.value(),
+    ));
+
+    let run_backend = Arc::clone(&backend);
+    let run_shared = Arc::clone(shared);
+    let runtime: RunFuture =
+        Box::pin(
+            async move { run_hub_client_loop(client, local_dev, run_backend, run_shared).await },
+        );
+
+    Ok(Active {
+        runtime,
+        backend: ObservedBackend::HubClient(backend),
+        generation: accepted.operation,
+    })
+}
+
+enum ClientDevice {
+    Owned(HubAttachment),
+    #[cfg(unix)]
+    Retained(
+        tokio::sync::OwnedMutexGuard<HubAttachment>,
+        tokio::sync::watch::Receiver<bool>,
+    ),
+}
+
+impl ClientDevice {
+    fn device(&mut self) -> &mut HubAttachment {
+        match self {
+            Self::Owned(device) => device,
+            #[cfg(unix)]
+            Self::Retained(lease, _) => lease,
+        }
+    }
+}
+
+async fn open_device(
+    plan: &Prepared,
+    hub_plan: &HubClientPlan,
+    _layer: l2tunnel_device::PacketLayer,
+) -> io::Result<(ClientDevice, String)> {
+    let (device, label) = if let Some(vxlan) = HubAttachment::vxlan(&hub_plan.config)? {
         vxlan
     } else if let Some(dev_name) = &hub_plan.config.device {
         #[cfg(target_os = "linux")]
@@ -85,49 +170,36 @@ pub(super) async fn establish_client(
         let _ = (plan, _layer);
         (HubAttachment::headless(), "headless".to_owned())
     };
-    check(deadline)?;
-
-    setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-    let client = connection.connect().await.inspect_err(|_| {
-        setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-    })?;
-    if let Err(error) = check(deadline) {
-        client.close().await;
-        return Err(error);
-    }
-
-    let backend = Arc::new(HubClientBackend::new(
-        client.control(),
-        &hub_plan.config,
-        local_label,
-        local_dev.attached(),
-        accepted.operation.value(),
-    ));
-
-    let run_backend = Arc::clone(&backend);
-    let run_shared = Arc::clone(shared);
-    let runtime: RunFuture =
-        Box::pin(
-            async move { run_hub_client_loop(client, local_dev, run_backend, run_shared).await },
-        );
-
-    Ok(Active {
-        runtime,
-        backend: ObservedBackend::HubClient(backend),
-        generation: accepted.operation,
-    })
+    Ok((ClientDevice::Owned(device), label))
 }
 
 async fn run_hub_client_loop(
     mut client: HubClient,
-    mut local_dev: HubAttachment,
+    mut local_dev: ClientDevice,
     backend: Arc<HubClientBackend>,
     shared: Arc<Shared>,
 ) -> io::Result<()> {
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Never consume a device packet until the platform acknowledges
+    // readiness. Join must also be able to reap a never-published setup.
+    #[cfg(unix)]
+    if let ClientDevice::Retained(_, ready) = &mut local_dev {
+        let acknowledged = tokio::select! {
+            biased;
+            ()=backend.stop.notified()=>false,
+            result=ready.wait_for(|ok|*ok)=>result.is_ok(),
+        };
+        if !acknowledged {
+            let term = finish_session(client, crate::hub_config::HubForwardExit::Shutdown).await;
+            backend.record_termination(term);
+            return Ok(());
+        }
+    }
     let end = {
-        let forward = local_dev.forward(&mut client, |counts| backend.measurements.record(counts));
+        let forward = local_dev
+            .device()
+            .forward(&mut client, |counts| backend.measurements.record(counts));
         tokio::pin!(forward);
         loop {
             tokio::select! {

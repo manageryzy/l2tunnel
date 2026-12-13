@@ -187,8 +187,11 @@ complete it.
   carrier as the retained old connection. Test outage, peer restart, expiry,
   exhausted retries, cancellation and uncertain mode-switch outcomes. Bounded
   automatic fresh-authentication reconnect is enabled by default in
-  `l2tunnel-client-core::service::recovery`, but does not yet preserve in-flight
-  delivery state across outages (so this state-retaining contract stays open).
+  `l2tunnel-client-core::service::recovery` for the daemon and Android.
+  [Android Hub operations and recovery](common-hub-migration-evidence.md#android-hub-operations-and-recovery-2026-12-13)
+  cover fresh authentication, exhaustion and manual result replay on Linux
+  loopback. In-flight delivery across outages and authenticated continuity
+  remain open.
 - [ ] [CL-39] Validate carrier continuity and cover limits through identical CLI/
   GUI service operations: carrier handshake, inner authentication, user data and
   management use the same connection or UDP socket and five-tuple. Report the

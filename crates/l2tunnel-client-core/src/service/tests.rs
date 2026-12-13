@@ -33,6 +33,49 @@ async fn drive_once(run: &mut Pin<Box<Run>>) {
     .await;
 }
 #[tokio::test]
+async fn mixed_terminal_history_retires_each_range_independently() -> Result {
+    let (handle, _run) = channel();
+    {
+        let mut state = handle.0.lock();
+        state.last_key = 2;
+        for generation in [FIRST_RECOVERY, 1]
+            .into_iter()
+            .chain((1..=RETAINED as u64).map(|id| FIRST_RECOVERY + id))
+        {
+            state.record_terminal(TerminalRecord {
+                generation: OperationId(generation),
+                terminal: Terminal::Aborted,
+                proxy_close_report: None,
+            });
+        }
+        state.snapshot.generation = Some(OperationId(2));
+        assert_eq!(state.terminals.capacity(), RETAINED);
+    }
+    for id in [1, FIRST_RECOVERY] {
+        assert_eq!(
+            handle.wait_stopped(OperationId(id)).await,
+            Err(SubmitError::Expired)
+        );
+    }
+    assert_eq!(
+        handle
+            .wait_stopped(OperationId(FIRST_RECOVERY + 1))
+            .await
+            .map_err(submit)?,
+        Terminal::Aborted
+    );
+    assert_eq!(
+        handle.proxy_close_report(OperationId(2)).map_err(submit)?,
+        None
+    );
+    assert_eq!(
+        handle.wait_stopped(OperationId(3)).await,
+        Err(SubmitError::FutureKey)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn dropping_full_terminal_history_keeps_capacity_and_latest_retired_results() -> Result {
     let (handle, run) = channel();
     // Seed the legal full-history teardown metadata. Actual TLS/device owner

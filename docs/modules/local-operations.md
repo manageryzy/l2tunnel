@@ -87,6 +87,14 @@ An exhausted attempt reports `active = false` and the service reports
 `terminal_reason = "recovery_exhausted"`. Automatic attempts have no
 user request key or operation entry.
 
+Request keys run from 1 through `2^52 - 1`. Automatic generations use
+`2^52` through `2^53 - 1` in publication order, independently of manual
+reconnects. Both ranges fit exact JSON integers in JavaScript. Compare
+generation IDs for equality within a service instance. A later manual
+connection can have a smaller ID than the recovery it replaces. The
+32-entry terminal history evicts in time order and tracks expiry separately
+for each range.
+
 For a connected Hub generation, the daemon waits for the client lanes or
 the listener tasks to exit before completing disconnect, replacing the
 generation or signalling process stop. A local disconnect retains the
@@ -185,26 +193,36 @@ response limits. Read and write timeouts are five seconds each. The
 supports the older `type` spelling for `command` and the local meter
 defaults. Its event pages accept zero wait and up to 32 entries, preserve
 the flat Android fields and supply the sequence and event object used by
-the UI. A nonzero wait or service-instance filter returns `unsupported`.
+the UI. Nonzero event waits return `unsupported`. A mismatched service
+instance on events or an operation lookup, wait or cancellation returns
+`service_restarted`.
 
-Use the current `next_request_key` for reconnect and disconnect.
-A reconnect reserves the single pending slot. `accepted` means the
-request was queued. Repeating its key returns that result without a
-second reconnect. A full queue returns `busy` and a closed queue returns
-`not_running`. Neither consumes a key. Disconnect ends this private API
-after the bounded reply attempt. The Android owner observes disconnect
-and monitor loss during authentication, forwarding and retry waits.
-The API does not expose the daemon's full operation history.
+Use the current `next_request_key` for reconnect and disconnect. Android
+keeps its initial connect private. The first public key is 1. A reconnect
+reserves the single pending slot. `accepted` returns a service instance and
+operation ID. Use them with `operation_get`, `operation_wait` or
+`operation_cancel` to check the actual outcome. The shared ledger retains
+up to 32 operations including startup. A repeated key returns the retained
+operation, including its original setup and result. A full slot returns
+`busy` without consuming the key. Cancellation can race with completion.
 
 The [Android owner](../../apps/l2tunnel-android/src/android/hub_owner.rs)
-prepares TLS trust before readiness so Android can wipe its staging
-directory. Each reconnect creates a fresh authenticated session using the
-original platform socket protection policy. The initial connection fails
-on setup error. Later failed attempts still back off from one second to
-30 seconds without a retry count limit. Normal exits join the session
-and record one `hub_disconnected` reason for each installed generation.
-The app closes the monitor before waiting for the process to exit. Forced
-termination after the grace period can interrupt cleanup.
+retains validated TLS trust across staging cleanup and gives each new
+generation exclusive access to the original device. Forwarding waits for
+the first broker readiness callback. Each new connection runs the same
+socket protector and authenticates afresh. Initial setup errors exit.
+After a live session, peer closure, timeout or I/O loss starts up to eight
+retries with delays of 1, 2, 4, 8, 16, 30, 30 and 30 seconds. A transient
+error during manual replacement can start a separate automatic recovery.
+The failed operation keeps its original outcome even if recovery succeeds.
+Device EOF exits the owner. A new manual reconnect remains available after
+retry exhaustion.
+
+Disconnect ends the private API after the bounded reply attempt. During
+setup, forwarding and recovery, either disconnect or monitor loss cancels
+pending work and waits for the owner to release the session. Each installed
+generation records one `hub_disconnected` event. Forced process termination
+after the grace period can interrupt cleanup.
 
 #### Hub changes and listener status
 

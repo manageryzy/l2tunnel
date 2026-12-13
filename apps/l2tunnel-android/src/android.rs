@@ -1,12 +1,10 @@
 use l2tunnel_client_core::carriers::CoverSession;
 use l2tunnel_client_core::hub_config::{
-    HUB_CONFIG_VERSION, HubAttachment, HubClientFileConfig, HubForwardExit, encode_hex,
+    HUB_CONFIG_VERSION, HubAttachment, HubClientFileConfig, encode_hex,
 };
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
-use l2tunnel_client_core::service::hub_backend::{
-    HubClientBackend, HubClientFrame, hub_control_tuning_view,
-};
+use l2tunnel_client_core::service::hub_backend::{HubClientBackend, hub_control_tuning_view};
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_platform_linux::TunTap;
@@ -16,7 +14,7 @@ use l2tunnel_raw_io::{
     ANDROID_RAW_MARK_VALUE, AndroidSocketProtector, PacketIo, RawSocket, android_iptables_binary,
     android_rst_rule_args, open_android_packet_marked,
 };
-use l2tunnel_runtime::hub::{HubClientControl, HubSocketProtector};
+use l2tunnel_runtime::hub::HubSocketProtector;
 use rustix::net::{
     self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage,
 };
@@ -838,12 +836,7 @@ async fn run(
     // Battery-aware bounded automatic fresh-auth recovery (CL-30 / CL-38):
     // handles lease expiry, counter exhaustion, and transient mobile outages
     // without unbounded background loops. Explicit user commands cancel it.
-    handle.set_auto_recovery(service::AutoRecoveryPolicy {
-        enabled: true,
-        max_attempts: 8,
-        initial_backoff: Duration::from_secs(2),
-        max_backoff: Duration::from_secs(60),
-    });
+    handle.set_auto_recovery(mobile_recovery());
     let submit_error = |_| io::Error::other("Common service operation rejected");
     let key = handle.next_key().map_err(submit_error)?;
     let operation = handle.connect(plan, key).map_err(submit_error)?.operation;
@@ -872,14 +865,21 @@ async fn run(
     result
 }
 
+fn mobile_recovery() -> service::AutoRecoveryPolicy {
+    service::AutoRecoveryPolicy {
+        enabled: true,
+        max_attempts: 8,
+        initial_backoff: Duration::from_secs(2),
+        max_backoff: Duration::from_secs(60),
+    }
+}
+
 struct HubTelemetry {
     started_at: Instant,
     peer: String,
     requested_carrier: String,
     layer: String,
     privileged: bool,
-    generation: AtomicU64,
-    last_reconnect: AtomicU64,
     session: Mutex<Option<Arc<HubClientBackend>>>,
     events: Mutex<Vec<serde_json::Value>>,
     next_event_seq: AtomicU64,
@@ -927,66 +927,29 @@ impl HubTelemetry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = current.take() {
-            previous.tests().close();
+            let frame = previous.observe();
+            self.record_event(
+                "hub_disconnected",
+                frame.status.exit_reason.as_deref().unwrap_or("shutdown"),
+            );
+        }
+        if next.is_some() {
+            self.record_event("connected", &format!("connected to {}", self.peer));
         }
         *current = next;
     }
 
-    fn install(
-        &self,
-        control: HubClientControl,
-        profile: &HubClientFileConfig,
-    ) -> io::Result<Arc<HubClientBackend>> {
-        let generation = self
-            .generation
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                old.checked_add(1)
-            })
-            .map_err(|_| io::Error::other("Hub generation exhausted"))?;
-        let live = Arc::new(HubClientBackend::new(
-            control,
-            profile,
-            self.layer.clone(),
-            true,
-            generation.saturating_add(1),
-        ));
-        self.replace_session(Some(Arc::clone(&live)));
-        Ok(live)
-    }
-
-    fn status(&self, frame: Option<&HubClientFrame>) -> local::ServiceStatus {
-        let connected = frame.filter(|f| f.termination.is_none());
-        local::ServiceStatus {
-            phase: if connected.is_some() {
-                "connected"
-            } else {
-                "authenticating"
-            }
-            .into(),
-            operation: None,
-            generation: frame.map(|f| f.generation),
-            terminal: None,
-            next_request_key: self.last_reconnect.load(Ordering::Relaxed).checked_add(1),
-            event_cursor: self.next_event_seq.load(Ordering::Relaxed),
-            listening: None,
-            observation: frame.map(HubClientFrame::to_local_snapshot),
-            profile: None,
-            connected_ms: connected.map(|f| f.elapsed_micros / 1000),
-            terminal_reason: frame.and_then(|f| f.status.exit_reason.clone()),
-            recovery: None,
-        }
-    }
-
     // The app's original socket reads these extra observation fields. Keep
     // them at the serialization boundary, outside the daemon's strict DTO.
-    fn status_reply(&self, live: Option<&HubClientBackend>) -> serde_json::Value {
+    fn status_reply(
+        &self,
+        live: Option<&HubClientBackend>,
+        reply: local::OperationReply,
+    ) -> serde_json::Value {
         use l2tunnel_client_core::hub_config::{negotiated_debug_json, peer_assignment_json};
         let frame = live.map(HubClientBackend::observe);
         let hub = frame.as_ref().map(|f| &f.status);
-        let mut reply = serde_json::json!(local::OperationReply {
-            status: Some(self.status(frame.as_ref())),
-            ..local::OperationReply::code(true, "ok", None)
-        });
+        let mut reply = serde_json::json!(reply);
         let obs = &mut reply["status"]["observation"];
         obs["peer"] = serde_json::json!(hub.map_or(&self.peer, |h| &h.peer));
         obs["layer"] = serde_json::json!(hub.map_or(&self.layer, |h| &h.layer));
@@ -1156,78 +1119,6 @@ fn parse_hub_tap_mac(text: &str) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
-async fn apply_hub_command(
-    telemetry: &HubTelemetry,
-    session: Option<&Arc<HubClientBackend>>,
-    command: local::OperationAction,
-) -> Result<local::OperationReply, &'static str> {
-    let live = session.ok_or("not_running")?;
-    let mut reply = local::OperationReply::code(true, "ok", None);
-    let event = match command {
-        local::OperationAction::Metrics {} => {
-            let sampled_ms =
-                u64::try_from(telemetry.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let (metrics, meters) = live.metrics_view(sampled_ms).ok_or("status_unavailable")?;
-            reply.metrics = Some(Box::new(metrics));
-            reply.meters = Some(Box::new(meters));
-            None
-        }
-        local::OperationAction::MetersRead {
-            side,
-            prefix,
-            cursor,
-            limit,
-        } => {
-            let page = live
-                .measurements()
-                .read(
-                    live.control(),
-                    side,
-                    &prefix,
-                    cursor.as_deref(),
-                    limit,
-                    telemetry.started_at.into(),
-                )
-                .await?;
-            reply.meters = Some(Box::new(page));
-            None
-        }
-        change => {
-            reply = live
-                .apply_change(&change, || local::OperationReply {
-                    status: Some(telemetry.status(Some(&live.observe()))),
-                    ..local::OperationReply::code(true, "ok", None)
-                })
-                .await?;
-            match change {
-                local::OperationAction::CarrierSwitch { target } => {
-                    Some(("carrier_switch", format!("switched UDP cover to {target}")))
-                }
-                local::OperationAction::TuningSwitch { .. } => {
-                    Some(("tuning", "applied Hub tuning".to_owned()))
-                }
-                _ => None,
-            }
-        }
-    };
-    // A reconnect can replace the session during a peer round trip. Never
-    // publish the old session's event or success against its replacement.
-    let current = telemetry
-        .session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !current
-        .as_ref()
-        .is_some_and(|active| Arc::ptr_eq(active, live))
-    {
-        return Err("session_changed");
-    }
-    if let Some((kind, detail)) = event {
-        telemetry.record_event(kind, &detail);
-    }
-    Ok(reply)
-}
-
 async fn run_hub(
     directory: PathBuf,
     path: PathBuf,
@@ -1257,14 +1148,11 @@ async fn run_hub(
         requested_carrier: file_cfg.carrier.clone(),
         layer: file_cfg.layer.clone(),
         privileged: is_effective_root(),
-        generation: AtomicU64::new(0),
-        last_reconnect: AtomicU64::new(0),
         session: Mutex::new(None),
         events: Mutex::new(Vec::new()),
         next_event_seq: AtomicU64::new(0),
     });
     let api = local::Server::bind_for_owner(path, broker_uid)?;
-    let plan = file_cfg.connection_plan(&directory)?;
     let protector: Option<HubSocketProtector> = if !is_tap && !is_vxlan && !no_vpn_broker {
         let protect_name = name.clone();
         Some(Arc::new(move |fd: BorrowedFd<'_>| {
@@ -1313,7 +1201,7 @@ async fn run_hub(
             telemetry,
             attachment,
             profile: file_cfg,
-            plan,
+            directory,
             protector,
         }
         .run(move || {
@@ -1749,19 +1637,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn loopback_hub(
-        dir: &Path,
-    ) -> io::Result<(
-        l2tunnel_runtime::hub::HubServer,
-        l2tunnel_runtime::hub::HubClient,
-        HubClientFileConfig,
-    )> {
-        let (hub, profile) = loopback_profile(dir, false).await?;
-        let client = profile.connection_plan(dir)?.connect().await?;
-        Ok((hub, client, profile))
-    }
-
-    #[cfg(target_os = "linux")]
     async fn loopback_profile(
         dir: &Path,
         tls: bool,
@@ -1826,13 +1701,12 @@ mod tests {
         let attachment =
             HubAttachment::native(Native::new(Tun(File::from(OwnedFd::from(device)))))?;
         let api = local::Server::bind(dir.join("service.sock"))?;
-        let plan = profile.connection_plan(dir)?;
         Ok((
             hub_owner::Owner {
                 api,
                 parent,
                 attachment,
-                plan,
+                directory: dir.to_owned(),
                 profile,
                 telemetry: Arc::clone(telemetry),
                 protector: None,
@@ -1873,7 +1747,7 @@ mod tests {
                 .await?
                 .map_err(io::Error::other)??;
             assert!(!path.exists());
-            assert_eq!(telemetry.generation.load(Ordering::Relaxed), 0);
+            assert!(telemetry.session().is_none());
             assert_eq!(telemetry.next_event_seq.load(Ordering::Relaxed), 0);
             std::fs::remove_dir_all(dir)?;
         }
@@ -1922,6 +1796,175 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn hub_owner_reports_recovery_and_accepts_shutdown_during_backoff() -> io::Result<()> {
+        let (dir, telemetry) = hub_api_fixture()?;
+        let (hub, profile) = loopback_profile(&dir, true).await?;
+        let path = dir.join("service.sock");
+        let (owner, _monitor, _device) = make_owner(&dir, &telemetry, profile)?;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(
+            owner.run(move || ready.send(()).map_err(|_| io::Error::other("lost ready"))),
+        );
+        tokio::time::timeout(Duration::from_secs(3), rx)
+            .await?
+            .map_err(io::Error::other)?;
+        hub.shutdown().await;
+        let recovery = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = call(&path, serde_json::json!({"command":"status"})).await?;
+                if state["status"]["recovery"]["active"] == true {
+                    return Ok::<_, io::Error>(state);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert_eq!(recovery["status"]["recovery"]["attempt"], 1);
+        assert_eq!(recovery["status"]["recovery"]["max_attempts"], 8);
+        assert!(recovery["status"]["recovery"]["next_retry_ms"].is_number());
+        assert_eq!(recovery["status"]["next_request_key"], 1);
+        assert!(recovery["status"]["observation"]["hub"].is_null());
+        let done = call(
+            &path,
+            serde_json::json!({"command":"disconnect","request_key":1}),
+        )
+        .await?;
+        assert_eq!(done["ok"], true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await?
+            .map_err(io::Error::other)??;
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hub_owner_keeps_manual_failure_across_recovery_or_exhaustion() -> io::Result<()> {
+        use l2tunnel_client_core::hub_config::HubServerFileConfig;
+        for restart in [false, true] {
+            let (dir, telemetry) = hub_api_fixture()?;
+            let (hub, profile) = loopback_profile(&dir, true).await?;
+            let mut server = HubServerFileConfig::load(&dir.join("hub-server.json"))?;
+            server.tcp_bind = Some(profile.remote);
+            let (config, fabric) = server.build_runtime(&dir)?;
+            let (second_config, second_fabric) = server.build_runtime(&dir)?;
+            let path = dir.join("service.sock");
+            let (mut owner, monitor, _device) = make_owner(&dir, &telemetry, profile)?;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            owner.protector = Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+            let (host, run) = owner.start()?;
+            let handle = host.handle.clone();
+            host.handle.set_auto_recovery(service::AutoRecoveryPolicy {
+                enabled: true,
+                max_attempts: 2,
+                initial_backoff: Duration::from_millis(200),
+                max_backoff: Duration::from_millis(400),
+            });
+            let cert = dir.join("server.cert.der");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(host.run(run, move || {
+                std::fs::remove_file(cert)?;
+                tx.send(()).map_err(|_| io::Error::other("lost ready"))
+            }));
+            tokio::time::timeout(Duration::from_secs(3), rx)
+                .await?
+                .map_err(io::Error::other)?;
+            hub.shutdown().await;
+            let command = serde_json::json!({"command":"reconnect","request_key":1});
+            let submitted = call(&path, command.clone()).await?;
+            assert_eq!(submitted["code"], "accepted", "{submitted}");
+            let done=call(&path,serde_json::json!({"command":"operation_wait","operation":1,"service":submitted["service"],"timeout_ms":2000})).await?;
+            assert_eq!(done["operation"]["result"]["outcome"], "failed", "{done}");
+            let during = call(&path, serde_json::json!({"command":"status"})).await?;
+            assert_eq!(during["status"]["recovery"]["active"], true, "{during}");
+            let mut peer = if restart {
+                Some(l2tunnel_runtime::hub::HubServer::start(config, fabric).await?)
+            } else {
+                None
+            };
+            let settled = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let response = call(&path, serde_json::json!({"command":"status"})).await?;
+                    let status = &response["status"];
+                    if status["recovery"]["active"] == false {
+                        return Ok::<_, io::Error>(status.clone());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            assert_eq!(settled["next_request_key"], 2);
+            if restart {
+                assert_eq!(settled["phase"], "connected", "{settled}");
+                assert_eq!(settled["recovery"]["total_recoveries"], 1);
+                assert!(settled["generation"].as_u64().is_some_and(|id| id > 2));
+                assert_eq!(calls.load(Ordering::Relaxed), 3);
+                let original = handle
+                    .snapshot()
+                    .generation
+                    .ok_or_else(|| io::Error::other("no recovered generation"))?;
+                replace_client(&handle).await?;
+                assert_eq!(
+                    handle.wait_stopped(original).await,
+                    Ok(service::Terminal::Aborted)
+                );
+                peer.take()
+                    .ok_or_else(|| io::Error::other("missing peer"))?
+                    .shutdown()
+                    .await;
+                peer = Some(
+                    l2tunnel_runtime::hub::HubServer::start(second_config, second_fabric).await?,
+                );
+                let next = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let status = call(&path, serde_json::json!({"command":"status"})).await?;
+                        if status["status"]["recovery"]["total_recoveries"] == 2 {
+                            return Ok::<_, io::Error>(status["status"].clone());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await??;
+                assert_ne!(next["generation"], settled["generation"]);
+                let current = handle
+                    .snapshot()
+                    .generation
+                    .ok_or_else(|| io::Error::other("no second generation"))?;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), handle.wait_stopped(current))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(next["next_request_key"], 3);
+            } else {
+                assert_eq!(
+                    settled["terminal_reason"], "recovery_exhausted",
+                    "{settled}"
+                );
+                assert_eq!(settled["recovery"]["attempt"], 2);
+                assert!(settled["generation"].is_null());
+                assert_eq!(calls.load(Ordering::Relaxed), 4);
+            }
+            let replay = call(&path, command).await?;
+            assert_eq!(replay["operation"]["result"], done["operation"]["result"]);
+            drop(monitor);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await?
+                .map_err(io::Error::other)??;
+            if let Some(peer) = peer {
+                peer.shutdown().await;
+            }
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn hub_owner_reauthenticates_after_android_scrubs_tls_staging() -> io::Result<()> {
         let (dir, telemetry) = hub_api_fixture()?;
         let (hub, profile) = loopback_profile(&dir, true).await?;
@@ -1957,14 +2000,39 @@ mod tests {
             .session()
             .ok_or_else(|| io::Error::other("missing original"))?;
         let command = serde_json::json!({"command":"reconnect","request_key":1});
-        assert_eq!(call(&path, command.clone()).await?["code"], "accepted");
+        let submitted = call(&path, command.clone()).await?;
+        assert_eq!(submitted["code"], "accepted");
+        assert_eq!(submitted["operation"]["id"], 1);
+        assert_eq!(submitted["operation"]["kind"], "reconnect");
+        let service = submitted["service"].clone();
+        assert!(!service.is_null());
+        let completed = call(&path,serde_json::json!({"command":"operation_wait","operation":1,"service":service,"timeout_ms":3000})).await?;
+        assert_eq!(completed["code"], "completed");
+        assert_eq!(completed["operation"]["result"]["generation"], 2);
         let second = wait_generation(2).await?;
         assert_eq!(second["status"]["next_request_key"], 2);
         assert_eq!(
             previous.control().termination().map(|t| t.reason.code()),
             Some("shutdown")
         );
-        assert_eq!(call(&path, command).await?["code"], "accepted");
+        let replay = call(&path, command).await?;
+        assert_eq!(replay["code"], "accepted");
+        assert_eq!(replay["operation"]["id"], 1);
+        assert_eq!(
+            replay["operation"]["result"],
+            completed["operation"]["result"]
+        );
+        assert_eq!(
+            replay["operation"]["setup"],
+            completed["operation"]["setup"]
+        );
+        let get = call(
+            &path,
+            serde_json::json!({"command":"operation_get","operation":1,"service":service}),
+        )
+        .await?;
+        assert_eq!(get["operation"]["result"], completed["operation"]["result"]);
+        assert_eq!(get["operation"]["setup"], completed["operation"]["setup"]);
         let page = call(
             &path,
             serde_json::json!({"command":"events","after":0,"limit":2}),
@@ -1992,7 +2060,6 @@ mod tests {
         assert!(!path.exists());
         assert!(telemetry.session().is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(telemetry.generation.load(Ordering::Relaxed), 2);
         let log = telemetry
             .events
             .lock()
@@ -2024,8 +2091,6 @@ mod tests {
             layer: "tap".into(),
             privileged: true,
             started_at: std::time::Instant::now(),
-            generation: AtomicU64::new(0),
-            last_reconnect: AtomicU64::new(0),
             session: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             next_event_seq: AtomicU64::new(0),
@@ -2033,19 +2098,43 @@ mod tests {
         Ok((dir, telemetry))
     }
 
-    type TestApi = (
-        tokio::task::JoinHandle<io::Result<()>>,
-        tokio::sync::mpsc::Receiver<()>,
-    );
+    #[cfg(target_os = "linux")]
+    async fn test_hub_api(
+        dir: &Path,
+        telemetry: &Arc<HubTelemetry>,
+    ) -> io::Result<(
+        hub_owner::Host,
+        service::Run,
+        l2tunnel_runtime::hub::HubServer,
+        tokio::net::UnixStream,
+        UnixStream,
+    )> {
+        let (hub, profile) = loopback_profile(&dir.join("fixture"), false).await?;
+        let (owner, monitor, writer) = make_owner(dir, telemetry, profile)?;
+        let (host, run) = owner.start()?;
+        host.ready.send_replace(true);
+        Ok((host, run, hub, monitor, writer))
+    }
 
-    fn start_hub_api(path: &Path, telemetry: &Arc<HubTelemetry>) -> io::Result<TestApi> {
-        let api = local::Server::bind_for_owner(path, rustix::process::geteuid().as_raw())?;
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let telemetry = Arc::clone(telemetry);
-        Ok((
-            tokio::spawn(async move { serve_hub_local_api(&api, &telemetry, &tx).await }),
-            rx,
-        ))
+    #[cfg(target_os = "linux")]
+    fn start_hub_api(host: hub_owner::Host) -> tokio::task::JoinHandle<io::Result<()>> {
+        tokio::spawn(
+            async move { serve_hub_local_api(&host.api, &host.telemetry, &host.handle).await },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn replace_client(handle: &service::Handle) -> io::Result<()> {
+        let key = handle.next_key().map_err(hub_owner::rejected)?;
+        let operation = handle
+            .reconnect_retained(key)
+            .map_err(hub_owner::rejected)?
+            .operation;
+        assert!(matches!(
+            handle.wait(operation).await,
+            Ok(service::Completed::Connected { .. })
+        ));
+        Ok(())
     }
 
     async fn call(sock: &Path, action: serde_json::Value) -> io::Result<serde_json::Value> {
@@ -2075,6 +2164,7 @@ mod tests {
         serde_json::from_slice(&rbuf).map_err(io::Error::other)
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn hub_local_api_v5_refuses_an_occupied_path() -> io::Result<()> {
         let (dir, _) = hub_api_fixture()?;
@@ -2085,11 +2175,19 @@ mod tests {
         std::fs::remove_dir_all(dir)
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn hub_local_api_v5_bounds_reconnect_and_flushes_disconnect() -> io::Result<()> {
         let (dir, telemetry) = hub_api_fixture()?;
         let path = dir.join("service.sock");
-        let (server, mut commands) = start_hub_api(&path, &telemetry)?;
+        let (host, mut run, hub, _monitor, _writer) = test_hub_api(&dir, &telemetry).await?;
+        let handle = host.handle.clone();
+        // Leave the owner unpolled after authentication to hold a queued command.
+        tokio::select! {
+            result=&mut run=>return Err(io::Error::other(format!("unexpected exit {result:?}"))),
+            result=handle.wait(host.initial)=>assert!(matches!(result,Ok(service::Completed::Connected{..}))),
+        }
+        let server = start_hub_api(host);
         let mut stalled = tokio::net::UnixStream::connect(&path).await?;
         let reconnect = |key| serde_json::json!({"command":"reconnect","request_key":key});
         let start = call(&path, reconnect(1)).await?;
@@ -2107,10 +2205,45 @@ mod tests {
         let busy = call(&path, reconnect(2)).await?;
         assert_eq!(busy["code"], "busy");
         assert_eq!(busy["ok"], false);
-        assert_eq!(telemetry.next_event_seq.load(Ordering::Relaxed), 1);
-        assert_eq!(commands.try_recv(), Ok(()));
-        drop(commands);
-        assert_eq!(call(&path, reconnect(2)).await?["code"], "not_running");
+        assert_eq!(telemetry.next_event_seq.load(Ordering::Relaxed), 2);
+        let service = start["service"].clone();
+        let wait = |ms| serde_json::json!({"command":"operation_wait","operation":1,"service":service,"timeout_ms":ms});
+        assert_eq!(call(&path, wait(0)).await?["code"], "invalid_timeout");
+        let wrong = format!("{:016x}", handle.instance() ^ 1);
+        let stale = call(
+            &path,
+            serde_json::json!({"command":"operation_cancel","operation":1,"service":wrong}),
+        )
+        .await?;
+        assert_eq!(stale["code"], "service_restarted", "{stale}");
+        for id in [0, u64::MAX] {
+            let invalid = call(
+                &path,
+                serde_json::json!({"command":"operation_cancel","operation":id,"service":service}),
+            )
+            .await?;
+            assert_eq!(invalid["code"], "unknown_operation");
+        }
+        let pending = call(&path, wait(1)).await?;
+        assert_eq!(pending["code"], "running");
+        assert_eq!(pending["operation"]["cancel_requested"], false);
+        assert_eq!(pending["operation"]["id"], 1);
+        let current = call(&path, serde_json::json!({"command":"status"})).await?;
+        assert_eq!(current["status"]["operation"], 1);
+        assert_eq!(current["status"]["next_request_key"], 2);
+        let cancel = call(
+            &path,
+            serde_json::json!({"command":"operation_cancel","operation":1,"service":service}),
+        )
+        .await?;
+        assert_eq!(cancel["ok"], true, "{cancel}");
+        let task = tokio::spawn(run);
+        let done = call(&path, wait(1000)).await?;
+        assert_eq!(
+            done["operation"]["result"]["outcome"], "cancelled",
+            "{done}"
+        );
+        assert!(telemetry.session().is_some());
         let stop = serde_json::json!({"command":"disconnect","request_key":2});
         assert!(call_version(&path, 4, stop.clone()).await.is_err());
         assert!(!server.is_finished());
@@ -2123,15 +2256,22 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut [0])).await??,
             0
         );
+        task.abort();
+        let _ = task.await;
+        hub.shutdown().await;
         std::fs::remove_dir_all(dir)
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn hub_local_api_v5_responds_to_command_status_metrics_and_disconnect() -> io::Result<()>
     {
         let (dir, telemetry) = hub_api_fixture()?;
         let sock_path = dir.join("service.sock");
-        let (server, _reconn_rx) = start_hub_api(&sock_path, &telemetry)?;
+        let (host, run, hub, _monitor, _writer) = test_hub_api(&dir, &telemetry).await?;
+        let handle = host.handle.clone();
+        let initial = host.initial;
+        let server = start_hub_api(host);
 
         let st = call(&sock_path, serde_json::json!({"command": "status"})).await?;
         assert_eq!(st["ok"], serde_json::json!(true));
@@ -2212,8 +2352,14 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let (hub, client, profile) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
-            let live = telemetry.install(client.control(), &profile)?;
+            let task = tokio::spawn(run);
+            assert!(matches!(
+                handle.wait(initial).await,
+                Ok(service::Completed::Connected { .. })
+            ));
+            let live = telemetry
+                .session()
+                .ok_or_else(|| io::Error::other("missing session"))?;
             live.measurements()
                 .record(l2tunnel_client_core::hub_config::HubPacketCounts {
                     device_read: 12,
@@ -2221,8 +2367,7 @@ mod tests {
                     ..Default::default()
                 });
             // Another handle can switch the same session without this API initiating it.
-            client
-                .control()
+            live.control()
                 .switch_udp_cover(
                     l2tunnel_cover::Appearance::MediaLike,
                     std::time::Duration::from_secs(3),
@@ -2363,7 +2508,7 @@ mod tests {
             let previous = telemetry
                 .session()
                 .ok_or_else(|| io::Error::other("session missing"))?;
-            telemetry.install(client.control(), &profile)?;
+            replace_client(&handle).await?;
             let closed = previous
                 .tests()
                 .request(
@@ -2387,29 +2532,25 @@ mod tests {
 
             // Suspend a request at its peer round trip, then replace the
             // control generation before the old peer can answer.
-            let (next_hub, next_client, next_profile) =
-                Box::pin(loopback_hub(&dir.join("next"))).await?;
-            let old = telemetry
-                .session()
-                .ok_or_else(|| io::Error::other("missing old session"))?;
             let event_count = telemetry.next_event_seq.load(Ordering::Relaxed);
-            let mut pending = Box::pin(apply_hub_command(
+            let mut pending = Box::pin(hub_api::dispatch(
                 &telemetry,
-                Some(&old),
-                local::OperationAction::CarrierSwitch {
-                    target: "quic-like".into(),
-                },
+                &handle,
+                serde_json::json!({"command":"carrier_switch","target":"media-like"}),
             ));
             std::future::poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
                 std::task::Poll::Ready(())
             })
             .await;
-            telemetry.install(next_client.control(), &next_profile)?;
-            assert_eq!(pending.await.err(), Some("session_changed"));
+            replace_client(&handle).await?;
+            assert_eq!(
+                pending.await.continue_value().map(|v| v["code"].clone()),
+                Some(serde_json::json!("session_changed"))
+            );
             assert_eq!(
                 telemetry.next_event_seq.load(Ordering::Relaxed),
-                event_count
+                event_count + 2
             );
             let fresh = call(
                 &sock_path,
@@ -2430,26 +2571,30 @@ mod tests {
                 "quic-like"
             );
             assert_eq!(new_sample["meters"]["entries"][0]["value"], 0);
-            telemetry.replace_session(None);
+            let key = handle.next_key().map_err(hub_owner::rejected)?;
+            let op = handle
+                .disconnect(key)
+                .map_err(hub_owner::rejected)?
+                .operation;
+            handle.wait(op).await.map_err(hub_owner::rejected)?;
             let idle = call(&sock_path, serde_json::json!({"command":"status"})).await?;
-            assert_eq!(idle["status"]["phase"], "authenticating");
+            assert_eq!(idle["status"]["phase"], "disconnected");
             assert!(idle["status"]["connected_ms"].is_null());
             assert!(idle["status"]["generation"].is_null());
             assert!(idle["status"]["observation"]["hub"].is_null());
-            next_client.close().await;
-            next_hub.shutdown().await;
-            client.close().await;
             hub.shutdown().await;
+
+            let disc = call(
+                &sock_path,
+                serde_json::json!({"command": "disconnect", "request_key": 4}),
+            )
+            .await?;
+            assert_eq!(disc["ok"], serde_json::json!(true));
+
+            server.await.map_err(io::Error::other)??;
+            task.abort();
+            let _ = task.await;
         }
-
-        let disc = call(
-            &sock_path,
-            serde_json::json!({"command": "disconnect", "request_key": 1}),
-        )
-        .await?;
-        assert_eq!(disc["ok"], serde_json::json!(true));
-
-        server.await.map_err(io::Error::other)??;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

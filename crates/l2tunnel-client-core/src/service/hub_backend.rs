@@ -120,6 +120,7 @@ pub struct HubClientBackend {
     pub(super) measurements: HubMeasurements,
     carrier_warnings: Vec<String>,
     pub(super) tests: HubTests,
+    pub(super) stop: tokio::sync::Notify,
     recorded_termination: Mutex<Option<HubSessionTermination>>,
 }
 
@@ -312,6 +313,7 @@ impl HubClientBackend {
             measurements: HubMeasurements::new(generation, attached),
             carrier_warnings,
             tests: HubTests::default(),
+            stop: tokio::sync::Notify::new(),
             recorded_termination: Mutex::new(None),
         }
     }

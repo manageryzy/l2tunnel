@@ -1,9 +1,8 @@
 //! Android's v5 compatibility fields stay at the edge of the shared transport.
 use super::*;
-use local::{OperationAction as Action, OperationReply as Reply};
+use local::OperationAction as Action;
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
-use tokio::sync::mpsc;
 
 fn decode(mut action: Value) -> Result<Action, &'static str> {
     let fields = action.as_object_mut().ok_or("invalid_request")?;
@@ -29,8 +28,8 @@ fn decode(mut action: Value) -> Result<Action, &'static str> {
         Some("tuning_switch") => "invalid_setting",
         Some("test_start" | "test_get" | "test_cancel") => "invalid_test",
         Some(
-            "metrics" | "meters_catalog" | "status" | "disconnect" | "reconnect"
-            | "carrier_switch_get" | "tuning_get",
+            "operation_get" | "operation_wait" | "operation_cancel" | "metrics" | "meters_catalog"
+            | "status" | "disconnect" | "reconnect" | "carrier_switch_get" | "tuning_get",
         ) => "invalid_request",
         _ => return Err("unsupported"),
     };
@@ -63,99 +62,149 @@ fn events(telemetry: &HubTelemetry, after: u64, limit: u16) -> Value {
     json!({"version":local::OPERATIONS_VERSION,"ok":true,"code":"ok","events":{"next":next,"gap":gap,"events":page}})
 }
 
-async fn dispatch(
+// Startup is an internal connect. Keep the public ordinal equal to the
+// Android lifecycle key without exposing the startup operation for cancel.
+fn public_ordinal(value: u64) -> Option<u64> {
+    value.checked_sub(1).filter(|value| *value != 0)
+}
+
+fn next_key(handle: &service::Handle) -> Option<u64> {
+    handle
+        .next_key()
+        .ok()
+        .and_then(|key| public_ordinal(key.value()))
+}
+
+pub(super) async fn dispatch(
     telemetry: &HubTelemetry,
-    reconnect: &mpsc::Sender<()>,
+    handle: &service::Handle,
     action: Value,
 ) -> ControlFlow<Value, Value> {
-    let action = match decode(action) {
+    let mut action = match decode(action) {
         Ok(action) => action,
         Err(error) => return ControlFlow::Continue(code(false, error)),
     };
     let session = telemetry.session();
-    let ctrl = session.as_deref().map(HubClientBackend::control);
-    let reply = match action {
-        Action::Status {} => {
-            return ControlFlow::Continue(telemetry.status_reply(session.as_deref()));
-        }
+    let mut event = None;
+    let is_status = matches!(action, Action::Status {});
+    match &mut action {
         Action::Events {
             after,
             limit,
             service,
             timeout_ms,
         } => {
-            return ControlFlow::Continue(if service.is_some() || timeout_ms != 0 {
+            return ControlFlow::Continue(if service.is_some_and(|id| id.0 != handle.instance()) {
+                code(false, "service_restarted")
+            } else if *timeout_ms != 0 {
                 code(false, "unsupported")
             } else {
-                events(telemetry, after, limit)
+                events(telemetry, *after, *limit)
             });
         }
-        Action::Reconnect { request_key } | Action::Disconnect { request_key } => {
-            // Dispatch runs on the single bounded API owner. There is no await
-            // between checking the key and reserving the command slot.
-            let previous = telemetry.last_reconnect.load(Ordering::Relaxed);
-            if request_key == 0 {
-                Reply::code(false, "invalid_key", None)
-            } else if request_key <= previous {
-                if matches!(action, Action::Reconnect { .. }) {
-                    Reply::code(true, "accepted", None)
-                } else {
-                    Reply::code(false, "conflict", None)
-                }
-            } else if Some(request_key) != previous.checked_add(1) {
-                Reply::code(false, "future_key", None)
-            } else if matches!(action, Action::Disconnect { .. }) {
-                return ControlFlow::Break(code(true, "ok"));
-            } else {
-                match reconnect.try_send(()) {
-                    Ok(()) => {
-                        telemetry
-                            .last_reconnect
-                            .store(request_key, Ordering::Relaxed);
-                        telemetry.record_event("reconnect", "reconnect requested via Local API v5");
-                        Reply::code(true, "accepted", None)
-                    }
-                    Err(mpsc::error::TrySendError::Full(_)) => Reply::code(false, "busy", None),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        Reply::code(false, "not_running", None)
-                    }
-                }
+        Action::Reconnect { request_key: 0 } | Action::Disconnect { request_key: 0 } => {
+            return ControlFlow::Continue(code(false, "invalid_key"));
+        }
+        Action::Disconnect { request_key } => {
+            let Some(next) = next_key(handle) else {
+                return ControlFlow::Continue(code(false, "not_running"));
+            };
+            if *request_key != next {
+                return ControlFlow::Continue(code(
+                    false,
+                    if *request_key < next {
+                        "conflict"
+                    } else {
+                        "future_key"
+                    },
+                ));
+            }
+            return ControlFlow::Break(code(true, "ok"));
+        }
+        Action::Reconnect { request_key } => {
+            if Some(*request_key) == next_key(handle) {
+                event = Some((
+                    "reconnect",
+                    "reconnect requested via Local API v5".to_owned(),
+                ));
+            }
+            let Some(id) = request_key.checked_add(1) else {
+                return ControlFlow::Continue(code(false, "future_key"));
+            };
+            *request_key = id;
+        }
+        Action::OperationGet { operation, .. }
+        | Action::OperationWait { operation, .. }
+        | Action::OperationCancel { operation, .. } => {
+            let Some(id) = operation.checked_add(1).filter(|_| *operation > 0) else {
+                return ControlFlow::Continue(code(false, "unknown_operation"));
+            };
+            *operation = id;
+        }
+        Action::CarrierSwitchGet {} if session.is_none() => {
+            return ControlFlow::Continue(
+                json!({"version":local::OPERATIONS_VERSION,"ok":true,"code":"ok","carrier_switch":telemetry.carrier_view(None)}),
+            );
+        }
+        Action::TuningGet {} if session.is_none() => {
+            return ControlFlow::Continue(
+                json!({"version":local::OPERATIONS_VERSION,"ok":true,"code":"ok","tuning":hub_control_tuning_view(None)}),
+            );
+        }
+        Action::CarrierSwitch { target } => {
+            event = Some(("carrier_switch", format!("switched UDP cover to {target}")))
+        }
+        Action::TuningSwitch { .. } => event = Some(("tuning", "applied Hub tuning".to_owned())),
+        _ => {}
+    }
+    let generation_bound = matches!(
+        action,
+        Action::MetersRead { .. }
+            | Action::CarrierSwitch { .. }
+            | Action::TuningSwitch { .. }
+            | Action::RateBudgetSet { .. }
+            | Action::TestStart { .. }
+            | Action::TestGet { .. }
+            | Action::TestCancel { .. }
+    );
+    let mut reply = handle
+        .operations_request(local::OperationRequest::new(action))
+        .await;
+    if generation_bound
+        && let Some(before) = session.as_ref()
+        && !telemetry
+            .session()
+            .is_some_and(|now| Arc::ptr_eq(&now, before))
+    {
+        return ControlFlow::Continue(code(false, "session_changed"));
+    }
+    if reply.ok
+        && let Some((kind, detail)) = event
+    {
+        telemetry.record_event(kind, &detail);
+    }
+    if let Some(operation) = &mut reply.operation {
+        let Some(id) = public_ordinal(operation.id) else {
+            return ControlFlow::Continue(code(false, "unknown_operation"));
+        };
+        operation.id = id;
+    }
+    if let Some(status) = &mut reply.status {
+        status.next_request_key = status.next_request_key.and_then(public_ordinal);
+        status.operation = status.operation.and_then(public_ordinal);
+        status.event_cursor = telemetry.next_event_seq.load(Ordering::Relaxed);
+        if session.is_none() {
+            status.observation = None;
+            status.generation = None;
+            status.connected_ms = None;
+            if status.phase == "preparing" {
+                status.phase = "authenticating".to_owned();
             }
         }
-        Action::CarrierSwitchGet {} => Reply {
-            carrier_switch: Some(Box::new(telemetry.carrier_view(session.as_deref()))),
-            ..Reply::code(true, "ok", None)
-        },
-        Action::TuningGet {} => Reply {
-            tuning: Some(Box::new(hub_control_tuning_view(ctrl))),
-            ..Reply::code(true, "ok", None)
-        },
-        Action::MetersCatalog {
-            prefix,
-            cursor,
-            limit,
-        } => match local::MeterCatalogPage::read(&prefix, cursor, limit) {
-            Ok(page) => Reply {
-                meter_catalog: Some(Box::new(page)),
-                ..Reply::code(true, "ok", None)
-            },
-            Err(error) => Reply::code(false, error, None),
-        },
-        Action::TestStart { .. } | Action::TestGet { .. } | Action::TestCancel { .. } => {
-            match &session {
-                Some(live) => live.tests().request(live.control(), action).await,
-                None => Reply::code(false, "not_connected", None),
-            }
-        }
-        Action::Metrics {}
-        | Action::MetersRead { .. }
-        | Action::CarrierSwitch { .. }
-        | Action::TuningSwitch { .. }
-        | Action::RateBudgetSet { .. } => apply_hub_command(telemetry, session.as_ref(), action)
-            .await
-            .unwrap_or_else(|error| Reply::code(false, error, None)),
-        _ => Reply::code(false, "unsupported", None),
-    };
+    }
+    if is_status {
+        return ControlFlow::Continue(telemetry.status_reply(session.as_deref(), reply));
+    }
     ControlFlow::Continue(
         serde_json::to_value(reply).unwrap_or_else(|_| code(false, "internal_error")),
     )
@@ -164,8 +213,8 @@ async fn dispatch(
 pub(super) async fn serve_hub_local_api(
     api: &local::Server,
     telemetry: &HubTelemetry,
-    reconnect_tx: &mpsc::Sender<()>,
+    handle: &service::Handle,
 ) -> io::Result<()> {
-    api.serve_v5_extension(|action| dispatch(telemetry, reconnect_tx, action))
+    api.serve_v5_extension(|action| dispatch(telemetry, handle, action))
         .await
 }

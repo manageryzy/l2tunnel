@@ -61,13 +61,17 @@ mod atomic_local_tests;
 mod tests;
 const RETAINED: usize = 32;
 
+// Both ranges round-trip exactly through JSON number readers. A manual
+// connection uses its request ordinal. Recovery never consumes a request.
+const FIRST_RECOVERY: u64 = 1 << 52;
+
 /// Monotonic local request ordinal; not a secret or a peer transaction identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RequestKey(u64);
 impl RequestKey {
-    /// Construct an ordinal; only the actor's next key or a retained replay is accepted.
+    /// Construct a nonzero request ordinal below the reserved recovery range.
     pub fn new(value: u64) -> Option<Self> {
-        (value != 0).then_some(Self(value))
+        (1..FIRST_RECOVERY).contains(&value).then_some(Self(value))
     }
     /// Exact monotonically increasing ordinal.
     pub fn value(self) -> u64 {
@@ -497,6 +501,8 @@ struct State {
     /// connect again without re-parsing credentials.
     plan: Option<Prepared>,
     terminals: VecDeque<TerminalRecord>,
+    retired_manual: u64,
+    retired_recovery: u64,
     last_key: u64,
     retired_through: u64,
     events: events::EventLog,
@@ -510,6 +516,21 @@ struct State {
     recovery: recovery::RecoveryTracker,
 }
 impl State {
+    // Insertion order spans two independent sequences. Evict before
+    // pushing to keep the allocation bounded, including on owner drop.
+    fn record_terminal(&mut self, record: TerminalRecord) {
+        if self.terminals.len() == RETAINED
+            && let Some(old) = self.terminals.pop_front()
+        {
+            if old.generation.0 >= FIRST_RECOVERY {
+                self.retired_recovery = old.generation.0;
+            } else {
+                self.retired_manual = old.generation.0;
+            }
+        }
+        self.terminals.push_back(record);
+    }
+
     /// Arbitrate an idle runtime exit against disconnect admission under the same lock.
     fn claim_runtime_exit(&mut self) -> bool {
         if matches!(
@@ -533,7 +554,10 @@ enum LocalAdmissionError {
     Version(Box<local::Response>),
     Submit(SubmitError),
 }
+type HubObserver = Box<dyn Fn(Option<Arc<hub_backend::HubClientBackend>>) + Send + Sync>;
+
 struct Shared {
+    hub_observer: Option<HubObserver>,
     state: Mutex<State>,
     wake: Notify,
     changed: watch::Sender<()>,
@@ -1031,23 +1055,24 @@ impl Handle {
         {
             return Ok(Some(record));
         }
-        if state
-            .terminals
-            .front()
-            .is_some_and(|record| record.generation > generation)
-        {
+        let retired = if generation.0 >= FIRST_RECOVERY {
+            state.retired_recovery
+        } else {
+            state.retired_manual
+        };
+        if generation.0 <= retired {
             return Err(SubmitError::Expired);
         }
         if state.snapshot.phase == Phase::Closed {
             return Err(SubmitError::Closed);
         }
+        if state.snapshot.generation == Some(generation) {
+            return Ok(None);
+        }
         if generation.0 > state.last_key {
             return Err(SubmitError::FutureKey);
         }
-        if state.snapshot.generation != Some(generation) {
-            return Err(SubmitError::State);
-        }
-        Ok(None)
+        Err(SubmitError::State)
     }
     /// Read an actual successful proxy drain report from the bounded terminal ledger.
     /// Active or non-clean generations have no report. This retains no runtime owner.
@@ -1375,6 +1400,7 @@ impl Drop for Completion {
         state.snapshot.listening = None;
         let proxy_unreleased = matches!(&state.backend,
             Some(ObservedBackend::Proxy(backend)) if !backend.released());
+        let dropped_hub = matches!(state.backend, Some(ObservedBackend::HubClient(_)));
         if let Some(backend) = state.backend.take() {
             state.snapshot.runtime = backend.observe();
         }
@@ -1384,11 +1410,6 @@ impl Drop for Completion {
                 .iter()
                 .any(|record| record.generation == generation)
         {
-            // Evict before insertion: pushing into the full fixed-capacity deque
-            // would grow its allocation even if the count were trimmed later.
-            if state.terminals.len() == RETAINED {
-                state.terminals.pop_front();
-            }
             let terminal = if proxy_unreleased {
                 Terminal::Failed(Failure {
                     kind: io::ErrorKind::Interrupted,
@@ -1396,7 +1417,7 @@ impl Drop for Completion {
             } else {
                 Terminal::Aborted
             };
-            state.terminals.push_back(TerminalRecord {
+            state.record_terminal(TerminalRecord {
                 generation,
                 terminal,
                 proxy_close_report: None,
@@ -1433,6 +1454,9 @@ impl Drop for Completion {
         let queued = state.queued.take();
         drop(state);
         drop(queued);
+        if dropped_hub && let Some(observer) = &self.0.hub_observer {
+            observer(None);
+        }
         self.0.socks.stop_listener();
         self.0.changed();
     }
@@ -1440,18 +1464,37 @@ impl Drop for Completion {
 /// Allocate a fixed-size service with one operation/session slot and 32 retained
 /// operation results/identities plus 32 terminal generation outcomes.
 pub fn channel() -> (Handle, Run) {
-    create_channel(None)
+    create_channel(None, None)
 }
 
 /// Create an idle service with an explicitly provisioned reconnect plan.
 /// No socket or device is opened until the first successful submission.
 pub fn channel_with_plan(plan: Prepared) -> (Handle, Run) {
-    create_channel(Some(plan))
+    create_channel(Some(plan), None)
 }
 
-fn create_channel(plan: Option<Prepared>) -> (Handle, Run) {
+/// Retain a host-owned attachment and the validated trust policy across fresh
+/// Hub authentications. The host may clear its staging files after readiness.
+/// Forwarding starts when the host publishes true on `ready` after its
+/// broker acknowledges the first connection. Shutdown can interrupt this wait.
+/// The nonblocking observer receives published generations and their release
+/// outside the service lock. It must not hold the service handle.
+#[cfg(unix)]
+pub fn channel_with_hub_client(
+    plan: hub_backend::HubClientPlan,
+    device: crate::hub_config::HubAttachment,
+    ready: watch::Receiver<bool>,
+    protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+    observer: impl Fn(Option<Arc<hub_backend::HubClientBackend>>) + Send + Sync + 'static,
+) -> io::Result<(Handle, Run)> {
+    let prepared = Prepared::hosted_hub(plan, device, ready, protector)?;
+    Ok(create_channel(Some(prepared), Some(Box::new(observer))))
+}
+
+fn create_channel(plan: Option<Prepared>, hub_observer: Option<HubObserver>) -> (Handle, Run) {
     let (changed, _) = watch::channel(());
     let shared = Arc::new(Shared {
+        hub_observer,
         state: Mutex::new(State {
             snapshot: Snapshot {
                 phase: Phase::Disconnected,
@@ -1466,6 +1509,8 @@ fn create_channel(plan: Option<Prepared>) -> (Handle, Run) {
             entries: VecDeque::with_capacity(RETAINED),
             plan,
             terminals: VecDeque::with_capacity(RETAINED),
+            retired_manual: 0,
+            retired_recovery: 0,
             last_key: 0,
             retired_through: 0,
             events: events::EventLog::new(),

@@ -1,7 +1,7 @@
 //! Bounded automatic outage and lease-expiry recovery for fixed-peer sessions (`CL-38`).
 //!
 //! When enabled, recoverable session terminations (`lease_expired`, `peer_timeout`,
-//! transient `io_error`) schedule a bounded exponential-backoff fresh-authentication
+//! Hub `peer_closed`, transient `io_error`) schedule a bounded exponential-backoff fresh-authentication
 //! reconnect (fresh Noise DH handshake + Ed25519 member proof on a new generation).
 //! Old-session nonces and packets are never replayed. Any explicit user command
 //! (`disconnect`, `connect`, `reconnect`, `stop`) immediately cancels pending recovery.
@@ -104,12 +104,30 @@ pub(super) fn classify_stop_reason(
     }
 }
 
-/// Only lease expiry, peer liveness timeout, and transient I/O errors are automatically
-/// recoverable; explicit cancellation and authentication/protocol mismatches never retry.
+#[cfg(unix)]
+pub(super) fn transient_connect_error(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+    )
+}
+
+/// A closed Hub peer can return. Local shutdown, device EOF and protocol errors
+/// must not start another connection.
 pub(super) fn is_recoverable(reason: &str) -> bool {
     matches!(
         reason,
-        "lease_expired" | "counter_exhausted" | "peer_timeout" | "io_error"
+        "lease_expired" | "counter_exhausted" | "peer_timeout" | "peer_closed" | "io_error"
     )
 }
 
@@ -165,7 +183,10 @@ impl RecoveryTracker {
 
     fn schedule(&mut self, attempt: Attempt) -> bool {
         let delay = self.backoff(attempt.number, attempt.reason, attempt.role);
-        let Some(at) = Instant::now().checked_add(delay) else {
+        let Some(at) = self
+            .next_generation()
+            .and_then(|_| Instant::now().checked_add(delay))
+        else {
             self.phase = RecoveryPhase::Exhausted(attempt);
             return false;
         };
@@ -188,6 +209,15 @@ impl RecoveryTracker {
             reason,
             role,
         })
+    }
+
+    pub(super) fn next_generation(&self) -> Option<super::OperationId> {
+        // Count publications for this service lifetime, independent of
+        // intervening connects, cancellations and failed setups.
+        super::FIRST_RECOVERY
+            .checked_add(self.total_recoveries)
+            .filter(|id| *id < 2 * super::FIRST_RECOVERY)
+            .map(super::OperationId)
     }
 
     pub(super) fn next_retry(&self) -> Option<Instant> {
@@ -277,6 +307,29 @@ impl RecoveryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn request_and_recovery_ranges_never_overlap_or_wrap() {
+        use super::super::{FIRST_RECOVERY, RequestKey};
+        assert!(RequestKey::new(FIRST_RECOVERY - 1).is_some());
+        assert!(RequestKey::new(FIRST_RECOVERY).is_none());
+        let mut tracker = RecoveryTracker {
+            total_recoveries: FIRST_RECOVERY - 1,
+            policy: AutoRecoveryPolicy::default_enabled(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.next_generation().map(|id| id.value()),
+            Some((1_u64 << 53) - 1)
+        );
+        assert!(tracker.schedule_on_stop("peer_closed", Role::Client));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(tracker.take_due());
+        tracker.mark_recovered();
+        assert!(tracker.next_generation().is_none());
+        assert!(!tracker.schedule_on_stop("peer_closed", Role::Client));
+        assert!(tracker.next_retry().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn status_covers_backoff_and_running_attempts_until_exhaustion() {

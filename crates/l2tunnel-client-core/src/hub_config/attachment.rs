@@ -56,6 +56,15 @@ impl HubAttachment {
         Self(Device::Headless)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn layer(&self) -> Option<l2tunnel_device::PacketLayer> {
+        match &self.0 {
+            Device::Headless => None,
+            Device::Ready(fd) => Some(fd.get_ref().layer()),
+            Device::Vxlan(device) => Some(device.layer()),
+        }
+    }
+
     pub(crate) fn attached(&self) -> bool {
         !matches!(self.0, Device::Headless)
     }

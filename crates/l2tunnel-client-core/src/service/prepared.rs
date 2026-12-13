@@ -19,16 +19,28 @@ type Opening = Pin<Box<dyn Future<Output = io::Result<crate::native::Native>> + 
 
 #[derive(Clone)]
 enum Open {
+    #[cfg(unix)]
+    Hosted(Arc<HostedHub>),
     #[cfg(windows)]
     Deferred(Arc<dyn Fn() -> Opening + Send + Sync>),
     Packet(Arc<dyn Fn() -> io::Result<Device> + Send + Sync>),
     #[cfg(unix)]
     Readable(Arc<dyn Fn() -> io::Result<crate::native::Native> + Send + Sync>),
 }
+#[cfg(unix)]
+pub(super) struct HostedHub {
+    pub(super) ready: tokio::sync::watch::Receiver<bool>,
+    pub(super) device: Arc<tokio::sync::Mutex<crate::hub_config::HubAttachment>>,
+    pub(super) connection: crate::hub_config::HubConnectionPlan,
+    pub(super) protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+}
+
 impl Attachment {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn open(&self) -> io::Result<Device> {
         match &self.open {
+            #[cfg(unix)]
+            Open::Hosted(_) => Err(io::Error::other("Hub device already attached")),
             Open::Packet(open) => open(),
             #[cfg(windows)]
             Open::Deferred(_) => Err(io::Error::new(
@@ -44,7 +56,7 @@ impl Attachment {
     pub(super) fn open_readable(&self) -> io::Result<crate::native::Native> {
         match &self.open {
             Open::Readable(open) => open(),
-            Open::Packet(_) => Err(io::Error::new(
+            Open::Packet(_) | Open::Hosted(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "attachment has no readiness descriptor",
             )),
@@ -305,6 +317,50 @@ impl Prepared {
         attachment: Attachment,
     ) -> io::Result<Self> {
         let layer = plan.config.connection_plan(&plan.base_dir)?.layer();
+        Self::hub_plan(plan, attachment, layer)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn hosted_hub(
+        plan: super::hub_backend::HubClientPlan,
+        device: crate::hub_config::HubAttachment,
+        ready: tokio::sync::watch::Receiver<bool>,
+        protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+    ) -> io::Result<Self> {
+        let connection = plan.config.connection_plan(&plan.base_dir)?;
+        let layer = connection.layer();
+        if device.layer() != Some(layer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hosted Hub device layer mismatch",
+            ));
+        }
+        let attachment = Attachment {
+            layer,
+            open: Open::Hosted(Arc::new(HostedHub {
+                device: Arc::new(tokio::sync::Mutex::new(device)),
+                ready,
+                connection,
+                protector,
+            })),
+            device_mtu: None,
+        };
+        Self::hub_plan(plan, attachment, layer)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn hosted(&self) -> Option<&HostedHub> {
+        match &self.data.attachment.open {
+            Open::Hosted(host) => Some(host),
+            _ => None,
+        }
+    }
+
+    fn hub_plan(
+        plan: super::hub_backend::HubClientPlan,
+        attachment: Attachment,
+        layer: PacketLayer,
+    ) -> io::Result<Self> {
         let connection = ConnectionConfig {
             layer,
             duplex: crate::Duplex::Full,

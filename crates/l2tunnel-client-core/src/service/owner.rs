@@ -85,6 +85,7 @@ fn stopped(shared: &Shared, active: &mut Option<Active>, terminal: Terminal) -> 
     let generation = active.as_ref().map(|a| a.generation);
     let observation = active.as_ref().and_then(|a| a.backend.observe());
     let reason = recovery::classify_stop_reason(observation.as_ref(), terminal);
+    let released_hub = matches!(observation, Some(Observation::HubClient(_)));
     let proxy_close_report = observation
         .as_ref()
         .and_then(Observation::proxy)
@@ -112,10 +113,7 @@ fn stopped(shared: &Shared, active: &mut Option<Active>, terminal: Terminal) -> 
     }
     state.snapshot.listening = None;
     if let Some(generation) = generation {
-        if state.terminals.len() == RETAINED {
-            state.terminals.pop_front();
-        }
-        state.terminals.push_back(TerminalRecord {
+        state.record_terminal(TerminalRecord {
             generation,
             terminal,
             proxy_close_report,
@@ -130,6 +128,9 @@ fn stopped(shared: &Shared, active: &mut Option<Active>, terminal: Terminal) -> 
         };
     }
     drop(state);
+    if released_hub && let Some(observer) = &shared.hub_observer {
+        observer(None);
+    }
     shared.changed();
     reason
 }
@@ -502,6 +503,11 @@ fn install_ready(shared: &Shared, mut state: events::StateGuard<'_>, session: Ac
     state.snapshot.operation = None;
     state.snapshot.phase = Phase::Connected;
     drop(state);
+    if let ObservedBackend::HubClient(client) = &session.backend
+        && let Some(observer) = &shared.hub_observer
+    {
+        observer(Some(Arc::clone(client)));
+    }
     shared.changed();
     session
 }
@@ -611,6 +617,20 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                             if cancelled(&shared, accepted.operation) {
                                 Completed::Cancelled
                             } else {
+                                // A hosted replacement may lose the network after
+                                // releasing the previous generation. Keep its keyed
+                                // failure and start a separate bounded outage episode.
+                                #[cfg(unix)]
+                                if recovery::transient_connect_error(error.kind()) {
+                                    let mut state = shared.lock();
+                                    if state.snapshot.generation.is_some()
+                                        && state.plan.as_ref().and_then(Prepared::hosted).is_some()
+                                    {
+                                        state
+                                            .recovery
+                                            .schedule_on_stop("io_error", local::Role::Client);
+                                    }
+                                }
                                 failed(error)
                             }
                         }
@@ -765,16 +785,11 @@ pub(super) async fn run(shared: Arc<Shared>) -> io::Result<()> {
                     if state.queued.is_some() {
                         None
                     } else if let Some(plan) = state.plan.clone()
+                        && let Some(operation) = state.recovery.next_generation()
                         && state.recovery.take_due()
                     {
-                        let next_gen = state
-                            .snapshot
-                            .generation
-                            .map_or(0, OperationId::value)
-                            .max(1_000_000)
-                            .saturating_add(1);
                         let accepted = Accepted {
-                            operation: OperationId(next_gen),
+                            operation,
                             deadline: Instant::now().checked_add(plan.setup_timeout()),
                         };
                         state.snapshot.phase = Phase::Authenticating;

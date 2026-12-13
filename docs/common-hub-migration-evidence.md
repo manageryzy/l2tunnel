@@ -2021,3 +2021,80 @@ remote CI run or release. Local receipts under `work/common-hub-migration-202612
 include `android19.sources.sha256`, `check-android19.log`,
 `release-android19.sha256`, `ogfw-android19.log`, `speed-android19.log`
 and `labs-android19.log`.
+
+#### Android Hub operations and recovery, 2026-12-13
+
+Phases 3 and 6, FIX-07, FIX-12 and CL-38, following `f37b4bb`.
+The Android [owner](../apps/l2tunnel-android/src/android/hub_owner.rs)
+now supplies a monitor, the retained packet device, validated connection
+plan, socket protector and broker readiness signal. The [service](../crates/l2tunnel-client-core/src/service/owner/hub.rs)
+takes an exclusive device lease, authenticates and waits for readiness
+before forwarding. Shutdown can interrupt that wait. The app can delete
+the TLS staging files when ready. The Android loop no longer establishes
+replacement sessions, computes backoff or keeps a private command queue.
+
+The [v5 adapter](../apps/l2tunnel-android/src/android/hub_api.rs) keeps
+the Android event and status fields, maps around the private startup
+key and sends reconnect, lookup, wait, cancel and live commands to the
+same service as the daemon. A completed operation retains its setup
+evidence and result. Its remaining deadline can decrease on replay.
+The Android UI still reports submission and polls status. The private
+API supports direct operation lookup by callers.
+
+The [shared retry policy](modules/local-operations.md#android-hub-lifecycle)
+limits Android Hub to eight retries per outage, retaining the old one
+to 30 second backoff range. Hub peer closure now enters recovery for
+clients with automatic recovery enabled. A transient hosted replacement
+error after an established generation leaves the original operation
+failed while the service retries separately. Initial setup failure and
+device EOF exit. This is fresh authentication. No unacknowledged data
+or session secrets are carried into a replacement.
+
+A second outage after an intervening manual reconnect exposed a shared
+generation collision. The old allocator reused `1000001` and an earlier
+terminal record could satisfy a wait for the live session. Automatic
+generations now occupy a separate [exact integer range](modules/local-operations.md)
+indexed by successful recoveries over the service lifetime. Manual
+ordinals remain sequential and the 32-entry terminal history tracks
+eviction in both ranges. Boundary and mixed-history tests cover expiry,
+capacity and exhaustion.
+
+Linux loopback evidence under `work/common-hub-migration-20261213/`
+
+- `recoveryred20.log` recorded missing reconnect operation data and
+  missing recovery status on peer closure. `recoverygreen20.log`
+  exposed device EOF racing a failed readiness callback and a test
+  reading the wrong result field. `gate20tests.log` passed after both
+  corrections.
+- `autoidred20.log` reproduced the duplicate generation. `greenid20.log`
+  passed 15 Android service tests including two peer restarts, manual
+  replacement, retained failure, retry exhaustion, monitor loss and
+  device release. Eight focused tests passed 20 consecutive serial
+  runs (`repeat20.log`). The tests use real loopback UDP and TCP/TLS
+  with stand-ins for Android devices, socket protection and the broker.
+- Offline JDK 21 Gradle `:app:testDebugUnitTest --rerun` passed 51 tests
+  in six suites with no failures or skips (`jvm20.log` and XML).
+
+`python3 tools/check.py` passed formatting, Clippy, 3,290 Rust tests
+(six ignored), 653 Python tests (five skipped) and 1,895 simulator tests
+with two subtests. Rust tests ran serially at opt-level 1 with debug
+assertions and overflow checks. Both compiler checks succeeded. The
+Linux build and checksum verification passed.
+
+```sh
+cargo check --offline --locked --target x86_64-pc-windows-gnu -p l2tunnel-windows --features gui
+cargo check --offline --locked --target aarch64-linux-android -p l2tunnel-android
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13c0 \
+  --output-dir work/common-hub-migration-20261213/ogfw-recovery20
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-recovery20
+```
+
+The approved lab process reported `NoNewPrivs: 1`. Both commands
+exited 1 before any cells ran because sudo could not elevate. No
+namespaces were listed before or after. Native performance and
+classification, physical Android, Windows execution and remote CI
+remain unverified here. No release was cut. Local receipts include
+`check-recovery20.log`, `recovery20.sources.sha256`,
+`release-recovery20.sha256` and `labs-recovery20.log`.
