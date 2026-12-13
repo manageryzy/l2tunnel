@@ -8,6 +8,7 @@ use l2tunnel_client_core::local::Feature;
 use l2tunnel_client_core::local::tunnel_test::{
     Direction, MAX_PINGS, MAX_STREAMS, TestPhase, TestRequest, TestState, rate_text,
 };
+use l2tunnel_client_core::service::hub_tests::MAX_SPEED_SECONDS;
 use std::time::{Duration, Instant};
 
 /// Why the buttons are disabled when an older service does not list tests.
@@ -32,6 +33,7 @@ pub struct TestForm {
     pub interval_ms: u32,
     /// Last read of a running test.
     polled: Option<Instant>,
+    hub_seconds: u32,
 }
 impl Default for TestForm {
     fn default() -> Self {
@@ -42,20 +44,33 @@ impl Default for TestForm {
             count: 10,
             interval_ms: 200,
             polled: None,
+            hub_seconds: MAX_SPEED_SECONDS,
         }
     }
 }
 
 /// The speed request the form describes.
 pub fn speed_request(form: &TestForm) -> TestRequest {
+    speed_for_session(form, false)
+}
+
+fn speed_for_session(form: &TestForm, hub: bool) -> TestRequest {
+    let (streams, seconds) = if hub {
+        (1, form.hub_seconds.clamp(1, MAX_SPEED_SECONDS))
+    } else {
+        (
+            form.streams.clamp(1, MAX_STREAMS),
+            form.seconds.clamp(1, 30),
+        )
+    };
     TestRequest::Speed {
         direction: if form.download {
             Direction::Download
         } else {
             Direction::Upload
         },
-        streams: form.streams.clamp(1, MAX_STREAMS),
-        duration_ms: form.seconds.clamp(1, 30) * 1000,
+        streams,
+        duration_ms: seconds * 1000,
     }
 }
 
@@ -128,6 +143,10 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut TestForm) -> Vec<C
         _ => None,
     };
     let ready = reason.is_none();
+    let hub = model
+        .status()
+        .and_then(|status| status.observation.as_ref())
+        .is_some_and(|o| o.hub.is_some());
     let direction_cap_bps = model
         .status()
         .and_then(|s| s.observation.as_ref())
@@ -160,10 +179,11 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut TestForm) -> Vec<C
                 }
             });
         });
-        ui.weak(
-            "In-process TCP throughput and ICMP ping across the authenticated tunnel (never \
-             reaches TUN/TAP devices or the host stack).",
-        );
+        ui.weak(if hub {
+            "Hub echo and single-flow throughput use the control lane. Speed is reported when the test ends."
+        } else {
+            "In-process TCP throughput and ICMP ping stay inside the tunnel and bypass host routing."
+        });
         ui.add_space(6.0);
 
         egui::Grid::new("tunnel-tests")
@@ -174,19 +194,20 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut TestForm) -> Vec<C
                 ui.horizontal_wrapped(|ui| {
                     ui.radio_value(&mut form.download, false, "Upload");
                     ui.radio_value(&mut form.download, true, "Download");
-                    ui.label("Streams");
-                    ui.add(egui::DragValue::new(&mut form.streams).range(1..=MAX_STREAMS));
+                    let (seconds,max) = if hub {
+                        (&mut form.hub_seconds,MAX_SPEED_SECONDS)
+                    } else {
+                        ui.label("Streams");
+                        ui.add(egui::DragValue::new(&mut form.streams).range(1..=MAX_STREAMS));
+                        (&mut form.seconds,30)
+                    };
                     ui.label("Duration");
-                    ui.add(
-                        egui::DragValue::new(&mut form.seconds)
-                            .range(1..=30)
-                            .suffix(" s"),
-                    );
+                    ui.add(egui::DragValue::new(seconds).range(1..=max).suffix(" s"));
                     if ui
                         .add_enabled(ready, egui::Button::new("▶ Start speed test"))
                         .clicked()
                     {
-                        commands.extend(model.start_test(speed_request(form)));
+                        commands.extend(model.start_test(speed_for_session(form,hub)));
                         form.polled = Some(Instant::now());
                     }
                 });
@@ -348,7 +369,7 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut TestForm) -> Vec<C
                     ("Transferred", transferred),
                 ],
             );
-            if let Some(duration) = test.duration_ms
+            if !hub && let Some(duration) = test.duration_ms
                 && test.state == TestPhase::Running
             {
                 ui.add_space(6.0);
@@ -417,6 +438,32 @@ fn kpi_strip(ui: &mut egui::Ui, id: &str, items: &[(&str, String)]) {
 mod tests {
     use super::*;
     use l2tunnel_client_core::local::tunnel_test::PingResult;
+
+    #[test]
+    fn hub_speed_controls_preserve_common_preferences() {
+        let form = TestForm {
+            streams: 6,
+            seconds: 30,
+            hub_seconds: 8,
+            ..TestForm::default()
+        };
+        assert!(matches!(
+            speed_for_session(&form, true),
+            TestRequest::Speed {
+                streams: 1,
+                duration_ms: 8000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            speed_request(&form),
+            TestRequest::Speed {
+                streams: 6,
+                duration_ms: 30000,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn form_builds_valid_requests_and_summaries_read_as_words() {

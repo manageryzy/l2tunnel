@@ -1293,6 +1293,13 @@ offline Gradle `:app:testDebugUnitTest` run with the Android JDK passed
 39 JVM tests. Windows GNU x86-64 and Android arm64 Rust checks passed.
 No native Android deployment or VPN measurement was performed.
 
+#### Desktop Hub test controls, 2026-12-13
+
+Phase 2, TT-04 / DGUI-14. The [desktop panel](../crates/l2tunnel-desktop-ui/src/test_panel.rs)
+uses the observed Hub session to show single-flow tests and the service
+duration limit. Common keeps its separate stream and duration preferences.
+Two panel tests and desktop Clippy passed locally.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
