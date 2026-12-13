@@ -1427,6 +1427,23 @@ remain distinct. The proxy paths share bridge installation. Runtime
 Clippy passed with warnings denied. All 193 Linux Common tests passed.
 See `proxy-red11.log` and `proxy-green11.log`.
 
+#### Common record I/O and proxy completion, 2026-12-13
+
+Phase 4, FIX-07. The [record I/O owner](../crates/l2tunnel-runtime/src/secure_udp/transport/common_io.rs)
+separates scheduling and sealing, UDP writes, retained-carrier writes,
+receive admission, early feedback, rolling recovery work and wake
+selection. Both write paths use one final decision for proxy units and
+feedback. A prior failure is latched before the physical unit is recorded.
+Direct UDP keeps its one observed tick. A retained carrier keeps separate
+acceptance and observation times. Neither receipt renews the deadline.
+
+Strict package Clippy and two debug test runs passed. The first included
+the three new UDP cases and a late acceptance check. The second passed
+17 cases including all ten proxy bridge tests, late and deferred physical
+completions and driver reentry. Windows GNU x86-64 and Android arm64
+Rust checks passed. See `io-split11.log`, `io-debug11.log` and
+`io-cross11.log`. Native platform qualification remains open.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

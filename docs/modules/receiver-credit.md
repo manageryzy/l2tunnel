@@ -41,7 +41,7 @@ session configuration digest.
 - *Processed*: the receiver's owner has finished handling an authenticated data
   datagram, meaning the engine accept returned, whatever the outcome (accepted,
   duplicate, stale, discarded or refused for native backpressure)
-  (`receive_common_user_observed`, `transport/common_io.rs`). A datagram that
+  (`receive_common_user_observed`, `transport/common_io/receive.rs`). A datagram that
   fails authentication is not counted.
 
 ## Wire message
@@ -195,7 +195,7 @@ recovery to about one `idle_period`. Counting in-flight datagrams instead of
 packet numbers lets those declared losses free the window.
 
 This is folded into `allow_data` at `prepare_common_wire_for`
-(`transport/common_io.rs`), which every engine already treats as
+(`transport/common_io/prepare.rs`), which every engine already treats as
 "feedback only". Blocked data stays in the profile's existing bounded queues and
 admission refuses new input, so native backpressure reaches the TUN/TAP reader
 as before. The shared session `bucket` and its control `reserve` are unchanged.
