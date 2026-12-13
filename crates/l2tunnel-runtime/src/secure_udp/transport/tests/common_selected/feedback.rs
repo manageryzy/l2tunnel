@@ -59,6 +59,19 @@ fn smaller_swift_contracts(
     Ok((contracts_with_catalog(kind, catalog, 16)?, target, burst))
 }
 
+#[test]
+fn wrapped_udp_rejects_tight_burst_in_inactive_switch_target() -> Result {
+    let ([client, _], target, _) = smaller_swift_contracts(cover::Appearance::QuicLike)?;
+    assert_ne!(client.initial(), target);
+    client.resolve(target)?;
+    let error = client
+        .with_udp_wrapper()
+        .err()
+        .ok_or("undersized switch target accepted")?;
+    assert_eq!(error.to_string(), "common data/control/burst geometry");
+    Ok(())
+}
+
 async fn receive_one(endpoint: &mut Endpoint, now: u64) -> Result {
     let mut input = [0; 1501];
     let bytes =

@@ -60,6 +60,7 @@ pub struct CommonTransactionContract {
     data: core::ConfigDigest,
     settings: TransactionSettings,
     geometry: engine::Geometry,
+    pub(super) udp_overhead: UdpOverhead,
     extra_wire_bytes: usize,
     outer: Option<establish::carrier::AuthenticatedOuter>,
     raw: Option<establish::raw_carrier::AuthenticatedRaw>,
@@ -467,17 +468,30 @@ impl CommonTransactionContract {
             data,
             settings,
             geometry,
+            udp_overhead: UdpOverhead::default(),
             extra_wire_bytes,
             outer,
             raw,
             compact_wire,
             maintained: None,
         };
-        for value in result.catalog.configurations(envelope).map_err(invalid)? {
-            result.resolve(value)?;
-        }
-        result.validate_message_capacity()?;
+        result.validate_catalog()?;
         Ok(result)
+    }
+    pub(super) fn with_udp_wrapper(mut self) -> io::Result<Self> {
+        self.udp_overhead = UdpOverhead::WRAPPED;
+        self.validate_catalog()?;
+        Ok(self)
+    }
+    fn validate_catalog(&self) -> io::Result<()> {
+        for value in self
+            .catalog
+            .configurations(self.envelope)
+            .map_err(invalid)?
+        {
+            self.resolve(value)?;
+        }
+        self.validate_message_capacity()
     }
     /// Replace the catalog with the live-tuning catalog both ends generated
     /// from the base plan and the authenticated proposal
@@ -516,14 +530,7 @@ impl CommonTransactionContract {
             ));
         }
         self.catalog = catalog;
-        for value in self
-            .catalog
-            .configurations(self.envelope)
-            .map_err(invalid)?
-        {
-            self.resolve(value)?;
-        }
-        self.validate_message_capacity()?;
+        self.validate_catalog()?;
         Ok(self)
     }
     /// Bind trusted construction metadata to an explicitly selected fixed proxy.
@@ -776,7 +783,9 @@ impl CommonTransactionContract {
             if physical_body > self.resources.security.max_body_bytes
                 || maximum_packet > value.descriptor().path_mtu()
                 || value.descriptor().path_mtu() < self.control_maximum()?
-                || wire
+                || self
+                    .udp_overhead
+                    .group_charge(wire, value.descriptor().path_mtu())?
                     .checked_add(self.reserve()?)
                     .is_none_or(|required| required > view.common().burst_bytes())
             {
@@ -825,7 +834,8 @@ impl CommonTransactionContract {
         Ok(largest)
     }
     pub(super) fn reserve(&self) -> io::Result<usize> {
-        self.resources
+        let pair = self
+            .resources
             .control
             .recovery
             .max_source_bytes
@@ -834,7 +844,8 @@ impl CommonTransactionContract {
                 bytes
                     .checked_add(2 * (self.resources.control.wire_overhead + streams::HEADER_BYTES))
             })
-            .ok_or_else(exhausted)
+            .ok_or_else(exhausted)?;
+        self.udp_overhead.charge(pair, 2)
     }
     fn control_maximum(&self) -> io::Result<usize> {
         self.resources

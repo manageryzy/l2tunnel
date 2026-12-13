@@ -283,6 +283,30 @@ fn credit(fixture: &Fixture, side: usize) -> Result<CreditSnapshot> {
 }
 
 #[tokio::test]
+async fn wrapped_credit_waits_for_the_last_datagram_byte() -> Result {
+    let kind = cover::Appearance::QuicLike;
+    let [client, server] = contracts_from(kind, 2)?;
+    let mut fixture = Fixture::from_contracts(kind, [client.with_udp_wrapper()?, server]).await?;
+    let driver = &mut fixture.endpoints[0].driver;
+    driver.credit_processed(1, 128, fixture.now)?;
+    let due = driver.credit_wake(fixture.now).ok_or("credit deadline")?;
+    let sealed = driver
+        .records
+        .capacity_for(
+            record::compact::Kind::Control,
+            l2tunnel_flow_control::session_credit::WIRE_BYTES,
+        )
+        .map_err(record_error)?
+        .packet_bytes;
+    let required = sealed + 28 + 8;
+    driver.bucket.tokens = (required - 1) as u128 * SCALE;
+    assert!(driver.prepare_credit(due)?.is_none());
+    driver.bucket.tokens += SCALE;
+    assert_eq!(driver.prepare_credit(due)?, Some(sealed));
+    Ok(())
+}
+
+#[tokio::test]
 async fn credit_holds_a_slow_receiver_socket_without_kernel_drops() -> Result {
     for initial in [1, 2] {
         slow_receiver(initial)

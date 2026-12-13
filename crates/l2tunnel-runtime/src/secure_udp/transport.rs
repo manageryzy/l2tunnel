@@ -76,6 +76,8 @@ mod maintained_carrier;
 mod raw_send;
 mod receive;
 mod send;
+mod udp_budget;
+use udp_budget::UdpOverhead;
 
 // Storage and observations
 mod buffer_metrics;
@@ -514,6 +516,7 @@ struct Driver {
     // A failed write can leave Unix readiness set. Back off only this direction.
     native_retry_at: u64,
     bucket: Bucket,
+    udp_overhead: UdpOverhead,
     reserve: usize,
     ip: usize,
     ingress: IngressBudget,

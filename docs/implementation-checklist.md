@@ -1471,6 +1471,25 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-transport11
 ```
 
+#### Common UDP sender budget, 2026-12-13
+
+Phases 1 and 4, FIX-07 / CH-29 / MOD-RCREDIT-06. At `aa0f5cd` the
+[driver test](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/compact_feedback_input.rs)
+observed four wrapped datagrams totaling 782 IPv4 bytes. The bucket
+debited 750. Plain UDP matched. The [UDP budget](../crates/l2tunnel-runtime/src/secure_udp/transport/udp_budget.rs)
+now includes every wrapper in admission, control reserve, wake costs
+and sender counters. Each complete fragment group pays once before its
+first send. Feedback uses its own record overhead. The negotiated MTU,
+sealing and peer credit units stay unchanged. Tight switch targets can
+now fail catalog validation at wrapped UDP setup.
+
+Linux debug tests passed for socket totals, all 1–4000 byte bodies at
+two fragment overheads, held retries, an undersized inactive target and
+one byte short of the Credit threshold. Runtime Clippy passed with
+warnings denied before adding the Credit test. See `red-debit12.log`,
+`green12b.log`, `clippy12.log` and the five passing cases in
+`red-recv12.log`. The separate receive quota case failed there.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

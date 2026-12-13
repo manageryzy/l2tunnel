@@ -18,8 +18,13 @@ async fn udp_driver_counts_complete_socket_datagrams() -> Result {
     use security::udp_obfs::UdpObfs;
     for wrapped in [false, true] {
         let kind = cover::Appearance::QuicLike;
-        let (contracts, _) = super::compact::selected_compact(kind)?;
-        let fixture = Fixture::from_contracts_with_tail(kind, contracts, false).await?;
+        let ([client, server], _) = super::compact::selected_compact(kind)?;
+        let client = if wrapped {
+            client.with_udp_wrapper()?
+        } else {
+            client
+        };
+        let fixture = Fixture::from_contracts_with_tail(kind, [client, server], false).await?;
         let [mut a, b] = fixture.endpoints;
         let obfs = wrapped
             .then(|| UdpObfs::new(&[7; 32]))
@@ -35,11 +40,17 @@ async fn udp_driver_counts_complete_socket_datagrams() -> Result {
             .entry(epoch)?
             .enqueue_borrowed(engine::Tick(now), &frame(28_802, 92))?;
         let before = a.driver.counters;
-        while a.driver.counters.socket_accepted_packets == before.socket_accepted_packets {
+        let start = a.driver.bucket.tokens;
+        let generated = a.driver.bucket.generated;
+        let discarded = a.driver.bucket.discarded;
+        while a.driver.performance.counters.user_packets == 0
+            || a.driver.performance.counters.control_packets == 0
+        {
             let instant = Instant::now();
             assert!(instant < cap, "missing UDP acceptance");
             let now = clock(a.driver.origin, instant)?;
             a.driver.progress_common(now)?;
+            a.driver.submit_control(now)?;
             a.driver
                 .send_udp_io_sampled(&mut io, now, instant, Instant::now)?;
             tokio::task::yield_now().await;
@@ -53,6 +64,23 @@ async fn udp_driver_counts_complete_socket_datagrams() -> Result {
         }
         assert_eq!(
             after.socket_accepted_ip_bytes - before.socket_accepted_ip_bytes,
+            total
+        );
+        let bucket = &a.driver.bucket;
+        let debit =
+            start + (bucket.generated - generated) - (bucket.discarded - discarded) - bucket.tokens;
+        assert_eq!(
+            debit,
+            u128::from(total) * SCALE,
+            "whole datagram debit, wrapped={wrapped}"
+        );
+        assert_eq!(after.wire_bytes - before.wire_bytes, total);
+        let counters = &a.driver.performance.counters;
+        assert_eq!(
+            counters.user_ip_bytes
+                + counters.feedback_ip_bytes
+                + counters.control_ip_bytes
+                + counters.bootstrap_ip_bytes,
             total
         );
     }

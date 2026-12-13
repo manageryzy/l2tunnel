@@ -129,7 +129,7 @@ impl Driver {
             } else {
                 let mut budget = OutboundBudget {
                     packets: 1,
-                    wire_bytes: available,
+                    wire_bytes: self.udp_overhead.allowance(available),
                 };
                 let runtime = self
                     .common
@@ -185,8 +185,9 @@ impl Driver {
                 deadline = deadline.min(cap);
             }
             let cost = emission.wire_bytes;
+            let charged = self.udp_overhead.charge(cost, 1)?;
             if fragment.is_none() {
-                self.bucket.charge(cost)?;
+                self.bucket.charge(charged)?;
             }
             self.performance.sent(
                 if emission.kind == engine::EmissionKind::Feedback {
@@ -194,10 +195,10 @@ impl Driver {
                 } else {
                     performance::WireKind::Data
                 },
-                cost,
+                charged,
             );
             self.counters.wire_packets = self.counters.wire_packets.saturating_add(1);
-            self.counters.wire_bytes = self.counters.wire_bytes.saturating_add(cost as u64);
+            self.counters.wire_bytes = self.counters.wire_bytes.saturating_add(charged as u64);
             let runtime = self
                 .common
                 .as_deref_mut()

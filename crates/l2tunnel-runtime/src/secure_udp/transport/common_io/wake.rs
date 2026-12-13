@@ -153,16 +153,23 @@ impl Driver {
                 }
                 continue;
             }
+            let ready_for = |wire| {
+                let mtu = engine.configuration().descriptor().path_mtu();
+                let charged = self.udp_overhead.group_charge(wire, mtu)?;
+                self.bucket
+                    .ready_at(charged.checked_add(self.reserve).ok_or_else(exhausted)?)
+            };
             // Drain excludes user-data custody, not later duplicate-triggered
             // feedback. Every retained reader keeps its actual small ACK wake.
             if let Some((at, bytes)) = engine.feedback_opportunity().map_err(protocol)? {
                 let feedback_overhead = runtime.contract.feedback_overhead_bytes()?;
-                let cost = self.common_fragment_wire_cost(epoch, bytes)?.map_or_else(
-                    || bytes.checked_add(feedback_overhead).ok_or_else(exhausted),
-                    Ok,
-                )?;
-                let required = cost.checked_add(self.reserve).ok_or_else(exhausted)?;
-                wake = wake.min(at.0.max(self.bucket.ready_at(required)?));
+                let cost = self
+                    .common_fragment_wire_cost(epoch, bytes, feedback_overhead)?
+                    .map_or_else(
+                        || bytes.checked_add(feedback_overhead).ok_or_else(exhausted),
+                        Ok,
+                    )?;
+                wake = wake.min(at.0.max(ready_for(cost)?));
             }
             // Physical promotion follows the complete old-generation barrier.
             // Staged and post-promotion old readers owe no new DATA output;
@@ -179,19 +186,16 @@ impl Driver {
             {
                 // A retained short source or its next physical copy needs only
                 // the credit the normal poll would debit, including fragments.
-                let at = self
-                    .bucket
-                    .ready_at(cost.checked_add(self.reserve).ok_or_else(exhausted)?)?;
+                let at = ready_for(cost)?;
                 work_ready |= at <= now;
                 ready_output_at = Some(at);
                 wake = wake.min(at);
             }
             let logical = common_contract::maximum_body(local.send(), local.receive())?;
             let cost = self
-                .common_fragment_wire_cost(epoch, logical)?
+                .common_fragment_wire_cost(epoch, logical, overhead)?
                 .map_or_else(|| logical.checked_add(overhead).ok_or_else(exhausted), Ok)?;
-            let required = cost.checked_add(self.reserve).ok_or_else(exhausted)?;
-            let ready = self.bucket.ready_at(required)?;
+            let ready = ready_for(cost)?;
             if engine.queue_usage().packets > 0 {
                 wake = wake.min(ready);
             }
@@ -218,7 +222,9 @@ impl Driver {
                     instant = instant.min(
                         at.max(
                             self.origin
-                                .checked_add(duration(self.bucket.ready_at(bytes)?))
+                                .checked_add(duration(
+                                    self.bucket.ready_at(self.udp_overhead.charge(bytes, 1)?)?,
+                                ))
                                 .ok_or_else(exhausted)?,
                         ),
                     );

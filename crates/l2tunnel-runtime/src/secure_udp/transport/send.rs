@@ -28,6 +28,7 @@ impl Driver {
         let cost = bytes
             .checked_add(self.ip)
             .ok_or_else(|| protocol("wire charge overflow"))?;
+        let cost = self.udp_overhead.charge(cost, 1)?;
         self.bucket.charge(cost)?;
         self.performance.sent(kind, cost);
         self.outer = self.outer.checked_add(1).ok_or_else(exhausted)?;
@@ -80,7 +81,8 @@ impl Driver {
             return Err(exhausted());
         }
         let bootstrap_max = self.bootstrap.max_packet_bytes();
-        let enough = self.bucket.allowance() >= bootstrap_max + self.bootstrap_ip_bytes();
+        let enough = self.udp_overhead.allowance(self.bucket.allowance())
+            >= bootstrap_max + self.bootstrap_ip_bytes();
         let result = self.bootstrap.poll(
             instant,
             meta(self.outer, cover::Phase::Handshake),
@@ -96,8 +98,8 @@ impl Driver {
             Err(establish::Error::OutputTooSmall) if !enough => {}
             Err(error) => return Err(protocol(error)),
         }
-        let enough =
-            self.bucket.allowance() >= self.joining.max_packet_bytes() + self.bootstrap_ip_bytes();
+        let enough = self.udp_overhead.allowance(self.bucket.allowance())
+            >= self.joining.max_packet_bytes() + self.bootstrap_ip_bytes();
         let result = self.joining.poll(
             instant,
             meta(self.outer, cover::Phase::Established),
@@ -270,7 +272,7 @@ impl Driver {
             .control
             .poll(
                 duration(now),
-                self.bucket.allowance(),
+                self.udp_overhead.allowance(self.bucket.allowance()),
                 &mut self.buffers.control_wire,
             )
             .map_err(protocol)?

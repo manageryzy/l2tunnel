@@ -64,10 +64,14 @@ Rust server-side ECH will be adopted directly once `rustls` adds support.
      record. Until that pairing is qualified, upgrade both proxy endpoints
      together. The [handoff regression](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/proxy_guards.rs)
      covers established records on Linux loopback.
-   - With this option, the accepted UDP payload includes eight bytes
-     outside the Common record. Socket counters include these bytes.
-     The Common record budget still uses the negotiated geometry. Its
-     admission charge alone cannot establish the physical socket rate.
+   - Common charges the local sender eight extra bytes per wrapped UDP
+     datagram, including each fragment and both reserved control packets.
+     Setup rejects a catalog if any target burst cannot fund the largest
+     group plus control. The negotiated record sizes and receiver credit
+     stay unchanged. Allow eight extra bytes per datagram when choosing
+     a path MTU. Admission counts reservations even before socket acceptance.
+     Socket counters report completed local writes. Neither measures
+     delivery at the peer.
 3. **Genuine QUIC hardening & RFC 7983 STUN multiplexing (`CH-06..CH-08`, `CH-20..CH-21`):**
    - Pure `#![no_std]`, zero-`unsafe` RFC 8489 STUN Binding codec
      (`l2tunnel-cover::stun`): `0x0001` Binding Request, `0x0101` Binding

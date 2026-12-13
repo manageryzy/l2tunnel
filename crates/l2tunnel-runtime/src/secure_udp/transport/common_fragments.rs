@@ -34,7 +34,9 @@ impl Driver {
         let cap = self.common_original_cap()?;
         let mut budget = OutboundBudget {
             packets: usize::from(framing.max_fragments),
-            wire_bytes: available,
+            wire_bytes: self
+                .udp_overhead
+                .group_allowance(available, framing.path_mtu)?,
         };
         let before = budget;
         let state = &mut self.transaction;
@@ -73,7 +75,8 @@ impl Driver {
                     "fragment reservation differs from exact whole group",
                 ));
             }
-            self.bucket.charge(group.wire_bytes)?;
+            self.bucket
+                .charge(self.udp_overhead.charge(group.wire_bytes, group.packets)?)?;
         }
         let fragment = entry
             .poll_reserved_fragment(engine::Tick(now), number, &mut self.buffers.frame)
@@ -393,15 +396,17 @@ impl Driver {
         &self,
         epoch: core::Epoch,
         logical_bytes: usize,
+        overhead: usize,
     ) -> io::Result<Option<usize>> {
         let Some(policy) = self.transaction.engine(epoch)?.fragment_policy() else {
             return Ok(None);
         };
-        let framing = if self.info.role == security::Role::Initiator {
+        let mut framing = if self.info.role == security::Role::Initiator {
             policy.forward.framing
         } else {
             policy.reverse.framing
         };
+        framing.outer_overhead_bytes = overhead;
         framing
             .geometry(logical_bytes)
             .map(|geometry| Some(geometry.wire_bytes()))

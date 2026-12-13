@@ -231,6 +231,39 @@ fn packet() -> Result<Vec<u8>> {
     Ok(packet)
 }
 
+#[tokio::test]
+async fn wrapped_fragment_group_is_charged_once_across_blocked_retries() -> Result {
+    let kind = cover::Appearance::QuicLike;
+    let ([client, server], _) = fragmented(kind)?;
+    let plain_reserve = client.reserve()?;
+    let mut fixture = Fixture::from_contracts(kind, [client.with_udp_wrapper()?, server]).await?;
+    fixture.admit(0, &packet()?).await?;
+    let driver = &mut fixture.endpoints[0].driver;
+    assert_eq!(driver.reserve, plain_reserve + 16);
+    let blocked = |_: &[u8]| Err(io::Error::from(io::ErrorKind::WouldBlock));
+    for _ in 0..64 {
+        fixture.now += 1000;
+        driver.progress_common(fixture.now)?;
+        driver.service_common_rolling(fixture.now)?;
+        let before = driver.bucket.tokens;
+        assert!(!driver.send_common_user_with(fixture.now, blocked)?);
+        let epoch = driver.transaction.epoch();
+        let Some(group) = driver.transaction.engine(epoch)?.pending_fragment_group() else {
+            continue;
+        };
+        assert!(group.packets > 1);
+        let expected = group.wire_bytes + group.packets * 8;
+        let paid = driver.bucket.tokens;
+        assert_eq!(before - paid, expected as u128 * SCALE);
+        for _ in 0..3 {
+            assert!(!driver.send_common_user_with(fixture.now, blocked)?);
+            assert_eq!(driver.bucket.tokens, paid);
+        }
+        return Ok(());
+    }
+    Err("no complete wrapped fragment group".into())
+}
+
 #[test]
 fn selected_fragment_groups_use_fresh_records_and_original_udp_before_native_and_switch() -> Result
 {

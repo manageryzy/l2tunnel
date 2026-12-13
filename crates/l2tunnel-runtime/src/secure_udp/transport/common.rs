@@ -806,6 +806,11 @@ fn udp_owners(
     origin: Instant,
 ) -> io::Result<Owners<super::raw_carrier::NoRaw>> {
     let wrapper = parts.udp_obfs.take();
+    let contract = if wrapper.is_some() {
+        contract.with_udp_wrapper()?
+    } else {
+        contract
+    };
     Driver::new_common(parts, contract, origin, |socket, driver| {
         Ok((
             carrier::IoOwner::from_udp(socket, wrapper),
@@ -1279,6 +1284,7 @@ impl Driver {
         timing.enter_at(TimingStage::DriverAssembly, Instant::now());
         let result = assemble_common_driver(move || {
             let reserve = contract.reserve()?;
+            let udp_overhead = contract.udp_overhead;
             let current = contract.initial();
             let local_policy = current.descriptor().local(role);
             let send_rate = local_policy.send().common().bytes_per_second();
@@ -1377,6 +1383,7 @@ impl Driver {
                     native,
                     native_retry_at: 0,
                     bucket: Bucket::new(send_rate, burst),
+                    udp_overhead,
                     reserve,
                     ip,
                     ingress: IngressBudget {

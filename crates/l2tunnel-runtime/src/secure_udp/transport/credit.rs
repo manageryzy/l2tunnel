@@ -491,7 +491,7 @@ impl Driver {
             return Ok(None);
         }
         let charge = self.credit_charge()?;
-        if self.bucket.allowance() < charge {
+        if self.udp_overhead.allowance(self.bucket.allowance()) < charge {
             return Ok(None);
         }
         let state = self
