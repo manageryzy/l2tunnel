@@ -1661,3 +1661,35 @@ CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG=0 \
   CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true \
   RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=8 CARGO_NET_OFFLINE=true python3 tools/check.py
 ```
+
+#### Common catalog choices, 2026-12-13
+
+Phases 2 and 4, FIX-07 / FIX-12 / LT-05. At `e860c63` both new
+[manual catalog tests](../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_tuning.rs)
+reported `off, 1/2, 3/3`. The service refused `off` as ambiguous in each case,
+and the original block had three repairs for two sources. The [shared
+resolver](../crates/l2tunnel-client-core/src/service/tuning_local.rs) replaces the
+private numeric family table and separate Aligned and Packed projections.
+Both tests now receive `1/2, 3/2` and select the intended complete descriptor.
+
+The focused Linux run passed six tests. Two authenticated UDP pairs with
+Unix packet devices exercised v5 through private sockets. Each tested
+ambiguous, absent and malformed requests without consuming the key, same-family
+preference, the explicit single-member fallback, operation replay, both peers'
+epochs and byte-exact bidirectional delivery after each switch. The [Swift
+test](../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs)
+covers duplicate settings with different channel counts and refusal of
+`0/3` as an alias for `off`. Existing mixed switches, device MTU changes and
+Hub confirmation also passed. Focused logs are `red15.log` and `green15b.log`
+under `work/common-hub-migration-20261213/`. No protocol or wire changes.
+
+The first `python3 tools/check.py` run returned `OutcomeUnknown` instead of
+epoch 6 in the separate compact-wire lifecycle test (`check-catalog15.log`).
+That case passed in isolation and again in the unchanged full suite
+(`check-catalog15b.log`, source manifest `catalog15.sources.sha256`). The
+cause remains unresolved. No timers or assertions were relaxed. With
+`RUST_TEST_THREADS=1`, test opt-level 1, debug assertions and overflow checks,
+the rerun passed 3,267 Rust tests (six ignored), Python groups of 152 (five
+skipped), 73, 132 and 299, and 1,895 simulator tests plus two subtests.
+Offline locked Windows GNU x86-64 GUI and Android ARM64 cross-checks passed.
+These are compile checks. No native device, CI or privileged lab run.

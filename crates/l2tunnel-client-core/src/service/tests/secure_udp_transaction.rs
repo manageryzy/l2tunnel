@@ -918,7 +918,9 @@ async fn tuned_client_proposes_at_connect_and_switches_fec_off_live() -> Result 
     let view = reply.tuning.ok_or("tuning view")?;
     assert!(view.live);
     assert_eq!(view.repair, ["off", "1/3"]);
-    assert_eq!(view.entries.len(), 2, "plan target entry is not symmetric");
+    // Two symmetric 1/3 members differ in channel widths. The exact
+    // Swift derivation must win and appear only once alongside off.
+    assert_eq!(view.entries.len(), 2);
     let current = view.current.clone().ok_or("current setting")?;
     assert_eq!(current.repair, "off");
     let fec = crate::local::TuningSetting {
@@ -949,8 +951,21 @@ async fn tuned_client_proposes_at_connect_and_switches_fec_off_live() -> Result 
     assert_current(&status(&client)?, initial, first_epoch + 2)?;
     expect_follower_current(&server, initial, first_epoch + 2).await?;
     every_channel(&hosts, [2, 3], 121).await?;
-    // A setting the catalog lacks is refused before any switch.
+    // Zero repairs have one catalog spelling. A numeric zero must
+    // not alias "off" through Swift descriptor generation.
     let key = client.next_key().map_err(submit)?;
+    let zero = client
+        .operations_request(OperationRequest::new(OperationAction::TuningSwitch {
+            request_key: key.value(),
+            setting: crate::local::TuningSetting {
+                repair: "0/3".into(),
+                ..fec.clone()
+            },
+        }))
+        .await;
+    assert_eq!((zero.ok, zero.code.as_str()), (false, "not_in_catalog"));
+    assert_eq!(client.next_key().map_err(submit)?, key);
+    // A setting the catalog lacks is refused before any switch.
     let reply = client
         .operations_request(OperationRequest::new(OperationAction::TuningSwitch {
             request_key: key.value(),

@@ -239,6 +239,25 @@ fn common_plans(
         *initial.profile(),
     )?;
     let outside = common::Configuration::new(profile.envelope(), unlisted)?;
+    let plans = prepare_common_pair(plans, &profile)?;
+    assert!(
+        hosts
+            .iter()
+            .all(|host| host.opened.load(Ordering::SeqCst) == 0)
+    );
+    Ok(CommonPlans {
+        plans,
+        addresses,
+        profile,
+        configurations,
+        outside,
+    })
+}
+
+fn prepare_common_pair(
+    plans: [Prepared; 2],
+    profile: &common_transaction_profile::Profile,
+) -> Result<[Prepared; 2]> {
     let [client, server] = plans;
     let convert = |plan: Prepared| -> Result<Prepared> {
         let data =
@@ -270,20 +289,11 @@ fn common_plans(
             _ => Err("unexpected unstarted credential type".into()),
         }
     };
-    let plans = [convert(client)?, convert(server)?];
-    assert!(
-        hosts
-            .iter()
-            .all(|host| host.opened.load(Ordering::SeqCst) == 0)
-    );
-    Ok(CommonPlans {
-        plans,
-        addresses,
-        profile,
-        configurations,
-        outside,
-    })
+    Ok([convert(client)?, convert(server)?])
 }
+
+#[path = "secure_udp_common_tuning.rs"]
+mod tuning;
 
 #[tokio::test]
 async fn rejected_socket_protection_precedes_connect_authentication_and_native_open() -> Result {

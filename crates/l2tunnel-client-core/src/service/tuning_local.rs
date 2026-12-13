@@ -4,85 +4,98 @@
 use super::Handle;
 use crate::local::{TuningSetting, TuningView};
 use l2tunnel::live_tuning::{self, Repair, Setting};
-use l2tunnel::record_configuration::{Configuration, Descriptor, Profile};
+use l2tunnel::record_configuration::{Catalog, Configuration, Descriptor, Profile};
 use l2tunnel_management::Role;
 
-/// Stable tag grouping catalog entries of the same record protocol family so
-/// live-tuning controls toggle FEC/MTU within the active protocol.
-fn family_tag(profile: &Profile) -> u8 {
-    match profile {
-        Profile::Swift { .. } => 1,
-        Profile::Aligned { .. } => 2,
-        Profile::Packed { .. } => 3,
-        Profile::AlignedCompact { .. } => 4,
-        Profile::PackedCompact { .. } => 5,
-        Profile::Striped { .. } => 6,
-        Profile::Research { .. } => 7,
-        _ => 0,
-    }
-}
-
-/// Extract the live-tuning setting of any supported symmetric catalog profile
-/// (`Swift`, `Aligned`, `Packed`). Handshake proposal generation still uses
-/// [`live_tuning::setting`] (Swift-only); this helper lets the local API and UI
-/// tune FEC/MTU across every multi-protocol catalog family.
+/// Swift proposals have their own bounds. A manual Aligned or Packed
+/// descriptor stores an exact number of repairs per source block.
 fn catalog_setting(descriptor: &Descriptor) -> Option<Setting> {
-    if let Ok(swift) = live_tuning::setting(descriptor) {
-        return Some(swift);
-    }
-    let repair_of = |repairs: usize, sources: usize| -> Option<Repair> {
-        if repairs == 0 {
-            Some(Repair::Off)
-        } else {
-            Some(Repair::Rate {
-                numerator: u32::try_from(repairs).ok()?,
-                denominator: u32::try_from(sources.max(repairs)).ok()?,
-            })
-        }
-    };
-    let repair = match descriptor.profile() {
-        Profile::Aligned { forward, reverse }
-            if forward.recovery.repair_symbols == reverse.recovery.repair_symbols
-                && forward.recovery.fec.block.max_sources
-                    == reverse.recovery.fec.block.max_sources =>
-        {
-            repair_of(
-                forward.recovery.repair_symbols,
-                forward.recovery.fec.block.max_sources,
-            )?
-        }
-        Profile::Packed { forward, reverse }
-            if forward.base.recovery.repair_symbols == reverse.base.recovery.repair_symbols
-                && forward.base.recovery.fec.block.max_sources
-                    == reverse.base.recovery.fec.block.max_sources =>
-        {
-            repair_of(
-                forward.base.recovery.repair_symbols,
-                forward.base.recovery.fec.block.max_sources,
-            )?
-        }
+    let (forward, reverse) = match descriptor.profile() {
+        Profile::Swift { .. } => return live_tuning::setting(descriptor).ok(),
+        Profile::Aligned { forward, reverse } => (forward, reverse),
+        Profile::Packed { forward, reverse } => (&forward.base, &reverse.base),
         _ => return None,
     };
-    let client_mtu = descriptor
-        .direction(Role::Client)
-        .common()
-        .pipeline()
-        .parse
-        .max_packet_bytes;
-    let server_mtu = descriptor
-        .direction(Role::Server)
-        .common()
-        .pipeline()
-        .parse
-        .max_packet_bytes;
-    if client_mtu != server_mtu {
+    let geometry = |config: &l2tunnel::aligned::Config| {
+        (
+            config.recovery.repair_symbols,
+            config.recovery.fec.block.max_sources,
+        )
+    };
+    let (repairs, sources) = geometry(forward);
+    let device = descriptor.direction(Role::Client).max_native();
+    if (repairs, sources) != geometry(reverse)
+        || device != descriptor.direction(Role::Server).max_native()
+    {
         return None;
     }
+    let repair = if repairs == 0 {
+        Repair::Off
+    } else {
+        Repair::Rate {
+            numerator: u32::try_from(repairs).ok()?,
+            denominator: u32::try_from(sources).ok()?,
+        }
+    };
     Some(Setting {
         repair,
-        device_mtu: u16::try_from(client_mtu).ok()?,
+        device_mtu: u16::try_from(device).ok()?,
         path_mtu: u16::try_from(descriptor.path_mtu()).ok()?,
     })
+}
+
+/// At most 64 borrowed members, in canonical catalog order. Only settings
+/// with a unique target in the active family belong on the quick controls.
+struct CommonChoices<'a> {
+    current: &'a Descriptor,
+    members: Vec<(Setting, &'a Descriptor)>,
+}
+
+impl<'a> CommonChoices<'a> {
+    fn new(current: &'a Descriptor, catalog: &'a Catalog) -> Self {
+        let members = catalog
+            .descriptors()
+            .iter()
+            .filter_map(|member| catalog_setting(member).map(|setting| (setting, member)))
+            .collect();
+        Self { current, members }
+    }
+
+    fn active(&self, member: &Descriptor) -> bool {
+        std::mem::discriminant(self.current.profile()) == std::mem::discriminant(member.profile())
+    }
+
+    fn resolve(&self, wanted: Setting) -> Result<&'a Descriptor, &'static str> {
+        let mut matches = self
+            .members
+            .iter()
+            .filter_map(|&(setting, member)| (setting == wanted).then_some(member));
+        let mut active = matches.clone().filter(|member| self.active(member));
+        if let Some(only) = active.next() {
+            if active.next().is_none() {
+                return Ok(only);
+            }
+            // Generated Swift choices may share a tuple with a manual entry
+            // that changes channels or timers. Prefer the exact derivation.
+            let exact = live_tuning::tune(self.current, wanted).map_err(|_| "ambiguous_setting")?;
+            return matches
+                .find(|member| **member == exact)
+                .ok_or("ambiguous_setting");
+        }
+        // Preserve the v5 fallback for an explicit request naming the
+        // only matching member of the whole authenticated catalog.
+        let only = matches.next().ok_or("not_in_catalog")?;
+        if matches.next().is_some() {
+            return Err("ambiguous_setting");
+        }
+        Ok(only)
+    }
+
+    fn reachable(&self) -> impl Iterator<Item = Setting> + '_ {
+        self.members.iter().filter_map(|&(setting, member)| {
+            (self.active(member) && self.resolve(setting) == Ok(member)).then_some(setting)
+        })
+    }
 }
 
 impl Handle {
@@ -95,18 +108,15 @@ impl Handle {
             Some(super::ObservedBackend::SecureUdpCommon(common)) => common.frame(),
             _ => return Err("closed"),
         };
-        let current = frame.runtime.as_ref().map(|s| s.current);
         let profile = &frame.requested;
-        let active_family = current.map(|cfg| family_tag(cfg.descriptor().profile()));
-        let settings = profile
-            .catalog()
-            .descriptors()
-            .iter()
-            .filter(|descriptor| {
-                active_family.is_none_or(|family| family_tag(descriptor.profile()) == family)
-            })
-            .filter_map(catalog_setting);
-        let current = current.and_then(|current| catalog_setting(current.descriptor()));
+        let choices = frame
+            .runtime
+            .as_ref()
+            .map(|runtime| CommonChoices::new(runtime.current.descriptor(), profile.catalog()));
+        let current = choices
+            .as_ref()
+            .and_then(|choices| catalog_setting(choices.current));
+        let settings = choices.iter().flat_map(CommonChoices::reachable);
         let device = frame
             .runtime
             .as_ref()
@@ -130,34 +140,8 @@ impl Handle {
     ) -> Result<Configuration, &'static str> {
         let wanted = wanted.setting().map_err(|_| "invalid_setting")?;
         let current = frame.runtime.as_ref().ok_or("status_unavailable")?.current;
-        let catalog = frame.requested.catalog().descriptors();
-        let exact = live_tuning::tune(current.descriptor(), wanted)
-            .ok()
-            .filter(|tuned| catalog.contains(tuned));
-        let target: Descriptor = match exact {
-            Some(tuned) => tuned,
-            None => {
-                let family = family_tag(current.descriptor().profile());
-                let mut same_family = catalog.iter().filter(|descriptor| {
-                    family_tag(descriptor.profile()) == family
-                        && catalog_setting(descriptor) == Some(wanted)
-                });
-                match (same_family.next(), same_family.next()) {
-                    (Some(only), None) => *only,
-                    (Some(_), Some(_)) => return Err("ambiguous_setting"),
-                    (None, _) => {
-                        let mut matching = catalog
-                            .iter()
-                            .filter(|descriptor| catalog_setting(descriptor) == Some(wanted));
-                        match (matching.next(), matching.next()) {
-                            (Some(only), None) => *only,
-                            (None, _) => return Err("not_in_catalog"),
-                            (Some(_), Some(_)) => return Err("ambiguous_setting"),
-                        }
-                    }
-                }
-            }
-        };
-        Configuration::new(current.envelope(), target).map_err(|_| "invalid_configuration")
+        let choices = CommonChoices::new(current.descriptor(), frame.requested.catalog());
+        let target = choices.resolve(wanted)?;
+        Configuration::new(current.envelope(), *target).map_err(|_| "invalid_configuration")
     }
 }

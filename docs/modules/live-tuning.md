@@ -38,6 +38,27 @@ The qualification receipts above cover Common. The [client regression
 evidence](../common-hub-migration-evidence.md#live-settings-across-clients-2026-12-13)
 describes the scope of the later Hub and UI checks.
 
+### Common catalog resolution
+
+The [service](../../crates/l2tunnel-client-core/src/service/tuning_local.rs)
+reads symmetric settings from the authenticated catalog. Swift uses its
+codec rate. Manual Aligned and Packed plans use the configured repair
+symbol count over the maximum source count for each block. Three repairs
+for two sources display as `3/2`. This does not expand the Swift proposal
+limits. Zero repairs use `off`.
+
+The quick controls list settings in the active family that resolve to one
+member. When multiple Swift members share a setting, the exact derivation
+from the active member wins if present. Otherwise a tie in that family
+returns `ambiguous_setting` and the quick controls omit that choice. The
+full protocol catalog still exposes the complete configurations.
+
+An explicit v5 `tuning_switch` request, including `tune set`, retains the
+older single-member fallback. If no entry in the active family matches and
+exactly one entry elsewhere matches, the request can change record families.
+An unlisted setting returns `not_in_catalog`. These checks run before
+consuming a Common request key. See the [mixed-catalog tests](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_tuning.rs).
+
 ## Owner request (2026-11-24)
 
 "our hot protocol switch are configured static, but a want detiled control
