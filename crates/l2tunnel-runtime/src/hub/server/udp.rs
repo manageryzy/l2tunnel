@@ -28,8 +28,8 @@ fn spawn_udp_peer_worker(
 ) {
     tokio::spawn(async move {
         let lane_id = pipeline.lane_role().lane_id();
-        let deliver_fabric_tx = fabric_tx.clone();
-        let deliver_stats = Arc::clone(&udp_stats);
+        let deliver =
+            vport.server_delivery(peer_id, fabric_tx.clone(), Some(Arc::clone(&udp_stats)));
         let tx_stats = Arc::clone(&udp_stats);
         let (cover_errs, aead_errs) = session_runner::run_udp_server_peer_session(
             socket,
@@ -45,16 +45,7 @@ fn spawn_udp_peer_worker(
             vport,
             ingress_rx,
             Arc::clone(&sessions),
-            move |packet| {
-                if deliver_fabric_tx
-                    .try_send(FabricCommand::ClientPacket { peer_id, packet })
-                    .is_ok()
-                {
-                    deliver_stats
-                        .rx_forwarded_to_fabric
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            },
+            deliver,
             |app, lcid, pcid, ssrc_val| cover_for_session(app, lcid, pcid, ssrc_val, ssrc_val).ok(),
             move |wlen| {
                 tx_stats.tx_datagrams.fetch_add(1, Ordering::Relaxed);
@@ -495,15 +486,9 @@ pub(super) async fn run_udp_demux_loop(
                                         };
                                         let lane_role = pipeline.lane_role();
                                         let lane_id = lane_role.lane_id();
-                                        let port_cap = record
-                                            .quotas
-                                            .max_port_queue_packets
-                                            .max(HUB_PORT_QUEUE_CAPACITY)
-                                            .clamp(64, 4096);
-                                        let Ok((vport, handle)) = virtual_port_pair(mode.packet_layer(), port_cap) else {
+                                        let Ok((vport, port_sender)) = VirtualPort::for_peer(mode.packet_layer(), record.quotas) else {
                                             continue;
                                         };
-                                        let port_sender = handle.sender_clone();
                                         let (active_sess, displaced, keep_companion) = match sessions.lock() {
                                             Ok(mut guard) => match guard.activate_lane(
                                                 pend.peer_id,
@@ -544,7 +529,7 @@ pub(super) async fn run_udp_demux_loop(
                                             telemetry.clone(),
                                             &displaced,
                                         );
-                                        let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(port_cap);
+                                        let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
                                         for old_sess in &displaced {
                                             if let Some(old) = active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id)) {
                                                 active_by_cid.remove(&old.cid.0);
@@ -592,8 +577,7 @@ pub(super) async fn run_udp_demux_loop(
                                         let s_sd = shutdown.clone();
                                         let ovpn_pid = pend.ovpn_pid;
                                         tokio::spawn(async move {
-                                            let deliver_ftx = s_ftx.clone();
-                                            let deliver_stats = Arc::clone(&s_stats);
+                                            let deliver = vport.server_delivery(peer_id, s_ftx.clone(), Some(Arc::clone(&s_stats)));
                                             let tx_stats = Arc::clone(&s_stats);
                                             let (cerr, aerr) = session_runner::run_openvpn_server_peer_session(
                                                 s_sock,
@@ -606,14 +590,7 @@ pub(super) async fn run_udp_demux_loop(
                                                 vport,
                                                 ingress_rx,
                                                 Arc::clone(&s_sess),
-                                                move |packet| {
-                                                    if deliver_ftx
-                                                        .try_send(FabricCommand::ClientPacket { peer_id, packet })
-                                                        .is_ok()
-                                                    {
-                                                        deliver_stats.rx_forwarded_to_fabric.fetch_add(1, Ordering::Relaxed);
-                                                    }
-                                                },
+                                                deliver,
                                                 move |wlen| {
                                                     tx_stats.tx_datagrams.fetch_add(1, Ordering::Relaxed);
                                                     HubUdpStats::observe_max(&tx_stats.tx_max_datagram_bytes, wlen);
@@ -1052,18 +1029,11 @@ pub(super) async fn run_udp_demux_loop(
                         };
                         let lane_role = pipeline.lane_role();
                         let lane_id = lane_role.lane_id();
-                        let port_cap = record
-                            .quotas
-                            .max_port_queue_packets
-                            .max(HUB_PORT_QUEUE_CAPACITY)
-                            .clamp(64, 4096);
-                        let Ok((vport, handle)) =
-                            virtual_port_pair(mode.packet_layer(), port_cap)
+                        let Ok((vport, port_sender)) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)
                         else {
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let port_sender = handle.sender_clone();
                         let carrier = active_carrier_for_appearance(pend.appearance);
                         let (active_sess, displaced, keep_companion) = match sessions.lock() {
                             Ok(mut guard) => match guard.activate_lane(
@@ -1122,7 +1092,7 @@ pub(super) async fn run_udp_demux_loop(
                             &displaced,
                         );
                         let (ingress_tx, ingress_rx) =
-                            mpsc::channel::<(SocketAddr, Vec<u8>)>(port_cap);
+                            mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
                         for old_sess in &displaced {
                             if let Some(old) =
                                 active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id))

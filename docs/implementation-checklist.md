@@ -618,6 +618,18 @@ matrix remains a separate pre-release requirement.
   reaching a lone busy source. All 73 selected Linux Hub tests passed,
   including loopback VXLAN. The pressure tests use injected devices.
 
+* FIX-07 / HUB-PAR-02. All seven server setup paths use the same
+  [virtual port](../crates/l2tunnel-runtime/src/hub/virtual_port.rs) limits.
+  The peer packet ceiling is capped at 4,096 without raising small quotas
+  to 2,048. Each direction also bounds queued decoded payload bytes.
+  The ingress quota follows the packet into the shared command inbox.
+  These bounds exclude wire buffers and in-flight protocol state.
+  Device transmit reports pressure and disconnects. Paired counters
+  follow the active halves. Four failures reproduced before the change.
+  [Six focused tests](../crates/l2tunnel-runtime/src/hub/virtual_port/pressure.rs)
+  passed including refunds on cancellation, rejection and batch reads.
+  All 79 selected Linux Hub tests passed with serial execution.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

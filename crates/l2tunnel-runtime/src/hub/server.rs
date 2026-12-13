@@ -209,8 +209,8 @@ impl HubServer {
                                 FabricCommand::DetachClient { peer_id } => {
                                     fabric.detach_client(peer_id);
                                 }
-                                FabricCommand::ClientPacket { peer_id, packet } => {
-                                    fabric.handle_client_packet(peer_id, &packet);
+                                FabricCommand::ClientPacket { peer_id, packet, .. } => {
+                                    fabric.handle_client_packet(peer_id, &packet.bytes);
                                 }
                                 FabricCommand::UnquarantinePort { domain, peer_id, reply } => {
                                     let _ = reply.send(fabric.unquarantine_client(domain, peer_id));

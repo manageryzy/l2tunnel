@@ -307,7 +307,7 @@ async fn handle_raw_client(
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     use crate::hub::{
-        HUB_PORT_QUEUE_CAPACITY, finish_server_lane_cleanup, make_assigned_debug_info,
+        VirtualPort, finish_server_lane_cleanup, make_assigned_debug_info,
         policy_digest_from_metadata, random_bytes, read_framed, register_peer_cancel_lane,
         register_peer_telemetry_lane, write_framed,
     };
@@ -524,13 +524,7 @@ async fn handle_raw_client(
     )?;
     let lane_role = pipeline.lane_role();
     let lane_id = lane_role.lane_id();
-    let port_cap = record
-        .quotas
-        .max_port_queue_packets
-        .max(HUB_PORT_QUEUE_CAPACITY)
-        .clamp(64, 4096);
-    let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
-    let port_sender = handle.sender_clone();
+    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
 
     let (active_sess, displaced, keep_companion) = {
         let mut guard = sessions
@@ -604,7 +598,7 @@ async fn handle_raw_client(
 
     let seq = last_tx_seq.load(Ordering::Relaxed);
     let ack = last_rx_ack.load(Ordering::Relaxed);
-    let deliver_ftx = fabric_tx.clone();
+    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
     let send_sock = Arc::clone(&raw_sock);
     session_runner::run_fake_tcp_packet_session(
         local_v4,
@@ -617,9 +611,7 @@ async fn handle_raw_client(
         vport,
         pkt_rx,
         move |pkt| send_sock.send_to(pkt, client_v4).map(|_| ()),
-        move |packet| {
-            let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-        },
+        deliver,
         telemetry,
         None,
         shutdown,
@@ -902,7 +894,7 @@ pub async fn connect_hub_raw_packet(
         let _ = raw_sock.send_to(&handoff_ack, remote_v4);
     }
     let (vport, port_handle) = virtual_port_pair(layer, crate::hub::HUB_PORT_QUEUE_CAPACITY)?;
-    let to_fabric = vport.to_fabric_sender();
+    let deliver = vport.client_delivery();
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
     let telemetry = SharedPeerTelemetry::new(negotiated);
     let task_telemetry = telemetry.clone();
@@ -920,9 +912,7 @@ pub async fn connect_hub_raw_packet(
             vport,
             pkt_rx,
             move |pkt| send_sock.send_to(pkt, remote_v4).map(|_| ()),
-            move |packet| {
-                let _ = to_fabric.try_send(packet);
-            },
+            deliver,
             task_telemetry,
             Some(cmd_rx),
             shutdown_rx,

@@ -171,13 +171,7 @@ pub(super) async fn handle_tcp_client(
     )?;
     let lane_role = pipeline.lane_role();
     let lane_id = lane_role.lane_id();
-    let port_cap = record
-        .quotas
-        .max_port_queue_packets
-        .max(HUB_PORT_QUEUE_CAPACITY)
-        .clamp(64, 4096);
-    let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
-    let port_sender = handle.sender_clone();
+    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
 
     let (active_sess, displaced, keep_companion) = {
         let mut guard = sessions
@@ -226,7 +220,7 @@ pub(super) async fn handle_tcp_client(
         .await;
     let _ = ready_rx.await;
 
-    let deliver_ftx = fabric_tx.clone();
+    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let raw_capsule_setup = if use_raw_capsule
         && let Some(demux) = tcp_capsule_demux
@@ -262,9 +256,7 @@ pub(super) async fn handle_tcp_client(
             vport,
             pkt_rx,
             move |pkt| raw_sock.send_to(pkt, client_v4).map(|_| ()),
-            move |packet| {
-                let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-            },
+            deliver,
             telemetry,
             None,
             shutdown,
@@ -282,9 +274,7 @@ pub(super) async fn handle_tcp_client(
             pipeline,
             crypto,
             vport,
-            move |packet| {
-                let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-            },
+            deliver,
             telemetry,
             None,
             shutdown,
@@ -303,9 +293,7 @@ pub(super) async fn handle_tcp_client(
             pipeline,
             crypto,
             vport,
-            move |packet| {
-                let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-            },
+            deliver,
             telemetry,
             None,
             shutdown,
@@ -463,13 +451,7 @@ pub(super) async fn handle_quic_client(
     )?;
     let lane_role = pipeline.lane_role();
     let lane_id = lane_role.lane_id();
-    let port_cap = record
-        .quotas
-        .max_port_queue_packets
-        .max(HUB_PORT_QUEUE_CAPACITY)
-        .clamp(64, 4096);
-    let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
-    let port_sender = handle.sender_clone();
+    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
 
     let (active_sess, displaced, keep_companion) = {
         let mut guard = sessions
@@ -520,7 +502,7 @@ pub(super) async fn handle_quic_client(
     write_framed(&mut control, &s_conf_buf[..fs.bytes]).await?;
 
     let (ctrl_r, ctrl_w) = control.into_split();
-    let deliver_ftx = fabric_tx.clone();
+    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
     if negotiated.is_some_and(|n| n.use_quic_datagram) {
         session_runner::run_quic_datagram_session(
             ctrl_r,
@@ -530,9 +512,7 @@ pub(super) async fn handle_quic_client(
             pipeline,
             crypto,
             vport,
-            move |packet| {
-                let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-            },
+            deliver,
             telemetry,
             None,
             shutdown,
@@ -546,9 +526,7 @@ pub(super) async fn handle_quic_client(
             pipeline,
             crypto,
             vport,
-            move |packet| {
-                let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-            },
+            deliver,
             telemetry,
             None,
             shutdown,
@@ -709,13 +687,7 @@ pub(super) async fn handle_https_client(
     )?;
     let lane_role = pipeline.lane_role();
     let lane_id = lane_role.lane_id();
-    let port_cap = record
-        .quotas
-        .max_port_queue_packets
-        .max(HUB_PORT_QUEUE_CAPACITY)
-        .clamp(64, 4096);
-    let (vport, handle) = virtual_port_pair(mode.packet_layer(), port_cap)?;
-    let port_sender = handle.sender_clone();
+    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
 
     let (active_sess, displaced, keep_companion) = {
         let mut guard = sessions
@@ -765,7 +737,7 @@ pub(super) async fn handle_https_client(
 
     write_framed(&mut h2_io, &s_conf_buf[..fs.bytes]).await?;
 
-    let deliver_ftx = fabric_tx.clone();
+    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
     let (reader, writer) = tokio::io::split(h2_io);
     session_runner::run_stream_session(
         reader,
@@ -773,9 +745,7 @@ pub(super) async fn handle_https_client(
         pipeline,
         crypto,
         vport,
-        move |packet| {
-            let _ = deliver_ftx.try_send(FabricCommand::ClientPacket { peer_id, packet });
-        },
+        deliver,
         telemetry,
         None,
         shutdown,

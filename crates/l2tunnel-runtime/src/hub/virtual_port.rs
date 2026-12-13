@@ -5,11 +5,13 @@
 //! (`try_send_to_client`) and increments its drop counter without ever blocking
 //! other clients or the shared switch/router event loop.
 
+use super::{FabricCommand, HubUdpStats};
 use l2tunnel_device::{PacketDevice, PacketLayer};
+use l2tunnel_hub::{HubPeerId, PeerQuotas};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// Shared atomic statistics for one virtual port.
 #[derive(Debug, Default)]
@@ -59,20 +61,51 @@ impl VirtualPortCounters {
     }
 }
 
+// Credits live exactly as long as the queued payload, including on a
+// closed receiver or an unsuccessful submission to the fabric owner.
+pub(crate) struct QueuedPacket {
+    pub(super) bytes: Vec<u8>,
+    _byte_credit: Option<OwnedSemaphorePermit>,
+}
+
+impl QueuedPacket {
+    fn new(bytes: Vec<u8>, limit: Option<&Arc<Semaphore>>) -> Option<Self> {
+        let credit = match limit {
+            Some(pool) => Some(
+                Arc::clone(pool)
+                    .try_acquire_many_owned(u32::try_from(bytes.len()).ok()?)
+                    .ok()?,
+            ),
+            None => None,
+        };
+        Some(Self {
+            bytes,
+            _byte_credit: credit,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct IngressQuota {
+    packets: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
 /// Client-session-side handle implementing [`PacketDevice`].
 pub struct VirtualPort {
     layer: PacketLayer,
-    from_fabric: mpsc::Receiver<Vec<u8>>,
+    from_fabric: mpsc::Receiver<QueuedPacket>,
+    batch: Vec<QueuedPacket>,
     to_fabric: mpsc::Sender<Vec<u8>>,
     counters: Arc<VirtualPortCounters>,
+    ingress: Option<IngressQuota>,
 }
 
 /// Hub-fabric-side handle connected to one client's [`VirtualPort`].
 pub struct FabricPortHandle {
     layer: PacketLayer,
-    to_client: mpsc::Sender<Vec<u8>>,
+    sender: FabricPortSender,
     from_client: mpsc::Receiver<Vec<u8>>,
-    counters: Arc<VirtualPortCounters>,
 }
 
 /// Create a bounded `VirtualPort` <-> `FabricPortHandle` pair (`capacity` in `16..=4096`).
@@ -93,19 +126,87 @@ pub fn virtual_port_pair(
         VirtualPort {
             layer,
             from_fabric,
+            batch: Vec::new(),
+            ingress: None,
             to_fabric,
             counters: Arc::clone(&counters),
         },
         FabricPortHandle {
             layer,
-            to_client,
+            sender: FabricPortSender {
+                to_client,
+                egress: Arc::clone(&counters),
+                ingress: counters,
+                bytes: None,
+            },
             from_client,
-            counters,
         },
     ))
 }
 
 impl VirtualPort {
+    /// Server queues use the peer's ceilings in each direction. The shared
+    /// command inbox also needs a per-peer slot limit before submission.
+    pub(super) fn for_peer(
+        layer: PacketLayer,
+        quotas: PeerQuotas,
+    ) -> io::Result<(Self, FabricPortSender)> {
+        let capacity = quotas.max_port_queue_packets.min(4096);
+        let bytes = quotas.max_port_queue_bytes.min(Semaphore::MAX_PERMITS);
+        let (mut port, mut handle) = virtual_port_pair(layer, capacity)?;
+        handle.sender.bytes = Some(Arc::new(Semaphore::new(bytes)));
+        port.ingress = Some(IngressQuota {
+            packets: Arc::new(Semaphore::new(capacity)),
+            bytes: Arc::new(Semaphore::new(bytes)),
+        });
+        Ok((port, handle.sender))
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.from_fabric.max_capacity()
+    }
+
+    pub(super) fn server_delivery(
+        &self,
+        peer_id: HubPeerId,
+        tx: mpsc::Sender<FabricCommand>,
+        stats: Option<Arc<HubUdpStats>>,
+    ) -> impl Fn(Vec<u8>) + use<> {
+        let quota = self.ingress.clone();
+        let counters = Arc::clone(&self.counters);
+        move |bytes| {
+            let len = bytes.len();
+            let Some(command) = quota.as_ref().and_then(|quota| {
+                let slot = Arc::clone(&quota.packets).try_acquire_owned().ok()?;
+                let packet = QueuedPacket::new(bytes, Some(&quota.bytes))?;
+                Some(FabricCommand::ClientPacket {
+                    peer_id,
+                    packet,
+                    _slot: slot,
+                })
+            }) else {
+                counters
+                    .dropped_ingress_full
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if counters.submit_ingress(&tx, command, len).is_ok()
+                && let Some(ref udp) = stats
+            {
+                udp.rx_forwarded_to_fabric.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn client_delivery(&self) -> impl Fn(Vec<u8>) + use<> {
+        let tx = self.to_fabric.clone();
+        let counters = Arc::clone(&self.counters);
+        move |packet| {
+            let len = packet.len();
+            let _ = counters.submit_ingress(&tx, packet, len);
+        }
+    }
+
     /// Observe port counters.
     pub fn stats(&self) -> VirtualPortStats {
         self.counters.snapshot()
@@ -118,38 +219,44 @@ impl VirtualPort {
 
     /// Async receive of the next packet dispatched from the hub fabric to this client.
     pub async fn recv_from_fabric(&mut self) -> Option<Vec<u8>> {
-        self.from_fabric.recv().await
+        self.from_fabric.recv().await.map(|packet| packet.bytes)
     }
 
     /// Nonblocking drain of an already-queued packet from the hub fabric (for batching).
     pub fn try_recv_from_fabric(&mut self) -> Option<Vec<u8>> {
-        self.from_fabric.try_recv().ok()
+        self.from_fabric.try_recv().ok().map(|packet| packet.bytes)
     }
 
     /// Async batch receive of up to `limit` packets dispatched from the hub fabric.
     pub async fn recv_many_from_fabric(&mut self, buf: &mut Vec<Vec<u8>>, limit: usize) -> usize {
-        self.from_fabric.recv_many(buf, limit).await
+        let count = self.from_fabric.recv_many(&mut self.batch, limit).await;
+        buf.extend(self.batch.drain(..).map(|packet| packet.bytes));
+        count
     }
 
     /// Nonblocking enqueue of a packet received from the client into the hub fabric.
     pub fn try_send_to_fabric(&self, packet: Vec<u8>) -> bool {
-        let len = packet.len() as u64;
-        match self.to_fabric.try_send(packet) {
+        let len = packet.len();
+        self.counters
+            .submit_ingress(&self.to_fabric, packet, len)
+            .is_ok()
+    }
+}
+
+impl VirtualPortCounters {
+    fn submit_ingress<T>(&self, tx: &mpsc::Sender<T>, packet: T, len: usize) -> io::Result<()> {
+        match tx.try_send(packet) {
             Ok(()) => {
-                self.counters
-                    .rx_from_client_packets
-                    .fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .rx_from_client_bytes
-                    .fetch_add(len, Ordering::Relaxed);
-                true
+                self.rx_from_client_packets.fetch_add(1, Ordering::Relaxed);
+                self.rx_from_client_bytes
+                    .fetch_add(len as u64, Ordering::Relaxed);
+                Ok(())
             }
-            Err(_) => {
-                self.counters
-                    .dropped_ingress_full
-                    .fetch_add(1, Ordering::Relaxed);
-                false
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped_ingress_full.fetch_add(1, Ordering::Relaxed);
+                Err(io::ErrorKind::WouldBlock.into())
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 }
@@ -163,7 +270,7 @@ impl PacketDevice for VirtualPort {
 
     fn receive(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, Self::Error> {
         match self.from_fabric.try_recv() {
-            Ok(packet) => {
+            Ok(QueuedPacket { bytes: packet, .. }) => {
                 if packet.len() > buffer.len() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -182,8 +289,8 @@ impl PacketDevice for VirtualPort {
     }
 
     fn transmit(&mut self, packet: &[u8]) -> Result<(), Self::Error> {
-        let _ = self.try_send_to_fabric(packet.to_vec());
-        Ok(())
+        self.counters
+            .submit_ingress(&self.to_fabric, packet.to_vec(), packet.len())
     }
 }
 
@@ -199,9 +306,11 @@ impl FabricPortHandle {
         }
         Ok(Self {
             layer: uplink.layer,
-            to_client: uplink.to_client,
+            sender: FabricPortSender {
+                ingress: downlink.sender.ingress,
+                ..uplink.sender
+            },
             from_client: downlink.from_client,
-            counters: uplink.counters,
         })
     }
 
@@ -214,24 +323,7 @@ impl FabricPortHandle {
     ///
     /// Never awaits; if the client is stalled, the packet is dropped and counted.
     pub fn try_send_to_client(&self, packet: Vec<u8>) -> bool {
-        let len = packet.len() as u64;
-        match self.to_client.try_send(packet) {
-            Ok(()) => {
-                self.counters
-                    .tx_to_client_packets
-                    .fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .tx_to_client_bytes
-                    .fetch_add(len, Ordering::Relaxed);
-                true
-            }
-            Err(_) => {
-                self.counters
-                    .dropped_egress_full
-                    .fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        self.sender.try_send(packet)
     }
 
     /// Nonblocking poll for a packet sent by the client session into the fabric.
@@ -258,51 +350,65 @@ impl FabricPortHandle {
 
     /// Clone a lightweight drop-tail sender for multi-consumer fabric dispatch.
     pub fn sender_clone(&self) -> FabricPortSender {
-        FabricPortSender {
-            to_client: self.to_client.clone(),
-            counters: Arc::clone(&self.counters),
-        }
+        self.sender.clone()
     }
 
     /// Observe atomic port counters.
     pub fn stats(&self) -> VirtualPortStats {
-        self.counters.snapshot()
+        self.sender.stats()
     }
 }
 
 /// Cloneable nonblocking drop-tail sender from the fabric to one client session.
 #[derive(Clone)]
 pub struct FabricPortSender {
-    to_client: mpsc::Sender<Vec<u8>>,
-    counters: Arc<VirtualPortCounters>,
+    to_client: mpsc::Sender<QueuedPacket>,
+    egress: Arc<VirtualPortCounters>,
+    ingress: Arc<VirtualPortCounters>,
+    bytes: Option<Arc<Semaphore>>,
 }
 
 impl FabricPortSender {
-    /// Enqueue `packet` to the client without blocking; drops tail on congestion.
+    /// Enqueue `packet` to the client without blocking. Only a full queue
+    /// or an exhausted byte budget counts as congestion.
     pub fn try_send(&self, packet: Vec<u8>) -> bool {
-        let len = packet.len() as u64;
+        let len = packet.len();
+        let Some(packet) = QueuedPacket::new(packet, self.bytes.as_ref()) else {
+            self.egress
+                .dropped_egress_full
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
         match self.to_client.try_send(packet) {
             Ok(()) => {
-                self.counters
+                self.egress
                     .tx_to_client_packets
                     .fetch_add(1, Ordering::Relaxed);
-                self.counters
+                self.egress
                     .tx_to_client_bytes
-                    .fetch_add(len, Ordering::Relaxed);
+                    .fetch_add(len as u64, Ordering::Relaxed);
                 true
             }
-            Err(_) => {
-                self.counters
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.egress
                     .dropped_egress_full
                     .fetch_add(1, Ordering::Relaxed);
                 false
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
-    /// Observe atomic port counters.
+    /// Follow the actual receiving half when two directional ports are paired.
     pub fn stats(&self) -> VirtualPortStats {
-        self.counters.snapshot()
+        let mut stats = self.egress.snapshot();
+        if !Arc::ptr_eq(&self.ingress, &self.egress) {
+            let inbound = self.ingress.snapshot();
+            stats.rx_from_client_packets = inbound.rx_from_client_packets;
+            stats.rx_from_client_bytes = inbound.rx_from_client_bytes;
+            stats.dropped_ingress_full = inbound.dropped_ingress_full;
+        }
+        stats
     }
 }
 
@@ -328,3 +434,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pressure;

@@ -583,7 +583,8 @@ pub(crate) enum FabricCommand {
     },
     ClientPacket {
         peer_id: HubPeerId,
-        packet: Vec<u8>,
+        packet: virtual_port::QueuedPacket,
+        _slot: tokio::sync::OwnedSemaphorePermit,
     },
     UnquarantinePort {
         domain: DomainId,

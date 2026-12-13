@@ -108,7 +108,7 @@ pub(super) async fn connect_hub_quic(
     let pipeline = HubSessionPipeline::new_with_role(layer, negotiated, 0, true, 0)?;
 
     let (vport, port_handle) = virtual_port_pair(layer, HUB_PORT_QUEUE_CAPACITY)?;
-    let to_fabric = vport.to_fabric_sender();
+    let deliver = vport.client_delivery();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (cmd_tx, cmd_rx) = mpsc::channel::<HubClientCommand>(32);
     let telemetry = SharedPeerTelemetry::new(negotiated);
@@ -125,9 +125,7 @@ pub(super) async fn connect_hub_quic(
                 pipeline,
                 crypto,
                 vport,
-                move |packet| {
-                    let _ = to_fabric.try_send(packet);
-                },
+                deliver,
                 task_telemetry,
                 Some(cmd_rx),
                 shutdown_rx,
@@ -141,9 +139,7 @@ pub(super) async fn connect_hub_quic(
                 pipeline,
                 crypto,
                 vport,
-                move |packet| {
-                    let _ = to_fabric.try_send(packet);
-                },
+                deliver,
                 task_telemetry,
                 Some(cmd_rx),
                 shutdown_rx,
