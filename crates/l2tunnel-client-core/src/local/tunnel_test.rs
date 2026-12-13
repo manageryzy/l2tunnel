@@ -1,8 +1,8 @@
 //! Speed and ping tests through the tunnel (TT-01..TT-04, owner decisions
 //! 2026-11-24, `docs/modules/tunnel-tests.md`): request and state types of
-//! the local API. The traffic is in-process TCP and ICMP (smoltcp) carried
-//! as flagged test packets through the runtime's native path; it never
-//! reaches a TUN/TAP device or the host network stack.
+//! the local API. Common uses in-process TCP and ICMP endpoints. Hub uses
+//! echo and single-flow payload messages on its control lane. Neither path
+//! injects the test packets into a host TUN/TAP device.
 use serde::{Deserialize, Serialize};
 
 /// Most parallel speed-test streams.
@@ -30,7 +30,7 @@ pub enum Direction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TestRequest {
-    /// TCP streaming throughput.
+    /// TCP streaming on Common or single-flow throughput on Hub.
     Speed {
         /// Upload or download.
         direction: Direction,
@@ -39,7 +39,7 @@ pub enum TestRequest {
         /// Within [`DURATION_MS`].
         duration_ms: u32,
     },
-    /// ICMP echo round trips.
+    /// ICMP on Common or Hub echo round trips.
     Ping {
         /// Probes, 1 through [`MAX_PINGS`].
         count: u16,

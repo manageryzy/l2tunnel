@@ -70,6 +70,8 @@ fn backend_and_controls(
     transport::CommonControlRequests,
 ) {
     let (switcher, requests) = transport::common_channel();
+    // The responder may receive a test offer before any local API query.
+    switcher.tunnel_test_address_check(Arc::new(crate::service::tunnel_tests_local::host_uses));
     let requests = crate::service::device_mtu::tune(&plan.data.attachment, &effective, requests);
     let backend = Arc::new(SecureUdpCommonBackend {
         requested: effective,

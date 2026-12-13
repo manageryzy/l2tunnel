@@ -283,9 +283,95 @@ fn l3_shared_tun_defaults_to_disabled_client_to_client() -> io::Result<()> {
     Ok(())
 }
 
+async fn check_hub_tests(handle: &crate::service::Handle) -> io::Result<()> {
+    use crate::local::tunnel_test::{Direction, TestPhase, TestRequest, TestState};
+    use crate::local::{OperationAction as Action, OperationReply, OperationRequest};
+
+    fn report(reply: &OperationReply) -> io::Result<&TestState> {
+        if !reply.ok {
+            return Err(io::Error::other(reply.code.clone()));
+        }
+        reply
+            .test
+            .as_deref()
+            .and_then(|r| r.test.as_ref())
+            .ok_or_else(|| io::Error::other("missing Hub test report"))
+    }
+    let call = |action| {
+        Box::pin(async move {
+            Box::new(
+                handle
+                    .operations_request(OperationRequest::new(action))
+                    .await,
+            )
+        })
+    };
+    let ping = |count, interval_ms| Action::TestStart {
+        test: TestRequest::Ping { count, interval_ms },
+    };
+    let speed = |streams, duration_ms| Action::TestStart {
+        test: TestRequest::Speed {
+            direction: Direction::Upload,
+            streams,
+            duration_ms,
+        },
+    };
+    let wait = |id| Action::TestGet {
+        id: Some(id),
+        timeout_ms: 5000,
+    };
+    let cancel = |id| Action::TestCancel { id };
+
+    let id = report(call(ping(3, 100)).await.as_ref())?.id;
+    let wrong = call(cancel(id + 1)).await;
+    assert!(!wrong.ok && wrong.code == "unknown_test");
+    let busy = call(ping(2, 100)).await;
+    assert!(!busy.ok && busy.code == "busy");
+    let done = call(wait(id)).await;
+    let measured = report(&done)?;
+    assert_eq!(measured.state, TestPhase::Completed);
+    assert!(measured.elapsed_ms >= 200);
+    assert!(
+        measured
+            .ping
+            .as_ref()
+            .is_some_and(|p| p.sent == 3 && p.received == 3 && p.rtts_us.len() == 3)
+    );
+
+    for (streams, duration, code) in [
+        (2, 1000, "unsupported_streams"),
+        (1, 10001, "unsupported_duration"),
+    ] {
+        let refused = call(speed(streams, duration)).await;
+        assert!(!refused.ok && refused.code == code, "{refused:?}");
+    }
+    let id = report(call(speed(1, 1000)).await.as_ref())?.id;
+    let done = call(wait(id)).await;
+    let result = report(&done)?;
+    assert_eq!(result.state, TestPhase::Completed);
+    assert!(result.bytes > 0);
+    assert!(result.samples.is_empty(), "Hub reports an aggregate only");
+
+    let first = report(call(ping(100, 1000)).await.as_ref())?.id;
+    let replace = async {
+        assert!(call(cancel(first)).await.ok);
+        call(ping(100, 1000)).await
+    };
+    let (ended, next) = tokio::join!(biased; call(wait(first)),replace);
+    assert_eq!(report(&ended)?.id, first);
+    assert_eq!(report(&ended)?.state, TestPhase::Cancelled);
+    let second = report(&next)?.id;
+    assert_ne!(first, second);
+    assert!(!call(cancel(first)).await.ok);
+    assert_eq!(
+        report(call(cancel(second)).await.as_ref())?.state,
+        TestPhase::Cancelled
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::Result<()> {
-    use crate::local::tunnel_test::{Direction, TestPhase, TestRequest};
     use crate::local::{
         OPERATIONS_VERSION, OperationAction, OperationRequest, PROFILE_VERSION, ProfileDocument,
         ProfileRole, TuningSetting,
@@ -462,75 +548,11 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         .map_err(|e| io::Error::other(format!("remote meters failed: {e}")))?;
     assert!(!rm.entries.is_empty());
 
-    let ping_start = cli_handle
-        .operations_request(OperationRequest {
-            version: OPERATIONS_VERSION,
-            action: OperationAction::TestStart {
-                test: TestRequest::Ping {
-                    count: 3,
-                    interval_ms: 100,
-                },
-            },
-        })
-        .await;
-    assert!(ping_start.ok);
-    let ping_id = ping_start
-        .test
-        .as_ref()
-        .and_then(|t| t.test.as_ref())
-        .map(|s| s.id);
-    let ping_done = cli_handle
-        .operations_request(OperationRequest {
-            version: OPERATIONS_VERSION,
-            action: OperationAction::TestGet {
-                id: ping_id,
-                timeout_ms: 5_000,
-            },
-        })
-        .await;
-    assert_eq!(
-        ping_done
-            .test
-            .as_ref()
-            .and_then(|t| t.test.as_ref())
-            .map(|s| s.state),
-        Some(TestPhase::Completed)
-    );
-
-    let spd_start = cli_handle
-        .operations_request(OperationRequest {
-            version: OPERATIONS_VERSION,
-            action: OperationAction::TestStart {
-                test: TestRequest::Speed {
-                    direction: Direction::Upload,
-                    streams: 1,
-                    duration_ms: 1_000,
-                },
-            },
-        })
-        .await;
-    assert!(spd_start.ok);
-    let spd_id = spd_start
-        .test
-        .as_ref()
-        .and_then(|t| t.test.as_ref())
-        .map(|s| s.id);
-    let spd_done = cli_handle
-        .operations_request(OperationRequest {
-            version: OPERATIONS_VERSION,
-            action: OperationAction::TestGet {
-                id: spd_id,
-                timeout_ms: 5_000,
-            },
-        })
-        .await;
-    assert!(
-        spd_done
-            .test
-            .as_ref()
-            .and_then(|t| t.test.as_ref())
-            .is_some_and(|s| s.state == TestPhase::Completed && s.bytes > 0)
-    );
+    // Poll the API exercise separately from the large setup future.
+    let tests = cli_handle.clone();
+    tokio::spawn(async move { check_hub_tests(&tests).await })
+        .await
+        .map_err(io::Error::other)??;
 
     let dkey = cli_handle
         .next_key()

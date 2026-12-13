@@ -485,9 +485,9 @@ impl Handle {
                     Err(code) => self.reply(false, code),
                 }
             }
-            OperationAction::TestStart { test } => self.test_start(&test),
-            OperationAction::TestGet { id, timeout_ms } => self.test_get(id, timeout_ms).await,
-            OperationAction::TestCancel { id } => self.test_cancel(id),
+            action @ (OperationAction::TestStart { .. }
+            | OperationAction::TestGet { .. }
+            | OperationAction::TestCancel { .. }) => self.test_request(action).await,
             OperationAction::RateBudgetSet {
                 send_rate,
                 receive_rate,

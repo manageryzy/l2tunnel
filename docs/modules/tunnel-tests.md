@@ -1,8 +1,31 @@
 # Tunnel speed and ping tests
 
-Status: implemented, loopback integration-tested, and real-TUN qualified on Linux
-(`TT-01..TT-05` all `[x]` closed; real-TUN receipt `work/quick-close-20261125/receipt.json`
-and Android emulator E2E `work/android-e2e-20261126/RESULTS.md`).
+The Common TCP and ICMP path passed Linux loopback and real-TUN tests
+under TT-01 through TT-05. The dated receipts are
+`work/quick-close-20261125/receipt.json` and
+`work/android-e2e-20261126/RESULTS.md`. The owner decisions, endpoint design
+and native qualifications below apply to Common.
+
+## Hub v2 service tests
+
+The daemon and Android use the same [session test owner](../../crates/l2tunnel-client-core/src/service/hub_tests.rs)
+for the three Local API v5 test actions. A negotiated Hub client measures
+the control lane using Hub echo and payload messages. Hub tests have Linux
+loopback coverage. They do not establish TCP, ICMP, aggregate paired-lane
+or device throughput.
+
+| Local API request | Common | Hub v2 client |
+| --- | --- | --- |
+| Speed | 1–8 internal TCP streams for 1–30 s | One payload flow for 1–10 s. Other valid Common settings return `unsupported_streams` or `unsupported_duration`. |
+| Speed result | Final average and available one-second samples | Aggregate rate and receiver-confirmed bytes. The sample list stays empty. |
+| Ping | Internal ICMP echo | 1–100 individual Hub echoes, one outstanding at a time, with the requested 100–1000 ms minimum gap between starts. |
+| Missing echo | Per-probe loss from the endpoint | A one-second command timeout fails the test. Only confirmed RTTs are shown. A timeout can include local queueing, so it cannot establish a transmitted probe was lost. |
+
+Each Hub owner admits one test at a time. An unknown cancellation ID
+leaves the active test alone. A waiting reader keeps the original test
+even when a new one starts. Disconnecting releases local test work.
+A peer already generating a download can still run until its bounded
+duration expires. The existing Hub wire protocol has no remote cancel.
 
 ## Owner decisions (2026-11-24)
 

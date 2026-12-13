@@ -1,10 +1,10 @@
 //! Local API tunnel tests (TT-03, docs/modules/tunnel-tests.md) on the
 //! running Common session's runtime handle.
 use super::{Handle, ObservedBackend};
-use crate::local::OperationReply;
 use crate::local::tunnel_test::{
     Direction, PingResult, SAMPLE_LIMIT, TestPhase, TestReply, TestRequest, TestState,
 };
+use crate::local::{OperationAction, OperationReply};
 use l2tunnel_runtime::secure_udp::transport::{
     CommonControlHandle, TunnelTestPhase, TunnelTestRefusal, TunnelTestReport, TunnelTestRequest,
 };
@@ -12,42 +12,34 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Why tests cannot run, when they cannot.
-pub(super) fn unavailable(handle: &Handle) -> Option<String> {
-    {
-        let state = handle.0.lock();
-        if let Some(ObservedBackend::HubClient(hub)) = &state.backend {
-            return hub
-                .control()
-                .negotiated_profile()
-                .is_none()
-                .then(|| "tunnel tests require a Hub v2 negotiated session".into());
+enum Target {
+    Hub(Arc<super::hub_backend::HubClientBackend>),
+    Common(CommonControlHandle),
+}
+
+fn target(handle: &Handle) -> Result<Target, &'static str> {
+    let state = handle.0.lock();
+    match &state.backend {
+        Some(ObservedBackend::HubClient(hub)) => Ok(Target::Hub(Arc::clone(hub))),
+        Some(ObservedBackend::SecureUdpCommon(backend)) => {
+            Ok(Target::Common(backend.switcher.clone()))
         }
-        if matches!(state.backend, Some(ObservedBackend::HubServer(_))) {
-            return Some("run tunnel tests from a connected Hub client".into());
-        }
-    }
-    match tests_handle(handle) {
-        Ok(tests) => tests.tunnel_test_unavailable(),
-        Err(reason) => Some(reason.into()),
+        Some(ObservedBackend::HubServer(_)) => Err("run tunnel tests from a connected Hub client"),
+        Some(ObservedBackend::Proxy(_)) => Err("this session uses the TCP proxy backend"),
+        None => Err("connect first to run tunnel tests"),
     }
 }
 
-fn tests_handle(handle: &Handle) -> Result<CommonControlHandle, &'static str> {
-    let state = handle.0.lock();
-    match &state.backend {
-        Some(ObservedBackend::SecureUdpCommon(backend)) => {
-            let tests = backend.switcher.clone();
-            tests.tunnel_test_address_check(Arc::new(host_uses));
-            Ok(tests)
-        }
-        Some(ObservedBackend::Proxy(_)) => {
-            Err("tunnel tests run on Common sessions; this session uses the TCP proxy backend")
-        }
-        Some(ObservedBackend::HubClient(_) | ObservedBackend::HubServer(_)) => {
-            Err("hub backend handles tunnel tests directly")
-        }
-        None => Err("connect first: tunnel tests run on a connected session"),
+/// Discovery and dispatch select the same backend without crossing generations.
+pub(super) fn unavailable(handle: &Handle) -> Option<String> {
+    match target(handle) {
+        Ok(Target::Hub(hub)) => hub
+            .control()
+            .negotiated_profile()
+            .is_none()
+            .then(|| "tunnel tests require a Hub v2 negotiated session".into()),
+        Ok(Target::Common(tests)) => tests.tunnel_test_unavailable(),
+        Err(reason) => Some(reason.into()),
     }
 }
 
@@ -147,105 +139,62 @@ impl Handle {
             ..OperationReply::code(ok, code, self.service_id())
         }
     }
-    fn hub_test_reply(&self, test: Option<TestState>, ok: bool, code: &str) -> OperationReply {
-        OperationReply {
-            test: Some(Box::new(TestReply { test })),
-            ..OperationReply::code(ok, code, self.service_id())
-        }
-    }
-    pub(super) fn test_start(&self, test: &TestRequest) -> OperationReply {
-        if test.validate().is_err() {
+    pub(super) async fn test_request(&self, action: OperationAction) -> OperationReply {
+        if let OperationAction::TestStart { test } = &action
+            && test.validate().is_err()
+        {
             return OperationReply::code(false, "invalid_test", self.service_id());
         }
-        let hub = {
-            let state = self.0.lock();
-            match &state.backend {
-                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
-                _ => None,
+        let tests = match target(self) {
+            Ok(Target::Hub(hub)) => {
+                let mut response = hub.tests.request(&hub.control(), action).await;
+                response.service = self.service_id();
+                return response;
             }
-        };
-        if let Some(hub) = hub {
-            return match hub.test_start(test) {
-                Ok(st) => self.hub_test_reply(Some(st), true, "accepted"),
-                Err("busy") => self.hub_test_reply(hub.test_get(None), false, "busy"),
-                Err(code) => OperationReply::code(false, code, self.service_id()),
-            };
-        }
-        let tests = match tests_handle(self) {
-            Ok(tests) => tests,
+            Ok(Target::Common(tests)) => tests,
             Err(_) => return OperationReply::code(false, "not_connected", self.service_id()),
         };
-        match tests.tunnel_test_start(request(test)) {
-            Ok(_) => self.test_reply(tests.tunnel_test_report(), true, "accepted"),
-            Err(TunnelTestRefusal::Busy) => {
-                self.test_reply(tests.tunnel_test_report(), false, "busy")
-            }
-            Err(TunnelTestRefusal::Unavailable(_)) => {
-                OperationReply::code(false, "unsupported", self.service_id())
-            }
-        }
-    }
-    pub(super) async fn test_get(&self, id: Option<u64>, timeout_ms: u32) -> OperationReply {
-        let hub = {
-            let state = self.0.lock();
-            match &state.backend {
-                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
-                _ => None,
-            }
-        };
-        if let Some(hub) = hub {
-            let until = Instant::now() + Duration::from_millis(u64::from(timeout_ms.min(30_000)));
-            loop {
-                let st = hub.test_get(id);
-                if id.is_some() && st.is_none() {
-                    return self.hub_test_reply(None, false, "unknown_test");
+        match action {
+            OperationAction::TestStart { test } => match tests.tunnel_test_start(request(&test)) {
+                Ok(_) => self.test_reply(tests.tunnel_test_report(), true, "accepted"),
+                Err(TunnelTestRefusal::Busy) => {
+                    self.test_reply(tests.tunnel_test_report(), false, "busy")
                 }
-                if st.as_ref().is_none_or(|s| s.state != TestPhase::Running)
-                    || Instant::now() >= until
-                {
-                    return self.hub_test_reply(st, true, "ok");
+                Err(TunnelTestRefusal::Unavailable(_)) => {
+                    OperationReply::code(false, "unsupported", self.service_id())
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            },
+            OperationAction::TestGet { id, timeout_ms } => {
+                let until = Instant::now()
+                    + Duration::from_millis(u64::from(timeout_ms.min(crate::local::WAIT_LIMIT_MS)));
+                loop {
+                    let report = tests.tunnel_test_report();
+                    if let Some(id) = id
+                        && report.as_ref().is_none_or(|report| report.id != id)
+                    {
+                        return self.test_reply(None, false, "unknown_test");
+                    }
+                    if report.as_ref().is_none_or(|report| !report.active())
+                        || Instant::now() >= until
+                    {
+                        return self.test_reply(report, true, "ok");
+                    }
+                    tokio::time::sleep(
+                        until
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(100)),
+                    )
+                    .await;
+                }
             }
-        }
-        let Ok(tests) = tests_handle(self) else {
-            return self.test_reply(None, false, "not_connected");
-        };
-        let until = Instant::now() + Duration::from_millis(u64::from(timeout_ms.min(30_000)));
-        loop {
-            let report = tests.tunnel_test_report();
-            if let Some(id) = id
-                && report.as_ref().is_none_or(|report| report.id != id)
-            {
-                return self.test_reply(None, false, "unknown_test");
+            OperationAction::TestCancel { id } => {
+                if tests.tunnel_test_cancel(id) {
+                    self.test_reply(tests.tunnel_test_report(), true, "ok")
+                } else {
+                    self.test_reply(tests.tunnel_test_report(), false, "unknown_test")
+                }
             }
-            if report.as_ref().is_none_or(|report| !report.active()) || Instant::now() >= until {
-                return self.test_reply(report, true, "ok");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    pub(super) fn test_cancel(&self, id: u64) -> OperationReply {
-        let hub = {
-            let state = self.0.lock();
-            match &state.backend {
-                Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
-                _ => None,
-            }
-        };
-        if let Some(hub) = hub {
-            return match hub.test_cancel(id) {
-                Some(st) => self.hub_test_reply(Some(st), true, "ok"),
-                None => self.hub_test_reply(hub.test_get(None), false, "unknown_test"),
-            };
-        }
-        let Ok(tests) = tests_handle(self) else {
-            return self.test_reply(None, false, "not_connected");
-        };
-        if tests.tunnel_test_cancel(id) {
-            self.test_reply(tests.tunnel_test_report(), true, "ok")
-        } else {
-            self.test_reply(tests.tunnel_test_report(), false, "unknown_test")
+            _ => OperationReply::code(false, "unsupported", self.service_id()),
         }
     }
 }
@@ -253,13 +202,13 @@ impl Handle {
 /// Whether an interface address or a main-table route on this host covers
 /// `address`; agreed test addresses must not shadow real ones.
 #[cfg(target_os = "linux")]
-fn host_uses(address: Ipv4Addr) -> bool {
+pub(super) fn host_uses(address: Ipv4Addr) -> bool {
     let local = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     local_addresses(&local).contains(&address) || routed(&routes, address)
 }
 #[cfg(not(target_os = "linux"))]
-fn host_uses(_address: Ipv4Addr) -> bool {
+pub(super) fn host_uses(_address: Ipv4Addr) -> bool {
     false
 }
 
@@ -350,40 +299,59 @@ mod tests {
         assert!(unavailable(&handle).is_some());
 
         // Invalid test parameters are rejected before backend lookup.
-        let bad_speed = handle.test_start(&TestRequest::Speed {
-            direction: Direction::Upload,
-            streams: 0,
-            duration_ms: 1_000,
-        });
+        let bad_speed = handle
+            .test_request(OperationAction::TestStart {
+                test: TestRequest::Speed {
+                    direction: Direction::Upload,
+                    streams: 0,
+                    duration_ms: 1_000,
+                },
+            })
+            .await;
         assert!(
             (!bad_speed.ok) && bad_speed.code == "invalid_test",
             "{bad_speed:?}"
         );
 
-        let bad_ping = handle.test_start(&TestRequest::Ping {
-            count: 0,
-            interval_ms: 200,
-        });
+        let bad_ping = handle
+            .test_request(OperationAction::TestStart {
+                test: TestRequest::Ping {
+                    count: 0,
+                    interval_ms: 200,
+                },
+            })
+            .await;
         assert!(
             (!bad_ping.ok) && bad_ping.code == "invalid_test",
             "{bad_ping:?}"
         );
 
         // Valid start/get/cancel while disconnected all return `not_connected`.
-        let valid_speed = handle.test_start(&TestRequest::Speed {
-            direction: Direction::Upload,
-            streams: 1,
-            duration_ms: 1_000,
-        });
+        let valid_speed = handle
+            .test_request(OperationAction::TestStart {
+                test: TestRequest::Speed {
+                    direction: Direction::Upload,
+                    streams: 1,
+                    duration_ms: 1_000,
+                },
+            })
+            .await;
         assert!(
             (!valid_speed.ok) && valid_speed.code == "not_connected",
             "{valid_speed:?}"
         );
 
-        let got = handle.test_get(None, 0).await;
+        let got = handle
+            .test_request(OperationAction::TestGet {
+                id: None,
+                timeout_ms: 0,
+            })
+            .await;
         assert!((!got.ok) && got.code == "not_connected", "{got:?}");
 
-        let cancelled = handle.test_cancel(1);
+        let cancelled = handle
+            .test_request(OperationAction::TestCancel { id: 1 })
+            .await;
         assert!(
             (!cancelled.ok) && cancelled.code == "not_connected",
             "{cancelled:?}"

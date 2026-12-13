@@ -2,11 +2,11 @@
 //! the daemon lifecycle, Local API v5 (`status`, `metrics`, `meters`, `tuning`,
 //! `rate_budget`, `carrier_switch`, `tests`, `sessions`), and Desktop/CLI frontends.
 
+use super::hub_tests::HubTests;
 use crate::carriers::CoverSession;
 use crate::hub_config::{
     HUB_DEVICE_MTU, HUB_PATH_MTU, HubClientFileConfig, HubServerFileConfig, parse_fec_ratio,
 };
-use crate::local::tunnel_test::{Direction, PingResult, TestPhase, TestRequest, TestState};
 use crate::local::{
     CarrierSwitchView, Compression, DeviceCounters, HubStatusSnapshot, LaneMetrics, Metrics,
     SessionState, Snapshot, TuningSetting, TuningView, WireCounters,
@@ -173,9 +173,7 @@ pub(crate) struct HubClientBackend {
     device_read_packets: AtomicU64,
     device_written_packets: AtomicU64,
     carrier_warnings: Vec<String>,
-    test_state: Mutex<Option<TestState>>,
-    test_abort: Mutex<Option<tokio::task::AbortHandle>>,
-    next_test_id: AtomicU64,
+    pub(super) tests: HubTests,
     recorded_termination: Mutex<Option<HubSessionTermination>>,
 }
 
@@ -361,14 +359,13 @@ impl HubClientBackend {
             device_read_packets: AtomicU64::new(0),
             device_written_packets: AtomicU64::new(0),
             carrier_warnings,
-            test_state: Mutex::new(None),
-            test_abort: Mutex::new(None),
-            next_test_id: AtomicU64::new(1),
+            tests: HubTests::default(),
             recorded_termination: Mutex::new(None),
         }
     }
 
     pub(crate) fn record_termination(&self, term: HubSessionTermination) {
+        self.tests.close();
         *self
             .recorded_termination
             .lock()
@@ -580,223 +577,6 @@ impl HubClientBackend {
 
     pub(crate) fn tuning_view(&self) -> TuningView {
         hub_control_tuning_view(Some(&self.control))
-    }
-
-    pub(crate) fn test_start(
-        self: &Arc<Self>,
-        req: &TestRequest,
-    ) -> Result<TestState, &'static str> {
-        if self.control.negotiated_profile().is_none() {
-            return Err("unsupported");
-        }
-        {
-            let guard = self
-                .test_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard
-                .as_ref()
-                .is_some_and(|st| st.state == TestPhase::Running)
-            {
-                return Err("busy");
-            }
-        }
-        let id = self.next_test_id.fetch_add(1, Ordering::Relaxed);
-        let initial = match *req {
-            TestRequest::Ping { count, .. } => TestState {
-                id,
-                kind: "ping".into(),
-                state: TestPhase::Running,
-                direction: None,
-                streams: None,
-                duration_ms: None,
-                elapsed_ms: 0,
-                bytes: 0,
-                bits_per_second: 0,
-                samples: Vec::new(),
-                ping: Some(PingResult {
-                    sent: count,
-                    ..PingResult::default()
-                }),
-                error: None,
-            },
-            TestRequest::Speed {
-                direction,
-                streams,
-                duration_ms,
-            } => TestState {
-                id,
-                kind: "speed".into(),
-                state: TestPhase::Running,
-                direction: Some(direction),
-                streams: Some(streams),
-                duration_ms: Some(duration_ms),
-                elapsed_ms: 0,
-                bytes: 0,
-                bits_per_second: 0,
-                samples: Vec::new(),
-                ping: None,
-                error: None,
-            },
-        };
-        *self
-            .test_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(initial.clone());
-
-        let this = Arc::clone(self);
-        let req_clone = req.clone();
-        let handle = tokio::spawn(async move {
-            let started = Instant::now();
-            match req_clone {
-                TestRequest::Ping { count, interval_ms } => {
-                    let timeout = Duration::from_millis(
-                        u64::from(count)
-                            .saturating_mul(u64::from(interval_ms).max(100))
-                            .saturating_add(5_000)
-                            .min(30_000),
-                    );
-                    match this.control.tunnel_ping(u32::from(count), timeout).await {
-                        Ok(res) => {
-                            let avg_u32 = u32::try_from(res.avg_rtt_micros).unwrap_or(u32::MAX);
-                            let mut rtts_us = Vec::with_capacity(usize::from(count));
-                            for idx in 0..res.sent {
-                                if idx < res.received {
-                                    let val = if idx == 0 {
-                                        u32::try_from(res.min_rtt_micros).unwrap_or(avg_u32)
-                                    } else if idx + 1 == res.received {
-                                        u32::try_from(res.max_rtt_micros).unwrap_or(avg_u32)
-                                    } else {
-                                        avg_u32
-                                    };
-                                    rtts_us.push(Some(val));
-                                } else {
-                                    rtts_us.push(None);
-                                }
-                            }
-                            let mut ping = PingResult {
-                                sent: u16::try_from(res.sent).unwrap_or(count),
-                                rtts_us,
-                                ..PingResult::default()
-                            };
-                            ping.summarize();
-                            let mut g = this
-                                .test_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(st) = g.as_mut()
-                                && st.id == id
-                                && st.state == TestPhase::Running
-                            {
-                                st.state = TestPhase::Completed;
-                                st.elapsed_ms =
-                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                                st.ping = Some(ping);
-                            }
-                        }
-                        Err(e) => {
-                            let mut g = this
-                                .test_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(st) = g.as_mut()
-                                && st.id == id
-                                && st.state == TestPhase::Running
-                            {
-                                st.state = TestPhase::Failed;
-                                st.elapsed_ms =
-                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                                st.error = Some(e.to_string());
-                            }
-                        }
-                    }
-                }
-                TestRequest::Speed {
-                    direction,
-                    duration_ms,
-                    ..
-                } => {
-                    let upload = matches!(direction, Direction::Upload);
-                    let dur = Duration::from_millis(u64::from(duration_ms));
-                    let timeout = dur + Duration::from_secs(5);
-                    match this.control.tunnel_speed_test(upload, dur, timeout).await {
-                        Ok(res) => {
-                            let mut g = this
-                                .test_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(st) = g.as_mut()
-                                && st.id == id
-                                && st.state == TestPhase::Running
-                            {
-                                st.state = TestPhase::Completed;
-                                st.elapsed_ms = res.elapsed_micros / 1000;
-                                st.bytes = res.bytes;
-                                st.bits_per_second = res.bps;
-                                st.samples = vec![res.bps];
-                            }
-                        }
-                        Err(e) => {
-                            let mut g = this
-                                .test_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(st) = g.as_mut()
-                                && st.id == id
-                                && st.state == TestPhase::Running
-                            {
-                                st.state = TestPhase::Failed;
-                                st.elapsed_ms =
-                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-                                st.error = Some(e.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        *self
-            .test_abort
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.abort_handle());
-        Ok(initial)
-    }
-
-    pub(crate) fn test_get(&self, id: Option<u64>) -> Option<TestState> {
-        let g = self
-            .test_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let st = g.as_ref()?;
-        if let Some(wanted) = id
-            && st.id != wanted
-        {
-            return None;
-        }
-        Some(st.clone())
-    }
-
-    pub(crate) fn test_cancel(&self, id: u64) -> Option<TestState> {
-        if let Some(abort) = self
-            .test_abort
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            abort.abort();
-        }
-        let mut g = self
-            .test_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let st = g.as_mut()?;
-        if st.id != id {
-            return None;
-        }
-        if st.state == TestPhase::Running {
-            st.state = TestPhase::Cancelled;
-        }
-        Some(st.clone())
     }
 }
 

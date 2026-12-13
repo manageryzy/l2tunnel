@@ -30,6 +30,7 @@ pub mod host_linux;
 #[cfg(windows)]
 pub mod host_windows;
 pub mod hub_backend;
+pub mod hub_tests;
 mod info_local;
 mod meters_local;
 mod metrics_local;

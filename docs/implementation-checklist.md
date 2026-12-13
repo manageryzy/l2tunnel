@@ -1262,6 +1262,24 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-driver9
 ```
 
+#### Hub test ownership, 2026-12-13
+
+Phases 1 and 3, FIX-05 / FIX-12 / TT-03. At `df93c8a` cancelling the
+wrong ID returned `unknown_test` and aborted the actual task. The
+[daemon loopback fixture](../crates/l2tunnel-client-core/src/hub_config/tests.rs)
+still saw Running after five seconds. The new [Hub test owner](../crates/l2tunnel-client-core/src/service/hub_tests.rs)
+keeps the abort handle and report together, checks IDs before cancellation
+and retains the right report for each waiter across replacement. Every
+ping sample now comes from one measured echo. Unsupported speed stream
+counts and durations get explicit refusals. Common installs the address
+check when the session is created, including on a passive responder.
+
+Six focused client-core tests and strict Clippy passed. The expanded
+debug fixture initially exhausted the stack. It now polls API requests
+in a separate joined task and boxes large replies on the default stack.
+The [test contract](modules/tunnel-tests.md#hub-v2-service-tests) records
+the timing, measurement and cancellation limits.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
