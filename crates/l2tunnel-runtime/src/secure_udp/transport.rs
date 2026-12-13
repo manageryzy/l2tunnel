@@ -277,7 +277,7 @@ where
     execution.measure_result(TimingStage::CommonSnapshot, || {
         observe(driver, clock(origin, ready)?, true)
     })?;
-    let mut observed_transaction = driver.transaction_observation()?;
+    let mut observed_transaction = driver.transaction_observation();
     let mut native_first = true;
     let mut protocol_timer = protocol_timer::Timer::default();
     let result: io::Result<StopReason> = async {
@@ -305,33 +305,31 @@ where
                     })
                     .await?;
             }
-            if driver.has_transactions() {
-                if !execution.measure_result(TimingStage::CommonDeadlineService, || {
-                    driver.check_expiry(clock(origin, sample())?)
-                })? {
-                    break Ok(driver
-                        .terminal
-                        .ok_or_else(|| protocol("terminal expiry missing"))?);
-                }
+            if !execution.measure_result(TimingStage::CommonDeadlineService, || {
+                driver.check_expiry(clock(origin, sample())?)
+            })? {
+                break Ok(driver
+                    .terminal
+                    .ok_or_else(|| protocol("terminal expiry missing"))?);
+            }
+            execution.measure_result(TimingStage::CommonAdmission, || {
+                driver.admit_common(|| clock(origin, sample()).map(duration))
+            })?;
+            // A held switch step waits for its device MTU change, then
+            // runs in the same turn (live tuning decision 9).
+            if let Some((setter, mtu)) = driver.device_mtu_due() {
+                let result = tokio::time::timeout(device_mtu::SET_WAIT, setter.set(mtu))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "device MTU change timed out",
+                        ))
+                    });
+                driver.device_mtu_done(mtu, result);
                 execution.measure_result(TimingStage::CommonAdmission, || {
                     driver.admit_common(|| clock(origin, sample()).map(duration))
                 })?;
-                // A held switch step waits for its device MTU change, then
-                // runs in the same turn (live tuning decision 9).
-                if let Some((setter, mtu)) = driver.device_mtu_due() {
-                    let result = tokio::time::timeout(device_mtu::SET_WAIT, setter.set(mtu))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "device MTU change timed out",
-                            ))
-                        });
-                    driver.device_mtu_done(mtu, result);
-                    execution.measure_result(TimingStage::CommonAdmission, || {
-                        driver.admit_common(|| clock(origin, sample()).map(duration))
-                    })?;
-                }
             }
             let mut instant = sample();
             let mut now = clock(origin, instant)?;
@@ -358,14 +356,14 @@ where
                     clock(origin, instant)
                 },
             )?;
-            let completed = driver.report_transaction_completion(
+            let completed = driver.report_common_completion(
                 || clock(origin, sample()),
                 |driver, at| {
                     execution
                         .measure_result(TimingStage::CommonSnapshot, || observe(driver, at, true))
                 },
             )?;
-            let actual = driver.transaction_observation()?;
+            let actual = driver.transaction_observation();
             let mut semantic_observed = false;
             if driver.terminal.is_none()
                 && !completed
@@ -389,7 +387,7 @@ where
             if let Some(reason) = driver.terminal {
                 break Ok(reason);
             }
-            if driver.has_transactions() && (completed || semantic_observed) {
+            if completed || semantic_observed {
                 instant = sample();
                 now = clock(origin, instant)?;
                 if !execution.measure_result(TimingStage::CommonDeadlineService, || {
@@ -543,7 +541,6 @@ where
                         };
                         let mut batch = 0u64;
                         let mut pressure_check = if matches!(socket, carrier::IoOwner::Udp(_))
-                            && driver.common.is_some()
                             && driver.config.rolling_ingress.is_some()
                             && driver.config.rolling_work.is_some()
                         {
@@ -780,7 +777,7 @@ where
     // This performs no I/O poll and never replaces an earlier observed error.
     #[cfg(unix)]
     let mut terminal_facts_clear = true;
-    let result = if socket.is_carrier() && driver.common.is_some() {
+    let result = if socket.is_carrier() {
         let facts =
             driver.complete_carrier_io_terminal(&mut socket, result.as_ref().err(), &mut sample);
         #[cfg(unix)]
@@ -983,6 +980,7 @@ struct SelectedWake {
     work_ready: bool,
 }
 impl SelectedWake {
+    #[cfg(test)]
     fn timer(at: Instant) -> Self {
         Self {
             at,
@@ -1808,18 +1806,17 @@ pub(super) fn try_send_udp(socket: &tokio::net::UdpSocket, bytes: &[u8]) -> io::
 
 impl Driver {
     fn take_inputs(&mut self) -> io::Result<buffers::Inputs> {
-        match self.inputs.take() {
-            Some(inputs) => Ok(inputs),
-            None if self.has_transactions() => Err(protocol("generic loop input owner is absent")),
-            None => buffers::Inputs::new(
-                READ_BUFFER_BYTES,
-                self.cover
-                    .limits()
-                    .max_packet_bytes
-                    .checked_add(1)
-                    .ok_or_else(exhausted)?,
-            ),
-        }
+        self.inputs
+            .take()
+            .ok_or_else(|| protocol("Common loop inputs already taken"))
+    }
+
+    // The transaction state is permanent. Only synchronous progress temporarily
+    // borrows the runtime. A nested I/O turn must fail before doing any work.
+    fn common_runtime(&self) -> io::Result<&common::Runtime> {
+        self.common
+            .as_deref()
+            .ok_or_else(|| protocol("Common runtime already borrowed"))
     }
 
     fn role(&self) -> mg::Role {
@@ -1962,9 +1959,6 @@ impl Driver {
         }
         Ok(true)
     }
-    fn progress(&mut self, now: u64) -> io::Result<()> {
-        self.progress_common(now)
-    }
     fn envelope_limits(&self) -> control::Limits {
         control::Limits {
             max_frame_bytes: self.buffers.control_input.len(),
@@ -2062,15 +2056,8 @@ impl Driver {
         Ok(())
     }
     fn service_selected_control(&mut self, now: u64) -> io::Result<()> {
-        if self.has_transactions() {
-            self.progress(now)?;
-        }
-        let ready = if self.has_transactions() {
-            self.control.ready_nontransaction()?
-        } else {
-            self.control
-                .ready_for_dispatch(self.target.map(envelope_scope))?
-        };
+        self.progress_common(now)?;
+        let ready = self.control.ready_nontransaction()?;
         if self.config.streams.is_some() && (self.control_work || ready) {
             self.delivered_selected_control(now)?;
         }
@@ -2083,7 +2070,7 @@ impl Driver {
         // validated/applied before any poll is allowed to encode their receipts.
         for _ in 0..self.config.control.recovery.receive_records {
             if self.config.streams.is_some() {
-                self.progress(now)?;
+                self.progress_common(now)?;
             }
             self.configure_common_native_receipts()?;
             let deferred = self.target.map(envelope_scope);
@@ -2095,7 +2082,7 @@ impl Driver {
             else {
                 if self.config.streams.is_some() {
                     let before = self.target;
-                    self.progress(now)?;
+                    self.progress_common(now)?;
                     if before.is_some() && self.target.is_none() {
                         continue;
                     }
@@ -2366,9 +2353,7 @@ impl Driver {
         if received > now {
             return Err(invalid("authenticated input arrived after observation"));
         }
-        if self.has_transactions() {
-            self.progress(now)?;
-        }
+        self.progress_common(now)?;
         self.counters.received_packets = self.counters.received_packets.saturating_add(1);
         let carrier_control = self.records.compact_layout() == record::compact::Layout::Carrier
             && packet.first() == Some(&1);
@@ -2713,6 +2698,7 @@ impl Driver {
         instant: Instant,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
+        self.common_runtime()?;
         self.performance.counters.send_calls =
             self.performance.counters.send_calls.saturating_add(1);
         self.performance.checked(now);
@@ -2724,24 +2710,13 @@ impl Driver {
             // Whole Common writes advance their actual Engine at completion.
             // The next iteration must use the same injected clock again before
             // touching any owner; the previous batch timestamp is no longer current.
-            let instant = if self.common.is_some() {
-                sample().max(instant)
-            } else {
-                instant
-            };
-            let now = if self.common.is_some() {
-                clock(self.origin, instant)?.max(now)
-            } else {
-                now
-            };
-            if self.common.is_some() {
-                if !self.check_expiry(now)? {
-                    break;
-                }
-                // Eligibility and the debit must use the same physical poll time.
-                // A busy send batch can earn credit after its last progress turn.
-                self.bucket.refill(now)?;
+            let instant = sample().max(instant);
+            let now = clock(self.origin, instant)?.max(now);
+            if !self.check_expiry(now)? {
+                break;
             }
+            // Eligibility and debit use the same physical poll time.
+            self.bucket.refill(now)?;
             if emitted == 0 {
                 first_send_poll = now;
             }
@@ -2803,17 +2778,13 @@ impl Driver {
                 emitted += 1;
                 continue;
             }
-            if self.common.is_some() {
-                let origin = self.origin;
-                if self.send_common_user_sampled(now, &mut send_wire, || {
-                    clock(origin, sample()).map(|at| at.max(now))
-                })? {
-                    emitted += 1;
-                    continue;
-                }
+            let origin = self.origin;
+            if !self.send_common_user_sampled(now, &mut send_wire, || {
+                clock(origin, sample()).map(|at| at.max(now))
+            })? {
                 break;
             }
-            return Err(protocol("UDP send requires the current Common owner"));
+            emitted += 1;
         }
         if emitted == self.config.work.send_batch {
             self.performance.counters.send_batch_limit_hits = self
@@ -2856,8 +2827,5 @@ impl Driver {
         self.counters.control_number = Some(sealed.number);
         self.counters.control_generation = Some(sealed.generation);
         Ok(Some(sealed.bytes))
-    }
-    fn wake(&self, now: u64) -> io::Result<Instant> {
-        self.wake_common(now)
     }
 }

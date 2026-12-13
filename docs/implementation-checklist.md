@@ -1116,6 +1116,24 @@ borrow boundary and test reentry and missing-input errors before retiring
 fallbacks. Common and Hub still require independent native completion and
 mixed-version qualification before a live adapter change.
 
+#### Common driver fallbacks, 2026-12-13
+
+Phase 6, FIX-07 / CTS-02. At `50e2071` three new
+[reentry cases](../crates/l2tunnel-runtime/src/secure_udp/transport_common_tests.rs)
+failed with the runtime deliberately borrowed. A second input transfer could
+allocate fresh buffers, control service could skip transaction progress and
+UDP could count a send attempt using a different clock. These are forced
+internal states. No normal-session reproduction is claimed.
+
+The [driver](../crates/l2tunnel-runtime/src/secure_udp/transport.rs) consumes
+only the originally reserved inputs. It uses the permanent transaction state,
+the injected send clock and the leased control dispatcher. Progress and I/O
+reject reentry. Connection reuse borrows its fields in place. Only synchronous
+transaction progress takes and restores the runtime. The old all-stream hint
+remains test-only for the independent control contract. All 42 controls and
+the three new cases passed with serial Linux test threads after the change.
+Runtime Clippy passed with all targets and features and warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

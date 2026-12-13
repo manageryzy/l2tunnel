@@ -374,7 +374,7 @@ impl<D: PacketDevice<Error = io::Error> + AsRawFd> Fixture<D> {
             endpoint.driver.collect_native(now)?;
             endpoint.driver.progress_common(now)?;
             endpoint.driver.service_common_rolling(now)?;
-            endpoint.driver.report_transaction_completion(
+            endpoint.driver.report_common_completion(
                 || Ok(now),
                 |driver, at| {
                     driver.snapshot_common(at, true)?;
@@ -1129,3 +1129,80 @@ fn current_common_scope_matches_canonical_digest_without_allocating_encoder() ->
 
 #[path = "transport_common_live_tuning_tests.rs"]
 mod live_tuning;
+
+#[tokio::test]
+async fn common_loop_inputs_cannot_be_recreated_during_a_runtime_borrow() -> Result {
+    let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let driver = &mut fixture.endpoints[0].driver;
+    let reserved = driver.inputs.as_ref().ok_or("missing admitted inputs")?;
+    let pointers = (reserved.native.as_ptr(), reserved.datagram.as_ptr());
+    let inputs = driver.take_inputs()?;
+    assert_eq!((inputs.native.as_ptr(), inputs.datagram.as_ptr()), pointers);
+    assert!(driver.take_inputs().is_err());
+    let runtime = driver.common.take().ok_or("missing runtime")?;
+    let duplicate = driver.take_inputs();
+    driver.common = Some(runtime);
+    assert_eq!(
+        duplicate.err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert!(driver.inputs.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn common_loop_reentry_cannot_bypass_transaction_control() -> Result {
+    let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let driver = &mut fixture.endpoints[0].driver;
+    let now = fixture.now;
+    let runtime = driver.common.take().ok_or("missing runtime")?;
+    let control = driver.service_selected_control(now);
+    let progress = driver.progress_common(now);
+    driver.common = Some(runtime);
+    for result in [control, progress] {
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+    driver.service_selected_control(now)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Result {
+    let fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let [mut endpoint, _peer] = fixture.endpoints;
+    let mut socket = carrier::IoOwner::from(endpoint.socket);
+    let driver = &mut endpoint.driver;
+    let now = fixture.now;
+    let instant = driver.origin + duration(now);
+    let calls = driver.performance.counters.send_calls;
+    let tokens = driver.bucket.tokens;
+    let runtime = driver.common.take().ok_or("missing runtime")?;
+    let mut polls = 0;
+    let send = driver.send_selected_io_sampled(&mut socket, now, instant, || {
+        polls += 1;
+        instant
+    });
+    let wake = driver.wake_selected_io(&socket, now);
+    driver.common = Some(runtime);
+    assert_eq!(driver.performance.counters.send_calls, calls);
+    assert_eq!(driver.bucket.tokens, tokens);
+    assert_eq!(polls, 0);
+    assert_eq!(
+        send.err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(
+        wake.err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    driver.wake_selected_io(&socket, now)?;
+    driver.send_selected_io_sampled(&mut socket, now, instant, || {
+        polls += 1;
+        instant
+    })?;
+    assert!(polls > 0);
+    Ok(())
+}

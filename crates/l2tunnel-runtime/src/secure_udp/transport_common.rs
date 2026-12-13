@@ -734,9 +734,6 @@ where
         Instant::now,
     )
     .await?;
-    if driver.common.is_none() {
-        return Err(protocol("common loop returned another backend"));
-    }
     Ok(CommonStopped {
         reason: completion.reason,
         snapshot: driver.snapshot_common(completion.at, false)?,
@@ -1393,10 +1390,7 @@ impl Driver {
 
     pub(super) fn snapshot_common(&self, now: u64, running: bool) -> io::Result<CommonSnapshot> {
         let state = &self.transaction;
-        let runtime = self
-            .common
-            .as_deref()
-            .ok_or_else(|| protocol("common runtime missing"))?;
+        let runtime = self.common_runtime()?;
         let current = *state.current();
         let local = current
             .descriptor()

@@ -56,7 +56,7 @@ impl Driver {
             Ok(())
         };
         run(Stage::CommonNativeCollection, Self::collect_native)?;
-        run(Stage::CommonTransactionProgress, Self::progress)?;
+        run(Stage::CommonTransactionProgress, Self::progress_common)?;
         self.refresh_held_acks(&mut now, timing, &mut sample)?;
         if self.terminal.is_none() {
             now = timing.measure_result(Stage::CommonRollingComputation, || {
@@ -162,7 +162,7 @@ impl Driver {
     ) -> io::Result<bool> {
         let before = sample()?;
         self.progress_common(before)?;
-        if !self.check_expiry(before)? || !self.can_admit_common_native()? {
+        if !self.check_expiry(before)? || !self.can_admit_native()? {
             return Ok(false);
         }
         let epoch = core::Epoch(self.source_scope.epoch.0);

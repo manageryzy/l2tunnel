@@ -1157,15 +1157,9 @@ impl Driver {
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         if let IoOwner::Udp(socket) = socket {
-            return if self.common.is_some() {
-                self.send_udp_io_sampled(socket, now, instant, sample)
-            } else {
-                self.send_udp_io_sampled(socket, now, instant, Instant::now)
-            };
+            return self.send_udp_io_sampled(socket, now, instant, sample);
         }
-        if self.common.is_none() {
-            return Err(invalid("carrier requires actual Common owner"));
-        }
+        self.common_runtime()?;
         self.performance.counters.send_calls =
             self.performance.counters.send_calls.saturating_add(1);
         self.performance.checked(now);
@@ -1260,11 +1254,8 @@ impl Driver {
         socket: &IoOwner<R>,
         now: u64,
     ) -> io::Result<SelectedWake> {
-        let mut wake = if self.common.is_some() {
-            self.wake_common_with_custody(now, socket.user_pending(), socket.control_pending())?
-        } else {
-            SelectedWake::timer(self.wake(now)?)
-        };
+        let mut wake =
+            self.wake_common_with_custody(now, socket.user_pending(), socket.control_pending())?;
         if let Some(cap) = socket.deadline() {
             wake.at = wake.at.min(cap);
         }

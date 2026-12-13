@@ -112,7 +112,7 @@ impl Driver {
         received
     }
 
-    pub(super) fn can_admit_common_native(&self) -> io::Result<bool> {
+    pub(super) fn can_admit_native(&self) -> io::Result<bool> {
         if self
             .common
             .as_deref()
@@ -161,7 +161,7 @@ impl Driver {
         }
         let before = sample()?;
         self.progress_common(before)?;
-        if !self.check_expiry(before)? || !self.can_admit_common_native()? {
+        if !self.check_expiry(before)? || !self.can_admit_native()? {
             return Ok(false);
         }
         let received = self.read_native_packet(ready, output);
@@ -170,7 +170,7 @@ impl Driver {
             return Ok(false);
         }
         self.progress_common(now)?;
-        if !self.can_admit_common_native()? {
+        if !self.can_admit_native()? {
             return Ok(false);
         }
         let Some(length) = received? else {

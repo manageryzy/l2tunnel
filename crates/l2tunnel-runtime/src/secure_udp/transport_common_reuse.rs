@@ -367,84 +367,79 @@ impl Driver {
         .map_err(protocol)
     }
     pub(super) fn receive_connection_reuse(&mut self, now: u64, command: Wire) -> io::Result<()> {
-        let mut runtime = self
+        let runtime = self
             .common
-            .take()
+            .as_deref_mut()
             .ok_or_else(|| protocol("reuse runtime absent"))?;
-        let result = (|| {
-            let runtime = &mut *runtime;
-            let installed = runtime
-                .reuse_owner
-                .as_mut()
-                .ok_or_else(|| protocol("reuse reservation absent"))?;
-            if let Some(state) = installed.reuse.as_mut() {
-                if state.state.operation().ticket().attempt == command.operation().ticket().attempt
-                {
-                    // Expired completed retries are acknowledged by the retained Control
-                    // owner but never gain a new semantic output lifetime.
-                    if state.state.completed() && now >= state.deadline {
-                        return Ok(());
-                    }
-                    let duplicate = command.kind() as u8 <= state.state.peer_stage() as u8;
-                    state.state.receive(command).map_err(protocol)?;
-                    if duplicate && state.output.is_none() && state.state.outgoing().is_none() {
-                        state.replay = state.state.last_confirmed();
-                    }
-                    runtime.observation_dirty = true;
+        let installed = runtime
+            .reuse_owner
+            .as_mut()
+            .ok_or_else(|| protocol("reuse reservation absent"))?;
+        if let Some(state) = installed.reuse.as_mut() {
+            if state.state.operation().ticket().attempt == command.operation().ticket().attempt {
+                // Expired completed retries are acknowledged by the retained Control
+                // owner but never gain a new semantic output lifetime.
+                if state.state.completed() && now >= state.deadline {
                     return Ok(());
                 }
-                if state.active() {
-                    return Err(protocol("conflicting live reuse operation"));
+                let duplicate = command.kind() as u8 <= state.state.peer_stage() as u8;
+                state.state.receive(command).map_err(protocol)?;
+                if duplicate && state.output.is_none() && state.state.outgoing().is_none() {
+                    state.replay = state.state.last_confirmed();
                 }
-            }
-            if let Some(retired) = installed.reuse_history.iter().flatten().find(|entry| {
-                entry.operation.ticket().attempt == command.operation().ticket().attempt
-            }) {
-                // A later attempt or epoch cannot reopen an exact completed
-                // operation. The cached terminal response remains tombstoned;
-                // only the current live controller may retransmit before its cap.
-                if retired.reply.operation() != retired.operation {
-                    return Err(protocol("reuse tombstone identity changed"));
-                }
+                runtime.observation_dirty = true;
                 return Ok(());
             }
-            if installed.reuse_history_len >= HISTORY
-                || command.kind() != Kind::Stop
-                || self.info.role != security::Role::Responder
-                || command.operation().ticket().attempt <= installed.reuse_attempt
-                || runtime.request.is_some()
-                || runtime.action.is_some()
-                || self.transaction.peer().operation().is_some()
-            {
-                return Err(protocol("stale/conflicting reuse STOP"));
+            if state.active() {
+                return Err(protocol("conflicting live reuse operation"));
             }
-            let maximum = runtime.contract.settings().max_operation_ms;
-            let state =
-                ConnectionReuse::from_peer_stop(command, tick(now), tick(self.lease), maximum)
-                    .map_err(protocol)?;
-            let deadline = state
-                .operation()
-                .expires()
-                .0
-                .checked_mul(1000)
-                .ok_or_else(exhausted)?;
-            installed.reuse_attempt = command.operation().ticket().attempt;
-            installed.reuse = Some(Controller {
-                state,
-                output: None,
-                replay: None,
-                reply: None,
-                deadline,
-                epoch: core::Epoch(self.source_scope.epoch.0),
-                digest: core::ConfigDigest(self.source_scope.configuration.0),
-                cached: false,
-                failed: false,
-            });
-            runtime.observation_dirty = true;
-            Ok(())
-        })();
-        self.common = Some(runtime);
-        result
+        }
+        if let Some(retired) =
+            installed.reuse_history.iter().flatten().find(|entry| {
+                entry.operation.ticket().attempt == command.operation().ticket().attempt
+            })
+        {
+            // A later attempt or epoch cannot reopen an exact completed
+            // operation. The cached terminal response remains tombstoned;
+            // only the current live controller may retransmit before its cap.
+            if retired.reply.operation() != retired.operation {
+                return Err(protocol("reuse tombstone identity changed"));
+            }
+            return Ok(());
+        }
+        if installed.reuse_history_len >= HISTORY
+            || command.kind() != Kind::Stop
+            || self.info.role != security::Role::Responder
+            || command.operation().ticket().attempt <= installed.reuse_attempt
+            || runtime.request.is_some()
+            || runtime.action.is_some()
+            || self.transaction.peer().operation().is_some()
+        {
+            return Err(protocol("stale/conflicting reuse STOP"));
+        }
+        let maximum = runtime.contract.settings().max_operation_ms;
+        let state = ConnectionReuse::from_peer_stop(command, tick(now), tick(self.lease), maximum)
+            .map_err(protocol)?;
+        let deadline = state
+            .operation()
+            .expires()
+            .0
+            .checked_mul(1000)
+            .ok_or_else(exhausted)?;
+        installed.reuse_attempt = command.operation().ticket().attempt;
+        installed.reuse = Some(Controller {
+            state,
+            output: None,
+            replay: None,
+            reply: None,
+            deadline,
+            epoch: core::Epoch(self.source_scope.epoch.0),
+            digest: core::ConfigDigest(self.source_scope.configuration.0),
+            cached: false,
+            failed: false,
+        });
+        runtime.observation_dirty = true;
+        Ok(())
     }
     pub(super) fn progress_connection_reuse(
         &mut self,

@@ -1285,6 +1285,7 @@ impl Owner {
     /// Observe complete unpresented messages without advancing work or the gate.
     /// A staged-origin command remains ineligible; this is a scheduling hint,
     /// never authentication, semantic acceptance or a reason to extend expiry.
+    #[cfg(test)]
     pub(crate) fn ready_for_dispatch(&self, deferred: Option<sc::Scope>) -> io::Result<bool> {
         let Backend::Streamed(streamed) = &self.backend else {
             return Ok(false);

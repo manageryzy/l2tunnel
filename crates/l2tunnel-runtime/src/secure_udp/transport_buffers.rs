@@ -116,9 +116,6 @@ pub(super) struct Inputs {
     pub(super) datagram: Vec<u8>,
 }
 impl Inputs {
-    pub(super) fn new(native: usize, datagram: usize) -> io::Result<Self> {
-        Self::with_plan(Self::plan(native, datagram)?)
-    }
     pub(super) fn plan(native: usize, datagram: usize) -> io::Result<Plan<2>> {
         Plan::new([native, datagram])
     }

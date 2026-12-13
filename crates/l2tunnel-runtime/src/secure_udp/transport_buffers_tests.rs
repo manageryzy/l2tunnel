@@ -153,7 +153,7 @@ fn both_actual_input_allocations_are_exact_zeroed_and_fail_independently() -> Re
             .all(|byte| *byte == 0)
     );
     assert_eq!(inputs.capacity_bytes(), 100);
-    let public = Inputs::new(47, 53)?;
+    let public = Inputs::with_plan(Inputs::plan(47, 53)?)?;
     assert_eq!(public.capacity_bytes(), inputs.capacity_bytes());
     Ok(())
 }
@@ -172,8 +172,8 @@ fn all_input_bounds_are_preflighted_before_allocating_the_first_input() -> Resul
             assert_eq!(allocation.layouts, [0; 7]);
         }
     }
-    assert!(Inputs::new(0, 1).is_err());
-    assert!(Inputs::new(1, 0).is_err());
+    assert!(Inputs::plan(0, 1).is_err());
+    assert!(Inputs::plan(1, 0).is_err());
     Ok(())
 }
 
@@ -194,7 +194,7 @@ fn logical_clear_and_frame_use_do_not_remove_retained_backing_charges() -> Resul
     buffers.control_input.clear();
     assert_eq!(buffers.capacity_bytes(), charge);
     assert_eq!(capacities(&buffers), SIZES);
-    let mut inputs = Inputs::new(47, 53)?;
+    let mut inputs = Inputs::with_plan(Inputs::plan(47, 53)?)?;
     inputs.native.clear();
     inputs.datagram.clear();
     assert_eq!(inputs.capacity_bytes(), 100);
@@ -209,7 +209,7 @@ fn minimum_buffers_still_charge_both_security_copies_and_are_send() -> Result {
     let buffers = Buffers::new(1, 1, 1, 1, 1, 1)?;
     assert_eq!(buffers.capacity_bytes(), 7);
     assert_eq!(lengths(&buffers), [1, 1, 1, 1, 1, 1, 0]);
-    let inputs = Inputs::new(1, 1)?;
+    let inputs = Inputs::with_plan(Inputs::plan(1, 1)?)?;
     assert_eq!(inputs.capacity_bytes(), 2);
     Ok(())
 }

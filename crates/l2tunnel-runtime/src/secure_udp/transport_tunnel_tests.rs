@@ -844,7 +844,7 @@ impl super::Driver {
             }
         }
         for _ in 0..INJECT_PER_TURN {
-            if !self.check_expiry(now)? || !self.can_admit_common_native()? {
+            if !self.check_expiry(now)? || !self.can_admit_native()? {
                 break;
             }
             let Some(packet) = port.next_packet() else {

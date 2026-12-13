@@ -50,26 +50,14 @@ type StateObservation = (
 );
 
 impl Driver {
-    pub(super) fn can_admit_native(&self) -> io::Result<bool> {
-        self.can_admit_common_native()
-    }
-
-    pub(super) fn transaction_observation(&self) -> io::Result<Option<StateObservation>> {
+    pub(super) fn transaction_observation(&self) -> StateObservation {
         let state = &self.transaction;
-        Ok(Some((
+        (
             state.epoch(),
             state.peer().phase(),
             state.peer().operation(),
             self.feedback_scope,
-        )))
-    }
-
-    pub(super) fn report_transaction_completion(
-        &mut self,
-        sample: impl FnMut() -> io::Result<u64>,
-        observe: impl FnOnce(&Self, u64) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.report_common_completion(sample, observe)
+        )
     }
 
     /// Freeze the actual queued request's cap exactly once, before allocation.
@@ -81,7 +69,7 @@ impl Driver {
     ) -> io::Result<()> {
         let Some(runtime) = self.common.as_deref_mut() else {
             let _ = reply.send(Err(SwitchError::Invalid));
-            return Err(protocol("generic request on legacy runtime"));
+            return Err(protocol("Common runtime already borrowed during request"));
         };
         if runtime
             .reuse_controller()
@@ -149,7 +137,7 @@ impl Driver {
         let runtime = self
             .common
             .as_deref_mut()
-            .ok_or_else(|| protocol("generic admission on legacy runtime"))?;
+            .ok_or_else(|| protocol("Common runtime already borrowed during admission"))?;
         let state = &mut self.transaction;
         if let Some(outcome) = runtime.outcome {
             let operation = outcome_operation(outcome);
@@ -284,6 +272,7 @@ impl Driver {
 
     /// Service and physical work only; this method never prepares a new Bank.
     pub(super) fn progress_common(&mut self, now: u64) -> io::Result<()> {
+        self.common_runtime()?;
         if !self.check_expiry(now)? {
             return Ok(());
         }
@@ -293,7 +282,7 @@ impl Driver {
         let mut runtime = self
             .common
             .take()
-            .ok_or_else(|| protocol("generic progress on legacy runtime"))?;
+            .ok_or_else(|| protocol("Common runtime already borrowed"))?;
         let result = self.progress_common_inner(&mut runtime, now);
         self.common = Some(runtime);
         result?;
@@ -396,11 +385,7 @@ impl Driver {
         mut sample: impl FnMut() -> io::Result<u64>,
         observe: impl FnOnce(&Self, u64) -> io::Result<()>,
     ) -> io::Result<bool> {
-        if self
-            .common
-            .as_deref()
-            .is_none_or(|runtime| runtime.completion.is_none())
-        {
+        if self.common_runtime()?.completion.is_none() {
             return Ok(false);
         }
         let now = sample()?;

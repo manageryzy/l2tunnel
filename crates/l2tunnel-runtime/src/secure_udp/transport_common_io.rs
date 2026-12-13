@@ -357,9 +357,6 @@ impl Driver {
         Ok(first.map(|step| (generation, step)))
     }
 
-    pub(super) fn has_transactions(&self) -> bool {
-        self.common.is_some()
-    }
     pub(super) fn observation_dirty(&self) -> bool {
         self.common.as_deref().is_some_and(|r| r.observation_dirty)
     }
@@ -1669,6 +1666,7 @@ impl Driver {
             Err(error) => Err(protocol(error)),
         }
     }
+    #[cfg(test)]
     pub(super) fn wake_common(&self, now: u64) -> io::Result<Instant> {
         Ok(self.wake_common_with_custody(now, false, false)?.at)
     }
@@ -1695,48 +1693,36 @@ impl Driver {
         held_user: bool,
         held_control: bool,
     ) -> io::Result<SelectedWake> {
+        let runtime = self.common_runtime()?;
         let mut wake = self.lease;
         let mut work_ready = false;
         let mut ready_output_at = None;
         if let Some(at) = self.credit_wake(now) {
             wake = wake.min(at.max(now));
         }
-        if let Some(state) = self
-            .common
-            .as_deref()
-            .and_then(|r| r.reuse_controller())
-            .filter(|r| r.active())
-        {
+        if let Some(state) = runtime.reuse_controller().filter(|r| r.active()) {
             wake = wake
                 .min(state.deadline())
                 .min(add(now, self.config.work.receive_interval)?);
         }
         #[cfg(unix)]
-        if let Some(cap) = self
-            .common
-            .as_deref()
-            .and_then(|runtime| runtime.proxy_bridge.as_ref())
+        if let Some(cap) = runtime
+            .proxy_bridge
+            .as_ref()
             .map(|bridge| bridge.retirement_deadline())
             .transpose()?
             .flatten()
         {
             wake = wake.min(clock(self.origin, cap)?);
         }
-        if let Some(input) = self
-            .common
-            .as_deref()
-            .and_then(|runtime| runtime.connection_input.as_ref())
+        if let Some(input) = runtime.connection_input.as_ref()
             && let Some(deadline) = input.snapshot().deadline_micros
         {
             wake = wake
                 .min(deadline)
                 .min(add(now, self.config.work.receive_interval)?);
         }
-        if let Some(pending) = self
-            .common
-            .as_deref()
-            .and_then(|runtime| runtime.pending_ingress)
-        {
+        if let Some(pending) = runtime.pending_ingress {
             wake = wake
                 .min(pending.deadline)
                 .min(add(now, self.config.work.receive_interval)?);
@@ -1751,50 +1737,34 @@ impl Driver {
                 wake = wake.min(at.0);
             }
         }
-        if let Some(pending) = self
-            .common
-            .as_deref()
-            .and_then(|runtime| runtime.pending_feedback)
-        {
+        if let Some(pending) = runtime.pending_feedback {
             wake = wake.min(pending.deadline);
         }
-        if !held_user
-            && let Some(pending) = self
-                .common
-                .as_deref()
-                .and_then(|runtime| runtime.sealed.as_ref())
-        {
-            let retry = self
-                .common
-                .as_deref()
-                .filter(|runtime| runtime.path.unavailable)
-                .and_then(|runtime| runtime.path.retry_at_micros)
-                .unwrap_or(now);
+        if !held_user && let Some(pending) = runtime.sealed.as_ref() {
+            let retry = if runtime.path.unavailable {
+                runtime.path.retry_at_micros.unwrap_or(now)
+            } else {
+                now
+            };
             wake = wake.min(retry).min(pending.deadline);
         }
-        if let Some(pending) = self.common.as_deref().and_then(|r| r.unsealed.as_ref()) {
+        if let Some(pending) = runtime.unsealed.as_ref() {
             wake = wake
                 .min(pending.deadline)
                 .min(add(now, self.config.work.receive_interval)?);
         }
-        if let Some(pending) = self.common.as_deref().and_then(|r| r.raw_control.as_ref()) {
+        if let Some(pending) = runtime.raw_control.as_ref() {
             wake = wake.min(clock(self.origin, pending.deadline)?).min(
                 self.bucket
                     .ready_at(pending.wire_bytes)?
                     .max(add(now, self.config.work.receive_interval)?),
             );
         }
-        let held_control = held_control
-            || self
-                .common
-                .as_deref()
-                .is_some_and(|r| r.raw_control.is_some());
-        // A retained retry already owns the only User wire slot. Do not wake
-        // on another data/feedback poll while that exact slot waits its cadence.
+        let held_control = held_control || runtime.raw_control.is_some();
+        // A retained retry owns the only User wire slot until its next attempt.
         let held_user = held_user
-            || self.common.as_deref().is_some_and(|runtime| {
-                runtime.unsealed.is_some() || (runtime.path.unavailable && runtime.sealed.is_some())
-            });
+            || runtime.unsealed.is_some()
+            || (runtime.path.unavailable && runtime.sealed.is_some());
         if self.control_work || self.control.ready_nontransaction()? {
             wake = wake.min(now);
         }
@@ -1853,13 +1823,7 @@ impl Driver {
                 .configuration()
                 .descriptor()
                 .local(common_contract::mg_role(self.info.role));
-            let overhead = self
-                .common
-                .as_deref()
-                .ok_or_else(|| protocol("common wake contract"))?
-                .contract
-                .geometry()
-                .forward_overhead_bytes;
+            let overhead = runtime.contract.geometry().forward_overhead_bytes;
             if engine.pending_fragment_group().is_some() {
                 // Its complete shared allowance was paid at reservation. Only
                 // another physical fragment and its original cap remain.
@@ -1872,12 +1836,7 @@ impl Driver {
             // Drain excludes user-data custody, not later duplicate-triggered
             // feedback. Every retained reader keeps its actual small ACK wake.
             if let Some((at, bytes)) = engine.feedback_opportunity().map_err(protocol)? {
-                let feedback_overhead = self
-                    .common
-                    .as_deref()
-                    .ok_or_else(|| protocol("common feedback wake contract"))?
-                    .contract
-                    .feedback_overhead_bytes()?;
+                let feedback_overhead = runtime.contract.feedback_overhead_bytes()?;
                 let cost = self.common_fragment_wire_cost(epoch, bytes)?.map_or_else(
                     || bytes.checked_add(feedback_overhead).ok_or_else(exhausted),
                     Ok,
