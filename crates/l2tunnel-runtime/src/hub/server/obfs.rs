@@ -14,8 +14,6 @@ pub(super) async fn run_udp_obfs_demux_loop(
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
     sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
@@ -257,6 +255,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             if let Some(done) = completed.get(&sess_bytes) {
                                 if done.c_conf_digest == c_conf_digest
                                     && done.remote_addr == src_addr
+                                    && done.is_current(&sessions)
                                     && socket.send_to(&done.s_conf_wire, src_addr).await.is_ok()
                                 {
                                     udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
@@ -304,51 +303,22 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             ) else {
                                 continue;
                             };
-                            let lane_role = pipeline.lane_role();
-                            let lane_id = lane_role.lane_id();
-                            let Ok((vport, port_sender)) = VirtualPort::for_peer(mode.packet_layer(), record.quotas) else {
+                            let peer_id = pend.peer_id;
+                            let endpoint = LaneEndpoint {
+                                cid: pend.cid,
+                                ssrc: pend.ssrc,
+                                carrier: ActiveCarrier::UdpObfs,
+                                remote_addr: src_addr,
+                                now_micros,
+                            };
+                            let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                                register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
+                            else {
+                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let (active_sess, displaced, keep_companion) = match sessions.lock() {
-                                Ok(mut guard) => match guard.activate_lane(
-                                    pend.peer_id,
-                                    lane_role,
-                                    pend.cid,
-                                    pend.ssrc,
-                                    ActiveCarrier::UdpObfs,
-                                    HubLaneTransportChannel::for_negotiated(
-                                        ActiveCarrier::UdpObfs,
-                                        pend.negotiated.as_ref(),
-                                    ),
-                                    src_addr,
-                                    now_micros,
-                                ) {
-                                    Ok((s, disp)) => {
-                                        let companion = guard.peer_lanes(pend.peer_id).len() > 1;
-                                        (s, disp, companion)
-                                    }
-                                    Err(_) => continue,
-                                },
-                                Err(_) => continue,
-                            };
-                            let peer_id = pend.peer_id;
-                            let generation = active_sess.generation;
-                            let cancel_rx = register_peer_cancel_lane(
-                                &peer_cancels,
-                                peer_id,
-                                lane_id,
-                                generation,
-                                &displaced,
-                            );
-                            let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-                            register_peer_telemetry_lane(
-                                &peer_telemetry,
-                                peer_id,
-                                lane_id,
-                                generation,
-                                telemetry.clone(),
-                                &displaced,
-                            );
+                            let lane_id = guard.key.lane_id;
+                            let generation = guard.key.generation;
                             let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
                             for old_sess in &displaced {
                                 if let Some(old) =
@@ -371,31 +341,16 @@ pub(super) async fn run_udp_obfs_demux_loop(
                             active_by_cid.insert(pend.cid.0, peer_handle.clone());
                             active_by_peer.insert((peer_id, lane_id), peer_handle);
 
-                            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                            let _ = fabric_tx
-                                .send(FabricCommand::AttachClientLane {
-                                    record: Box::new(record),
-                                    lane_role,
-                                    port_sender: lane_role
-                                        .carries_downlink_data()
-                                        .then_some(port_sender),
-                                    keep_companion,
-                                    ready: ready_tx,
-                                })
-                                .await;
-                            let _ = ready_rx.await;
 
                             let s_sock = Arc::clone(&socket);
                             let s_obfs = Arc::clone(&obfs);
                             let s_sess = Arc::clone(&sessions);
-                            let s_cancels = Arc::clone(&peer_cancels);
-                            let s_telem = Arc::clone(&peer_telemetry);
                             let s_stats = Arc::clone(&udp_stats);
                             let s_ftx = fabric_tx.clone();
                             let s_sd = shutdown.clone();
                             let cid_val = pend.cid.0;
                             tokio::spawn(async move {
-                                let deliver = vport.server_delivery(peer_id, s_ftx.clone(), Some(Arc::clone(&s_stats)));
+                                let deliver = vport.server_delivery(guard.key, s_ftx.clone(), Some(Arc::clone(&s_stats)));
                                 let tx_stats = Arc::clone(&s_stats);
                                 let aerr = session_runner::run_udp_obfs_server_peer_session(
                                     s_sock,
@@ -423,16 +378,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
                                 if aerr > 0 {
                                     s_stats.rx_aead_open_errors.fetch_add(aerr, Ordering::Relaxed);
                                 }
-                                finish_server_lane_cleanup(
-                                    &s_sess,
-                                    &s_cancels,
-                                    &s_telem,
-                                    &s_ftx,
-                                    peer_id,
-                                    lane_id,
-                                    generation,
-                                )
-                                .await;
+                                drop(guard);
                             });
 
                             let mut sconf_body = Vec::with_capacity(21 + fs.bytes);

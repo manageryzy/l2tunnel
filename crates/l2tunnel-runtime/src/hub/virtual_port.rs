@@ -5,9 +5,9 @@
 //! (`try_send_to_client`) and increments its drop counter without ever blocking
 //! other clients or the shared switch/router event loop.
 
-use super::{FabricCommand, HubUdpStats};
+use super::{FabricCommand, HubUdpStats, LaneKey};
 use l2tunnel_device::{PacketDevice, PacketLayer};
-use l2tunnel_hub::{HubPeerId, PeerQuotas};
+use l2tunnel_hub::PeerQuotas;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,7 +168,7 @@ impl VirtualPort {
 
     pub(super) fn server_delivery(
         &self,
-        peer_id: HubPeerId,
+        source: LaneKey,
         tx: mpsc::Sender<FabricCommand>,
         stats: Option<Arc<HubUdpStats>>,
     ) -> impl Fn(Vec<u8>) + use<> {
@@ -180,7 +180,7 @@ impl VirtualPort {
                 let slot = Arc::clone(&quota.packets).try_acquire_owned().ok()?;
                 let packet = QueuedPacket::new(bytes, Some(&quota.bytes))?;
                 Some(FabricCommand::ClientPacket {
-                    peer_id,
+                    source,
                     packet,
                     _slot: slot,
                 })

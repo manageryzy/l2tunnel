@@ -642,6 +642,22 @@ matrix remains a separate pre-release requirement.
   and repeated reads. All 81 selected serial Linux Hub tests passed.
   This uses loopback and an injected TUN with a deterministic burst.
 
+* Phases 3 and 4, FIX-07 / FIX-12 / HUB-PAR-02. A mixed TCP/TLS and
+  UDP test reproduced handshake success after a switch refused an L3-only
+  peer. All seven setup paths now await [one registration result](../crates/l2tunnel-runtime/src/hub/peer_registry.rs)
+  before publishing UDP dispatch entries or sending confirmation. The
+  fabric task owns activation, cancellation, per-lane telemetry, kick
+  and removal. Snapshot membership and meters are collected together.
+  Commands carrying packets and all three cached UDP confirmations check
+  the lane generation. Each lane reserves one of the 8,192 inbox slots
+  for cleanup before activation. A full inbox can refuse setup.
+  [Regression tests](../crates/l2tunnel-runtime/src/hub/tests/registration.rs)
+  cover rejection without ghost sessions, saturated teardown, stale
+  generation removal, cancelled setup and dropped replies. All 83 selected
+  serial Linux Hub tests and runtime all-target all-feature Clippy passed.
+  Replacement still retires displaced sessions. A failed attachment does
+  not restore a displaced connection.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

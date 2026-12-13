@@ -17,8 +17,7 @@ fn spawn_udp_peer_worker(
     vport: VirtualPort,
     ingress_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
+    guard: LaneGuard,
     telemetry: SharedPeerTelemetry,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
@@ -27,9 +26,8 @@ fn spawn_udp_peer_worker(
     cancel: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let lane_id = pipeline.lane_role().lane_id();
         let deliver =
-            vport.server_delivery(peer_id, fabric_tx.clone(), Some(Arc::clone(&udp_stats)));
+            vport.server_delivery(guard.key, fabric_tx.clone(), Some(Arc::clone(&udp_stats)));
         let tx_stats = Arc::clone(&udp_stats);
         let (cover_errs, aead_errs) = session_runner::run_udp_server_peer_session(
             socket,
@@ -67,16 +65,7 @@ fn spawn_udp_peer_worker(
                 .rx_aead_open_errors
                 .fetch_add(aead_errs, Ordering::Relaxed);
         }
-        finish_server_lane_cleanup(
-            &sessions,
-            &peer_cancels,
-            &peer_telemetry,
-            &fabric_tx,
-            peer_id,
-            lane_id,
-            generation,
-        )
-        .await;
+        drop(guard);
     });
 }
 
@@ -91,8 +80,6 @@ pub(super) async fn run_udp_demux_loop(
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
     sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
@@ -437,6 +424,7 @@ pub(super) async fn run_udp_demux_loop(
                                         if let Some(done) = completed_ovpn.get(&sess_bytes) {
                                             if done.c_conf_digest == c_conf_digest
                                                 && done.remote_addr == src_addr
+                                                && done.is_current(&sessions)
                                                 && socket.send_to(&done.s_conf_wire, src_addr).await.is_ok()
                                             {
                                                 udp_stats.s_conf_replayed.fetch_add(1, Ordering::Relaxed);
@@ -484,51 +472,22 @@ pub(super) async fn run_udp_demux_loop(
                                         ) else {
                                             continue;
                                         };
-                                        let lane_role = pipeline.lane_role();
-                                        let lane_id = lane_role.lane_id();
-                                        let Ok((vport, port_sender)) = VirtualPort::for_peer(mode.packet_layer(), record.quotas) else {
+                                        let peer_id = pend.peer_id;
+                                        let endpoint = LaneEndpoint {
+                                            cid: pend.cid,
+                                            ssrc: pend.ssrc,
+                                            carrier: ActiveCarrier::OpenVpnLike,
+                                            remote_addr: src_addr,
+                                            now_micros,
+                                        };
+                                        let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                                            register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
+                                        else {
+                                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                                             continue;
                                         };
-                                        let (active_sess, displaced, keep_companion) = match sessions.lock() {
-                                            Ok(mut guard) => match guard.activate_lane(
-                                                pend.peer_id,
-                                                lane_role,
-                                                pend.cid,
-                                                pend.ssrc,
-                                                ActiveCarrier::OpenVpnLike,
-                                                HubLaneTransportChannel::for_negotiated(
-                                                    ActiveCarrier::OpenVpnLike,
-                                                    pend.negotiated.as_ref(),
-                                                ),
-                                                src_addr,
-                                                now_micros,
-                                            ) {
-                                                Ok((s, disp)) => {
-                                                    let companion = guard.peer_lanes(pend.peer_id).len() > 1;
-                                                    (s, disp, companion)
-                                                }
-                                                Err(_) => continue,
-                                            },
-                                            Err(_) => continue,
-                                        };
-                                        let peer_id = pend.peer_id;
-                                        let generation = active_sess.generation;
-                                        let cancel_rx = register_peer_cancel_lane(
-                                            &peer_cancels,
-                                            peer_id,
-                                            lane_id,
-                                            generation,
-                                            &displaced,
-                                        );
-                                        let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-                                        register_peer_telemetry_lane(
-                                            &peer_telemetry,
-                                            peer_id,
-                                            lane_id,
-                                            generation,
-                                            telemetry.clone(),
-                                            &displaced,
-                                        );
+                                        let lane_id = guard.key.lane_id;
+                                        let generation = guard.key.generation;
                                         let (ingress_tx, ingress_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
                                         for old_sess in &displaced {
                                             if let Some(old) = active_by_peer.remove(&(old_sess.peer_id, old_sess.lane_id)) {
@@ -553,31 +512,16 @@ pub(super) async fn run_udp_demux_loop(
                                         active_by_ovpn_pid.insert(pend.ovpn_pid, peer_handle.clone());
                                         active_by_peer.insert((peer_id, lane_id), peer_handle);
 
-                                        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                                        let _ = fabric_tx
-                                            .send(FabricCommand::AttachClientLane {
-                                                record: Box::new(record),
-                                                lane_role,
-                                                port_sender: lane_role
-                                                    .carries_downlink_data()
-                                                    .then_some(port_sender),
-                                                keep_companion,
-                                                ready: ready_tx,
-                                            })
-                                            .await;
-                                        let _ = ready_rx.await;
 
                                         // Spawn OpenVPN-like per-peer worker.
                                         let s_sock = Arc::clone(&socket);
                                         let s_sess = Arc::clone(&sessions);
-                                        let s_cancels = Arc::clone(&peer_cancels);
-                                        let s_telem = Arc::clone(&peer_telemetry);
                                         let s_stats = Arc::clone(&udp_stats);
                                         let s_ftx = fabric_tx.clone();
                                         let s_sd = shutdown.clone();
                                         let ovpn_pid = pend.ovpn_pid;
                                         tokio::spawn(async move {
-                                            let deliver = vport.server_delivery(peer_id, s_ftx.clone(), Some(Arc::clone(&s_stats)));
+                                            let deliver = vport.server_delivery(guard.key, s_ftx.clone(), Some(Arc::clone(&s_stats)));
                                             let tx_stats = Arc::clone(&s_stats);
                                             let (cerr, aerr) = session_runner::run_openvpn_server_peer_session(
                                                 s_sock,
@@ -607,16 +551,7 @@ pub(super) async fn run_udp_demux_loop(
                                             if aerr > 0 {
                                                 s_stats.rx_aead_open_errors.fetch_add(aerr, Ordering::Relaxed);
                                             }
-                                            finish_server_lane_cleanup(
-                                                &s_sess,
-                                                &s_cancels,
-                                                &s_telem,
-                                                &s_ftx,
-                                                peer_id,
-                                                lane_id,
-                                                generation,
-                                            )
-                                            .await;
+                                            drop(guard);
                                         });
 
                                         let mut conf_body = Vec::with_capacity(21 + fs.bytes);
@@ -950,11 +885,7 @@ pub(super) async fn run_udp_demux_loop(
                         udp_stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
                         let c_conf_digest = policy_digest_from_metadata(payload);
                         if let Some(done) = completed.get(&sess_bytes) {
-                            let still_active = sessions.lock().ok().is_some_and(|guard| {
-                                guard
-                                    .get_peer_lane(done.peer_id, done.lane_id)
-                                    .is_some_and(|s| s.generation == done.generation)
-                            });
+                            let still_active = done.is_current(&sessions);
                             if done.c_conf_digest == c_conf_digest
                                 && done.remote_addr == src_addr
                                 && still_active
@@ -1027,42 +958,6 @@ pub(super) async fn run_udp_demux_loop(
                             udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let lane_role = pipeline.lane_role();
-                        let lane_id = lane_role.lane_id();
-                        let Ok((vport, port_sender)) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)
-                        else {
-                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        };
-                        let carrier = active_carrier_for_appearance(pend.appearance);
-                        let (active_sess, displaced, keep_companion) = match sessions.lock() {
-                            Ok(mut guard) => match guard.activate_lane(
-                                pend.peer_id,
-                                lane_role,
-                                pend.cid,
-                                pend.ssrc,
-                                carrier,
-                                HubLaneTransportChannel::for_negotiated(
-                                    carrier,
-                                    pend.negotiated.as_ref(),
-                                ),
-                                src_addr,
-                                now_micros,
-                            ) {
-                                Ok((s, disp)) => {
-                                    let companion = guard.peer_lanes(pend.peer_id).len() > 1;
-                                    (s, disp, companion)
-                                }
-                                Err(_) => {
-                                    udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                            },
-                            Err(_) => {
-                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                        };
                         let Ok(sess_cover) = cover_for_session(
                             pend.appearance,
                             pend.cid.0,
@@ -1074,23 +969,21 @@ pub(super) async fn run_udp_demux_loop(
                             continue;
                         };
                         let peer_id = pend.peer_id;
-                        let generation = active_sess.generation;
-                        let cancel_rx = register_peer_cancel_lane(
-                            &peer_cancels,
-                            peer_id,
-                            lane_id,
-                            generation,
-                            &displaced,
-                        );
-                        let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-                        register_peer_telemetry_lane(
-                            &peer_telemetry,
-                            peer_id,
-                            lane_id,
-                            generation,
-                            telemetry.clone(),
-                            &displaced,
-                        );
+                        let endpoint = LaneEndpoint {
+                            cid: pend.cid,
+                            ssrc: pend.ssrc,
+                            carrier: active_carrier_for_appearance(pend.appearance),
+                            remote_addr: src_addr,
+                            now_micros,
+                        };
+                        let Ok((vport, RegisteredLane {guard, displaced, cancel_rx, telemetry})) =
+                            register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
+                        else {
+                            udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let lane_id = guard.key.lane_id;
+                        let generation = guard.key.generation;
                         let (ingress_tx, ingress_rx) =
                             mpsc::channel::<(SocketAddr, Vec<u8>)>(vport.capacity());
                         for old_sess in &displaced {
@@ -1119,19 +1012,6 @@ pub(super) async fn run_udp_demux_loop(
                         active_by_ssrc.insert(pend.ssrc.0, peer_handle.clone());
                         active_by_peer.insert((peer_id, lane_id), peer_handle);
 
-                        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                        let _ = fabric_tx
-                            .send(FabricCommand::AttachClientLane {
-                                record: Box::new(record),
-                                lane_role,
-                                port_sender: lane_role
-                                    .carries_downlink_data()
-                                    .then_some(port_sender),
-                                keep_companion,
-                                ready: ready_tx,
-                            })
-                            .await;
-                        let _ = ready_rx.await;
                         spawn_udp_peer_worker(
                             Arc::clone(&socket),
                             peer_id,
@@ -1146,8 +1026,7 @@ pub(super) async fn run_udp_demux_loop(
                             vport,
                             ingress_rx,
                             Arc::clone(&sessions),
-                            Arc::clone(&peer_cancels),
-                            Arc::clone(&peer_telemetry),
+                            guard,
                             telemetry,
                             Arc::clone(&udp_stats),
                             fabric_tx.clone(),

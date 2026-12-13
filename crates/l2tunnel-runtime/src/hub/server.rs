@@ -63,6 +63,16 @@ struct CompletedUdpConfirmation {
     created: Instant,
 }
 
+impl CompletedUdpConfirmation {
+    fn is_current(&self, sessions: &Mutex<SessionTable>) -> bool {
+        sessions.lock().ok().is_some_and(|guard| {
+            guard
+                .get_peer_lane(self.peer_id, self.lane_id)
+                .is_some_and(|s| s.generation == self.generation)
+        })
+    }
+}
+
 /// The unique owner, independent of cloned API handles. Dropping a join
 /// handle alone detaches it, and a closed watch with a false last value
 /// cannot signal the runners to leave their event loops.
@@ -92,9 +102,6 @@ pub struct HubServer {
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
     allowlist: SharedAllowlist,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     shutdown: ShutdownOnDrop,
@@ -151,8 +158,6 @@ impl HubServer {
             SessionTable::new(config.max_sessions)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?,
         ));
-        let peer_cancels: PeerCancelMap = Arc::new(Mutex::new(BTreeMap::new()));
-        let peer_telemetry: PeerTelemetryMap = Arc::new(Mutex::new(BTreeMap::new()));
         let udp_stats = Arc::new(HubUdpStats::default());
         let initial_allowlist = rebuild_allowlist(&config.registry)?;
         let registry: SharedRegistry = Arc::new(RwLock::new(config.registry));
@@ -170,6 +175,7 @@ impl HubServer {
         let mut tasks = Vec::new();
 
         // Service return traffic after each ingress batch and on idle ticks.
+        let mut lanes = LaneRegistry::new(&sessions, &registry, &fabric_tx);
         let mut fab_shutdown = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_micros(200));
@@ -188,35 +194,21 @@ impl HubServer {
                         }
                         for cmd in cmd_batch.drain(..) {
                             match cmd {
-                                FabricCommand::AttachClientLane {
-                                    record,
-                                    lane_role,
-                                    port_sender,
-                                    keep_companion,
-                                    ready,
-                                } => {
-                                    let _ = fabric.attach_client_lane(
-                                        &record,
-                                        lane_role,
-                                        port_sender,
-                                        keep_companion,
-                                    );
-                                    let _ = ready.send(());
+                                FabricCommand::AttachClientLane(request) => lanes.attach(&mut fabric, *request),
+                                FabricCommand::FinishLane(key) => lanes.finish(&mut fabric, key),
+                                FabricCommand::Kick {peer_id, reply} => {
+                                    let _ = reply.send(lanes.kick(&mut fabric, peer_id));
                                 }
-                                FabricCommand::DetachClientDownlink { peer_id } => {
-                                    fabric.detach_client_downlink(peer_id);
-                                }
-                                FabricCommand::DetachClient { peer_id } => {
-                                    fabric.detach_client(peer_id);
-                                }
-                                FabricCommand::ClientPacket { peer_id, packet, .. } => {
-                                    fabric.handle_client_packet(peer_id, &packet.bytes);
+                                FabricCommand::ClientPacket { source, packet, .. } => {
+                                    if lanes.is_current(source) {
+                                        fabric.handle_client_packet(source.peer_id, &packet.bytes);
+                                    }
                                 }
                                 FabricCommand::UnquarantinePort { domain, peer_id, reply } => {
                                     let _ = reply.send(fabric.unquarantine_client(domain, peer_id));
                                 }
                                 FabricCommand::Snapshot { reply } => {
-                                    let _ = reply.send(fabric.stats_snapshot());
+                                    let _ = reply.send(lanes.snapshot().map(|snapshot| (fabric.stats_snapshot(), snapshot)));
                                 }
                             }
                         }
@@ -238,8 +230,6 @@ impl HubServer {
             let socket = Arc::new(socket);
             let actual = socket.local_addr()?;
             let udp_sessions = Arc::clone(&sessions);
-            let udp_cancels = Arc::clone(&peer_cancels);
-            let udp_telemetry = Arc::clone(&peer_telemetry);
             let udp_stats_ref = Arc::clone(&udp_stats);
             let udp_registry = Arc::clone(&registry);
             let udp_psks = Arc::clone(&peer_psks);
@@ -260,8 +250,6 @@ impl HubServer {
                     udp_registry,
                     udp_psks,
                     udp_sessions,
-                    udp_cancels,
-                    udp_telemetry,
                     udp_stats_ref,
                     udp_fabric_tx,
                     udp_timeout,
@@ -285,9 +273,6 @@ impl HubServer {
                     "missing server_tls",
                 ));
             };
-            let tcp_sessions = Arc::clone(&sessions);
-            let tcp_cancels = Arc::clone(&peer_cancels);
-            let tcp_telemetry = Arc::clone(&peer_telemetry);
             let tcp_registry = Arc::clone(&registry);
             let tcp_psks = Arc::clone(&peer_psks);
             let tcp_allowlist = Arc::clone(&allowlist);
@@ -337,9 +322,6 @@ impl HubServer {
                             let reg = Arc::clone(&tcp_registry);
                             let psks = Arc::clone(&tcp_psks);
                             let sec = Arc::clone(&tcp_secret);
-                            let sess = Arc::clone(&tcp_sessions);
-                            let cancels = Arc::clone(&tcp_cancels);
-                            let telem = Arc::clone(&tcp_telemetry);
                             let capsule_demux = tcp_capsule_demux.clone();
                             let ftx = tcp_fabric_tx.clone();
                             let sd = tcp_shutdown.clone();
@@ -356,9 +338,6 @@ impl HubServer {
                                     server_pub,
                                     reg,
                                     psks,
-                                    sess,
-                                    cancels,
-                                    telem,
                                     capsule_demux,
                                     ftx,
                                     tcp_timeout,
@@ -390,9 +369,6 @@ impl HubServer {
             let actual = endpoint
                 .local_addr()
                 .map_err(|e| io::Error::other(format!("hub QUIC local_addr: {e}")))?;
-            let q_sessions = Arc::clone(&sessions);
-            let q_cancels = Arc::clone(&peer_cancels);
-            let q_telemetry = Arc::clone(&peer_telemetry);
             let q_registry = Arc::clone(&registry);
             let q_psks = Arc::clone(&peer_psks);
             let q_allowlist = Arc::clone(&allowlist);
@@ -428,9 +404,6 @@ impl HubServer {
                             let reg = Arc::clone(&q_registry);
                             let psks = Arc::clone(&q_psks);
                             let sec = Arc::clone(&q_secret);
-                            let sess = Arc::clone(&q_sessions);
-                            let cancels = Arc::clone(&q_cancels);
-                            let telem = Arc::clone(&q_telemetry);
                             let ftx = q_fabric_tx.clone();
                             let sd = q_shutdown.clone();
                             tokio::spawn(async move {
@@ -445,9 +418,6 @@ impl HubServer {
                                     sec,
                                     reg,
                                     psks,
-                                    sess,
-                                    cancels,
-                                    telem,
                                     ftx,
                                     q_timeout,
                                     sd,
@@ -483,9 +453,6 @@ impl HubServer {
                 Arc::clone(&registry),
                 Arc::clone(&peer_psks),
                 Arc::clone(&allowlist),
-                Arc::clone(&sessions),
-                Arc::clone(&peer_cancels),
-                Arc::clone(&peer_telemetry),
                 fabric_tx.clone(),
                 config.handshake_timeout,
                 shutdown_rx.clone(),
@@ -513,8 +480,6 @@ impl HubServer {
             let socket = Arc::new(socket);
             let actual = socket.local_addr()?;
             let o_sessions = Arc::clone(&sessions);
-            let o_cancels = Arc::clone(&peer_cancels);
-            let o_telemetry = Arc::clone(&peer_telemetry);
             let o_stats = Arc::clone(&udp_stats);
             let o_registry = Arc::clone(&registry);
             let o_psks = Arc::clone(&peer_psks);
@@ -536,8 +501,6 @@ impl HubServer {
                     o_registry,
                     o_psks,
                     o_sessions,
-                    o_cancels,
-                    o_telemetry,
                     o_stats,
                     o_fabric_tx,
                     o_timeout,
@@ -572,9 +535,6 @@ impl HubServer {
             let listener = TcpListener::bind(bind_addr).await?;
             let actual = listener.local_addr()?;
             let https_tls = Arc::new(https_tls);
-            let h_sessions = Arc::clone(&sessions);
-            let h_cancels = Arc::clone(&peer_cancels);
-            let h_telemetry = Arc::clone(&peer_telemetry);
             let h_registry = Arc::clone(&registry);
             let h_psks = Arc::clone(&peer_psks);
             let h_allowlist = Arc::clone(&allowlist);
@@ -613,9 +573,6 @@ impl HubServer {
                             let reg = Arc::clone(&h_registry);
                             let psks = Arc::clone(&h_psks);
                             let sec = Arc::clone(&h_secret);
-                            let sess = Arc::clone(&h_sessions);
-                            let cancels = Arc::clone(&h_cancels);
-                            let telem = Arc::clone(&h_telemetry);
                             let ftx = h_fabric_tx.clone();
                             let sd = h_shutdown.clone();
                             tokio::spawn(async move {
@@ -631,9 +588,6 @@ impl HubServer {
                                     sec,
                                     reg,
                                     psks,
-                                    sess,
-                                    cancels,
-                                    telem,
                                     ftx,
                                     h_timeout,
                                     sd,
@@ -660,9 +614,6 @@ impl HubServer {
             registry,
             peer_psks,
             allowlist,
-            sessions,
-            peer_cancels,
-            peer_telemetry,
             udp_stats,
             fabric_tx,
             shutdown,
@@ -754,18 +705,13 @@ impl HubServer {
     /// Administratively disconnect/kick an active peer from both the session table and fabric,
     /// immediately cancelling its carrier session task.
     pub async fn kick_peer(&self, peer_id: HubPeerId) -> io::Result<bool> {
-        let removed = !self
-            .sessions
-            .lock()
-            .map_err(|_| io::Error::other("session lock poisoned"))?
-            .remove_all_peer_lanes(peer_id)
-            .is_empty();
-        cancel_peer(&self.peer_cancels, peer_id);
-        let _ = self
-            .fabric_tx
-            .send(FabricCommand::DetachClient { peer_id })
-            .await;
-        Ok(removed)
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.fabric_tx
+            .send(FabricCommand::Kick { peer_id, reply })
+            .await
+            .map_err(|_| io::Error::other("hub fabric task stopped"))?;
+        rx.await
+            .map_err(|_| io::Error::other("hub kick reply dropped"))?
     }
 
     /// Clear an active MAC-flap quarantine for `peer_id` inside L2/VXLAN `domain`.
@@ -794,30 +740,17 @@ impl HubServer {
             .send(FabricCommand::Snapshot { reply: tx })
             .await
             .map_err(|_| io::Error::other("hub fabric task stopped"))?;
-        let fabric = rx
+        let (
+            fabric,
+            peer_registry::LaneSnapshot {
+                active_sessions,
+                peer_bindings,
+                peer_metrics,
+            },
+        ) = rx
             .await
-            .map_err(|_| io::Error::other("hub fabric snapshot dropped"))?;
-        let (active_sessions, peer_bindings) = self
-            .sessions
-            .lock()
-            .map(|guard| (guard.iter().collect(), guard.all_peer_bindings()))
-            .unwrap_or_default();
+            .map_err(|_| io::Error::other("hub fabric snapshot dropped"))??;
         let configured_peers = self.registry.read().map(|r| r.len()).unwrap_or(0);
-        let peer_metrics = self
-            .peer_telemetry
-            .lock()
-            .map(|guard| {
-                let mut merged: BTreeMap<HubPeerId, HubPeerMetrics> = BTreeMap::new();
-                for (&(pid, _lane_id), (_, telem)) in guard.iter() {
-                    let m = telem.metrics();
-                    merged
-                        .entry(pid)
-                        .and_modify(|cur| *cur = merge_lane_metrics(*cur, m))
-                        .or_insert(m);
-                }
-                merged
-            })
-            .unwrap_or_default();
         Ok(HubSnapshot {
             mode: self.mode,
             udp_addr: self.udp_addr,

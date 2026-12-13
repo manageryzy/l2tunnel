@@ -16,16 +16,15 @@ use crate::hub::session_runner::{self, HubClientCommand, SharedPeerTelemetry};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::virtual_port::virtual_port_pair;
 use crate::hub::{
-    FabricCommand, HubClient, MaybeProtector, PeerCancelMap, PeerTelemetryMap, SharedAllowlist,
-    SharedPeerPsks, SharedRegistry,
+    FabricCommand, HubClient, MaybeProtector, SharedAllowlist, SharedPeerPsks, SharedRegistry,
 };
 use l2tunnel_auth::{ClientTls, ServerTls};
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::{PeerKey, Profile as NoiseProfile};
-use l2tunnel_hub::{HubClientOffer, HubServerTransportPolicy, SessionTable};
+use l2tunnel_hub::{HubClientOffer, HubServerTransportPolicy};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
@@ -131,9 +130,6 @@ pub fn spawn_raw_hub_listener(
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
     allowlist: SharedAllowlist,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
@@ -207,9 +203,6 @@ pub fn spawn_raw_hub_listener(
                                     let psks_c = Arc::clone(&peer_psks);
                                     let al_c = Arc::clone(&allowlist);
                                     let sec_c = Arc::clone(&server_secret);
-                                    let sess_c = Arc::clone(&sessions);
-                                    let cancels_c = Arc::clone(&peer_cancels);
-                                    let telem_c = Arc::clone(&peer_telemetry);
                                     let ftx_c = fabric_tx.clone();
                                     let sd_c = shutdown.clone();
                                     tokio::spawn(async move {
@@ -227,9 +220,6 @@ pub fn spawn_raw_hub_listener(
                                             sec_c,
                                             reg_c,
                                             psks_c,
-                                            sess_c,
-                                            cancels_c,
-                                            telem_c,
                                             ftx_c,
                                             handshake_timeout,
                                             sd_c,
@@ -270,9 +260,6 @@ pub fn spawn_raw_hub_listener(
     _registry: SharedRegistry,
     _peer_psks: SharedPeerPsks,
     _allowlist: SharedAllowlist,
-    _sessions: Arc<Mutex<SessionTable>>,
-    _peer_cancels: PeerCancelMap,
-    _peer_telemetry: PeerTelemetryMap,
     _fabric_tx: mpsc::Sender<FabricCommand>,
     _handshake_timeout: Duration,
     _shutdown: watch::Receiver<bool>,
@@ -299,25 +286,21 @@ async fn handle_raw_client(
     server_secret: Arc<Zeroizing<[u8; 32]>>,
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     use crate::hub::{
-        VirtualPort, finish_server_lane_cleanup, make_assigned_debug_info,
-        policy_digest_from_metadata, random_bytes, read_framed, register_peer_cancel_lane,
-        register_peer_telemetry_lane, write_framed,
+        LaneEndpoint, RegisteredLane, make_assigned_debug_info, policy_digest_from_metadata,
+        random_bytes, read_framed, register_lane, write_framed,
     };
     use l2tunnel_auth::{SessionConfig, server_accept_io};
     use l2tunnel_core::ConfigDigest;
     use l2tunnel_handshake::hub::{HubBinding, HubConfig, HubResponder, PeerAdmission};
     use l2tunnel_handshake::{LocalSecret, MAX_INITIATION_BYTES, Psk, SessionId, Time};
     use l2tunnel_hub::{
-        ActiveCarrier, HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_V2_BYTES, HubLaneTransportChannel,
-        HubNegotiatedProfile, HubPeerId, HubProtectionSuite, NoiseKey, SessionCid, SessionSsrc,
+        ActiveCarrier, HUB_CLIENT_OFFER_BYTES, HUB_CLIENT_OFFER_V2_BYTES, HubNegotiatedProfile,
+        HubPeerId, HubProtectionSuite, NoiseKey, SessionCid, SessionSsrc,
     };
     use ring::rand::SystemRandom;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -522,59 +505,27 @@ async fn handle_raw_client(
         false,
         record.quotas.max_bps,
     )?;
-    let lane_role = pipeline.lane_role();
-    let lane_id = lane_role.lane_id();
-    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
-
-    let (active_sess, displaced, keep_companion) = {
-        let mut guard = sessions
-            .lock()
-            .map_err(|_| io::Error::other("session lock poisoned"))?;
-        let (sess, disp) = guard
-            .activate_lane(
-                peer_id,
-                lane_role,
-                cid,
-                ssrc,
-                ActiveCarrier::RawPacket,
-                HubLaneTransportChannel::for_negotiated(
-                    ActiveCarrier::RawPacket,
-                    negotiated.as_ref(),
-                ),
-                SocketAddr::V4(client_v4),
-                now_micros,
-            )
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let companion = guard.peer_lanes(peer_id).len() > 1;
-        (sess, disp, companion)
-    };
-    let cancel_rx = register_peer_cancel_lane(
-        &peer_cancels,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        &displaced,
-    );
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    register_peer_telemetry_lane(
-        &peer_telemetry,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        telemetry.clone(),
-        &displaced,
-    );
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let _ = fabric_tx
-        .send(FabricCommand::AttachClientLane {
-            record: Box::new(record),
-            lane_role,
-            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
-            keep_companion,
-            ready: ready_tx,
-        })
-        .await;
-    let _ = ready_rx.await;
+    let (
+        vport,
+        RegisteredLane {
+            guard,
+            cancel_rx,
+            telemetry,
+            ..
+        },
+    ) = register_lane(
+        &fabric_tx,
+        record,
+        &mut pipeline,
+        LaneEndpoint {
+            cid,
+            ssrc,
+            carrier: ActiveCarrier::RawPacket,
+            remote_addr: SocketAddr::V4(client_v4),
+            now_micros,
+        },
+    )
+    .await?;
     let pre_sconf_seq = last_tx_seq.load(Ordering::Relaxed);
     write_framed(&mut tls_io, &s_conf_buf[..fs.bytes]).await?;
     // Keep the userspace TCP engine alive until S_CONF is transmitted and
@@ -598,7 +549,7 @@ async fn handle_raw_client(
 
     let seq = last_tx_seq.load(Ordering::Relaxed);
     let ack = last_rx_ack.load(Ordering::Relaxed);
-    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     let send_sock = Arc::clone(&raw_sock);
     session_runner::run_fake_tcp_packet_session(
         local_v4,
@@ -621,16 +572,7 @@ async fn handle_raw_client(
     .await;
 
     forwarder.abort();
-    finish_server_lane_cleanup(
-        &sessions,
-        &peer_cancels,
-        &peer_telemetry,
-        &fabric_tx,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-    )
-    .await;
+    drop(guard);
     Ok(())
 }
 

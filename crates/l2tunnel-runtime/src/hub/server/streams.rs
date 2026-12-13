@@ -15,9 +15,6 @@ pub(super) async fn handle_tcp_client(
     server_pub: PeerKey,
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     tcp_capsule_demux: Option<tcp_capsule::TcpCapsuleServerDemux>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
@@ -169,58 +166,29 @@ pub(super) async fn handle_tcp_client(
         false,
         record.quotas.max_bps,
     )?;
-    let lane_role = pipeline.lane_role();
-    let lane_id = lane_role.lane_id();
-    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
+    let (
+        vport,
+        RegisteredLane {
+            guard,
+            cancel_rx,
+            telemetry,
+            ..
+        },
+    ) = register_lane(
+        &fabric_tx,
+        record,
+        &mut pipeline,
+        LaneEndpoint {
+            cid,
+            ssrc,
+            carrier: ActiveCarrier::TcpTls,
+            remote_addr,
+            now_micros,
+        },
+    )
+    .await?;
 
-    let (active_sess, displaced, keep_companion) = {
-        let mut guard = sessions
-            .lock()
-            .map_err(|_| io::Error::other("session lock poisoned"))?;
-        let (sess, disp) = guard
-            .activate_lane(
-                peer_id,
-                lane_role,
-                cid,
-                ssrc,
-                ActiveCarrier::TcpTls,
-                HubLaneTransportChannel::for_negotiated(ActiveCarrier::TcpTls, negotiated.as_ref()),
-                remote_addr,
-                now_micros,
-            )
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let companion = guard.peer_lanes(peer_id).len() > 1;
-        (sess, disp, companion)
-    };
-    let cancel_rx = register_peer_cancel_lane(
-        &peer_cancels,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        &displaced,
-    );
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    register_peer_telemetry_lane(
-        &peer_telemetry,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        telemetry.clone(),
-        &displaced,
-    );
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let _ = fabric_tx
-        .send(FabricCommand::AttachClientLane {
-            record: Box::new(record),
-            lane_role,
-            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
-            keep_companion,
-            ready: ready_tx,
-        })
-        .await;
-    let _ = ready_rx.await;
-
-    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let raw_capsule_setup = if use_raw_capsule
         && let Some(demux) = tcp_capsule_demux
@@ -302,16 +270,7 @@ pub(super) async fn handle_tcp_client(
         .await;
     }
 
-    finish_server_lane_cleanup(
-        &sessions,
-        &peer_cancels,
-        &peer_telemetry,
-        &fabric_tx,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-    )
-    .await;
+    drop(guard);
     let _ = server_pub;
     Ok(())
 }
@@ -325,9 +284,6 @@ pub(super) async fn handle_quic_client(
     server_secret: Arc<Zeroizing<[u8; 32]>>,
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -449,60 +405,31 @@ pub(super) async fn handle_quic_client(
         false,
         record.quotas.max_bps,
     )?;
-    let lane_role = pipeline.lane_role();
-    let lane_id = lane_role.lane_id();
-    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
-
-    let (active_sess, displaced, keep_companion) = {
-        let mut guard = sessions
-            .lock()
-            .map_err(|_| io::Error::other("session lock poisoned"))?;
-        let (sess, disp) = guard
-            .activate_lane(
-                peer_id,
-                lane_role,
-                cid,
-                ssrc,
-                ActiveCarrier::Quic,
-                HubLaneTransportChannel::for_negotiated(ActiveCarrier::Quic, negotiated.as_ref()),
-                remote_addr,
-                now_micros,
-            )
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let companion = guard.peer_lanes(peer_id).len() > 1;
-        (sess, disp, companion)
-    };
-    let cancel_rx = register_peer_cancel_lane(
-        &peer_cancels,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        &displaced,
-    );
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    register_peer_telemetry_lane(
-        &peer_telemetry,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-        telemetry.clone(),
-        &displaced,
-    );
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let _ = fabric_tx
-        .send(FabricCommand::AttachClientLane {
-            record: Box::new(record),
-            lane_role,
-            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
-            keep_companion,
-            ready: ready_tx,
-        })
-        .await;
-    let _ = ready_rx.await;
+    let (
+        vport,
+        RegisteredLane {
+            guard,
+            cancel_rx,
+            telemetry,
+            ..
+        },
+    ) = register_lane(
+        &fabric_tx,
+        record,
+        &mut pipeline,
+        LaneEndpoint {
+            cid,
+            ssrc,
+            carrier: ActiveCarrier::Quic,
+            remote_addr,
+            now_micros,
+        },
+    )
+    .await?;
     write_framed(&mut control, &s_conf_buf[..fs.bytes]).await?;
 
     let (ctrl_r, ctrl_w) = control.into_split();
-    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     if negotiated.is_some_and(|n| n.use_quic_datagram) {
         session_runner::run_quic_datagram_session(
             ctrl_r,
@@ -535,16 +462,7 @@ pub(super) async fn handle_quic_client(
         .await;
     }
 
-    finish_server_lane_cleanup(
-        &sessions,
-        &peer_cancels,
-        &peer_telemetry,
-        &fabric_tx,
-        peer_id,
-        lane_id,
-        active_sess.generation,
-    )
-    .await;
+    drop(guard);
     Ok(())
 }
 
@@ -561,9 +479,6 @@ pub(super) async fn handle_https_client(
     server_secret: Arc<Zeroizing<[u8; 32]>>,
     registry: SharedRegistry,
     peer_psks: SharedPeerPsks,
-    sessions: Arc<Mutex<SessionTable>>,
-    peer_cancels: PeerCancelMap,
-    peer_telemetry: PeerTelemetryMap,
     fabric_tx: mpsc::Sender<FabricCommand>,
     handshake_timeout: Duration,
     shutdown: watch::Receiver<bool>,
@@ -685,59 +600,31 @@ pub(super) async fn handle_https_client(
         false,
         record.quotas.max_bps,
     )?;
-    let lane_role = pipeline.lane_role();
-    let lane_id = lane_role.lane_id();
-    let (vport, port_sender) = VirtualPort::for_peer(mode.packet_layer(), record.quotas)?;
-
-    let (active_sess, displaced, keep_companion) = {
-        let mut guard = sessions
-            .lock()
-            .map_err(|_| io::Error::other("session lock poisoned"))?;
-        let (sess, disp) = guard
-            .activate_lane(
-                peer_id,
-                lane_role,
-                cid,
-                ssrc,
-                ActiveCarrier::HttpsH2,
-                HubLaneTransportChannel::for_negotiated(
-                    ActiveCarrier::HttpsH2,
-                    negotiated.as_ref(),
-                ),
-                remote_addr,
-                now_micros,
-            )
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let companion = guard.peer_lanes(peer_id).len() > 1;
-        (sess, disp, companion)
-    };
-    let generation = active_sess.generation;
-    let cancel_rx =
-        register_peer_cancel_lane(&peer_cancels, peer_id, lane_id, generation, &displaced);
-    let telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &vport);
-    register_peer_telemetry_lane(
-        &peer_telemetry,
-        peer_id,
-        lane_id,
-        generation,
-        telemetry.clone(),
-        &displaced,
-    );
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let _ = fabric_tx
-        .send(FabricCommand::AttachClientLane {
-            record: Box::new(record),
-            lane_role,
-            port_sender: lane_role.carries_downlink_data().then_some(port_sender),
-            keep_companion,
-            ready: ready_tx,
-        })
-        .await;
-    let _ = ready_rx.await;
+    let (
+        vport,
+        RegisteredLane {
+            guard,
+            cancel_rx,
+            telemetry,
+            ..
+        },
+    ) = register_lane(
+        &fabric_tx,
+        record,
+        &mut pipeline,
+        LaneEndpoint {
+            cid,
+            ssrc,
+            carrier: ActiveCarrier::HttpsH2,
+            remote_addr,
+            now_micros,
+        },
+    )
+    .await?;
 
     write_framed(&mut h2_io, &s_conf_buf[..fs.bytes]).await?;
 
-    let deliver = vport.server_delivery(peer_id, fabric_tx.clone(), None);
+    let deliver = vport.server_delivery(guard.key, fabric_tx.clone(), None);
     let (reader, writer) = tokio::io::split(h2_io);
     session_runner::run_stream_session(
         reader,
@@ -753,15 +640,6 @@ pub(super) async fn handle_https_client(
     )
     .await;
 
-    finish_server_lane_cleanup(
-        &sessions,
-        &peer_cancels,
-        &peer_telemetry,
-        &fabric_tx,
-        peer_id,
-        lane_id,
-        generation,
-    )
-    .await;
+    drop(guard);
     Ok(())
 }

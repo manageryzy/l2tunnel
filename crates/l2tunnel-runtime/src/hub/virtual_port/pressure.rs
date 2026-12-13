@@ -1,4 +1,13 @@
 use super::*;
+use l2tunnel_hub::{HubLaneId, HubPeerId};
+
+fn source(id: u32) -> LaneKey {
+    LaneKey {
+        peer_id: HubPeerId(id),
+        lane_id: HubLaneId::PRIMARY,
+        generation: 1,
+    }
+}
 
 fn peer() -> io::Result<(VirtualPort, FabricPortSender)> {
     VirtualPort::for_peer(
@@ -49,8 +58,8 @@ fn saturated_peer_cannot_fill_the_shared_inbox() -> io::Result<()> {
     let (a, _) = peer()?;
     let (b, _) = peer()?;
     let (tx, mut rx) = mpsc::channel(32);
-    let alice = a.server_delivery(HubPeerId(1), tx.clone(), None);
-    let bob = b.server_delivery(HubPeerId(2), tx, None);
+    let alice = a.server_delivery(source(1), tx.clone(), None);
+    let bob = b.server_delivery(source(2), tx, None);
     for _ in 0..17 {
         alice(vec![1; 64]);
     }
@@ -61,7 +70,10 @@ fn saturated_peer_cannot_fill_the_shared_inbox() -> io::Result<()> {
         assert!(matches!(
             rx.try_recv(),
             Ok(FabricCommand::ClientPacket {
-                peer_id: HubPeerId(1),
+                source: LaneKey {
+                    peer_id: HubPeerId(1),
+                    ..
+                },
                 ..
             })
         ));
@@ -69,7 +81,10 @@ fn saturated_peer_cannot_fill_the_shared_inbox() -> io::Result<()> {
     assert!(matches!(
         rx.try_recv(),
         Ok(FabricCommand::ClientPacket {
-            peer_id: HubPeerId(2),
+            source: LaneKey {
+                peer_id: HubPeerId(2),
+                ..
+            },
             ..
         })
     ));
@@ -132,8 +147,8 @@ fn paired_counters_follow_the_active_halves() -> io::Result<()> {
 fn rejected_and_cancelled_commands_refund_both_credits() -> io::Result<()> {
     let (port, sender) = peer()?;
     let (tx, mut rx) = mpsc::channel(1);
-    let receive = port.server_delivery(HubPeerId(1), tx.clone(), None);
-    let other = port.server_delivery(HubPeerId(1), tx, None);
+    let receive = port.server_delivery(source(1), tx.clone(), None);
+    let other = port.server_delivery(source(1), tx, None);
     receive(vec![1]);
     for _ in 0..20 {
         other(vec![2; 4095]);
@@ -161,7 +176,7 @@ fn meters_count_only_admitted_payload_and_do_not_accumulate_on_read() -> io::Res
     let (port, _) = peer()?;
     let _telemetry = SharedPeerTelemetry::for_port(&mut pipeline, &port);
     let (tx, mut rx) = mpsc::channel(1);
-    let receive = port.server_delivery(HubPeerId(1), tx, None);
+    let receive = port.server_delivery(source(1), tx, None);
     receive(vec![1; 4096]);
     receive(vec![2]);
     let first = pipeline.metrics();

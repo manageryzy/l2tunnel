@@ -9,11 +9,11 @@ mod client_operations;
 mod peer_registry;
 mod server;
 pub use client_operations::PartialLaneUpdate;
-pub(crate) use peer_registry::{
-    PeerCancelMap, PeerTelemetryMap, SharedAllowlist, SharedPeerPsks, SharedRegistry,
-    finish_server_lane_cleanup, register_peer_cancel_lane, register_peer_telemetry_lane,
+use peer_registry::{
+    LaneEndpoint, LaneGuard, LaneKey, LaneRegistry, RegisteredLane, rebuild_allowlist,
+    register_lane,
 };
-use peer_registry::{cancel_peer, rebuild_allowlist};
+pub(crate) use peer_registry::{SharedAllowlist, SharedPeerPsks, SharedRegistry};
 pub use server::HubServer;
 
 /// Pluggable L2/VXLAN/L3 server data-plane fabric.
@@ -568,21 +568,14 @@ pub struct HubServerConfig {
 }
 
 pub(crate) enum FabricCommand {
-    AttachClientLane {
-        record: Box<PeerRecord>,
-        lane_role: HubLaneRole,
-        port_sender: Option<FabricPortSender>,
-        keep_companion: bool,
-        ready: tokio::sync::oneshot::Sender<()>,
-    },
-    DetachClientDownlink {
+    AttachClientLane(Box<peer_registry::LaneRequest>),
+    FinishLane(LaneKey),
+    Kick {
         peer_id: HubPeerId,
-    },
-    DetachClient {
-        peer_id: HubPeerId,
+        reply: tokio::sync::oneshot::Sender<io::Result<bool>>,
     },
     ClientPacket {
-        peer_id: HubPeerId,
+        source: LaneKey,
         packet: virtual_port::QueuedPacket,
         _slot: tokio::sync::OwnedSemaphorePermit,
     },
@@ -592,7 +585,9 @@ pub(crate) enum FabricCommand {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     Snapshot {
-        reply: tokio::sync::oneshot::Sender<FabricStatsSnapshot>,
+        reply: tokio::sync::oneshot::Sender<
+            io::Result<(FabricStatsSnapshot, peer_registry::LaneSnapshot)>,
+        >,
     },
 }
 
