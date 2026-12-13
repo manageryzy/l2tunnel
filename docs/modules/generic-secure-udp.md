@@ -497,7 +497,7 @@ storage. Existing hash fields/order, Profile calls, defaults and v1/v2 bytes sta
 ## Fixed runtime byte buffers v0
 
 Shared byte backing is a real preparation dependency, distinct from engine
-and logical message retention. Add private `transport_buffers.rs` with checked
+and logical message retention. Add private `transport/buffers.rs` with checked
 fallible constructors and exact retained-layout observation:
 
 ```rust
@@ -561,7 +561,7 @@ construction peak. That broader admission requirement remains open.
 
 The [source-pinned selected-driver draft](../../work/generic-driver-20261114/selected-driver-integration-v0.md)
 identifies actual consumers and authority/borrow constraints. The next additive
-refactor introduces private `transport_owner.rs`:
+refactor introduces private `transport/owner.rs`:
 
 ```rust
 struct Legacy { engine: records::Engine, coordinator: policy::Coordinator }

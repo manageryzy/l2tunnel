@@ -93,13 +93,13 @@ separate runtime retirement obligations. Local counts, RecordId+1 and publicatio
 do not manufacture those proofs.
 
 Each engine permits one pending native packet. The [Common device
-path](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs)
+path](../../crates/l2tunnel-runtime/src/secure_udp/transport/common_native.rs)
 can refill a channel and complete multiple writes within a single bounded
 turn. Each scan consumes part of the grant, even if it produces no packet.
 An accepted packet commits its own token before the next refill. WouldBlock
 clears writable readiness. Transient errors retain the packet and arm a
 1 ms retry under the original deadlines. The [batch and fault
-tests](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native_batch_tests.rs)
+tests](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/native_batch.rs)
 cover these cases with Unix sockets. Concurrent physical device qualification,
 the parent resource requirements and the 80 Mbit/s gate remain open.
 

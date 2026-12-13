@@ -6,16 +6,11 @@ use l2tunnel::record_configuration::Configuration as C;
 use l2tunnel::{record_bank::storage, record_engine as engine};
 use std::sync::Arc;
 
-#[path = "transport_compact_arq_trace.rs"]
 pub(super) mod compact_arq_trace;
-#[path = "transport_common_managed.rs"]
 mod managed;
-#[path = "transport_common_provision.rs"]
 mod provision;
 #[cfg(unix)]
-#[path = "transport_common_proxy.rs"]
 mod proxy_records;
-#[path = "transport_wire_metrics.rs"]
 pub(super) mod wire_metrics;
 pub use managed::run_common_on_carrier;
 #[cfg(unix)]
@@ -23,10 +18,8 @@ pub(crate) use proxy_records::{
     run_common_proxy_records, run_common_proxy_records_on_maintained,
     run_common_proxy_records_on_raw,
 };
-#[path = "transport_common_raw.rs"]
 mod raw;
 pub use raw::run_common_on_raw;
-#[path = "transport_common_maintained.rs"]
 mod maintained;
 pub use maintained::run_common_on_maintained;
 
@@ -1583,5 +1576,4 @@ impl Runtime {
 }
 
 #[cfg(test)]
-#[path = "transport_common_command_tests.rs"]
 mod command_tests;

@@ -106,7 +106,7 @@ native packets.
   offers a new pair, at most 8 times. An offer unanswered for 3 s fails the
   test. Either side sends End when the test is over.
 - **Runtime test port** (`l2tunnel-runtime`,
-  [transport_tunnel_tests.rs](../../crates/l2tunnel-runtime/src/secure_udp/transport_tunnel_tests.rs)),
+  [transport/tunnel_tests.rs](../../crates/l2tunnel-runtime/src/secure_udp/transport/tunnel_tests.rs)),
   one per Common session loop:
   - outgoing test packets are admitted through the same bank entry as
     device reads (`enqueue_borrowed`, or `ingest_borrowed_at` for
@@ -192,7 +192,7 @@ echoes separately from Common TCP samples and ICMP loss.
 ## Tasks
 
 - [x] [TT-01] Pure endpoint crate: smoltcp tester and responder on internal addresses, test wire, bounds; unit-tested back to back with loss. Evidence: [crate](../../crates/l2tunnel-tunnel-test/src/lib.rs), [back-to-back tests](../../crates/l2tunnel-tunnel-test/src/tests.rs) (`cargo test -p l2tunnel-tunnel-test`: 6 passed on 2026-11-24, simulated 120 Mbit/s link measured within bounds for upload and download, 2% loss, 20 ms ping round trips, total loss, no responder, cancel, bad headers and garbage packets); Clippy clean.
-- [x] [TT-02] Pre-test address exchange on the control channel and runtime test port through native admission (owner decisions 6 and 7 replaced the framing flag). Evidence: [port](../../crates/l2tunnel-runtime/src/secure_udp/transport_tunnel_tests.rs) and its [back-to-back tests](../../crates/l2tunnel-runtime/src/secure_udp/transport_tunnel_tests_tests.rs) (`cargo test -p l2tunnel-runtime --lib tunnel_tests`: 4 passed on 2026-11-24: speed and ping complete on negotiated addresses, a pair the peer uses is refused and replaced, an unanswered offer times out, cancel, session end, TAP refusal, malformed control ignored), [control grammar](../../crates/l2tunnel-tunnel-test/src/control.rs) and [addresses](../../crates/l2tunnel-tunnel-test/src/addresses.rs) (`cargo test -p l2tunnel-tunnel-test`: 9 passed), `cargo test -p l2tunnel-management`: 146 passed; Clippy clean.
+- [x] [TT-02] Pre-test address exchange on the control channel and runtime test port through native admission (owner decisions 6 and 7 replaced the framing flag). Evidence: [port](../../crates/l2tunnel-runtime/src/secure_udp/transport/tunnel_tests.rs) and its [back-to-back tests](../../crates/l2tunnel-runtime/src/secure_udp/transport/tunnel_tests/tests.rs) (`cargo test -p l2tunnel-runtime --lib tunnel_tests`: 4 passed on 2026-11-24: speed and ping complete on negotiated addresses, a pair the peer uses is refused and replaced, an unanswered offer times out, cancel, session end, TAP refusal, malformed control ignored), [control grammar](../../crates/l2tunnel-tunnel-test/src/control.rs) and [addresses](../../crates/l2tunnel-tunnel-test/src/addresses.rs) (`cargo test -p l2tunnel-tunnel-test`: 9 passed), `cargo test -p l2tunnel-management`: 146 passed; Clippy clean.
 - [x] [TT-03] Local API `test_start`/`test_get`/`test_cancel`, capability `tests`, CLI `l2tunnelctl test`, fake-service parity. Evidence: [API types](../../crates/l2tunnel-client-core/src/local/tunnel_test.rs), [CLI](../../crates/l2tunnel-client-core/src/cli_groups_test.rs), [real-service handler and idle/validation refusal tests](../../crates/l2tunnel-client-core/src/service/tunnel_tests_local.rs), [live Common Unix-socket refusal/cancel tests](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs) (`version5_unix_socket_drives_real_common_connect_events_and_test_refusals`), and [fake-service CLI tests](../../tools/test_fake_local_service.py).
 - [x] [TT-04] GUI panel on the Connection page. Evidence: [test panel](../../crates/l2tunnel-desktop-ui/src/test_panel.rs) (`cargo test --locked -p l2tunnel-desktop-ui`: 33 passed, including `test_panel::tests::form_builds_valid_requests_and_summaries_read_as_words`), wired to the TT-03 local API and qualified end-to-end under TT-05.
 - [x] [TT-05] Real run through a connected session. Evidence: [service tunnel tests](../../crates/l2tunnel-client-core/src/service/tunnel_tests_local.rs), unprivileged loopback service test (`tunnel_tests_cross_the_real_session_and_never_reach_a_device`), and isolated-namespace real-TUN `l2tunneld` + `l2tunnelctl` receipt `work/quick-close-20261125/receipt.json` (at 250 Mbit/s budget: ping `5/5` at `3.94/4.93/6.43 ms`, upload `239.76 Mbit/s`, download `239.07 Mbit/s` over 2 streams, and zero test packets leaked to kernel `tun0`).
@@ -221,8 +221,8 @@ after a test ended were no longer captured and went to the TUN device. Each
 end now keeps discarding packets for an ended test's address for 10 s
 (`LINGER`, at most 4 ended addresses), on the tester and the responder side;
 after that nothing is captured, as before. Evidence:
-[port](../../crates/l2tunnel-runtime/src/secure_udp/transport_tunnel_tests.rs)
-and [unit test](../../crates/l2tunnel-runtime/src/secure_udp/transport_tunnel_tests_tests.rs)
+[port](../../crates/l2tunnel-runtime/src/secure_udp/transport/tunnel_tests.rs)
+and [unit test](../../crates/l2tunnel-runtime/src/secure_udp/transport/tunnel_tests/tests.rs)
 (late packets discarded on both ends, passed through after the linger);
 `RUST_MIN_STACK=4194304 cargo test -p l2tunnel-client-core --lib` three
 clean runs after the fix.

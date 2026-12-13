@@ -4,7 +4,6 @@ use crate::buffer_metrics::{Reason, Site};
 use l2tunnel::{record_bank, record_configuration as configuration, record_engine as engine};
 use l2tunnel_reliable::OutboundBudget;
 
-#[path = "transport_common_serializer.rs"]
 mod serializer;
 pub(super) use serializer::{SerializerEstimate, SerializerPlan};
 

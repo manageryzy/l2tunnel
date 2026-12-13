@@ -1314,5 +1314,4 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-#[path = "transport_carrier_switch_state_tests.rs"]
 mod state_tests;

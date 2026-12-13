@@ -843,7 +843,6 @@ async fn actual_common_swift_buffers_preserve_channels_and_terminal_sampling() -
     Ok(())
 }
 
-#[path = "transport_common_swift_acceptance_tests.rs"]
 mod swift_acceptance;
 
 #[tokio::test]

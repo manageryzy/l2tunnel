@@ -475,5 +475,4 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "transport_common_engines_tests.rs"]
 pub(super) mod tests;

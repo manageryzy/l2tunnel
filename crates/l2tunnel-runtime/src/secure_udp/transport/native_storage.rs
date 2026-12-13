@@ -110,5 +110,4 @@ impl<T> Lease<'_, T> {
 }
 
 #[cfg(test)]
-#[path = "transport_native_tests.rs"]
 mod tests;

@@ -261,8 +261,8 @@ starting behavior. Changes below have narrower evidence than the parent gates.
   features disabled. Only the selected edge changed in each resolution.
   Runtime no longer imports Active, UDP or Datagram directly. Client Core
   dropped UDP and Datagram. Device, MUX and Recovery dropped Core.
-  Removed three stale dead-code exemptions from the [Common engine bank](../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs).
-  The [transaction owner](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+  Removed three stale dead-code exemptions from the [Common engine bank](../crates/l2tunnel-runtime/src/secure_udp/transport/common_engines.rs).
+  The [transaction owner](../crates/l2tunnel-runtime/src/secure_udp/transport/transactions.rs)
   still uses the methods. No public library, URI reader or profile was retired.
 
 * Phase 6, FIX-07 documentation. [Implementation status](implementation-status.md#common-p2p-and-hub-v2-migration)
@@ -998,7 +998,7 @@ python3 tools/benchmark_protocol_matrix.py \
 #### Common transaction ownership, 2026-12-13
 
 Phase 6, FIX-07 / CTS-02 / CTS-03 / MBS-05. The private family, backend
-and reservation traits had one implementation each. [CommonState](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+and reservation traits had one implementation each. [CommonState](../crates/l2tunnel-runtime/src/secure_udp/transport/transactions.rs)
 now owns the concrete Bank and typed Peer directly. The public leased Peer,
 complete catalog and envelope checks, stage ordering and Hub adapter remain
 unchanged. Runtime tests for `common_engines::` and `transactions::` passed
@@ -1009,7 +1009,7 @@ The parent lifecycle and native gates remain open.
 
 #### Common storage admission, 2026-12-13
 
-Phase 6, FIX-07 / MBS-05 / CTS-02. [EngineSettings and BankPlan](../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs)
+Phase 6, FIX-07 / MBS-05 / CTS-02. [EngineSettings and BankPlan](../crates/l2tunnel-runtime/src/secure_udp/transport/common_engines.rs)
 replace the private constructor chains. Catalog sizing requests the original
 non-diagnostic baseline. Admission freezes the selected settings and actual
 inventory once. Construction consumes that inventory and preparations reuse
@@ -1042,7 +1042,7 @@ write path exposed an independent transient-error handling issue.
 #### Common native write failure, 2026-12-13
 
 Phase 6 follow-up, FIX-07 / CTS-02 / MBS-05. At `e41fbb0` the new
-[device fault case](../crates/l2tunnel-runtime/src/secure_udp/transport_common_native_batch_tests.rs)
+[device fault case](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/native_batch.rs)
 failed on the first Interrupted write. The transport converted the error
 to success, which let the driver commit a pending Bank token. Four control
 cases passed. The fixed driver retains the original bytes, age, deadline,
@@ -1060,7 +1060,7 @@ throughput qualification remain open.
 
 #### Common device module, 2026-12-13
 
-Phases 4 and 6, FIX-07 / MBS-05. [Native admission and completion](../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs)
+Phases 4 and 6, FIX-07 / MBS-05. [Native admission and completion](../crates/l2tunnel-runtime/src/secure_udp/transport/common_native.rs)
 now own the original queue, readiness handling, scan and write grants
 together. Removed three forwarding methods and the redundant queue space
 accessor. Direct and ACK-coalesced reads share device accounting while
@@ -1119,7 +1119,7 @@ mixed-version qualification before a live adapter change.
 #### Common driver fallbacks, 2026-12-13
 
 Phase 6, FIX-07 / CTS-02. At `50e2071` three new
-[reentry cases](../crates/l2tunnel-runtime/src/secure_udp/transport_common_tests.rs)
+[reentry cases](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected.rs)
 failed with the runtime deliberately borrowed. A second input transfer could
 allocate fresh buffers, control service could skip transaction progress and
 UDP could count a send attempt using a different clock. These are forced
@@ -1138,7 +1138,7 @@ Runtime Clippy passed with all targets and features and warnings denied.
 
 Phase 3, FIX-12 / CL-38. Before driver startup the command receiver already
 exists but its meter, rate and carrier ports do not. At `1e58b59` both new
-[handle tests](../crates/l2tunnel-runtime/src/secure_udp/transport_common_command_tests.rs)
+[handle tests](../crates/l2tunnel-runtime/src/secure_udp/transport/common/command_tests.rs)
 failed. Dropping the receiver could strand queued calls and leave the
 producer accepting new calls. Its destructor now closes all three services
 even if setup never reaches port installation. The installed port close
@@ -1149,7 +1149,7 @@ all-target all-feature Clippy passed with warnings denied.
 #### One bounded request per Common service, 2026-12-13
 
 Phases 3 and 4, FIX-12 / FIX-07. Meter reads, rate updates and carrier
-switches use separate instances of the same [command slot](../crates/l2tunnel-runtime/src/secure_udp/transport_command_slot.rs).
+switches use separate instances of the same [command slot](../crates/l2tunnel-runtime/src/secure_udp/transport/command_slot.rs).
 Each keeps a single queued or in-flight reply, its own nonzero wrapping
 sequence, typed Busy and Closed results and an idempotent close. Waiter
 cancellation cannot release work already admitted. Validation, wire
@@ -1164,7 +1164,7 @@ all-feature Clippy passed with warnings denied.
 #### Common control receiver and dispatch, 2026-12-13
 
 Phases 3 and 6, FIX-12 / CL-38. The loop now selects the optional
-[Common command receiver](../crates/l2tunnel-runtime/src/secure_udp/transport_common.rs)
+[Common command receiver](../crates/l2tunnel-runtime/src/secure_udp/transport/common.rs)
 directly. Removed two single-case enums. The sender and receiver share
 named service handles. Device MTU and UDP protection hooks remain specific
 to the receiver. One wake causes the loop to check all services. A full
@@ -1179,13 +1179,13 @@ Windows GNU x86-64 and Android arm64 Rust checks passed.
 #### Common meter and rate reply custody, 2026-12-13
 
 Phases 1 and 4, FIX-05 / FIX-07 / MCSR-09 / LT-06. At `198b3c7` all
-seven new [reply cases](../crates/l2tunnel-runtime/src/secure_udp/transport_common_control_reply_tests.rs)
+seven new [reply cases](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/control_replies.rs)
 failed and five controls passed. Direct profile dispatch in a local Common
 fixture reproduced replies completing before Control admission, expiry
 losing to a reply at the original cap, bad status codes changing the
 budget, and applying another change without space for its ACK.
 
-[Shared profile exchange](../crates/l2tunnel-runtime/src/secure_udp/transport_profile_exchange.rs)
+[Shared profile exchange](../crates/l2tunnel-runtime/src/secure_udp/transport/profile_exchange.rs)
 retains each service's encoded request, expected fields, original deadline,
 submission flag and bounded FIFO. Both paths check expiry before dispatch.
 Only an admitted, matching request can complete. Rate responses must echo
@@ -1198,7 +1198,7 @@ does not guarantee paired atomic application if the ACK is lost.
 #### Common UDP switch evidence, 2026-12-13
 
 Phases 1 and 4, DGUI-14 / FIX-05 / FIX-07. On the pre-fix driver at
-`78a04f0`, all six new [socket and dispatch cases](../crates/l2tunnel-runtime/src/secure_udp/transport_carrier_switch_state_tests.rs)
+`78a04f0`, all six new [socket and dispatch cases](../crates/l2tunnel-runtime/src/secure_udp/transport/carrier_switch/state_tests.rs)
 failed and both existing controls passed. The first debug run exhausted
 the test stack. An 8 MiB rerun isolated the assertions and boxing the
 nested test setup restored the default stack.
@@ -1362,6 +1362,23 @@ sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a9 \
 python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-service10
 ```
+
+#### Common transport source layout, 2026-12-13
+
+Phase 4, FIX-07. The [transport module](../crates/l2tunnel-runtime/src/secure_udp/transport.rs)
+now uses the Rust module tree for 92 files. The separate envelope fixture
+retains its path and existing edits. The TCP golden is resolved from the
+runtime manifest. The dated review still names the original source paths.
+
+Against `87489c0`, removing path attributes and normalizing the single
+fixture lookup and its indentation gave byte-identical bodies. The two
+lookups resolved to the same file. All 76 checked transport links in the
+edited guides resolved. The Linux all-feature runtime inventory matched
+all 544 names before and after. The 190 `secure_udp::transport` tests
+passed under `cargo test --offline --locked -p l2tunnel-runtime --all-features --lib`
+with the optimized serial settings above. Local receipts are
+`paths11.tsv`, `comparison11.log` and `test-layout11.log` under
+`work/common-hub-migration-20261213/`.
 
 ## Handoff status
 

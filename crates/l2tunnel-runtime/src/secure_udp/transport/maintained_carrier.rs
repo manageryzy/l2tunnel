@@ -441,5 +441,4 @@ fn buffer(size: usize) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[path = "transport_maintained_ticket_tests.rs"]
 mod ticket_tests;

@@ -172,7 +172,7 @@ largest; `CommonTransactionContract::resolve` refuses anything else).
   tunes each Swift direction separately, so a plan whose directions differ
   in channels or timers keeps them (before, the forward settings were
   copied into the reverse direction).
-  Evidence: [hot-switch test](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_live_tuning_tests.rs)
+  Evidence: [hot-switch test](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/live_tuning.rs)
   (`generated_catalog_switches_fec_inner_size_and_path_size_live`: a
   generated 8-entry catalog over real protected original UDP and native
   devices; a 900-byte packet is delivered at inner size 1024 in both
@@ -198,7 +198,7 @@ largest; `CommonTransactionContract::resolve` refuses anything else).
   plus every combination of the choices around its initial entry, at most
   64 entries. The hot-switch test above now runs the real flow: base-plan
   contracts, then `with_live_catalog`, asserting H0 is unchanged
-  ([tests](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_live_tuning_tests.rs),
+  ([tests](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/live_tuning.rs),
   `live_catalog_keeps_the_base_identity_and_its_initial_entry`).
   Connect flow (2026-11-24): `secure_udp::live_tuning::proposal` (client)
   and `judge` (server) in client-core. The judge decodes the proposal,
@@ -243,7 +243,7 @@ largest; `CommonTransactionContract::resolve` refuses anything else).
   24; Clippy `--no-deps` and rustdoc clean. One unrelated intermittent
   failure seen once under load: `retained_tls_full_measured_proxy_preserves_tcp_and_retirement`
   (teardown reported ConnectionReset instead of Closed).
-- [x] [LT-04] Device MTU ordering on MTU switches (lower before, raise after, restore on disconnect), including preexisting devices. Evidence: [runtime gate](../../crates/l2tunnel-runtime/src/secure_udp/transport_device_mtu.rs) and its [unit test](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_live_tuning_tests.rs) (`device_mtu_is_lowered_before_a_switch_down_and_raised_after_a_switch_up`), [service setter](../../crates/l2tunnel-client-core/src/service/device_mtu.rs) and [test](../../crates/l2tunnel-client-core/src/service/device_mtu_tests.rs), the [service end-to-end test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs) (`tuned_device_mtu_is_lowered_on_both_ends_before_the_switch_and_restored_after`), 2026-11-24.
+- [x] [LT-04] Device MTU ordering on MTU switches (lower before, raise after, restore on disconnect), including preexisting devices. Evidence: [runtime gate](../../crates/l2tunnel-runtime/src/secure_udp/transport/device_mtu.rs) and its [unit test](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/live_tuning.rs) (`device_mtu_is_lowered_before_a_switch_down_and_raised_after_a_switch_up`), [service setter](../../crates/l2tunnel-client-core/src/service/device_mtu.rs) and [test](../../crates/l2tunnel-client-core/src/service/device_mtu_tests.rs), the [service end-to-end test](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction.rs) (`tuned_device_mtu_is_lowered_on_both_ends_before_the_switch_and_restored_after`), 2026-11-24.
   Design (decision 9): the service gives a live-tuned session a setter for
   its device (`Attachment::with_device_mtu`; the Linux CLI attaches
   `service::device_mtu::LinuxDevice`, rtnetlink on the `--device` name).

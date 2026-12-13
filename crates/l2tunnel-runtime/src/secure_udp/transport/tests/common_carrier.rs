@@ -369,5 +369,4 @@ async fn run_initial_case(selection: Option<record::compact::Selection>) -> Resu
     Ok(())
 }
 
-#[path = "transport_common_carrier_research_tests.rs"]
 mod research;

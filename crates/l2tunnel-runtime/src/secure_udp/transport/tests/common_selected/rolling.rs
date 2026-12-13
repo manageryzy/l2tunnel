@@ -1,14 +1,11 @@
 //! Actual bounded rolling service and physical output custody in the common loop.
 use super::*;
-#[path = "transport_common_maintained_tests.rs"]
 mod maintained;
 use l2tunnel::{
     codec, fec::rolling, record_configuration as c, record_engine as engine, rolling_records,
 };
 
-#[path = "transport_common_clock_tests.rs"]
 mod clock;
-#[path = "transport_common_repair_extent_tests.rs"]
 mod repair_extent;
 
 fn work() -> rolling::WorkBudget {
@@ -402,19 +399,14 @@ fn actual_rolling_late_whole_write_records_physical_fact_and_retires_original_to
         })
 }
 
-#[path = "transport_common_rolling_copy_tests.rs"]
 mod source_copies;
 
-#[path = "transport_common_rolling_silent_tail_tests.rs"]
 mod silent_tail;
 
-#[path = "transport_common_raw_tests.rs"]
 mod raw_common;
 
-#[path = "transport_common_fragment_tests.rs"]
 mod fragments;
 
-#[path = "transport_common_research_tests.rs"]
 mod research_common;
 
 #[test]

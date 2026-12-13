@@ -787,8 +787,6 @@ async fn exercise_established_raw(half: bool, pair: OriginalPair) -> Result {
     Ok(())
 }
 
-#[path = "transport_common_raw_selected_tests.rs"]
 mod selected;
 
-#[path = "transport_common_raw_frame_tests.rs"]
 mod frame_replacement;

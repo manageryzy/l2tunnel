@@ -3215,8 +3215,8 @@ same connection, and each endpoint emits one UDP send-yield ledger.
 Older traces used the start tick of that service turn. A bidirectional UDP
 fixture checks both native packet digests and the identities committed after
 device writes. The earlier Linux measurements above used one direction per
-run. [Runtime observer](../../crates/l2tunnel-runtime/src/secure_udp/transport_reverse_trace.rs)
-and [UDP fixture](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_clock_tests.rs).
+run. [Runtime observer](../../crates/l2tunnel-runtime/src/secure_udp/transport/reverse_trace.rs)
+and [UDP fixture](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/rolling/clock.rs).
 
 ### Negotiated reverse Packed ACK compression
 
@@ -3553,7 +3553,7 @@ deliver an already-solved unit. In the 12-source protocol example, source
 Ordered handoff still advanced to source 12 and each native payload was
 delivered exactly once.
 [Ordered handoff regression](../../crates/l2tunnel/src/rolling_records/targeted_scheduling_tests.rs)
-and [UDP pressure regression](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_targeted_tests.rs).
+and [UDP pressure regression](../../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/rolling/silent_tail/targeted.rs).
 
 | Linux one-flow sample | Steady Mbit/s | Write-to-read P99 ms | Steady TCP repeats | B recovery FIFO refusals (whole flow) | B UDP socket drops | B WAN-to-authenticated-open P99 ms (steady) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

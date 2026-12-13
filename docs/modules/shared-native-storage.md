@@ -127,7 +127,7 @@ original physical/control custody. Totals alone never authorize retirement.
 
 ## Runtime compatibility and incomplete shared envelope
 
-`secure_udp/transport_native.rs` is a private thin adapter over this same
+`secure_udp/transport/native_storage.rs` is a private thin adapter over this same
 owner, preserving existing Queue/Plan/Lease call signatures, fixed FIFO/batch
 behavior and counters. Context-specific conversion preserves constructor
 InvalidInput, allocator OutOfMemory and completion-accounting InvalidData errors.

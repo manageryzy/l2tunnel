@@ -9,7 +9,6 @@ use std::{
 
 use crate::secure_udp::SendBoundary;
 
-#[path = "transport_native_metrics.rs"]
 mod native;
 
 static NEXT_OBSERVER: AtomicU64 = AtomicU64::new(1);

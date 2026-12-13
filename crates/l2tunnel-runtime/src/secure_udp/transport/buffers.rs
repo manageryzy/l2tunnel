@@ -213,5 +213,4 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "transport_buffers_tests.rs"]
 mod tests;

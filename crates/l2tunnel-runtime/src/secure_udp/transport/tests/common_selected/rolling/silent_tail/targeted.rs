@@ -2,11 +2,14 @@
 use super::*;
 
 fn tcp_golden(name: &str) -> Result<Vec<u8>> {
-    let fields = include_str!("../../../l2tunnel-codec/tests/data/tcp-header-goldens.tsv")
-        .lines()
-        .map(|line| line.split('\t').collect::<Vec<_>>())
-        .find(|row| row.first() == Some(&"tcp_timestamp") && row.get(1) == Some(&name))
-        .ok_or("TCP golden absent")?;
+    let fields = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../l2tunnel-codec/tests/data/tcp-header-goldens.tsv"
+    ))
+    .lines()
+    .map(|line| line.split('\t').collect::<Vec<_>>())
+    .find(|row| row.first() == Some(&"tcp_timestamp") && row.get(1) == Some(&name))
+    .ok_or("TCP golden absent")?;
     fields[3]
         .as_bytes()
         .chunks_exact(2)

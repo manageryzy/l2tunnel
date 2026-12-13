@@ -6,7 +6,7 @@ redefinition of SW-11. All carrier, profile, lifecycle and platform gates remain
 
 ## Private runtime boundary
 
-Add `secure_udp/transport_native.rs`, selected by the existing transport parent.
+Add `secure_udp/transport/native_storage.rs`, selected by the existing transport parent.
 `Queue<T>` owns a fully reserved ready FIFO and free-buffer stack, with exactly
 `pending_packets` payload vectors, each reserved to `max_native`. The generic T
 is fixed metadata (the real parent uses authenticated NativeOrigin and ordered

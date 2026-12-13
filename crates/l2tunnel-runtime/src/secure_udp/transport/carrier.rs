@@ -1270,7 +1270,6 @@ impl Driver {
 }
 
 #[cfg(test)]
-#[path = "transport_carrier_tests.rs"]
 mod tests;
 
 impl Driver {

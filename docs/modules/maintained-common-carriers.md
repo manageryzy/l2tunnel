@@ -347,8 +347,8 @@ The principal implementation seams are:
   policy, actual lane evidence and common maintained-owner custody.
 - `secure_udp/establish_maintained.rs` and `member_maintained.rs`: reuse of the
   existing initial-only Noise/member protocols and original tail owners.
-- `secure_udp/transport_maintained_contract.rs`,
-  `transport_maintained_carrier.rs` and `transport_common_maintained.rs`: complete
+- `secure_udp/transport/common_contract/maintained.rs`,
+  `transport/maintained_carrier.rs` and `transport/common/maintained.rs`: complete
   catalog admission and installation into the existing Common runtime.
 
 The [focused retained-TLS receipt](../../work/maintained-compact-20261117/tls-adapter-results.json)

@@ -1,10 +1,8 @@
 //! Current Common native/device and original-carrier fixtures, without privileges.
 
-#[path = "transport_common_carrier_tests.rs"]
 mod common_carrier;
-#[path = "transport_common_tests.rs"]
 pub(super) mod common_selected;
-#[path = "transport_envelope_tests.rs"]
+#[path = "../transport_envelope_tests.rs"]
 mod envelope;
 
 use super::*;

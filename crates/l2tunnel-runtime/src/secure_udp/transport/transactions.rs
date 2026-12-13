@@ -1305,5 +1305,4 @@ fn unreachable_result<T>() -> io::Result<T> {
 }
 
 #[cfg(test)]
-#[path = "transport_transaction_common_tests.rs"]
 mod common_tests;

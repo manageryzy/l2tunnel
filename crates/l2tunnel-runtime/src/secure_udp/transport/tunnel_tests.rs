@@ -779,7 +779,6 @@ fn ipv4_destination(packet: &[u8]) -> Option<Ipv4Addr> {
 }
 
 #[cfg(test)]
-#[path = "transport_tunnel_tests_tests.rs"]
 mod tests;
 
 // The session loop's side: install the port, run it each turn, carry its

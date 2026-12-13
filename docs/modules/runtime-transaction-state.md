@@ -22,7 +22,7 @@ Apply its bounded work/output,
 real borrowed proofs, terminal custody and immutable cap rules with these exact
 integration refinements before production edits:
 
-- `secure_udp/transport_transaction.rs` is private to the existing transport.
+- `secure_udp/transport/transactions.rs` is private to the existing transport.
   It owns the actual `transport_engines::Bank`, one actual Peer and the draft's
   bounded custody. Owner remains borrowed from the existing parent.
 - State::new takes the draft's eight arguments plus an actual Bank as its final

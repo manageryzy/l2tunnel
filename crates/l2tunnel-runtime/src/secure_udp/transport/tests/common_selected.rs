@@ -1071,45 +1071,31 @@ fn common_original_operation_cap_guards_physical_write_and_preserves_late_succes
         })
 }
 
-#[path = "transport_common_credit_tests.rs"]
 mod credit;
-#[path = "transport_common_feedback_tests.rs"]
 mod feedback;
 
-#[path = "transport_common_rolling_tests.rs"]
 mod rolling;
 
-#[path = "transport_common_recovery_tests.rs"]
 mod recovery;
 
-#[path = "transport_common_recovery_wake_tests.rs"]
 mod recovery_wake;
 
-#[path = "transport_common_ip_tests.rs"]
 mod ip_headers;
 
-#[path = "transport_common_compact_tests.rs"]
 mod compact;
 
-#[path = "transport_common_feedback_input_tests.rs"]
 mod compact_feedback_input;
 
-#[path = "transport_common_ingress_tests.rs"]
 mod ack_ingress;
 
-#[path = "transport_common_connection_tests.rs"]
 mod connections;
 
-#[path = "transport_common_proxy_guard_tests.rs"]
 mod proxy_guards;
 
-#[path = "transport_common_wire_tests.rs"]
 mod compact_wire;
 
-#[path = "transport_common_native_window_tests.rs"]
 mod native_window;
 
-#[path = "transport_common_native_batch_tests.rs"]
 mod native_batch;
 
 #[test]
@@ -1127,7 +1113,6 @@ fn current_common_scope_matches_canonical_digest_without_allocating_encoder() ->
     Ok(())
 }
 
-#[path = "transport_common_live_tuning_tests.rs"]
 mod live_tuning;
 
 #[tokio::test]
@@ -1207,7 +1192,6 @@ async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Resu
     Ok(())
 }
 
-#[path = "transport_common_control_reply_tests.rs"]
 mod control_replies;
 
 pub(in crate::secure_udp::transport) async fn switch_pair(

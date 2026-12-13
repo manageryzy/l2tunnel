@@ -338,7 +338,7 @@ the chosen driver artifact and terms before packaging.
   `FdBrokerServer` (`clients/android`) verifies `peerCredentials.uid == myUid()`,
   handles `M`/`P`/`T`/`R`, closes both the received raw `FileDescriptor` and wrapped
   `ParcelFileDescriptor` in `finally`, and `l2tunnel-runtime`
-  (`transport_carrier_switch.rs`) invokes `udp_socket_protector` on every standby UDP
+  (`transport/carrier_switch.rs`) invokes `udp_socket_protector` on every standby UDP
   socket opened during make-before-break live carrier switching before
   `connect()`/`try_send()` (host-tested by
   `udp_socket_protector_covers_initial_and_live_carrier_switch_sockets` and

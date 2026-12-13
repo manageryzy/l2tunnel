@@ -45,9 +45,9 @@ all original parent requirements remain unchanged.
 
 ## Exact reuse and canonical contract
 
-The private [CommonState](../../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+The private [CommonState](../../crates/l2tunnel-runtime/src/secure_udp/transport/transactions.rs)
 owns the leased Peer over complete record configurations and the actual
-[Common Bank](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs).
+[Common Bank](../../crates/l2tunnel-runtime/src/secure_udp/transport/common_engines.rs).
 CommonAction carries a typed event. Prepared retains the original preparation
 and the storage guard. The single runtime family no longer needs dispatch
 traits. The protocol Peer remains generic. Hub uses its own delivery boundary.
@@ -159,7 +159,7 @@ not privileged TAP/TUN, a full loss/failure/reconnect matrix, remote deployment,
 native performance or platform qualification; CTS-07 retains its full scope.
 
 The Driver holds a fallibly allocated CommonState and a single
-[typed queue](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs).
+[typed queue](../../crates/l2tunnel-runtime/src/secure_udp/transport/common_native.rs).
 Each queue entry holds the native origin, Bank token, profile identity and
 deadline. Looking up an epoch can still fail after a generation retires.
 Common native event totals do not coerce context-bearing Aligned RecordIds or

@@ -39,11 +39,8 @@ fn selected_data_overhead(
     }
 }
 
-#[path = "transport_carrier_contract.rs"]
 mod carrier;
-#[path = "transport_maintained_contract.rs"]
 mod maintained;
-#[path = "transport_raw_contract.rs"]
 mod raw;
 
 /// Complete common policy/catalog handoff to the sole original-socket Driver.
@@ -70,9 +67,7 @@ pub struct CommonTransactionContract {
     compact_wire: record::compact::Selection,
 }
 
-#[path = "transport_common_wire_contract.rs"]
 mod compact_wire;
-#[path = "transport_common_fragment_policy.rs"]
 mod fragments;
 
 pub(super) fn selected_fragment_policy(

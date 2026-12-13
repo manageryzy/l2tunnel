@@ -16,7 +16,7 @@ its complete known initial subtotal first, provisions complete message Owners an
 compares actual Usage afterward. The full remaining-owner inventory below is
 still excluded from a complete-preallocation claim.
 
-Root owns this module and production transport_buffers.rs, transport_native.rs,
+Root owns this module and production transport/buffers.rs, transport/native_storage.rs,
 transport_engines.rs, transport_generic.rs and control_leased.rs. The delegated
 source-only test worker owns their existing test siblings, a new construction
 test child and its registration under the existing generic fixture. Root also owns the runtime control selection seam

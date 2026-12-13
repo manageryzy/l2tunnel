@@ -29,95 +29,62 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-#[path = "transport_native_ready.rs"]
 mod native_ready;
 pub use native_ready::NativeDevice;
 use native_ready::{NativeGuard, NativeReady};
-#[path = "transport_protocol_timer.rs"]
 mod protocol_timer;
 
 const SCALE: u128 = 1_000_000;
 const MAX_QUEUE: usize = 16 * 1024 * 1024;
 const LANE: u32 = 0;
 
-#[path = "transport_performance.rs"]
 mod performance;
 
-#[path = "transport_native.rs"]
 mod native_storage;
 
-#[path = "transport_owner.rs"]
 mod owner;
 
-#[path = "transport_buffers.rs"]
 mod buffers;
-#[path = "transport_reverse_trace.rs"]
 mod reverse_trace;
 
-#[path = "transport_transaction.rs"]
 mod transactions;
 
-#[path = "transport_common_engines.rs"]
 mod common_engines;
 
 pub use performance::Performance;
-#[path = "transport_carrier.rs"]
 mod carrier;
-#[path = "transport_common_research_order.rs"]
 mod common_research_order;
-#[path = "transport_common_credit.rs"]
 mod credit;
 pub use credit::CreditSnapshot;
-#[path = "transport_maintained_carrier.rs"]
 mod maintained_carrier;
-#[path = "transport_raw_send.rs"]
 mod raw_send;
 use super::raw_carrier_io as raw_carrier;
-#[path = "transport_common.rs"]
 mod common;
 #[cfg(unix)]
 pub(crate) use common::{
     run_common_proxy_records, run_common_proxy_records_on_maintained,
     run_common_proxy_records_on_raw,
 };
-#[path = "transport_common_actions.rs"]
 mod common_actions;
-#[path = "transport_common_connections.rs"]
 mod common_connections;
-#[path = "transport_common_reuse.rs"]
 mod common_reuse;
 pub use common_reuse::{
     ConnectionReuseError, ConnectionReuseOutcome, ConnectionReusePhase, ConnectionReuseSnapshot,
 };
-#[path = "transport_buffer_metrics.rs"]
 mod buffer_metrics;
-#[path = "transport_carrier_switch.rs"]
 mod carrier_switch;
-#[path = "transport_command_slot.rs"]
 mod command_slot;
-#[path = "transport_common_contract.rs"]
 mod common_contract;
-#[path = "transport_common_fragments.rs"]
 mod common_fragments;
-#[path = "transport_common_ingress.rs"]
 mod common_ingress;
-#[path = "transport_common_io.rs"]
 mod common_io;
-#[path = "transport_common_native.rs"]
 mod common_native;
-#[path = "transport_common_native_window.rs"]
 mod common_native_window;
-#[path = "transport_device_mtu.rs"]
 mod device_mtu;
-#[path = "transport_meters.rs"]
 mod meters;
-#[path = "transport_profile_exchange.rs"]
 mod profile_exchange;
-#[path = "transport_rate_budget.rs"]
 mod rate_budget;
-#[path = "transport_remote_meters.rs"]
 mod remote_meters;
-#[path = "transport_tunnel_tests.rs"]
 mod tunnel_tests;
 pub use carrier_switch::{
     CarrierSwitchError, CarrierSwitchOutcome, CarrierSwitchSnapshot, CarrierTarget,
@@ -150,7 +117,6 @@ pub struct WireBudget {
 }
 
 #[cfg(all(test, unix))]
-#[path = "transport_tests.rs"]
 mod tests;
 
 // The guard owns no new allocation: it only retains the existing Timing while
@@ -1553,7 +1519,6 @@ pub struct Liveness {
     /// Measured round-trip time of the most recent completed Ping/Pong challenge.
     pub last_rtt_micros: Option<u64>,
 }
-#[path = "transport_switch_error.rs"]
 mod switch_error;
 /// Local policy request failure; teardown cannot imply rollback.
 pub use switch_error::SwitchError;
