@@ -5,19 +5,33 @@ use crate::local::{Capability, Feature, OPERATIONS_VERSION, Role, ServiceInfo};
 impl Handle {
     /// Current identity and per-feature capabilities. Reading never waits.
     pub fn service_info(&self) -> ServiceInfo {
-        let (role, common, hub) = {
+        let (role, common, metrics_ready, meters_ready) = {
             let state = self.0.lock();
-            let snapshot = Self::snapshot_locked(&state);
+            let role = state
+                .plan
+                .as_ref()
+                .map_or(Role::Unconfigured, Prepared::role);
+            let (common, metrics, meters) = match &state.backend {
+                Some(ObservedBackend::SecureUdpCommon(backend)) => {
+                    let (running, table) = backend
+                        .read(|s| (s.running && s.terminal.is_none(), s.meters.is_some()))
+                        .unwrap_or_default();
+                    (true, running, table)
+                }
+                Some(ObservedBackend::HubClient(_) | ObservedBackend::HubServer(_)) => {
+                    (false, true, true)
+                }
+                #[cfg(unix)]
+                Some(ObservedBackend::Proxy(proxy)) => (false, false, proxy.meters().is_some()),
+                #[cfg(not(unix))]
+                Some(ObservedBackend::Proxy(_)) => (false, false, false),
+                None => (false, false, false),
+            };
             (
-                state
-                    .plan
-                    .as_ref()
-                    .map_or(Role::Unconfigured, Prepared::role),
-                matches!(snapshot.runtime, Some(Observation::SecureUdpCommon(_))),
-                matches!(
-                    snapshot.runtime,
-                    Some(Observation::HubClient(_) | Observation::HubServer(_))
-                ),
+                role,
+                common,
+                metrics,
+                meters && state.snapshot.generation.is_some(),
             )
         };
         let lifecycle = if role == Role::Unconfigured && self.profiles().is_none() {
@@ -30,15 +44,15 @@ impl Handle {
         } else {
             Capability::unavailable(Feature::Catalog, "needs a running Common profile")
         };
-        let metrics = if common || hub {
+        let metrics = if metrics_ready {
             Capability::available(Feature::Metrics)
         } else {
             Capability::unavailable(Feature::Metrics, "needs a running Common or Hub profile")
         };
-        let meters = if common || hub {
+        let meters = if meters_ready {
             Capability::available(Feature::Meters)
         } else {
-            Capability::unavailable(Feature::Meters, "needs a running Common or Hub profile")
+            Capability::unavailable(Feature::Meters, "no local meter table for this session")
         };
         let host = self.host().is_some();
         let mut capabilities = vec![lifecycle, catalog, metrics, meters];

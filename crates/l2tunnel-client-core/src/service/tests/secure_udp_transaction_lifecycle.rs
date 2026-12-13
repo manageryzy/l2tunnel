@@ -180,11 +180,7 @@ fn run_drop_failure(
             let completed = entry.and_then(|entry| entry.result.as_ref());
             let runtime = match state.backend.as_ref() {
                 Some(ObservedBackend::SecureUdpCommon(backend)) => {
-                    let counters = backend
-                        .counters
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    counters.as_ref().map(|snapshot| {
+                    backend.read(|snapshot| {
                         format!(
                             "running={} elapsed={} epoch={} phase={:?} swift={:?} control={:?} counters={:?} liveness={:?} terminal={:?}",
                             snapshot.running,

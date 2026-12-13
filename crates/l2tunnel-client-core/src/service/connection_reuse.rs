@@ -40,17 +40,16 @@ pub(super) fn validate(
     if !backend.requested.connection_reuse() {
         return Err(SubmitError::Unsupported);
     }
-    let actual = backend
-        .counters
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(snapshot) = actual
-        .as_ref()
-        .filter(|value| value.running && value.connection_reuse_selected)
-    else {
-        return Err(SubmitError::State);
-    };
-    let owners = snapshot.connections.ok_or(SubmitError::Unsupported)?.owners;
+    let owners = backend
+        .read(|s| {
+            if !s.running || !s.connection_reuse_selected {
+                return Err(SubmitError::State);
+            }
+            s.connections
+                .map(|owners| owners.owners)
+                .ok_or(SubmitError::Unsupported)
+        })
+        .ok_or(SubmitError::State)??;
     if request.owner >= owners || request.old_key == request.next_key {
         return Err(SubmitError::InvalidConfiguration);
     }

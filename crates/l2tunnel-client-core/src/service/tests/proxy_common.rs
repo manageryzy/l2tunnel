@@ -309,6 +309,24 @@ async fn actual_common_proxy_shared_service_retains_bytes_liveness_and_release()
             }
         })
         .await?;
+        for handle in &handles {
+            let page = handle.meters_local("", None, 4).map_err(io::Error::other)?;
+            assert!(!page.entries.is_empty());
+            let info = handle.service_info();
+            assert!(
+                info.capability(local::Feature::Meters)
+                    .is_some_and(|c| c.available)
+            );
+            assert!(
+                !info
+                    .capability(local::Feature::Catalog)
+                    .is_some_and(|c| c.available)
+            );
+            assert!(matches!(
+                handle.meters_remote("", None, 1).await,
+                Err("remote_unavailable")
+            ));
+        }
         let accepted = handles[0]
             .apply(
                 local::Request {

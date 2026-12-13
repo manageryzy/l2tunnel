@@ -1,6 +1,9 @@
 //! Version-5 local operations: an adapter of the existing actor, never a
 //! second lifecycle owner. Submissions return acceptance without waiting;
 //! only the explicit long-poll actions wait, and for a bounded time.
+mod live;
+mod profile;
+
 use super::*;
 use crate::local::{
     self, EventBatch, EventBody, EventState, OperationAction, OperationReply, OperationRequest,
@@ -322,61 +325,10 @@ impl Handle {
                 Some(key) => self.accepted(self.stop(key)),
                 None => self.reply(false, "invalid_request_key"),
             },
-            OperationAction::ProfileList {} => match self.profiles().map(|store| store.list()) {
-                Some(Ok(profiles)) => OperationReply {
-                    profiles: Some(profiles),
-                    ..self.reply(true, "ok")
-                },
-                Some(Err(error)) => self.reply(false, &format!("store_{}", snake(error.kind()))),
-                None => self.reply(false, "unsupported"),
-            },
-            OperationAction::ProfileGet { name } => {
-                match self.profiles().map(|store| store.get(&name)) {
-                    Some(Ok(Some(profile))) => OperationReply {
-                        profile: Some(profile),
-                        ..self.reply(true, "ok")
-                    },
-                    Some(Ok(None)) => self.reply(false, "unknown_profile"),
-                    Some(Err(error)) => {
-                        self.reply(false, &format!("store_{}", snake(error.kind())))
-                    }
-                    None => self.reply(false, "unsupported"),
-                }
-            }
-            OperationAction::ProfileKeys { name } => {
-                match self.profiles().map(|store| store.get(&name)) {
-                    Some(Ok(Some(entry))) => OperationReply {
-                        keys: Some(
-                            entry
-                                .document
-                                .options
-                                .iter()
-                                .filter_map(|(option, path)| {
-                                    crate::local::keys::inspect(option, path)
-                                })
-                                .take(crate::local::keys::KEY_REFERENCE_LIMIT)
-                                .collect(),
-                        ),
-                        ..self.reply(true, "ok")
-                    },
-                    Some(Ok(None)) => self.reply(false, "unknown_profile"),
-                    Some(Err(error)) => {
-                        self.reply(false, &format!("store_{}", snake(error.kind())))
-                    }
-                    None => self.reply(false, "unsupported"),
-                }
-            }
-            OperationAction::ProfileValidate { name } => match self.profile_check(&name) {
-                Ok(Some(check)) => OperationReply {
-                    check: Some(check),
-                    ..self.reply(true, "ok")
-                },
-                Ok(None) => self.reply(false, "unknown_profile"),
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                    self.reply(false, "unsupported")
-                }
-                Err(error) => self.reply(false, &format!("store_{}", snake(error.kind()))),
-            },
+            OperationAction::ProfileList {} => self.list_profiles(),
+            OperationAction::ProfileGet { name } => self.read_profile(&name, false),
+            OperationAction::ProfileKeys { name } => self.read_profile(&name, true),
+            OperationAction::ProfileValidate { name } => self.validate_profile(&name),
             OperationAction::Profile {
                 request_key,
                 change,
@@ -459,95 +411,14 @@ impl Handle {
             OperationAction::TuningSwitch {
                 request_key,
                 setting,
-            } => {
-                let hub_backend = {
-                    let state = self.0.lock();
-                    match &state.backend {
-                        Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
-                        _ => None,
-                    }
-                };
-                if let Some(hub) = hub_backend {
-                    return match hub.commands().apply_tuning(&setting).await {
-                        Ok(_) => OperationReply {
-                            status: Some(self.service_status()),
-                            tuning: Some(Box::new(hub.tuning_view())),
-                            ..self.reply(true, "ok")
-                        },
-                        Err(code) => self.reply(false, code),
-                    };
-                }
-                let Some(key) = key(request_key) else {
-                    return self.reply(false, "invalid_request_key");
-                };
-                match self.tuning_target(&setting) {
-                    Ok(configuration) => self.accepted(self.apply_common(configuration, key)),
-                    Err(code) => self.reply(false, code),
-                }
-            }
+            } => self.switch_tuning(request_key, setting).await,
             action @ (OperationAction::TestStart { .. }
             | OperationAction::TestGet { .. }
             | OperationAction::TestCancel { .. }) => self.test_request(action).await,
             OperationAction::RateBudgetSet {
                 send_rate,
                 receive_rate,
-            } => {
-                use l2tunnel_runtime::secure_udp::transport::RateBudgetError;
-                enum RateBackend {
-                    Common(l2tunnel_runtime::secure_udp::transport::CommonControlHandle),
-                    Hub(Arc<hub_backend::HubClientBackend>),
-                }
-                let target = {
-                    let state = self.0.lock();
-                    match &state.backend {
-                        Some(ObservedBackend::SecureUdpCommon(backend)) => {
-                            Ok(RateBackend::Common(backend.switcher.clone()))
-                        }
-                        Some(ObservedBackend::HubClient(hub)) => {
-                            Ok(RateBackend::Hub(Arc::clone(hub)))
-                        }
-                        Some(ObservedBackend::Proxy(_) | ObservedBackend::HubServer(_)) => {
-                            Err("unsupported")
-                        }
-                        None => Err("not_running"),
-                    }
-                };
-                match target {
-                    Err(code) => self.reply(false, code),
-                    Ok(RateBackend::Hub(hub)) => {
-                        match hub
-                            .commands()
-                            .set_rate_budget(send_rate, receive_rate)
-                            .await
-                        {
-                            Ok(_) => OperationReply {
-                                status: Some(self.service_status()),
-                                ..self.reply(true, "ok")
-                            },
-                            Err(code) => self.reply(false, code),
-                        }
-                    }
-                    Ok(RateBackend::Common(switcher)) => {
-                        match switcher.set_rate_budget(send_rate, receive_rate).await {
-                            Ok(_) => OperationReply {
-                                status: Some(self.service_status()),
-                                ..self.reply(true, "ok")
-                            },
-                            Err(error) => {
-                                let code = match error {
-                                    RateBudgetError::InvalidRate => "invalid_rate",
-                                    RateBudgetError::Busy => "busy",
-                                    RateBudgetError::Timeout => "peer_timeout",
-                                    RateBudgetError::PeerRefused => "peer_refused",
-                                    RateBudgetError::Malformed => "peer_malformed",
-                                    RateBudgetError::Closed => "not_running",
-                                };
-                                self.reply(false, code)
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.set_live_rates(send_rate, receive_rate).await,
             OperationAction::ServiceInfo {} => OperationReply {
                 info: Some(self.service_info()),
                 ..self.reply(true, "ok")
@@ -577,66 +448,7 @@ impl Handle {
                 },
                 Err(code) => self.reply(false, code),
             },
-            OperationAction::CarrierSwitch { target } => {
-                use l2tunnel_runtime::secure_udp::transport::{CarrierSwitchError, CarrierTarget};
-                let hub_backend = {
-                    let state = self.0.lock();
-                    match &state.backend {
-                        Some(ObservedBackend::HubClient(hub)) => Some(Arc::clone(hub)),
-                        _ => None,
-                    }
-                };
-                if let Some(hub) = hub_backend {
-                    return match hub.switch_carrier(&target).await {
-                        Ok(()) => OperationReply {
-                            status: Some(self.service_status()),
-                            carrier_switch: Some(Box::new(hub.carrier_switch_view())),
-                            ..self.reply(true, "ok")
-                        },
-                        Err(code) => self.reply(false, code),
-                    };
-                }
-                let Some(parsed) = CarrierTarget::parse(&target) else {
-                    return self.reply(false, "invalid_target");
-                };
-                let switcher = {
-                    let state = self.0.lock();
-                    match &state.backend {
-                        Some(ObservedBackend::SecureUdpCommon(backend)) => {
-                            Ok(backend.switcher.clone())
-                        }
-                        Some(ObservedBackend::Proxy(_) | ObservedBackend::HubServer(_)) => {
-                            Err("unsupported")
-                        }
-                        Some(ObservedBackend::HubClient(_)) => Err("unsupported"),
-                        None => Err("not_running"),
-                    }
-                };
-                match switcher {
-                    Err(code) => self.reply(false, code),
-                    Ok(switcher) => match switcher.switch_carrier(parsed).await {
-                        Ok(_) => OperationReply {
-                            status: Some(self.service_status()),
-                            carrier_switch: self.carrier_switch_view().ok().map(Box::new),
-                            ..self.reply(true, "ok")
-                        },
-                        Err(error) => {
-                            let code = match error {
-                                CarrierSwitchError::UnsupportedCarrier => "unsupported_carrier",
-                                CarrierSwitchError::NotCoordinator => "not_coordinator",
-                                CarrierSwitchError::Busy => "busy",
-                                CarrierSwitchError::BindFailed => "bind_failed",
-                                CarrierSwitchError::ProbeFailed => "probe_failed",
-                                CarrierSwitchError::Timeout => "peer_timeout",
-                                CarrierSwitchError::PeerRefused => "peer_refused",
-                                CarrierSwitchError::Malformed => "peer_malformed",
-                                CarrierSwitchError::Closed => "not_running",
-                            };
-                            self.reply(false, code)
-                        }
-                    },
-                }
-            }
+            OperationAction::CarrierSwitch { target } => self.switch_live_carrier(&target).await,
             OperationAction::Connect { request_key } => match key(request_key) {
                 Some(key) => self.accepted(self.connect_retained(key)),
                 None => self.reply(false, "invalid_request_key"),

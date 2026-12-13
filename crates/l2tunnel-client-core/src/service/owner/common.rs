@@ -76,8 +76,7 @@ fn backend_and_controls(
     let backend = Arc::new(SecureUdpCommonBackend {
         requested: effective,
         info,
-        counters: Mutex::new(None),
-        observed: Mutex::new(None),
+        sample: Mutex::new(None),
         switcher,
         generation: accepted.operation.value(),
     });
@@ -213,16 +212,7 @@ async fn ready(
             io::ErrorKind::UnexpectedEof,
             "Common secure UDP runtime ended during readiness",
         ))),
-        Poll::Pending
-            if backend
-                .counters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.running) =>
-        {
-            Poll::Ready(Ok(()))
-        }
+        Poll::Pending if backend.read(|s| s.running) == Some(true) => Poll::Ready(Ok(())),
         Poll::Pending => Poll::Pending,
     })
     .await
@@ -283,14 +273,7 @@ pub(super) async fn apply(
     let outcome = backend.switcher.switch(configuration).await;
     match outcome {
         Ok(epoch) => {
-            let actual = backend
-                .counters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if actual
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.epoch != epoch || snapshot.current != configuration)
-            {
+            if backend.read(|s| s.epoch == epoch && s.current == configuration) != Some(true) {
                 return Completed::OutcomeUnknown;
             }
         }

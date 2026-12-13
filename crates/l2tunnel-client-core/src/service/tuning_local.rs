@@ -86,33 +86,16 @@ fn catalog_setting(descriptor: &Descriptor) -> Option<Setting> {
 }
 
 impl Handle {
-    /// The live session's catalog and current entry.
-    fn tuning_frame(
-        &self,
-    ) -> Result<(super::SecureUdpCommonFrame, Option<Configuration>), &'static str> {
-        let snapshot = self.snapshot();
-        let frame = snapshot
-            .runtime
-            .as_ref()
-            .and_then(super::Observation::secure_udp_common)
-            .ok_or("closed")?
-            .clone();
-        let current = frame.runtime.as_ref().map(|runtime| runtime.current);
-        Ok((frame, current))
-    }
-
     /// The controls of the live session.
     pub(super) fn tuning_view(&self) -> Result<TuningView, &'static str> {
-        {
-            let state = self.0.lock();
-            if let Some(super::ObservedBackend::HubClient(hub)) = &state.backend {
-                return Ok(hub.tuning_view());
-            }
-            if matches!(state.backend, Some(super::ObservedBackend::HubServer(_))) {
-                return Err("unsupported");
-            }
-        }
-        let (frame, current) = self.tuning_frame()?;
+        let backend = self.0.lock().backend.clone();
+        let frame = match backend {
+            Some(super::ObservedBackend::HubClient(hub)) => return Ok(hub.tuning_view()),
+            Some(super::ObservedBackend::HubServer(_)) => return Err("unsupported"),
+            Some(super::ObservedBackend::SecureUdpCommon(common)) => common.frame(),
+            _ => return Err("closed"),
+        };
+        let current = frame.runtime.as_ref().map(|s| s.current);
         let profile = &frame.requested;
         let active_family = current.map(|cfg| family_tag(cfg.descriptor().profile()));
         let settings = profile
@@ -142,12 +125,11 @@ impl Handle {
     /// unique entry in the active protocol family matching `wanted`, otherwise
     /// the single catalog entry with that setting.
     pub(super) fn tuning_target(
-        &self,
+        frame: super::SecureUdpCommonFrame,
         wanted: &TuningSetting,
     ) -> Result<Configuration, &'static str> {
         let wanted = wanted.setting().map_err(|_| "invalid_setting")?;
-        let (frame, current) = self.tuning_frame()?;
-        let current = current.ok_or("status_unavailable")?;
+        let current = frame.runtime.as_ref().ok_or("status_unavailable")?.current;
         let catalog = frame.requested.catalog().descriptors();
         let exact = live_tuning::tune(current.descriptor(), wanted)
             .ok()

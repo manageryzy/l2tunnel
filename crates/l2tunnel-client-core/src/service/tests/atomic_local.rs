@@ -183,8 +183,7 @@ fn fixture() -> Result<Fixture> {
                 SecureUdpCommonBackend {
                     requested,
                     info,
-                    counters: Mutex::new(None),
-                    observed: Mutex::new(None),
+                    sample: Mutex::new(None),
                     switcher,
                     generation,
                 },
@@ -306,6 +305,47 @@ fn stale_local_version_cannot_consume_key_or_mutate_the_replacement_owner() -> R
             .is_none()
     );
     assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn live_reply_cannot_include_the_replacement_session() -> Result {
+    let fixture = fixture()?;
+    let (handle, _run) = channel();
+    install(&handle, &fixture.old, &fixture.old_backend, 11);
+    let original = handle.live_success(&fixture.old_backend);
+    assert!(original.ok);
+    assert_eq!(original.status.and_then(|s| s.generation), Some(11));
+    install(&handle, &fixture.generic, &fixture.generic_backend, 22);
+    let late = handle.live_success(&fixture.old_backend);
+    assert!(!late.ok && late.code == "session_changed");
+    assert!(late.status.is_none() && late.carrier_switch.is_none());
+    let current = handle.live_success(&fixture.generic_backend);
+    assert!(current.ok);
+    assert_eq!(current.status.and_then(|s| s.generation), Some(22));
+    Ok(())
+}
+
+#[test]
+fn common_discovery_requires_live_measurements() -> Result {
+    let fixture = fixture()?;
+    let (handle, _run) = channel();
+    install(&handle, &fixture.generic, &fixture.generic_backend, 22);
+    for retained in [false, true] {
+        if retained {
+            handle.0.lock().backend = None;
+        }
+        let info = handle.service_info();
+        assert!(handle.metrics().is_none());
+        assert!(handle.meters_local("", None, 1).is_err());
+        for feature in [local::Feature::Metrics, local::Feature::Meters] {
+            assert!(
+                info.capability(feature)
+                    .is_some_and(|cap| !cap.available && cap.reason.is_some()),
+                "{feature:?} retained={retained}"
+            );
+        }
+    }
     Ok(())
 }
 

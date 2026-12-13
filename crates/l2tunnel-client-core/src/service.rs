@@ -5,6 +5,7 @@
 //! Handles and waiters do not own or cancel the actor. The caller retains and
 //! polls Run.
 use crate::{ConnectionConfig, local};
+use l2tunnel_runtime::secure_udp::transport::CommonSnapshot;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -265,39 +266,57 @@ enum ObservedBackend {
 struct SecureUdpCommonBackend {
     requested: Arc<crate::secure_udp::common_transaction_profile::Profile>,
     info: l2tunnel_runtime::secure_udp::member::Info,
-    counters: Mutex<Option<l2tunnel_runtime::secure_udp::transport::CommonSnapshot>>,
-    /// When the latest snapshot arrived, for the meter table's age.
-    observed: Mutex<Option<Instant>>,
+    sample: Mutex<Option<CommonSample>>,
     switcher: l2tunnel_runtime::secure_udp::transport::CommonControlHandle,
     generation: u64,
 }
+/// Arrival and runtime counters must always describe the same publication.
+struct CommonSample {
+    snapshot: CommonSnapshot,
+    arrived: Instant,
+}
+
 impl SecureUdpCommonBackend {
-    /// Retain the newest runtime snapshot and its arrival time.
-    fn store(&self, snapshot: &l2tunnel_runtime::secure_udp::transport::CommonSnapshot) {
-        *self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot.clone());
-        *self
-            .observed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-    }
-    /// Newest meter table and the service instant it was sampled at.
-    fn meters(&self) -> Option<(Instant, Arc<l2tunnel_meters::Table>)> {
-        let (snapshot_us, table) = {
-            let counters = self
-                .counters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let snapshot = counters.as_ref()?;
-            (snapshot.elapsed_micros, snapshot.meters.clone()?)
+    fn store(&self, snapshot: &CommonSnapshot) {
+        let sample = CommonSample {
+            arrived: Instant::now(),
+            snapshot: snapshot.clone(),
         };
-        let arrived = (*self
-            .observed
+        *self
+            .sample
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        Some((sampled_at(arrived, snapshot_us, &table), table))
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sample);
+    }
+
+    fn read<T>(&self, select: impl FnOnce(&CommonSnapshot) -> T) -> Option<T> {
+        let sample = self
+            .sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sample.as_ref().map(|s| select(&s.snapshot))
+    }
+
+    fn frame(&self) -> SecureUdpCommonFrame {
+        SecureUdpCommonFrame {
+            requested: self.requested.clone(),
+            info: self.info,
+            runtime: self.read(Clone::clone),
+            generation: self.generation,
+            service_terminal: None,
+        }
+    }
+
+    fn meters(&self) -> Option<(Instant, Arc<l2tunnel_meters::Table>)> {
+        let sample = self
+            .sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sample = sample.as_ref()?;
+        let table = sample.snapshot.meters.clone()?;
+        Some((
+            sampled_at(sample.arrived, sample.snapshot.elapsed_micros, &table),
+            table,
+        ))
     }
 }
 
@@ -316,24 +335,13 @@ pub(crate) fn sampled_at(
         .checked_sub(std::time::Duration::from_micros(behind))
         .unwrap_or(arrived)
 }
-impl SecureUdpCommonBackend {}
 impl ObservedBackend {
     fn observe(&self) -> Option<Observation> {
         match self {
             Self::Proxy(proxy) => Some(Observation::Proxy(Box::new(proxy.observe()))),
-            Self::SecureUdpCommon(secure) => Some(Observation::SecureUdpCommon(Box::new(
-                SecureUdpCommonFrame {
-                    requested: secure.requested.clone(),
-                    info: secure.info,
-                    runtime: secure
-                        .counters
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone(),
-                    generation: secure.generation,
-                    service_terminal: None,
-                },
-            ))),
+            Self::SecureUdpCommon(secure) => {
+                Some(Observation::SecureUdpCommon(Box::new(secure.frame())))
+            }
             Self::HubClient(hub) => Some(Observation::HubClient(Box::new(hub.observe()))),
             Self::HubServer(hub) => Some(Observation::HubServer(Box::new(hub.observe()))),
         }

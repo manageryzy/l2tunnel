@@ -1300,6 +1300,23 @@ uses the observed Hub session to show single-flow tests and the service
 duration limit. Common keeps its separate stream and duration preferences.
 Two panel tests and desktop Clippy passed locally.
 
+#### Live command and sample ownership, 2026-12-13
+
+Phases 1 and 3, FIX-12. Common captures the runtime frame and arrival
+time together. Metrics read counters and meter detail from that frame.
+Service discovery distinguishes a readable local proxy table from full
+metrics, and requires a sample for Common. Both new discovery assertions
+failed at `3d67dbd` before the change. Profile CRUD and live actions now
+have separate dispatch modules. Rate and cover completions reject a
+replaced backend with `session_changed`. Tuning checks its target again
+at admission. No v5 schema or traffic changes.
+
+Linux `cargo test -p l2tunnel-client-core` with focused filters passed 30
+cases including a stale completion, a real proxy pair and remote CSR
+paging. Strict package Clippy passed. The split also resolved the debug
+test stack overflow seen during this change on the remote CSR path,
+with the default thread stack and unchanged remote test.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
