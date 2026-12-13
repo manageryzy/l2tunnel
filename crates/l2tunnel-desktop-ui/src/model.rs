@@ -1615,9 +1615,16 @@ impl Model {
                         }
                     }
                     Query::Metrics => {
+                        if reply.service.is_some() && reply.service != self.service {
+                            return Vec::new();
+                        }
                         self.metrics = reply.metrics.map(|metrics| *metrics);
                         if let (Some(metrics), Some(service)) = (&self.metrics, self.service) {
-                            self.history.push(Sample::of(service.0, metrics));
+                            self.history.push(Sample::from_metrics(
+                                service.0,
+                                metrics,
+                                reply.meters.as_deref(),
+                            ));
                         }
                     }
                     Query::RateBudgetSet { .. } => {

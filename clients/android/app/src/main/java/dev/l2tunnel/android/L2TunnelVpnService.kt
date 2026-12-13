@@ -61,16 +61,7 @@ data class VpnUiState(
     val carrierSwitches: Long = 0L,
     val availableCovers: Set<String> = emptySet(),
     val coverRefusal: String? = null,
-    val wireSentBytes: Long = 0L,
-    val wireSentPackets: Long = 0L,
-    val wireReceivedPackets: Long = 0L,
-    val wireSendDrops: Long = 0L,
-    val wireReceiveErrors: Long = 0L,
-    val wireRejectedPackets: Long = 0L,
-    val wireReplayRejections: Long = 0L,
-    val nativeReadPackets: Long = 0L,
-    val nativeWrittenPackets: Long = 0L,
-    val nativeBackpressureDrops: Long = 0L,
+    val metrics: MetricsSnapshot? = null,
     val txBytesPerSec: Float = 0f,
     val rxPacketsPerSec: Float = 0f,
     val rttMicros: Long? = null,
@@ -493,18 +484,16 @@ class L2TunnelVpnService : VpnService() {
             }
             var pollFailures = 0
             var pollTick = 0
-            var prevSentBytes: Long? = null
-            var prevRecvPkts: Long? = null
-            var prevTimeMs: Long? = null
+            var previous: MetricsSnapshot? = null
             while (isActive && active.get() && sessionToken.get() == token) {
                 flushOutput()
                 val client = apiClient
                 if (client != null && apiSocketFile?.exists() == true) {
                     try {
                         val st = client.status()
-                        val m = try { client.metrics() } catch (_: Exception) { null }
-                        val c = try { client.carrierShow() } catch (_: Exception) { null }
                         val connected = st.ok && st.phase == "connected"
+                        val m = if (connected) try { client.metrics() } catch (_: Exception) { null } else null
+                        val c = try { client.carrierShow() } catch (_: Exception) { null }
                         val tuning = when {
                             !connected -> null
                             pollTick % 3 == 0 || _uiState.value.tuning == null ->
@@ -516,10 +505,12 @@ class L2TunnelVpnService : VpnService() {
                         } else {
                             _uiState.value.tunnelTest
                         }
-                        val meters = if (st.phase == "connected" && pollTick % 3 == 0) {
-                            try { client.metersRead(limit = 32) } catch (_: Exception) { _uiState.value.meters }
-                        } else {
-                            _uiState.value.meters
+                        val meters = when {
+                            !connected -> emptyList()
+                            st.hubSession -> m?.registers.orEmpty()
+                            pollTick % 3 == 0 || previous?.generation != m?.generation ->
+                                try { client.metersRead(limit = 32) } catch (_: Exception) { emptyList() }
+                            else -> _uiState.value.meters
                         }
                         try {
                             val ev = client.events(lastEventCursor, limit = 24)
@@ -535,34 +526,13 @@ class L2TunnelVpnService : VpnService() {
                         pollFailures = 0
                         pollTick += 1
 
-                        val nowMs = System.currentTimeMillis()
-                        var txBps = 0f
-                        var rxPps = 0f
-                        if (m != null) {
-                            val prevT = prevTimeMs
-                            val prevTx = prevSentBytes
-                            val prevRx = prevRecvPkts
-                            if (prevT != null && prevTx != null && prevRx != null) {
-                                val dtSec = ((nowMs - prevT).coerceAtLeast(100L)) / 1000f
-                                if (m.wireSentBytes >= prevTx) {
-                                    txBps = (m.wireSentBytes - prevTx) / dtSec
-                                }
-                                if (m.wireReceivedPackets >= prevRx) {
-                                    rxPps = (m.wireReceivedPackets - prevRx) / dtSec
-                                }
-                            }
-                            prevSentBytes = m.wireSentBytes
-                            prevRecvPkts = m.wireReceivedPackets
-                            prevTimeMs = nowMs
+                        val sample = m?.sampleSince(previous, System.currentTimeMillis())
+                        previous = m
+                        val updatedHistory = if (sample != null) {
+                            (_uiState.value.history + sample).takeLast(MAX_HISTORY_SAMPLES)
+                        } else {
+                            emptyList()
                         }
-
-                        val sample = TelemetrySample(
-                            timestampMs = nowMs,
-                            txBytesPerSec = txBps,
-                            rxPacketsPerSec = rxPps,
-                            rttMs = m?.rttMicros?.let { it / 1000f },
-                        )
-                        val updatedHistory = (_uiState.value.history + sample).takeLast(MAX_HISTORY_SAMPLES)
                         val headline = formatHeadline(st)
                         if (sessionToken.get() != token || !active.get()) return@launch
                         val effectiveCover = when {
@@ -589,19 +559,10 @@ class L2TunnelVpnService : VpnService() {
                                 carrierSwitches = c?.switches ?: 0L,
                                 availableCovers = if (connected) c?.availableCovers.orEmpty() else emptySet(),
                                 coverRefusal = c?.refusal,
-                                wireSentBytes = m?.wireSentBytes ?: currentState.wireSentBytes,
-                                wireSentPackets = m?.wireSentPackets ?: currentState.wireSentPackets,
-                                wireReceivedPackets = m?.wireReceivedPackets ?: currentState.wireReceivedPackets,
-                                wireSendDrops = m?.wireSendDrops ?: currentState.wireSendDrops,
-                                wireReceiveErrors = m?.wireReceiveErrors ?: currentState.wireReceiveErrors,
-                                wireRejectedPackets = m?.wireRejectedPackets ?: currentState.wireRejectedPackets,
-                                wireReplayRejections = m?.wireReplayRejections ?: currentState.wireReplayRejections,
-                                nativeReadPackets = m?.nativeReadPackets ?: currentState.nativeReadPackets,
-                                nativeWrittenPackets = m?.nativeWrittenPackets ?: currentState.nativeWrittenPackets,
-                                nativeBackpressureDrops = m?.nativeBackpressureDrops ?: currentState.nativeBackpressureDrops,
-                                txBytesPerSec = txBps,
-                                rxPacketsPerSec = rxPps,
-                                rttMicros = m?.rttMicros ?: currentState.rttMicros,
+                                metrics = m,
+                                txBytesPerSec = sample?.txBytesPerSec ?: 0f,
+                                rxPacketsPerSec = sample?.rxPacketsPerSec ?: 0f,
+                                rttMicros = m?.rttMicros,
                                 sendRateBytesPerSec = if (connected) st.sendRateBytesPerSec else null,
                                 receiveRateBytesPerSec = if (connected) st.receiveRateBytesPerSec else null,
                                 profileName = profile.profileDir.name,
@@ -616,9 +577,16 @@ class L2TunnelVpnService : VpnService() {
                         )
                         updateNotification(listOfNotNull(headline, effectiveCover ?: effectiveCarrier).joinToString(" · "))
                     } catch (e: Exception) {
+                        previous = null
                         if (sessionToken.get() == token && active.get()) {
                             publishState(
                                 _uiState.value.copy(
+                                    metrics = null,
+                                    meters = emptyList(),
+                                    history = emptyList(),
+                                    rttMicros = null,
+                                    txBytesPerSec = 0f,
+                                    rxPacketsPerSec = 0f,
                                     availableCovers = emptySet(),
                                     coverRefusal = null,
                                     tuning = null,

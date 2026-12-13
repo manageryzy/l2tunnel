@@ -407,6 +407,62 @@ fn metrics_reply(sampled_ms: u64, sent: u64) -> Box<OperationReply> {
 }
 
 #[test]
+fn hub_metrics_chart_reads_only_the_matching_local_page() -> Result<(), &'static str> {
+    use crate::stats::Rate;
+    use l2tunnel_client_core::local::MeterEntry;
+    let mut model = Model::default();
+    model.attach("/run/x/api.sock");
+    model.handle(Message::Status {
+        attach: 1,
+        start_follower: true,
+        result: Ok(status_reply("connected", None, 1, 7)),
+    });
+    for (ms, side, generation, time) in [
+        (1000, MeterSide::Local, 1, 1000),
+        (2000, MeterSide::Local, 1, 2000),
+        (3000, MeterSide::Remote, 1, 3000),
+        (4000, MeterSide::Local, 2, 4000),
+        (5000, MeterSide::Local, 1, 4000),
+        (6000, MeterSide::Local, 1, 6000),
+    ] {
+        let mut reply = metrics_reply(ms, 0);
+        reply.metrics.as_mut().ok_or("metrics")?.wire = None;
+        reply.meters = Some(Box::new(MeterPage {
+            side,
+            generation,
+            sampled_ms: time,
+            age_ms: None,
+            next: None,
+            entries: vec![
+                MeterEntry {
+                    path: "runtime.wire.hub.sent_bytes".into(),
+                    value: ms,
+                },
+                MeterEntry {
+                    path: "runtime.device.written_packets".into(),
+                    value: ms / 100,
+                },
+            ],
+        }));
+        model.handle(Message::Query {
+            attach: 1,
+            query: Query::Metrics,
+            result: Ok(reply),
+        });
+        assert_eq!(
+            model.history().latest(Rate::SentBits),
+            (ms == 2000).then_some(8000.0)
+        );
+        assert_eq!(
+            model.history().latest(Rate::DeviceWritten),
+            (ms == 2000).then_some(10.0)
+        );
+        assert!(model.meters().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn status_reads_info_and_metrics_follow_capabilities() {
     use crate::stats::Rate;
     let mut model = Model::default();

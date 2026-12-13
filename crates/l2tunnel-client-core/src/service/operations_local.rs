@@ -270,9 +270,10 @@ impl Handle {
                 status: Some(self.service_status()),
                 ..self.reply(true, "ok")
             },
-            OperationAction::Metrics {} => match self.metrics() {
-                Some(metrics) => OperationReply {
+            OperationAction::Metrics {} => match self.metrics_sample() {
+                Some((metrics, meters)) => OperationReply {
                     metrics: Some(Box::new(metrics)),
+                    meters: meters.map(Box::new),
                     ..self.reply(true, "ok")
                 },
                 None => self.reply(false, "not_running"),

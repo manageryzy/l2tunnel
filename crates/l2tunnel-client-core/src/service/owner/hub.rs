@@ -85,6 +85,7 @@ pub(super) async fn establish_client(
         hub_plan.config.layer.clone(),
         hub_plan.config.remote,
         local_label,
+        local_dev.attached(),
         accepted.operation.value(),
         carrier_warnings,
     ));
@@ -112,14 +113,7 @@ async fn run_hub_client_loop(
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let end = {
-        let forward = local_dev.forward(&mut client, |counts| {
-            if counts.device_read > 0 {
-                backend.record_device_read(counts.device_read);
-            }
-            if counts.device_written > 0 {
-                backend.record_device_written(counts.device_written);
-            }
-        });
+        let forward = local_dev.forward(&mut client, |counts| backend.measurements.record(counts));
         tokio::pin!(forward);
         loop {
             tokio::select! {

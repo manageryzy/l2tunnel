@@ -1891,9 +1891,27 @@ fn statistics(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
         ui.selectable_value(&mut state.window, 600, "10 min");
     });
     let history = model.history();
+    let hub = model
+        .status()
+        .and_then(|s| s.observation.as_ref())
+        .is_some_and(|s| s.hub.is_some());
     for (title, rate) in [
-        ("Sent on the network", Rate::SentBits),
-        ("Packets received from the network", Rate::ReceivedPackets),
+        (
+            if hub {
+                "Hub frame send rate"
+            } else {
+                "Sent on the network"
+            },
+            Rate::SentBits,
+        ),
+        (
+            if hub {
+                "Hub frames received"
+            } else {
+                "Packets received from the network"
+            },
+            Rate::ReceivedPackets,
+        ),
         (
             "Your traffic into the tunnel (packets out)",
             Rate::DeviceRead,
@@ -2319,12 +2337,11 @@ fn sessions(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<Co
                 ),
                 (
                     "Sent / received",
-                    match (session.sent_bytes, session.received_bytes) {
-                        (Some(sent), Some(received)) => {
-                            format!("{} / {}", format_bytes(sent), format_bytes(received))
-                        }
-                        _ => "not reported".into(),
-                    },
+                    format!(
+                        "{} / {}",
+                        session.sent_bytes.map_or("—".into(), format_bytes),
+                        session.received_bytes.map_or("—".into(), format_bytes)
+                    ),
                 ),
             ],
         );

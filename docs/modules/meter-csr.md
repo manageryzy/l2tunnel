@@ -203,7 +203,7 @@ Replies stay within the existing local reply limit, so a large prefix pages
 through `cursor`. `metrics` keeps its schema but is computed from CSR paths;
 its `unreported` list then names the missing paths.
 
-## In-band remote read
+## Common in-band remote read
 
 - Request: prefix, cursor, entry limit and reply byte cap. Reply: generation,
   owner sample times, entries and an optional next cursor. Shared path
@@ -214,13 +214,41 @@ its `unreported` list then names the missing paths.
   channel budget as other traffic.
 - At most one remote read is in flight per session, with a minimum interval
   between reads. Excess local requests get `busy`, never a queue.
-- The answering side builds the reply from its own CSR, with flow IDs only and
-  no labels. Non-Common backends report `remote_unavailable`, while an
-  unresponsive or incompatible peer reports `peer_timeout` or `peer_malformed`
-  (never empty or zero values; `peer_unsupported` is reserved for future
-  negotiated capability signaling).
+- The answering side builds the reply from its own CSR with flow IDs only.
+  An unresponsive or incompatible peer reports `peer_timeout` or
+  `peer_malformed`. Hub uses the separate control exchange below.
 - Typed refusals and decode failures never panic and never change session
   state.
+
+## Hub measurements
+
+The daemon and Android use [the same projection](../../crates/l2tunnel-client-core/src/service/hub_metrics.rs).
+A successful Hub `metrics` reply includes a bounded local `meters` page
+with the same generation and sampling time. The optional v5 `wire` and
+`device` groups require fields that Hub cannot supply. They are absent
+and listed in `unreported`. Older readers that use only those groups
+will see gaps. For individual values read the accompanying register page.
+
+| Register | What it counts |
+| --- | --- |
+| `runtime.wire.hub.sent_packets`, `sent_bytes` | Pipeline frames and bytes returned by the outbound poll, before outer framing or socket acceptance |
+| `runtime.wire.hub.received_packets`, `received_bytes` | Pipeline frames and bytes entering inbound dispatch |
+| `hub.tx.drops`, `hub.rx.drops` | Outbound and inbound pipeline drops, which can include queue pressure |
+| `swift.fec.duplicates` | Duplicate Swift symbols. The Hub payload has no replay rejection counter. |
+| `runtime.device.read_packets`, `written_packets` | Actual attachment reads and successful writes, only for a locally attached client |
+
+A paired client sums both lanes. Neither lane is assigned that sum.
+The server sums the peers in its latest snapshot. The population can
+change between reads. These totals do not track a stable set of tenants.
+The server omits peer-specific MTU, rate, RTT, MUX width and epoch.
+Device queue depth, oversize and backpressure counts are unknown.
+
+Remote Hub requests query the control lane's peer through
+`MetersRequest` and `MetersResponse`. The client validates the prefix,
+cursor and page size before requesting the fixed-size peer payload and
+filters the reply locally. No device counts or sample timestamp cross
+this wire. Both `meta.sampled_us` and `age_ms` are absent on a remote
+page. `sampled_ms` is the local service time of the read.
 
 ## Clients
 
@@ -238,7 +266,8 @@ selects the peer query by the live backend.
 
 - CLI: `l2tunnelctl meters read [--remote] PREFIX`, `meters catalog [PREFIX]`,
   and `meters watch [--remote] PREFIX` showing rates and histogram percentiles.
-  `stats show|watch` is unchanged and reads the derived `metrics` view.
+  `stats show|watch` reads the derived `metrics` view and the matching Hub
+  registers from the same reply.
 - The desktop [Statistics page](desktop-gui.md) offers peer selection
   for observed Common and Hub client sessions. Manual reads and automatic
   refresh use the local table when the peer selection becomes unavailable.

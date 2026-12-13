@@ -107,18 +107,35 @@ object LocalApiV5Codec {
         val m = reply.optJSONObject("metrics") ?: return null
         val wire = m.optJSONObject("wire")
         val dev = m.optJSONObject("device")
+        val generation = optLongOrNull(m, "generation")
+        val sampled = optLongOrNull(m, "sampled_ms")
+        val page = reply.optJSONObject("meters")
+        val entries = if (wire == null && generation != null && sampled != null && page != null &&
+            page.optString("side") == "local" && optLongOrNull(page, "generation") == generation &&
+            optLongOrNull(page, "sampled_ms") == sampled
+        ) {
+            parseMeters(reply)
+        } else {
+            emptyList()
+        }
+        fun register(path: String) = entries.firstOrNull { it.path == path }?.value
+        fun packet(name: String) = wire?.let { optLongOrNull(it, name) } ?: register("runtime.wire.hub.$name")
+        fun device(name: String) = dev?.let { optLongOrNull(it, name) } ?: register("runtime.device.$name")
         return MetricsSnapshot(
-            sampledMs = m.optLong("sampled_ms", 0L),
-            wireSentBytes = wire?.optLong("sent_bytes", 0L) ?: 0L,
-            wireSentPackets = wire?.optLong("sent_packets", 0L) ?: 0L,
-            wireReceivedPackets = wire?.optLong("received_packets", 0L) ?: 0L,
-            wireSendDrops = wire?.optLong("send_drops", 0L) ?: 0L,
-            wireReceiveErrors = wire?.optLong("receive_errors", 0L) ?: 0L,
-            wireRejectedPackets = wire?.optLong("rejected_packets", 0L) ?: 0L,
-            wireReplayRejections = wire?.optLong("replay_rejections", 0L) ?: 0L,
-            nativeReadPackets = dev?.optLong("read_packets", 0L) ?: 0L,
-            nativeWrittenPackets = dev?.optLong("written_packets", 0L) ?: 0L,
-            nativeBackpressureDrops = dev?.optLong("backpressure_drops", 0L) ?: 0L,
+            generation = generation,
+            service = reply.optString("service", ""),
+            sampledMs = sampled ?: 0L,
+            registers = entries,
+            wireSentBytes = packet("sent_bytes"),
+            wireSentPackets = packet("sent_packets"),
+            wireReceivedPackets = packet("received_packets"),
+            wireSendDrops = wire?.let { optLongOrNull(it, "send_drops") },
+            wireReceiveErrors = wire?.let { optLongOrNull(it, "receive_errors") },
+            wireRejectedPackets = wire?.let { optLongOrNull(it, "rejected_packets") },
+            wireReplayRejections = wire?.let { optLongOrNull(it, "replay_rejections") },
+            nativeReadPackets = device("read_packets"),
+            nativeWrittenPackets = device("written_packets"),
+            nativeBackpressureDrops = dev?.let { optLongOrNull(it, "backpressure_drops") },
             rttMicros = optLongOrNull(m, "rtt_micros"),
         )
     }
@@ -234,8 +251,10 @@ object LocalApiV5Codec {
         val arr = page.optJSONArray("entries") ?: return emptyList()
         val out = ArrayList<MeterEntrySnapshot>(arr.length())
         for (i in 0 until arr.length()) {
-            val e = arr.getJSONObject(i)
-            out.add(MeterEntrySnapshot(e.optString("path", ""), e.optLong("value", 0L)))
+            val e = arr.optJSONObject(i) ?: continue
+            val path = e.optString("path", "").takeIf { it.isNotEmpty() } ?: continue
+            val value = e.opt("value")?.toString()?.toLongOrNull()?.takeIf { it >= 0 } ?: continue
+            out.add(MeterEntrySnapshot(path, value))
         }
         return out
     }
@@ -296,19 +315,40 @@ data class ServiceStatusSnapshot(
 )
 
 data class MetricsSnapshot(
-    val sampledMs: Long = 0L,
-    val wireSentBytes: Long,
-    val wireSentPackets: Long = 0L,
-    val wireReceivedPackets: Long,
-    val wireSendDrops: Long = 0L,
-    val wireReceiveErrors: Long = 0L,
-    val wireRejectedPackets: Long = 0L,
-    val wireReplayRejections: Long = 0L,
-    val nativeReadPackets: Long,
-    val nativeWrittenPackets: Long,
-    val nativeBackpressureDrops: Long = 0L,
+    val service: String,
+    val generation: Long?,
+    val sampledMs: Long,
+    val registers: List<MeterEntrySnapshot>,
+    val wireSentBytes: Long?,
+    val wireSentPackets: Long?,
+    val wireReceivedPackets: Long?,
+    val wireSendDrops: Long?,
+    val wireReceiveErrors: Long?,
+    val wireRejectedPackets: Long?,
+    val wireReplayRejections: Long?,
+    val nativeReadPackets: Long?,
+    val nativeWrittenPackets: Long?,
+    val nativeBackpressureDrops: Long?,
     val rttMicros: Long?,
-)
+) {
+    /** Rate intervals use service sample time. The chart label uses display time. */
+    fun sampleSince(previous: MetricsSnapshot?, nowMs: Long): TelemetrySample? {
+        if (previous == null || previous.service != service || generation == null ||
+            previous.generation != generation || previous.sampledMs < 0 || sampledMs <= previous.sampledMs
+        ) return null
+        val elapsed = (sampledMs - previous.sampledMs) / 1000f
+        fun rate(current: Long?, last: Long?): Float? {
+            if (last == null || current == null || last < 0 || current < last) return null
+            return (current - last) / elapsed
+        }
+        return TelemetrySample(
+            timestampMs = nowMs,
+            txBytesPerSec = rate(wireSentBytes, previous.wireSentBytes) ?: return null,
+            rxPacketsPerSec = rate(wireReceivedPackets, previous.wireReceivedPackets) ?: return null,
+            rttMs = rttMicros?.let { it / 1000f },
+        )
+    }
+}
 
 data class CarrierSnapshot(
     val currentCarrier: String?,

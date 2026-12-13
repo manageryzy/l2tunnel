@@ -26,8 +26,15 @@ pub(super) fn write_sessions(out: &mut dyn Write, sessions: &[SessionState]) -> 
         if let Some(member) = &session.member {
             writeln!(out, "  identity {member}")?;
         }
-        if let (Some(sent), Some(received)) = (session.sent_bytes, session.received_bytes) {
-            writeln!(out, "  sent {sent} B · received {received} B")?;
+        if session.sent_bytes.is_some() || session.received_bytes.is_some() {
+            let bytes =
+                |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| format!("{n} B"));
+            writeln!(
+                out,
+                "  sent {} · received {}",
+                bytes(session.sent_bytes),
+                bytes(session.received_bytes)
+            )?;
         }
     }
     Ok(())

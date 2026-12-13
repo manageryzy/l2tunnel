@@ -1376,7 +1376,7 @@ async fn execute(parsed: Parsed) -> Exit {
             interval,
             count,
         } => {
-            let mut previous: Option<crate::local::Metrics> = None;
+            let mut previous = None;
             let mut taken = 0_u64;
             loop {
                 match exchange(&socket, OperationAction::Metrics {}).await {
@@ -1385,14 +1385,19 @@ async fn execute(parsed: Parsed) -> Exit {
                             note("service replied without metrics");
                             return Exit::Failed;
                         };
+                        let current = crate::local::TrafficSample::from_metrics(
+                            reply.service.map_or(0, |id| id.0),
+                            metrics,
+                            reply.meters.as_deref(),
+                        );
                         output.reply(&reply, |out| {
                             if watch {
-                                writeln!(out, "{}", stats::rate_line(previous.as_ref(), metrics))
+                                writeln!(out, "{}", stats::rate_line(previous.as_ref(), &current))
                             } else {
-                                stats::write_metrics(out, metrics)
+                                stats::write_metrics(out, metrics, &current)
                             }
                         });
-                        previous = Some(metrics.clone());
+                        previous = Some(current);
                     }
                     Ok(reply) => return refused(&output, &reply),
                     Err((exit, error)) => return failed(exit, error),

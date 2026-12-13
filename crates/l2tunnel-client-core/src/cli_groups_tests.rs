@@ -297,26 +297,31 @@ fn info_and_stats_commands_parse_strictly() {
 #[test]
 fn stats_watch_rates_only_within_one_series() {
     use crate::local::{Metrics, WireCounters};
-    let sample = |generation: u64, sampled_ms: u64, sent_bytes: u64| Metrics {
-        generation,
-        sampled_ms,
-        carrier: "udp".into(),
-        runtime_micros: None,
-        wire: Some(WireCounters {
-            sent_bytes,
-            sent_packets: sent_bytes / 1000,
-            ..WireCounters::default()
-        }),
-        device: None,
-        selected_send_rate: None,
-        selected_receive_rate: None,
-        send_channels: None,
-        receive_channels: None,
-        rtt_micros: None,
-        lanes: Vec::new(),
-        channels: Vec::new(),
-        flows: Vec::new(),
-        unreported: Vec::new(),
+    let sample = |generation: u64, sampled_ms: u64, sent_bytes: u64| {
+        crate::local::TrafficSample::of(
+            7,
+            &Metrics {
+                generation,
+                sampled_ms,
+                carrier: "udp".into(),
+                runtime_micros: None,
+                wire: Some(WireCounters {
+                    sent_bytes,
+                    sent_packets: sent_bytes / 1000,
+                    ..WireCounters::default()
+                }),
+                device: None,
+                selected_send_rate: None,
+                selected_receive_rate: None,
+                send_channels: None,
+                receive_channels: None,
+                rtt_micros: None,
+                lanes: Vec::new(),
+                channels: Vec::new(),
+                flows: Vec::new(),
+                unreported: Vec::new(),
+            },
+        )
     };
     let first = sample(1, 1_000, 0);
     assert!(super::stats::rate_line(None, &first).contains("new series"));
@@ -328,6 +333,9 @@ fn stats_watch_rates_only_within_one_series() {
     assert!(line.contains("device read — pkt/s"), "{line}");
     let restarted = super::stats::rate_line(Some(&first), &sample(2, 2_000, 5));
     assert!(restarted.contains("new series"));
+    let mut replacement = sample(1, 2_000, 125_000);
+    replacement.series.0 = 8;
+    assert!(super::stats::rate_line(Some(&first), &replacement).contains("new series"));
 }
 
 #[test]

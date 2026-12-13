@@ -557,8 +557,17 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         let server = crate::local::Server::bind(&socket)?;
         let served = cli_handle.clone();
         let task = tokio::spawn(async move { server.serve_service(served).await });
-        let exit = tokio::task::spawn_blocking(move || {
-            crate::cli::main_entry(
+        let (exit, stats) = tokio::task::spawn_blocking(move || {
+            let stats = crate::cli::main_entry(
+                [
+                    "stats",
+                    "show",
+                    "--control-socket",
+                    &socket.to_string_lossy(),
+                ]
+                .map(str::to_owned),
+            );
+            let exit = crate::cli::main_entry(
                 [
                     "tune",
                     "set",
@@ -570,11 +579,13 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
                     &socket.to_string_lossy(),
                 ]
                 .map(str::to_owned),
-            )
+            );
+            (exit, stats)
         })
         .await
         .map_err(io::Error::other)?;
         task.abort();
+        assert_eq!(stats, std::process::ExitCode::SUCCESS);
         assert_eq!(exit, std::process::ExitCode::SUCCESS);
         let after = cli_handle
             .operations_request(OperationRequest::new(OperationAction::TuningGet {}))
@@ -608,6 +619,53 @@ async fn daemon_service_local_api_v5_drives_hub_server_and_hub_client() -> io::R
         .await
         .map_err(|e| io::Error::other(format!("remote meters failed: {e}")))?;
     assert!(!rm.entries.is_empty());
+    assert!(
+        rm.entries
+            .iter()
+            .all(|entry| !entry.path.starts_with("runtime.device.")
+                && entry.path != "meta.sampled_us")
+    );
+    assert_eq!(rm.age_ms, None);
+    for handle in [&cli_handle, &srv_handle] {
+        let reply = handle
+            .operations_request(OperationRequest::new(OperationAction::Metrics {}))
+            .await;
+        let metrics = reply
+            .metrics
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing metrics"))?;
+        let page = reply
+            .meters
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing Hub registers"))?;
+        assert_eq!(
+            (page.generation, page.sampled_ms),
+            (metrics.generation, metrics.sampled_ms)
+        );
+        assert!(page.next.is_none());
+        assert!(metrics.device.is_none() && metrics.wire.is_none());
+        for name in ["wire", "device", "channel_counters", "flow_counters"] {
+            assert!(metrics.unreported.iter().any(|entry| entry == name));
+        }
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.path == "runtime.wire.hub.sent_packets")
+        );
+        assert!(
+            !page
+                .entries
+                .iter()
+                .any(|entry| entry.path.starts_with("runtime.device."))
+        );
+        if metrics.lanes.is_empty() {
+            assert!(!page.entries.iter().any(
+                |entry| entry.path.starts_with("hub.mtu.") || entry.path == "hub.record.epoch"
+            ));
+        } else {
+            assert_eq!(metrics.lanes[0].carrier, "media-like");
+        }
+    }
 
     // One full-duplex lane owns all of this peer's wire counters.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -814,6 +872,16 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
     assert_eq!(metrics.send_channels, Some(4));
     assert_eq!(metrics.receive_channels, Some(2));
     assert_eq!(metrics.lanes.len(), 2);
+    assert!(
+        metrics.lanes.iter().all(|lane| lane.wire.is_none()),
+        "paired totals cannot belong to lane zero"
+    );
+    assert!(
+        metrics
+            .unreported
+            .iter()
+            .any(|name| name == "lane_counters")
+    );
 
     let st_after = cli_handle
         .operations_request(OperationRequest {
@@ -1360,6 +1428,7 @@ async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available(
                 "tun".into(),
                 udp,
                 "headless".into(),
+                false,
                 1,
                 Vec::new(),
             );
@@ -1383,7 +1452,7 @@ async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available(
                 let view = backend.carrier_switch_view();
                 assert_eq!(view.switches, index as u64 + 1);
                 assert_eq!(view.current_cover.as_deref(), Some(name));
-                assert_eq!(backend.hub_status().carrier, name);
+                assert_eq!(backend.observe().status.carrier, name);
                 let snapshot = server.snapshot().await?;
                 assert_eq!(
                     snapshot

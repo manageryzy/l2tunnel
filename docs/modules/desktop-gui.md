@@ -67,8 +67,9 @@ tasks closed). This does not by itself complete CL-18..CL-23 or CL-33 in
   `--noise-peer-key-file`).
 - Server sessions use `session_list` for both modes. A point-to-point
   server admits one pinned member. Its row shows the service generation,
-  configured peer, uptime, profile, stored public key and reported wire
-  counters. A Hub server lists one read-only row per authenticated outer
+  configured peer, uptime, profile, stored public key and available
+  sent bytes. Common socket acceptance also measures outgoing bytes.
+  The received byte total is unavailable. A Hub server lists one read-only row per authenticated outer
   lane. Its identity is the logical peer ID. Paired lanes share peer-wide
   counters, so the rows omit individual byte totals.
 - Only a current point-to-point row offers `session_kick` and member
@@ -270,9 +271,10 @@ Three-card layout:
 
 ### Statistics
 
-- Window selector (`60 s` / `10 min`, 1 s samples) with four rolling charts:
-  sent on the network, packets received from the network, packets into the
-  tunnel, and packets out of the tunnel.
+- The window selector offers 60 seconds or 10 minutes with one-second
+  samples. Common charts use wire counters. [Hub charts](meter-csr.md#hub-measurements)
+  use frame counters from the same local response. Attachment charts
+  use device reads and completed writes when available.
 - Separate tables for **Carrier lanes**, **MUX channels**, **Inner flows**, and
   **Device** counters (keeping the three domains separate per `AGENTS.md`).
   Rates are derived from cumulative counters and the service's monotonic

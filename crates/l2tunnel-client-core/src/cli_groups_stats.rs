@@ -1,5 +1,5 @@
 //! `service info` and `stats show|watch` text output for the grouped CLI.
-use crate::local::{Capability, Metrics, ServiceInfo};
+use crate::local::{Capability, Metrics, ServiceInfo, TrafficSample};
 use std::io::{self, Write};
 
 fn optional(value: Option<u64>) -> String {
@@ -39,7 +39,11 @@ pub(super) fn write_info(out: &mut dyn Write, info: &ServiceInfo) -> io::Result<
 }
 
 /// Human counter snapshot; lanes, channels and flows stay separate.
-pub(super) fn write_metrics(out: &mut dyn Write, metrics: &Metrics) -> io::Result<()> {
+pub(super) fn write_metrics(
+    out: &mut dyn Write,
+    metrics: &Metrics,
+    sample: &TrafficSample,
+) -> io::Result<()> {
     writeln!(
         out,
         "generation {} · carrier {} · sampled at {} ms",
@@ -59,6 +63,14 @@ pub(super) fn write_metrics(out: &mut dyn Write, metrics: &Metrics) -> io::Resul
             wire.rejected_packets,
             wire.replay_rejections
         )?;
+    } else if sample.sent_bytes.is_some() {
+        writeln!(
+            out,
+            "Hub frames sent {} / {} B · received {}",
+            optional(sample.sent_packets),
+            optional(sample.sent_bytes),
+            optional(sample.received_packets)
+        )?;
     }
     if let Some(device) = metrics.device {
         writeln!(
@@ -71,6 +83,13 @@ pub(super) fn write_metrics(out: &mut dyn Write, metrics: &Metrics) -> io::Resul
             device.pending_bytes,
             device.oversize,
             device.backpressure_drops
+        )?;
+    } else if sample.device_read.is_some() || sample.device_written.is_some() {
+        writeln!(
+            out,
+            "attachment read {} pkts · written {} pkts",
+            optional(sample.device_read),
+            optional(sample.device_written)
         )?;
     }
     writeln!(
@@ -114,54 +133,28 @@ pub(super) fn write_metrics(out: &mut dyn Write, metrics: &Metrics) -> io::Resul
 }
 
 /// One `stats watch` line: rates since the previous sample of the same series.
-pub(super) fn rate_line(previous: Option<&Metrics>, current: &Metrics) -> String {
-    let Some(previous) = previous.filter(|previous| {
-        previous.generation == current.generation && current.sampled_ms > previous.sampled_ms
-    }) else {
+pub(super) fn rate_line(previous: Option<&TrafficSample>, current: &TrafficSample) -> String {
+    let Some(previous) =
+        previous.filter(|previous| previous.series == current.series && current.ms > previous.ms)
+    else {
         return format!(
             "generation {} · new series (rates from the next sample)",
-            current.generation
+            current.series.1
         );
     };
-    let seconds = (current.sampled_ms - previous.sampled_ms) as f64 / 1000.0;
+    let seconds = (current.ms - previous.ms) as f64 / 1000.0;
     let rate = |old: Option<u64>, new: Option<u64>, scale: f64| match (old, new) {
         (Some(old), Some(new)) if new >= old => {
             format!("{:.0}", (new - old) as f64 * scale / seconds)
         }
         _ => "—".into(),
     };
-    let wire = |metrics: &Metrics, pick: fn(&crate::local::WireCounters) -> u64| {
-        metrics.wire.as_ref().map(pick)
-    };
-    let device = |metrics: &Metrics, pick: fn(&crate::local::DeviceCounters) -> u64| {
-        metrics.device.as_ref().map(pick)
-    };
     format!(
         "sent {} b/s · sent {} pkt/s · received {} pkt/s · device read {} pkt/s · device written {} pkt/s",
-        rate(
-            wire(previous, |wire| wire.sent_bytes),
-            wire(current, |wire| wire.sent_bytes),
-            8.0
-        ),
-        rate(
-            wire(previous, |wire| wire.sent_packets),
-            wire(current, |wire| wire.sent_packets),
-            1.0
-        ),
-        rate(
-            wire(previous, |wire| wire.received_packets),
-            wire(current, |wire| wire.received_packets),
-            1.0
-        ),
-        rate(
-            device(previous, |device| device.read_packets),
-            device(current, |device| device.read_packets),
-            1.0
-        ),
-        rate(
-            device(previous, |device| device.written_packets),
-            device(current, |device| device.written_packets),
-            1.0
-        ),
+        rate(previous.sent_bytes, current.sent_bytes, 8.0),
+        rate(previous.sent_packets, current.sent_packets, 1.0),
+        rate(previous.received_packets, current.received_packets, 1.0),
+        rate(previous.device_read, current.device_read, 1.0),
+        rate(previous.device_written, current.device_written, 1.0),
     )
 }

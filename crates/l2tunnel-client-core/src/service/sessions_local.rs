@@ -53,7 +53,8 @@ impl Handle {
             member,
             profile,
             sent_bytes: wire.map(|wire| wire.sent_bytes),
-            received_bytes: wire.map(|wire| wire.accepted_bytes),
+            // accepted_bytes counts outbound carrier acceptance.
+            received_bytes: None,
         }])
     }
     /// End the live point-to-point server session and listen again with the same plan.

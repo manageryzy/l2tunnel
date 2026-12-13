@@ -178,6 +178,46 @@ class LocalApiV5CodecTest {
     }
 
     @Test
+    fun hubMetricsUseOnlyThisSamplesLocalCounters() {
+        val reply = JSONObject(
+            """
+            {"ok":true,"metrics":{"generation":2,"sampled_ms":1500},
+              "meters":{"generation":2,"sampled_ms":1500,"side":"local","entries":[
+                {"path":"runtime.wire.hub.sent_bytes","value":1234},
+                {"path":"runtime.wire.hub.received_packets","value":22},
+                {"path":"runtime.device.read_packets","value":0},
+                {"path":"hub.tx.drops","value":4},
+                {"path":"swift.fec.duplicates","value":11}
+              ]}}
+            """.trimIndent(),
+        )
+        val metrics = requireNotNull(LocalApiV5Codec.parseMetrics(reply))
+        assertEquals(1234L, metrics.wireSentBytes)
+        assertEquals(22L, metrics.wireReceivedPackets)
+        assertEquals(0L, metrics.nativeReadPackets)
+        assertEquals(null, metrics.nativeWrittenPackets)
+        assertEquals(null, metrics.wireSendDrops)
+        assertEquals(null, metrics.wireReplayRejections)
+        val previous = metrics.copy(sampledMs = 1000, wireSentBytes = 234, wireReceivedPackets = 20)
+        val sample = requireNotNull(metrics.sampleSince(previous, 123))
+        assertEquals(2000f, sample.txBytesPerSec)
+        assertEquals(4f, sample.rxPacketsPerSec)
+        assertEquals(null, metrics.sampleSince(metrics, 234))
+        assertEquals(null, metrics.sampleSince(previous.copy(generation = 1), 234))
+        assertEquals(null, metrics.sampleSince(previous.copy(service = "old"), 234))
+        assertEquals(null, metrics.sampleSince(previous.copy(wireSentBytes = 2000), 234))
+        val page = reply.getJSONObject("meters")
+        for ((key, value) in listOf("generation" to 1, "sampled_ms" to 1700, "side" to "remote")) {
+            val old = page.get(key)
+            page.put(key, value)
+            val unmatched = requireNotNull(LocalApiV5Codec.parseMetrics(reply))
+            assertEquals(null, unmatched.wireSentBytes)
+            assertEquals(null, unmatched.nativeReadPackets)
+            page.put(key, old)
+        }
+    }
+
+    @Test
     fun parsesCarrierSwitchAndMetricsReplies() {
         val carrier = LocalApiV5Codec.parseCarrier(
             JSONObject(

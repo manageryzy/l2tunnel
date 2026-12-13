@@ -254,29 +254,34 @@ pub(super) fn project(source: Source<'_>, sampled_ms: u64) -> Metrics {
 impl Handle {
     /// Counters of the running Common or Hub session; `None` when none is running.
     pub fn metrics(&self) -> Option<Metrics> {
+        self.metrics_sample().map(|(metrics, _)| metrics)
+    }
+
+    pub(super) fn metrics_sample(&self) -> Option<(Metrics, Option<local::MeterPage>)> {
         let sampled_ms = u64::try_from(self.0.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (frame, role) = {
+        let (backend, role) = {
             let state = self.0.lock();
-            let frame = match state.backend.as_ref()? {
-                ObservedBackend::HubClient(hub) => return Some(hub.metrics_view(sampled_ms)),
-                ObservedBackend::HubServer(hub) => return Some(hub.metrics_view(sampled_ms)),
-                ObservedBackend::SecureUdpCommon(common) => common.frame(),
-                ObservedBackend::Proxy(_) => return None,
-            };
             (
-                frame,
+                state.backend.clone()?,
                 state
                     .plan
                     .as_ref()
                     .map_or(Role::Unconfigured, Prepared::role),
             )
         };
+        let hub_sample = |(metrics, page)| (metrics, Some(page));
+        let frame = match backend {
+            ObservedBackend::HubClient(hub) => return hub.metrics_view(sampled_ms).map(hub_sample),
+            ObservedBackend::HubServer(hub) => return hub.metrics_view(sampled_ms).map(hub_sample),
+            ObservedBackend::SecureUdpCommon(common) => common.frame(),
+            ObservedBackend::Proxy(_) => return None,
+        };
         // A second live lookup could combine one generation's lanes and
         // another's table during replacement.
         let status = frame.status().ok()?;
         let table = frame.runtime.as_ref()?.meters.as_deref();
         (status.running && status.terminal.is_none())
-            .then(|| project(Source::of(&status, role, table), sampled_ms))
+            .then(|| (project(Source::of(&status, role, table), sampled_ms), None))
     }
 }
 

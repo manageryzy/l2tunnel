@@ -111,14 +111,16 @@ private fun ChartsCard(state: VpnUiState) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Rolling Wire Throughput & RTT (${state.history.size} samples)",
+                text = "Rolling Throughput & RTT (${state.history.size} samples)",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             val txValues = state.history.map { it.txBytesPerSec }
             val rttValues = state.history.mapNotNull { it.rttMs }
+            val tx = if (state.history.isEmpty()) "—" else Formatters.rateBytesPerSec(state.txBytesPerSec)
+            val scope = if (state.hubSession) "Hub frames" else "Wire"
             Text(
-                text = "Wire TX: ${Formatters.rateBytesPerSec(state.txBytesPerSec)} · RTT: ${Formatters.rttMicros(state.rttMicros)}",
+                text = "$scope TX $tx · RTT ${Formatters.rttMicros(state.rttMicros)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -161,12 +163,16 @@ private fun CountersCard(state: VpnUiState) {
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            StatRow("Wire Sent", "${Formatters.bytes(state.wireSentBytes)} (${state.wireSentPackets} pkts)")
-            StatRow("Wire Received", "${state.wireReceivedPackets} pkts")
-            StatRow("Socket Drops / Rx Errors", "${state.wireSendDrops} / ${state.wireReceiveErrors}")
-            StatRow("Rejected / Replay", "${state.wireRejectedPackets} / ${state.wireReplayRejections}")
-            StatRow("TUN Read / Written", "${state.nativeReadPackets} / ${state.nativeWrittenPackets} pkts")
-            StatRow("TUN Backpressure Drops", "${state.nativeBackpressureDrops}")
+            val m = state.metrics
+            val scope = if (state.hubSession) "Hub frames" else "Wire"
+            fun count(n: Long?) = n?.toString() ?: "—"
+            val sent = m?.wireSentBytes?.let(Formatters::bytes) ?: "—"
+            StatRow("$scope sent", "$sent (${count(m?.wireSentPackets)} pkts)")
+            StatRow("$scope received", "${count(m?.wireReceivedPackets)} pkts")
+            StatRow("Socket Drops / Rx Errors", "${count(m?.wireSendDrops)} / ${count(m?.wireReceiveErrors)}")
+            StatRow("Rejected / Replay", "${count(m?.wireRejectedPackets)} / ${count(m?.wireReplayRejections)}")
+            StatRow("Attachment Read / Written", "${count(m?.nativeReadPackets)} / ${count(m?.nativeWrittenPackets)} pkts")
+            StatRow("TUN Backpressure Drops", count(m?.nativeBackpressureDrops))
         }
     }
 }

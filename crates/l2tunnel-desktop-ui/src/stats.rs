@@ -1,44 +1,11 @@
 //! Bounded client-side metrics history and derived rates. Rates come only from
 //! two samples of the same series; a new generation, a service restart or a
 //! decreasing counter starts a new series instead of producing a negative rate.
-use l2tunnel_client_core::local::Metrics;
+pub use l2tunnel_client_core::local::TrafficSample as Sample;
 use std::collections::VecDeque;
 
 /// Samples kept: ten minutes at one sample per second.
 pub const HISTORY: usize = 600;
-
-/// One retained sample of the counters the charts use.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Sample {
-    /// Service-monotonic milliseconds.
-    pub ms: u64,
-    /// Series identity: service instance and session generation.
-    pub series: (u64, u64),
-    /// Wire bytes sent.
-    pub sent_bytes: Option<u64>,
-    /// Wire packets sent.
-    pub sent_packets: Option<u64>,
-    /// Wire packets received.
-    pub received_packets: Option<u64>,
-    /// Device packets read (toward the peer).
-    pub device_read: Option<u64>,
-    /// Device packets written (from the peer).
-    pub device_written: Option<u64>,
-}
-impl Sample {
-    /// Extract the charted counters from one metrics reply of `service`.
-    pub fn of(service: u64, metrics: &Metrics) -> Self {
-        Self {
-            ms: metrics.sampled_ms,
-            series: (service, metrics.generation),
-            sent_bytes: metrics.wire.map(|wire| wire.sent_bytes),
-            sent_packets: metrics.wire.map(|wire| wire.sent_packets),
-            received_packets: metrics.wire.map(|wire| wire.received_packets),
-            device_read: metrics.device.map(|device| device.read_packets),
-            device_written: metrics.device.map(|device| device.written_packets),
-        }
-    }
-}
 
 /// A charted rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

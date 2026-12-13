@@ -143,3 +143,64 @@ pub struct Metrics {
     /// Measurements the running profile does not report (bounded names).
     pub unreported: Vec<String>,
 }
+
+/// One retained sample of the counters the charts use.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TrafficSample {
+    /// Service-monotonic milliseconds.
+    pub ms: u64,
+    /// Series identity: service instance and session generation.
+    pub series: (u64, u64),
+    /// Common IP bytes or Hub frame bytes sent.
+    pub sent_bytes: Option<u64>,
+    /// Common packets or Hub frames sent.
+    pub sent_packets: Option<u64>,
+    /// Common packets or Hub frames received.
+    pub received_packets: Option<u64>,
+    /// Device packets read (toward the peer).
+    pub device_read: Option<u64>,
+    /// Device packets written (from the peer).
+    pub device_written: Option<u64>,
+}
+impl TrafficSample {
+    /// Extract the charted counters from one metrics reply of `service`.
+    pub fn of(service: u64, metrics: &Metrics) -> Self {
+        Self {
+            ms: metrics.sampled_ms,
+            series: (service, metrics.generation),
+            sent_bytes: metrics.wire.map(|wire| wire.sent_bytes),
+            sent_packets: metrics.wire.map(|wire| wire.sent_packets),
+            received_packets: metrics.wire.map(|wire| wire.received_packets),
+            device_read: metrics.device.map(|device| device.read_packets),
+            device_written: metrics.device.map(|device| device.written_packets),
+        }
+    }
+
+    /// Hub has no complete Common wire or device group. Only take partial
+    /// counters from the same reply, side, generation and sample instant.
+    pub fn from_metrics(service: u64, metrics: &Metrics, page: Option<&super::MeterPage>) -> Self {
+        let mut sample = Self::of(service, metrics);
+        let Some(page) = page.filter(|page| {
+            page.side == super::MeterSide::Local
+                && page.generation == metrics.generation
+                && page.sampled_ms == metrics.sampled_ms
+                && metrics.wire.is_none()
+        }) else {
+            return sample;
+        };
+        let get = |path| {
+            page.entries
+                .iter()
+                .find(|e| e.path == path)
+                .map(|e| e.value)
+        };
+        sample.sent_bytes = get("runtime.wire.hub.sent_bytes");
+        sample.sent_packets = get("runtime.wire.hub.sent_packets");
+        sample.received_packets = get("runtime.wire.hub.received_packets");
+        if metrics.device.is_none() {
+            sample.device_read = get("runtime.device.read_packets");
+            sample.device_written = get("runtime.device.written_packets");
+        }
+        sample
+    }
+}

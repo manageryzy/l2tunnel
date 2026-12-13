@@ -1735,3 +1735,45 @@ ignored), Python groups of 152 (five skipped), 73, 132 and 301, plus
 the compact-wire case above. `python3 tools/check_checklists.py` retained
 1,916 tasks and 49 parity gates. No runtime, protocol or transport changes,
 native device tests, privileged regressions or release in this checkpoint.
+
+#### Measurement scope, 2026-12-13
+
+Phases 2, 3 and 4, FIX-07 / FIX-12 / DGUI-09 / MCSR-11. Three
+regressions failed at `7959047` (`metersred16.log`). The Common server
+row reported 8,760 outgoing socket-accepted bytes as received. A paired
+Hub client assigned the entire peer total to lane zero. A remote Hub
+page included local time and device counts inferred from the peer's
+inner traffic. The [Common publisher](../crates/l2tunnel-runtime/src/secure_udp/transport/meters.rs)
+only supplies incoming packet counts. The session row now omits the
+unknown bytes and both frontends display each available direction.
+
+The [Hub projection](../crates/l2tunnel-client-core/src/service/hub_metrics.rs)
+keeps pipeline, attachment and Swift measurements separate. For example,
+Swift duplicates cannot establish replay rejections. The daemon and
+Android share a session counter owner, meter filtering, limits and
+peer reply projection. Hub v5 uses the existing optional `meters` page
+alongside `metrics`. See the [register meanings and compatibility
+limits](modules/meter-csr.md#hub-measurements). CLI and desktop use
+[one sample reader](../crates/l2tunnel-client-core/src/local/metrics.rs).
+Android starts a new series on each install and ignores mismatched
+pages. The former Android-only `metrics.swift` values are available in
+`meters.entries` under `swift.fec`.
+
+Focused Linux tests passed seven client-core cases and 58 headless
+desktop tests (`metersgreen16b.log`). The Android service binary test
+on Linux passed private-socket reads, limits, cursor paging, remote
+device omission and a reconnect with fresh counts (`andbin16run.log`).
+The Android JVM fixture initially decoded 1,234 Hub bytes as zero.
+Offline Gradle `:app:testDebugUnitTest` with JDK 21 passed all 49 tests
+after the client change (`jvmred16.log`, `jvmgreen16.log`).
+
+The final Linux `python3 tools/check.py` run included grouped CLI
+`stats show` through the private v5 socket. The service reported two
+outgoing Hub frames (34 B) and two incoming frames. The run passed
+3,270 Rust tests (six ignored), Python groups of 152 (five skipped),
+73, 132 and 301, and 1,895 simulator tests plus two subtests.
+Locked offline Windows GNU x86-64 GUI and Android ARM64 compile checks
+passed. Local logs and hashes are in `work/common-hub-migration-20261213/`
+(`check-meters16.log`, `meters16.sources.sha256`). Rust tests ran serially
+at opt-level 1 with debug assertions and overflow checks. No runtime,
+transport or wire change. No privileged, physical device or CI run.

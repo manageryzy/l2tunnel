@@ -1574,6 +1574,10 @@ async fn csr_meters_populate_recovery_carrier_mux_channels_flows_and_rtt() -> Re
                 && !m.channels.is_empty()
                 && !m.flows.is_empty()
                 && m.channels.iter().any(|ch| ch.admitted > 0)
+                && server
+                    .metrics()
+                    .and_then(|sample| sample.wire)
+                    .is_some_and(|wire| wire.accepted_bytes > 0)
             {
                 return;
             }
@@ -1597,6 +1601,12 @@ async fn csr_meters_populate_recovery_carrier_mux_channels_flows_and_rtt() -> Re
         "expected rtt/channels/flows reported, got unreported={:?}",
         metrics.unreported
     );
+
+    // Socket acceptance is outgoing. The Common CSR has no incoming byte total.
+    let rows = server.sessions().map_err(submit)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].received_bytes, None);
+    assert!(rows[0].sent_bytes.is_some());
 
     // Page through the entire live CSR and verify every path is in the static catalog.
     let mut all_entries = Vec::new();

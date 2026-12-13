@@ -374,15 +374,15 @@ private fun LiveMetricsGrid(
         ) {
             MetricTile(
                 modifier = Modifier.weight(1f),
-                label = "Wire TX Rate",
-                value = Formatters.rateBytesPerSec(state.txBytesPerSec),
-                sub = "Total: ${Formatters.bytes(state.wireSentBytes)}",
+                label = if (state.hubSession) "Hub frame TX rate" else "Wire TX Rate",
+                value = if (state.history.isEmpty()) "—" else Formatters.rateBytesPerSec(state.txBytesPerSec),
+                sub = state.metrics?.wireSentBytes?.let { "Total ${Formatters.bytes(it)}" } ?: "—",
             )
             MetricTile(
                 modifier = Modifier.weight(1f),
-                label = "Wire RX Activity",
-                value = String.format("%.0f pkt/s", state.rxPacketsPerSec),
-                sub = "Total: ${state.wireReceivedPackets} pkts",
+                label = if (state.hubSession) "Hub frame RX activity" else "Wire RX Activity",
+                value = if (state.history.isEmpty()) "—" else String.format("%.0f pkt/s", state.rxPacketsPerSec),
+                sub = state.metrics?.wireReceivedPackets?.let { "Total $it pkts" } ?: "—",
             )
         }
     }
@@ -393,7 +393,7 @@ private fun LiveSparklineCard(state: VpnUiState) {
     if (state.history.size < 2) return
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Text(text = "Live Wire TX Throughput", style = MaterialTheme.typography.titleSmall)
+            Text(text = if (state.hubSession) "Live Hub frame throughput" else "Live Wire TX Throughput", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(8.dp))
             val lineColor = MaterialTheme.colorScheme.primary
             val values = state.history.map { it.txBytesPerSec }

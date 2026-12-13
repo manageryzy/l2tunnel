@@ -8,21 +8,20 @@ use crate::hub_config::{
     HUB_DEVICE_MTU, HUB_PATH_MTU, HubClientFileConfig, HubServerFileConfig, parse_fec_ratio,
 };
 use crate::local::{
-    CarrierSwitchView, Compression, DeviceCounters, HubStatusSnapshot, LaneMetrics, Metrics,
-    SessionState, Snapshot, TuningSetting, TuningView, WireCounters,
+    CarrierSwitchView, Compression, HubStatusSnapshot, MeterPage, Metrics, SessionState, Snapshot,
+    TuningSetting, TuningView,
 };
 use l2tunnel::live_tuning::{Repair, Setting};
 use l2tunnel_hub::{
     HubCompression, HubLaneState, HubMuxMapping, HubNegotiatedProfile, HubProtectionSuite,
 };
-use l2tunnel_meters::{Limits as MeterLimits, Table as MeterTable};
+use l2tunnel_meters::Table as MeterTable;
 use l2tunnel_runtime::hub::{
     HubClientControl, HubPeerMetrics, HubServer, HubSessionTermination, HubSnapshot,
 };
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -83,57 +82,7 @@ pub struct HubServerFrame {
     pub service_terminal: Option<super::Terminal>,
 }
 
-/// Build a sealed CSR [`MeterTable`] from [`HubPeerMetrics`] using the canonical
-/// paths expected by Local API v5 (`metrics` and `meters_read`).
-pub fn build_hub_meter_table(
-    m: &HubPeerMetrics,
-    device_read: u64,
-    device_written: u64,
-    elapsed_us: u64,
-) -> MeterTable {
-    let Ok(mut table) = MeterTable::new(MeterLimits::for_entries(64, 48)) else {
-        return MeterTable::empty();
-    };
-    let _ = table.put_str("meta.sampled_us", elapsed_us);
-    let _ = table.put_str("runtime.wire.hub.sent_packets", m.wire_tx_packets);
-    let _ = table.put_str("runtime.wire.hub.sent_bytes", m.wire_tx_bytes);
-    let _ = table.put_str("runtime.wire.hub.accepted_packets", m.wire_rx_packets);
-    let _ = table.put_str("runtime.wire.hub.accepted_bytes", m.wire_rx_bytes);
-    let _ = table.put_str("runtime.wire.hub.send_drops", m.tx_drops);
-    let _ = table.put_str("runtime.wire.hub.received_packets", m.wire_rx_packets);
-    let _ = table.put_str("runtime.wire.hub.receive_errors", m.rx_drops);
-    let _ = table.put_str("runtime.wire.hub.rejected_packets", m.rx_drops);
-    let _ = table.put_str("runtime.wire.hub.replay_rejections", m.swift_duplicates);
-    let _ = table.put_str("runtime.device.read_packets", device_read.max(m.tx_packets));
-    let _ = table.put_str(
-        "runtime.device.written_packets",
-        device_written.max(m.rx_packets),
-    );
-    let _ = table.put_str("runtime.device.oversize", 0);
-    let _ = table.put_str("runtime.device.backpressure_drops", m.tx_drops);
-    let _ = table.put_str("runtime.device.pending_packets", 0);
-    let _ = table.put_str("runtime.device.pending_bytes", 0);
-    let _ = table.put_str("swift.rtt_us", m.rtt_micros);
-    let _ = table.put_str("swift.fec.sources", m.swift_sources);
-    let _ = table.put_str("swift.fec.repairs", m.swift_repairs);
-    let _ = table.put_str("swift.fec.retransmits", m.swift_retransmits);
-    let _ = table.put_str("swift.fec.recovered", m.swift_recovered);
-    let _ = table.put_str("swift.fec.duplicates", m.swift_duplicates);
-    let _ = table.put_str("hub.tx.packets", m.tx_packets);
-    let _ = table.put_str("hub.tx.bytes", m.tx_bytes);
-    let _ = table.put_str("hub.rx.packets", m.rx_packets);
-    let _ = table.put_str("hub.rx.bytes", m.rx_bytes);
-    let _ = table.put_str("hub.rate_budget.bps", m.rate_budget_bps);
-    let _ = table.put_str("hub.receive_rate_budget.bps", m.receive_rate_budget_bps);
-    let _ = table.put_str("hub.mux.tx_channels", u64::from(m.tx_mux_channels.max(1)));
-    let _ = table.put_str("hub.mux.rx_channels", u64::from(m.rx_mux_channels.max(1)));
-    let _ = table.put_str("hub.mux.admitted_packets", m.mux_admitted_packets);
-    let _ = table.put_str("hub.record.epoch", u64::from(m.record_epoch.max(1)));
-    let _ = table.put_str("hub.mtu.device", u64::from(m.device_mtu));
-    let _ = table.put_str("hub.mtu.path", u64::from(m.path_mtu));
-    let _ = table.seal();
-    table
-}
+pub use super::hub_metrics::{HubMeasurements, build_hub_meter_table};
 
 fn format_fec(num: u16, den: u16) -> String {
     if num == 0 || den == 0 {
@@ -166,10 +115,7 @@ pub(crate) struct HubClientBackend {
     layer: String,
     remote: SocketAddr,
     local_label: String,
-    generation: u64,
-    started: Instant,
-    device_read_packets: AtomicU64,
-    device_written_packets: AtomicU64,
+    pub(super) measurements: HubMeasurements,
     carrier_warnings: Vec<String>,
     pub(super) tests: HubTests,
     recorded_termination: Mutex<Option<HubSessionTermination>>,
@@ -341,6 +287,7 @@ impl HubClientBackend {
         layer: String,
         remote: SocketAddr,
         local_label: String,
+        attached: bool,
         generation: u64,
         carrier_warnings: Vec<String>,
     ) -> Self {
@@ -349,10 +296,7 @@ impl HubClientBackend {
             layer,
             remote,
             local_label,
-            generation,
-            started: Instant::now(),
-            device_read_packets: AtomicU64::new(0),
-            device_written_packets: AtomicU64::new(0),
+            measurements: HubMeasurements::new(generation, attached),
             carrier_warnings,
             tests: HubTests::default(),
             recorded_termination: Mutex::new(None),
@@ -375,15 +319,6 @@ impl HubClientBackend {
             .or_else(|| self.control.termination())
     }
 
-    pub(crate) fn record_device_read(&self, count: u64) {
-        self.device_read_packets.fetch_add(count, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_device_written(&self, count: u64) {
-        self.device_written_packets
-            .fetch_add(count, Ordering::Relaxed);
-    }
-
     pub(crate) fn control(&self) -> HubClientControl {
         self.control.clone()
     }
@@ -392,10 +327,12 @@ impl HubClientBackend {
         HubCarrierStatus::observe(&self.control).id.to_owned()
     }
 
-    pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
+    fn hub_status(
+        &self,
+        m: &HubPeerMetrics,
+        neg: Option<HubNegotiatedProfile>,
+    ) -> HubStatusSnapshot {
         let info = self.control.assigned_debug_info();
-        let neg = self.control.negotiated_profile();
-        let m = self.control.metrics();
         let binding = self.control.lane_binding();
         let term = self.termination();
         let lane_state_str = |b: Option<l2tunnel_hub::HubLaneBinding>| {
@@ -444,104 +381,33 @@ impl HubClientBackend {
     }
 
     pub(crate) fn observe(&self) -> HubClientFrame {
-        let elapsed_micros = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let metrics = self.control.metrics();
+        let negotiated = self.control.negotiated_profile();
+        let (device_read_packets, device_written_packets) =
+            self.measurements.counts().unwrap_or_default();
         HubClientFrame {
-            status: self.hub_status(),
-            metrics: self.control.metrics(),
-            device_read_packets: self.device_read_packets.load(Ordering::Relaxed),
-            device_written_packets: self.device_written_packets.load(Ordering::Relaxed),
-            negotiated: self.control.negotiated_profile(),
-            generation: self.generation,
-            elapsed_micros,
+            status: self.hub_status(&metrics, negotiated),
+            metrics,
+            device_read_packets,
+            device_written_packets,
+            negotiated,
+            generation: self.measurements.generation,
+            elapsed_micros: self.measurements.elapsed_us(),
             service_terminal: None,
             termination: self.termination(),
         }
     }
 
-    pub(crate) fn meters(&self) -> (Instant, Arc<MeterTable>) {
-        let m = self.control.metrics();
-        let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let table = build_hub_meter_table(
-            &m,
-            self.device_read_packets.load(Ordering::Relaxed),
-            self.device_written_packets.load(Ordering::Relaxed),
-            elapsed_us,
-        );
-        (Instant::now(), Arc::new(table))
+    pub(crate) fn meters(&self) -> Option<(Instant, Arc<MeterTable>)> {
+        Some((
+            Instant::now(),
+            Arc::new(self.measurements.table(&self.control)?),
+        ))
     }
 
-    pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Metrics {
-        let m = self.control.metrics();
-        let carrier = self.current_carrier();
-        let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let wire = WireCounters {
-            sent_packets: m.wire_tx_packets,
-            sent_bytes: m.wire_tx_bytes,
-            accepted_packets: m.wire_rx_packets,
-            accepted_bytes: m.wire_rx_bytes,
-            send_drops: m.tx_drops,
-            received_packets: m.wire_rx_packets,
-            receive_errors: m.rx_drops,
-            rejected_packets: m.rx_drops,
-            replay_rejections: m.swift_duplicates,
-        };
-        let device = DeviceCounters {
-            read_packets: self
-                .device_read_packets
-                .load(Ordering::Relaxed)
-                .max(m.tx_packets),
-            written_packets: self
-                .device_written_packets
-                .load(Ordering::Relaxed)
-                .max(m.rx_packets),
-            oversize: 0,
-            backpressure_drops: m.tx_drops,
-            pending_packets: 0,
-            pending_bytes: 0,
-        };
-        let selected_send_bytes = (m.rate_budget_bps > 0).then_some(m.rate_budget_bps / 8);
-        let selected_recv_bytes =
-            (m.receive_rate_budget_bps > 0).then_some(m.receive_rate_budget_bps / 8);
-        let binding = self.control.lane_binding();
-        let mut lanes = vec![LaneMetrics {
-            lane: 0,
-            carrier: binding
-                .uplink_data_lane
-                .map_or_else(|| carrier.clone(), |b| b.channel.as_str().to_owned()),
-            local: self.local_label.clone(),
-            remote: binding
-                .uplink_data_lane
-                .map_or_else(|| self.remote.to_string(), |b| b.remote_addr.to_string()),
-            wire: Some(wire),
-        }];
-        if binding.paired
-            && let Some(dn) = binding.downlink_data_lane
-        {
-            lanes.push(LaneMetrics {
-                lane: u16::from(dn.lane_id.0),
-                carrier: dn.channel.as_str().to_owned(),
-                local: self.local_label.clone(),
-                remote: dn.remote_addr.to_string(),
-                wire: None,
-            });
-        }
-        Metrics {
-            generation: self.generation,
-            sampled_ms,
-            carrier,
-            runtime_micros: Some(elapsed_us),
-            wire: Some(wire),
-            device: Some(device),
-            selected_send_rate: selected_send_bytes,
-            selected_receive_rate: selected_recv_bytes,
-            send_channels: Some(u16::from(m.tx_mux_channels.max(1))),
-            receive_channels: Some(u16::from(m.rx_mux_channels.max(1))),
-            rtt_micros: (m.rtt_micros > 0).then_some(m.rtt_micros),
-            lanes,
-            channels: Vec::new(),
-            flows: Vec::new(),
-            unreported: Vec::new(),
-        }
+    pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Option<(Metrics, MeterPage)> {
+        self.measurements
+            .metrics(&self.control, &self.local_label, sampled_ms)
     }
 
     pub(crate) fn carrier_switch_view(&self) -> CarrierSwitchView {
@@ -588,7 +454,7 @@ pub(crate) struct HubServerBackend {
     configured_peers: usize,
     generation: u64,
     started: Instant,
-    cached: Mutex<Option<HubSnapshot>>,
+    cached: Mutex<Option<(Instant, HubSnapshot)>>,
 }
 
 impl HubServerBackend {
@@ -638,19 +504,20 @@ impl HubServerBackend {
         *self
             .cached
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snap);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), snap));
     }
 
-    fn aggregate_metrics(&self) -> (HubPeerMetrics, usize, usize) {
+    fn aggregate_metrics(&self) -> Option<(Instant, HubPeerMetrics)> {
         let guard = self
             .cached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(snap) = guard.as_ref() else {
-            return (HubPeerMetrics::default(), 0, 0);
-        };
+        let (at, snap) = guard.as_ref()?;
         let mut agg = HubPeerMetrics::default();
         for m in snap.peer_metrics.values() {
+            agg.mux_admitted_packets = agg
+                .mux_admitted_packets
+                .saturating_add(m.mux_admitted_packets);
             agg.tx_packets = agg.tx_packets.saturating_add(m.tx_packets);
             agg.tx_bytes = agg.tx_bytes.saturating_add(m.tx_bytes);
             agg.rx_packets = agg.rx_packets.saturating_add(m.rx_packets);
@@ -667,16 +534,24 @@ impl HubServerBackend {
             agg.swift_recovered = agg.swift_recovered.saturating_add(m.swift_recovered);
             agg.swift_duplicates = agg.swift_duplicates.saturating_add(m.swift_duplicates);
         }
-        let logical_peers = snap
-            .peer_bindings
-            .values()
-            .filter(|b| b.active_outer_connections > 0)
-            .count();
-        (agg, logical_peers, snap.active_sessions.len())
+        Some((*at, agg))
     }
 
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
-        let (_, active_peers, outer_flows) = self.aggregate_metrics();
+        let (active_peers, outer_flows) = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or((0, 0), |(_, snap)| {
+                (
+                    snap.peer_bindings
+                        .values()
+                        .filter(|b| b.active_outer_connections > 0)
+                        .count(),
+                    snap.active_sessions.len(),
+                )
+            });
         HubStatusSnapshot {
             role: "hub-server".to_owned(),
             carrier: self.listeners.clone(),
@@ -724,51 +599,28 @@ impl HubServerBackend {
         }
     }
 
-    pub(crate) fn meters(&self) -> (Instant, Arc<MeterTable>) {
-        let (agg, _, _) = self.aggregate_metrics();
-        let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let table = build_hub_meter_table(&agg, agg.rx_packets, agg.tx_packets, elapsed_us);
-        (Instant::now(), Arc::new(table))
+    fn listener_table(&self) -> Option<(Instant, MeterTable)> {
+        let (at, agg) = self.aggregate_metrics()?;
+        let elapsed = u64::try_from(at.saturating_duration_since(self.started).as_micros())
+            .unwrap_or(u64::MAX);
+        Some((at, super::hub_metrics::listener_table(&agg, elapsed)?))
     }
 
-    pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Metrics {
-        let (agg, _, _) = self.aggregate_metrics();
-        let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let wire = WireCounters {
-            sent_packets: agg.wire_tx_packets,
-            sent_bytes: agg.wire_tx_bytes,
-            accepted_packets: agg.wire_rx_packets,
-            accepted_bytes: agg.wire_rx_bytes,
-            send_drops: agg.tx_drops,
-            received_packets: agg.wire_rx_packets,
-            receive_errors: agg.rx_drops,
-            rejected_packets: agg.rx_drops,
-            replay_rejections: agg.swift_duplicates,
-        };
-        Metrics {
-            generation: self.generation,
+    pub(crate) fn meters(&self) -> Option<(Instant, Arc<MeterTable>)> {
+        let (at, table) = self.listener_table()?;
+        Some((at, Arc::new(table)))
+    }
+
+    pub(crate) fn metrics_view(&self, sampled_ms: u64) -> Option<(Metrics, MeterPage)> {
+        let (at, table) = self.listener_table()?;
+        let (metrics, mut page) = super::hub_metrics::listener_metrics(
+            self.generation,
             sampled_ms,
-            carrier: self.listeners.clone(),
-            runtime_micros: Some(elapsed_us),
-            wire: Some(wire),
-            device: Some(DeviceCounters {
-                read_packets: agg.rx_packets,
-                written_packets: agg.tx_packets,
-                oversize: 0,
-                backpressure_drops: agg.tx_drops,
-                pending_packets: 0,
-                pending_bytes: 0,
-            }),
-            selected_send_rate: None,
-            selected_receive_rate: None,
-            send_channels: None,
-            receive_channels: None,
-            rtt_micros: None,
-            lanes: Vec::new(),
-            channels: Vec::new(),
-            flows: Vec::new(),
-            unreported: Vec::new(),
-        }
+            table,
+            self.listeners.clone(),
+        );
+        page.age_ms = Some(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+        Some((metrics, page))
     }
 
     pub(crate) fn sessions_view(&self, profile: Option<String>) -> Vec<SessionState> {
@@ -776,7 +628,7 @@ impl HubServerBackend {
             .cached
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(snap) = guard.as_ref() else {
+        let Some((_, snap)) = guard.as_ref() else {
             return Vec::new();
         };
         snap.active_sessions

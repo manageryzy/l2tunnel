@@ -56,6 +56,10 @@ impl HubAttachment {
         Self(Device::Headless)
     }
 
+    pub(crate) fn attached(&self) -> bool {
+        !matches!(self.0, Device::Headless)
+    }
+
     /// Register a platform-owned native device once before the first connect.
     pub fn native(device: Native) -> io::Result<Self> {
         #[cfg(unix)]

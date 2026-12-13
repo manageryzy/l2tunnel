@@ -4,7 +4,9 @@ use l2tunnel_client_core::hub_config::{
 };
 use l2tunnel_client_core::raw_packet::common::PacketOpener;
 use l2tunnel_client_core::secure_udp::native_client::AndroidClientProfile;
-use l2tunnel_client_core::service::hub_backend::{HubCommands, hub_control_tuning_view};
+use l2tunnel_client_core::service::hub_backend::{
+    HubCommands, HubMeasurements, hub_control_tuning_view,
+};
 use l2tunnel_client_core::service::hub_tests::HubTests;
 use l2tunnel_client_core::{local, native::Native, service};
 use l2tunnel_device::{PacketDevice, PacketLayer};
@@ -883,6 +885,7 @@ async fn run(
 }
 
 struct HubSession {
+    measurements: HubMeasurements,
     connected_at: Instant,
     control: HubClientControl,
     tests: HubTests,
@@ -894,11 +897,7 @@ struct HubTelemetry {
     requested_carrier: String,
     layer: String,
     privileged: bool,
-    tx_bytes: AtomicU64,
-    tx_packets: AtomicU64,
-    rx_packets: AtomicU64,
-    tun_read: AtomicU64,
-    tun_written: AtomicU64,
+    generation: AtomicU64,
     session: Mutex<Option<Arc<HubSession>>>,
     events: Mutex<Vec<serde_json::Value>>,
     next_event_seq: AtomicU64,
@@ -935,7 +934,7 @@ impl HubTelemetry {
         }
     }
 
-    fn set_session(&self, control: Option<HubClientControl>) {
+    fn replace_session(&self, next: Option<Arc<HubSession>>) {
         let mut current = self
             .session
             .lock()
@@ -943,13 +942,24 @@ impl HubTelemetry {
         if let Some(previous) = current.take() {
             previous.tests.close();
         }
-        *current = control.map(|control| {
-            Arc::new(HubSession {
-                connected_at: Instant::now(),
-                control,
-                tests: HubTests::default(),
+        *current = next;
+    }
+
+    fn install(&self, control: HubClientControl) -> io::Result<Arc<HubSession>> {
+        let generation = self
+            .generation
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                old.checked_add(1)
             })
+            .map_err(|_| io::Error::other("Hub generation exhausted"))?;
+        let live = Arc::new(HubSession {
+            connected_at: Instant::now(),
+            control,
+            tests: HubTests::default(),
+            measurements: HubMeasurements::new(generation.saturating_add(1), true),
         });
+        self.replace_session(Some(Arc::clone(&live)));
+        Ok(live)
     }
 
     fn session(&self) -> Option<Arc<HubSession>> {
@@ -1110,6 +1120,37 @@ async fn apply_hub_command(
     let commands = HubCommands::new(&live.control);
     let mut reply = local::OperationReply::code(true, "ok", None);
     let event = match command {
+        local::OperationAction::Metrics {} => {
+            let sampled_ms =
+                u64::try_from(telemetry.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (metrics, meters) = live
+                .measurements
+                .metrics(&live.control, &telemetry.layer, sampled_ms)
+                .ok_or("status_unavailable")?;
+            reply.metrics = Some(Box::new(metrics));
+            reply.meters = Some(Box::new(meters));
+            None
+        }
+        local::OperationAction::MetersRead {
+            side,
+            prefix,
+            cursor,
+            limit,
+        } => {
+            let page = live
+                .measurements
+                .read(
+                    &live.control,
+                    side,
+                    &prefix,
+                    cursor.as_deref(),
+                    limit,
+                    telemetry.started_at.into(),
+                )
+                .await?;
+            reply.meters = Some(Box::new(page));
+            None
+        }
         local::OperationAction::CarrierSwitch { target } => {
             commands.switch_carrier(&target).await?;
             let status = HubCarrierStatus::observe(&live.control);
@@ -1202,7 +1243,6 @@ async fn serve_hub_local_api(
                         .or_else(|| action.get("type"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let elapsed_ms = u64::try_from(t.started_at.elapsed().as_millis()).unwrap_or(0);
                     let session = t.session();
                     let ctrl = session.as_ref().map(|session| session.control.clone());
                     let carrier = ctrl.as_ref().map(HubCarrierStatus::observe);
@@ -1266,93 +1306,6 @@ async fn serve_hub_local_api(
                                 }
                             })
                         }
-                        "metrics" => {
-                            let pm = ctrl.as_ref().map(HubClientControl::metrics).unwrap_or_default();
-                            serde_json::json!({
-                                "version": 5,
-                                "ok": true,
-                                "code": "ok",
-                                "metrics": {
-                                    "generation": 1,
-                                    "sampled_ms": elapsed_ms,
-                                    "carrier": cur_carrier,
-                                    "rtt_micros": (pm.rtt_micros > 0).then_some(pm.rtt_micros),
-                                    "selected_send_rate": (pm.rate_budget_bps > 0).then_some(pm.rate_budget_bps / 8),
-                                    "selected_receive_rate": (pm.receive_rate_budget_bps > 0).then_some(pm.receive_rate_budget_bps / 8),
-                                    "wire": {
-                                        "sent_bytes": pm.wire_tx_bytes.max(t.tx_bytes.load(Ordering::Relaxed)),
-                                        "sent_packets": pm.wire_tx_packets.max(t.tx_packets.load(Ordering::Relaxed)),
-                                        "accepted_bytes": pm.wire_rx_bytes,
-                                        "accepted_packets": pm.wire_rx_packets.max(t.rx_packets.load(Ordering::Relaxed)),
-                                        "received_packets": pm.wire_rx_packets.max(t.rx_packets.load(Ordering::Relaxed)),
-                                        "send_drops": pm.tx_drops,
-                                        "receive_errors": pm.rx_drops,
-                                        "rejected_packets": pm.rx_drops,
-                                        "replay_rejections": pm.swift_duplicates,
-                                    },
-                                    "device": {
-                                        "read_packets": t.tun_read.load(Ordering::Relaxed),
-                                        "written_packets": t.tun_written.load(Ordering::Relaxed),
-                                        "oversize": 0,
-                                        "backpressure_drops": pm.tx_drops,
-                                        "pending_packets": 0,
-                                        "pending_bytes": 0,
-                                    },
-                                    "swift": {
-                                        "sources": pm.swift_sources,
-                                        "repairs": pm.swift_repairs,
-                                        "retransmits": pm.swift_retransmits,
-                                        "recovered": pm.swift_recovered,
-                                        "duplicates": pm.swift_duplicates,
-                                    }
-                                }
-                            })
-                        }
-                        "meters_read" => {
-                            let side = action.get("side").and_then(|v| v.as_str()).unwrap_or("local");
-                            let prefix = action.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
-                            let m_res = if side == "remote" {
-                                match ctrl.as_ref() {
-                                    Some(c) => c.request_remote_meters(Duration::from_secs(5)).await.ok(),
-                                    None => None,
-                                }
-                            } else {
-                                ctrl.as_ref().map(HubClientControl::metrics)
-                            };
-                            match m_res {
-                                Some(pm) => {
-                                    let table = l2tunnel_client_core::service::hub_backend::build_hub_meter_table(
-                                        &pm,
-                                        t.tun_read.load(Ordering::Relaxed),
-                                        t.tun_written.load(Ordering::Relaxed),
-                                        elapsed_ms.saturating_mul(1000),
-                                    );
-                                    let entries: Vec<serde_json::Value> = table
-                                        .matching(prefix, None)
-                                        .take(64)
-                                        .map(|(p, v)| serde_json::json!({ "path": p, "value": v }))
-                                        .collect();
-                                    serde_json::json!({
-                                        "version": 5,
-                                        "ok": true,
-                                        "code": "ok",
-                                        "meters": {
-                                            "side": side,
-                                            "generation": 1,
-                                            "sampled_ms": elapsed_ms,
-                                            "age_ms": 0,
-                                            "entries": entries,
-                                            "next": null,
-                                        }
-                                    })
-                                }
-                                None => serde_json::json!({
-                                    "version": 5,
-                                    "ok": false,
-                                    "code": "remote_unavailable",
-                                }),
-                            }
-                        }
                         "events" => {
                             let after = action.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
                             let events: Vec<serde_json::Value> = t
@@ -1394,11 +1347,15 @@ async fn serve_hub_local_api(
                         "tuning_get" => {
                             serde_json::json!({"version":5, "ok":true, "code":"ok","tuning":hub_control_tuning_view(ctrl.as_ref())})
                         }
-                        "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
+                        "metrics" | "meters_read" | "carrier_switch" | "tuning_switch" | "rate_budget_set" | "test_start" | "test_get" | "test_cancel" => {
                             let mut canonical = action.clone();
                             if let Some(obj) = canonical.as_object_mut()
                                 && let Some(alias) = obj.remove("type") {
                                 obj.entry("command").or_insert(alias);
+                            }
+                            if action_type == "meters_read" && let Some(obj) = canonical.as_object_mut() {
+                                obj.entry("side").or_insert(serde_json::json!("local"));
+                                obj.entry("limit").or_insert(serde_json::json!(64));
                             }
                             let result = match serde_json::from_value::<local::OperationAction>(canonical) {
                                 Ok(command @ (local::OperationAction::TestStart { .. }
@@ -1414,6 +1371,7 @@ async fn serve_hub_local_api(
                                     Err(code) => local::OperationReply::code(false,code,None),
                                 },
                                 Err(_) => local::OperationReply::code(false,match action_type {
+                                    "metrics" | "meters_read" => "invalid_request",
                                     "rate_budget_set" => "invalid_rate",
                                     "carrier_switch" => "invalid_target",
                                     "tuning_switch" => "invalid_setting",
@@ -1477,11 +1435,7 @@ async fn run_hub(
         requested_carrier: file_cfg.carrier.clone(),
         layer: file_cfg.layer.clone(),
         privileged: is_effective_root(),
-        tx_bytes: AtomicU64::new(0),
-        tx_packets: AtomicU64::new(0),
-        rx_packets: AtomicU64::new(0),
-        tun_read: AtomicU64::new(0),
-        tun_written: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
         session: Mutex::new(None),
         events: Mutex::new(Vec::new()),
         next_event_seq: AtomicU64::new(0),
@@ -1554,7 +1508,7 @@ async fn run_hub(
                 c
             }
             Err(e) => {
-                telemetry.set_session(None);
+                telemetry.replace_session(None);
                 telemetry.record_event("connect_error", &e.to_string());
                 if !signaled_ready {
                     let _ = shutdown_tx.send(true);
@@ -1574,7 +1528,7 @@ async fn run_hub(
             }
         };
 
-        telemetry.set_session(Some(client.control()));
+        let live = telemetry.install(client.control())?;
         telemetry.record_event("connected", &format!("connected to {}", file_cfg.remote));
 
         if !signaled_ready {
@@ -1592,19 +1546,11 @@ async fn run_hub(
             _ = shutdown_rx.wait_for(|stop| *stop) => false,
             Some(()) = reconnect_rx.recv() => true,
             end = attached.forward(&mut client, |counts| {
-                if counts.device_read != 0 {
-                    telemetry.tun_read.fetch_add(counts.device_read, Ordering::Relaxed);
-                    telemetry.tx_packets.fetch_add(counts.admitted, Ordering::Relaxed);
-                    telemetry.tx_bytes.fetch_add(counts.admitted_bytes, Ordering::Relaxed);
-                }
-                if counts.received != 0 {
-                    telemetry.rx_packets.fetch_add(counts.received, Ordering::Relaxed);
-                    telemetry.tun_written.fetch_add(counts.device_written, Ordering::Relaxed);
-                }
+                live.measurements.record(counts);
             }) => end == HubForwardExit::SessionEnded,
         };
 
-        telemetry.set_session(None);
+        telemetry.replace_session(None);
         client.close().await;
         if !want_reconnect {
             break 'reconnect;
@@ -2114,11 +2060,7 @@ mod tests {
             layer: "tap".into(),
             privileged: true,
             started_at: std::time::Instant::now(),
-            tx_bytes: AtomicU64::new(4096),
-            tx_packets: AtomicU64::new(12),
-            rx_packets: AtomicU64::new(9),
-            tun_read: AtomicU64::new(12),
-            tun_written: AtomicU64::new(9),
+            generation: AtomicU64::new(0),
             session: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             next_event_seq: AtomicU64::new(0),
@@ -2172,15 +2114,7 @@ mod tests {
         );
 
         let metrics = call(&sock_path, serde_json::json!({"command": "metrics"})).await?;
-        assert_eq!(metrics["ok"], serde_json::json!(true));
-        assert_eq!(
-            metrics["metrics"]["wire"]["sent_bytes"],
-            serde_json::json!(4096)
-        );
-        assert_eq!(
-            metrics["metrics"]["wire"]["received_packets"],
-            serde_json::json!(9)
-        );
+        assert_eq!(metrics["code"], "not_running");
 
         let view = call(&sock_path, serde_json::json!({"command":"tuning_get"})).await?;
         let tuning: local::TuningView = serde_json::from_value(view["tuning"].clone())?;
@@ -2233,7 +2167,13 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let (hub, client) = Box::pin(loopback_hub(&dir.join("fixture"))).await?;
-            telemetry.set_session(Some(client.control()));
+            let live = telemetry.install(client.control())?;
+            live.measurements
+                .record(l2tunnel_client_core::hub_config::HubPacketCounts {
+                    device_read: 12,
+                    device_written: 9,
+                    ..Default::default()
+                });
             // Another handle can switch the same session without this API initiating it.
             client
                 .control()
@@ -2258,6 +2198,36 @@ mod tests {
             assert_eq!(status["status"]["observation"]["udp_cover"], "media-like");
             let metrics = call(&sock_path, serde_json::json!({"command":"metrics"})).await?;
             assert_eq!(metrics["metrics"]["carrier"], "media-like");
+            let reply: local::OperationReply = serde_json::from_value(metrics)?;
+            let first = reply
+                .metrics
+                .ok_or_else(|| io::Error::other("missing metrics"))?;
+            assert!(first.device.is_none() && first.wire.is_none());
+            let totals = local::TrafficSample::from_metrics(0, &first, reply.meters.as_deref());
+            assert_eq!(
+                (totals.device_read, totals.device_written),
+                (Some(12), Some(9))
+            );
+            let read =
+                serde_json::json!({"command":"meters_read","prefix":"runtime.device","limit":1});
+            let one = call(&sock_path, read.clone()).await?;
+            assert_eq!(one["meters"]["entries"][0]["value"], 12);
+            assert_eq!(one["meters"]["next"], "runtime.device.read_packets");
+            let mut next = read.clone();
+            next["cursor"] = one["meters"]["next"].clone();
+            let two = call(&sock_path, next).await?;
+            assert_eq!(two["meters"]["entries"][0]["value"], 9);
+            assert!(two["meters"]["next"].is_null());
+            let mut remote = read.clone();
+            remote["side"] = serde_json::json!("remote");
+            let peer = call(&sock_path, remote).await?;
+            assert_eq!(peer["meters"]["entries"], serde_json::json!([]));
+            let invalid = call(
+                &sock_path,
+                serde_json::json!({"command":"meters_read","limit":0}),
+            )
+            .await?;
+            assert_eq!(invalid["code"], "invalid_limit");
             let switch = call(
                 &sock_path,
                 serde_json::json!({"command":"carrier_switch", "target":"tls-like"}),
@@ -2301,7 +2271,7 @@ mod tests {
             let previous = telemetry
                 .session()
                 .ok_or_else(|| io::Error::other("session missing"))?;
-            telemetry.set_session(Some(client.control()));
+            telemetry.install(client.control())?;
             let closed = previous
                 .tests
                 .request(
@@ -2342,7 +2312,7 @@ mod tests {
                 std::task::Poll::Ready(())
             })
             .await;
-            telemetry.set_session(Some(next_client.control()));
+            telemetry.install(next_client.control())?;
             assert_eq!(pending.await.err(), Some("session_changed"));
             assert_eq!(
                 telemetry.next_event_seq.load(Ordering::Relaxed),
@@ -2355,7 +2325,10 @@ mod tests {
             .await?;
             assert_eq!(fresh["carrier_switch"]["current_cover"], "quic-like");
             assert_eq!(fresh["carrier_switch"]["switches"], 0);
-            telemetry.set_session(None);
+            let new_sample = call(&sock_path, read).await?;
+            assert_ne!(new_sample["meters"]["generation"], first.generation);
+            assert_eq!(new_sample["meters"]["entries"][0]["value"], 0);
+            telemetry.replace_session(None);
             let idle = call(&sock_path, serde_json::json!({"command":"status"})).await?;
             assert_eq!(idle["status"]["phase"], "authenticating");
             assert!(idle["status"]["connected_ms"].is_null());
