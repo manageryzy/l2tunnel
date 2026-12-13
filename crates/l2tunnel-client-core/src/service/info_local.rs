@@ -18,8 +18,10 @@ impl Handle {
                         .unwrap_or_default();
                     (true, running, table)
                 }
-                Some(ObservedBackend::HubClient(_) | ObservedBackend::HubServer(_)) => {
-                    (false, true, true)
+                Some(ObservedBackend::HubClient(_)) => (false, true, true),
+                Some(ObservedBackend::HubServer(hub)) => {
+                    let ready = hub.has_sample();
+                    (false, ready, ready)
                 }
                 #[cfg(unix)]
                 Some(ObservedBackend::Proxy(proxy)) => (false, false, proxy.meters().is_some()),

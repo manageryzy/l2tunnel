@@ -1807,3 +1807,26 @@ overflow checks. Locked offline `cargo check` passed for the Windows
 GNU x86-64 GUI and Android ARM64. Local receipts include
 `work/common-hub-migration-20261213/check-metertypes16.log` and
 `catalog-meters16.sources.sha256`. No privileged, native device or CI run.
+
+#### Listener and client status, 2026-12-13
+
+Phases 2, 3 and 4, FIX-07 / DGUI-11. At `985fea1`, a bound QUIC
+socket with no clients reported an active DATAGRAM channel, a paired
+server reported MTUs of 9000/1500 and the desktop displayed a listener
+FEC setting. The [service runner](../crates/l2tunnel-client-core/src/service/owner/hub.rs)
+now owns the server. The backend retains a read-only sample. Reading a
+cached status after shutdown works without owning the server sockets.
+Metrics and meter availability require a sample. See the [field
+semantics](modules/local-operations.md#hub-status).
+
+The CLI printed `backend       -` for a Hub service. The desktop did
+not display the active carrier in its status rows. Both use the same
+descriptions and omit active connection details on terminal samples.
+Linux `cargo test --offline --locked --all-features -p l2tunnel-client-core
+-p l2tunnel-desktop-ui --lib --no-fail-fast -- hub_listener_status
+daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings
+hub_service_status hub_tuning_discards hub_sessions_are_read_only` passed
+six tests, including headless views, QUIC stream and DATAGRAM loopback,
+and paired UDP. Local logs in `work/common-hub-migration-20261213/`
+include `statusred17.log`, `statusgreen17.log`, `displayred17.log`
+and `displaygreen17.log`. No wire or v5 schema change.

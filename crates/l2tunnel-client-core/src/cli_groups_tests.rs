@@ -17,6 +17,46 @@ fn panic_free(message: String) -> Command {
 }
 
 #[test]
+fn hub_service_status_describes_clients_and_listeners() -> io::Result<()> {
+    for role in ["hub-server", "hub-client"] {
+        let status: ServiceStatus = serde_json::from_value(serde_json::json!({
+            "phase":"connected","event_cursor":1,
+            "observation":{"epoch":7, "phase":"connected","compression":"off",
+                "hub":{"role":role,"layer":"tun","carrier":"media-like",
+                    "local":"tun0","peer":"127.0.0.1:1234","outer_connections":2,
+                    "active_peers":1,"configured_peers":4,
+                    "device_mtu":1500,"path_mtu":1400,"engine":"packed","fec":"off",
+                    "tx_mux_channels":4,"rx_mux_channels":2,"record_epoch":3,
+                    "rate_budget_bps":20000000,"receive_rate_budget_bps":80000000}}
+        }))?;
+        let mut out = Vec::new();
+        write_status(&mut out, None, &status)?;
+        let text = String::from_utf8(out).map_err(io::Error::other)?;
+        assert!(text.contains(&format!("backend       {role}")), "{text}");
+        assert!(text.contains("2 active lanes"));
+        if role == "hub-server" {
+            assert!(text.contains("1/4 peers"));
+            for setting in ["MTU", "FEC", "packed", "MUX", "bit/s"] {
+                assert!(!text.contains(setting), "{text}");
+            }
+        } else {
+            for setting in [
+                "media-like",
+                "MTU 1500/1400",
+                "FEC off",
+                "packed",
+                "MUX 4/2",
+                "20000000/80000000 bit/s",
+                "epoch         3",
+            ] {
+                assert!(text.contains(setting), "{text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn grouped_commands_parse_strictly() {
     assert_eq!(
         parsed("service status --control-socket /s"),

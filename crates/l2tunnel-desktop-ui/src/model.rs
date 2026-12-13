@@ -578,6 +578,22 @@ pub fn status_rows(status: &ServiceStatus) -> [String; 7] {
     let mut rows: [String; 7] = std::array::from_fn(|_| "—".to_owned());
     rows[0] = bounded(&status.phase);
     rows[1] = dash(status.operation);
+    if let Some(hub) = status.active_hub() {
+        if hub.role == "hub-client" {
+            if let Some(cover) = hub.udp_cover() {
+                rows[2] = "UDP".into();
+                rows[3] = cover.to_owned();
+            } else {
+                rows[2] = bounded(&hub.carrier);
+            }
+            rows[4] = bounded(&hub.peer);
+            if let Some(engine) = &hub.engine {
+                rows[5] = bounded(engine);
+            }
+            rows[6] = dash(hub.record_epoch);
+        }
+        return rows;
+    }
     let common = status
         .observation
         .as_ref()
@@ -726,14 +742,16 @@ impl Model {
                 generation: common.generation,
                 epoch: common.epoch,
             },
-            (None, Some(hub)) if hub.role == "hub-client" => TuningSource::Hub {
-                generation: snapshot.epoch,
-                epoch: hub.record_epoch,
-                fec: hub.fec.clone(),
-                device_mtu: hub.device_mtu,
-                path_mtu: hub.path_mtu,
-                connections: hub.outer_connections,
-            },
+            (None, Some(hub)) if hub.role == "hub-client" && status.active_hub().is_some() => {
+                TuningSource::Hub {
+                    generation: snapshot.epoch,
+                    epoch: hub.record_epoch,
+                    fec: hub.fec.clone(),
+                    device_mtu: hub.device_mtu,
+                    path_mtu: hub.path_mtu,
+                    connections: hub.outer_connections,
+                }
+            }
             _ => return None,
         };
         Some(TuningKey {

@@ -66,6 +66,14 @@ impl Carrier {
     }
 }
 
+impl crate::local::HubStatusSnapshot {
+    /// Effective appearance for ordinary UDP. A listener has no single cover.
+    pub fn udp_cover(&self) -> Option<&'static str> {
+        let carrier = Carrier::find(&self.carrier)?;
+        (self.role == "hub-client" && carrier.cover().is_some()).then_some(carrier.id)
+    }
+}
+
 /// Profile choices in display order. The first four share the existing cover
 /// identifiers. The remaining carriers require a fresh connection.
 pub const CARRIERS: [Carrier; 10] = [

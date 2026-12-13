@@ -141,13 +141,11 @@ pub(super) async fn establish_server(
     check(deadline)?;
 
     setup::stage(shared, accepted.operation, SetupStage::SocketBind);
-    let server = Arc::new(
-        HubServer::start(server_cfg, fabric)
-            .await
-            .inspect_err(|_| {
-                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-            })?,
-    );
+    let server = HubServer::start(server_cfg, fabric)
+        .await
+        .inspect_err(|_| {
+            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+        })?;
     check(deadline)?;
 
     if let Some(addr) = server
@@ -170,7 +168,7 @@ pub(super) async fn establish_server(
         l2tunnel_device::PacketLayer::Ip => "tun".to_owned(),
     };
     let backend = Arc::new(HubServerBackend::new(
-        Arc::clone(&server),
+        &server,
         hub_plan.config.mode.clone(),
         layer,
         hub_plan.config.peers.len(),
@@ -187,7 +185,7 @@ pub(super) async fn establish_server(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            match run_backend.server().snapshot().await {
+            match server.snapshot().await {
                 Ok(snap) => {
                     run_backend.store_snapshot(snap);
                     run_shared.changed();

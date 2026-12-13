@@ -146,6 +146,27 @@ view holds `id`, `kind`, `state` (`pending` or `completed`), remaining
 `host_refused`, `profile_applied`, `profile_refused`, `cancelled`,
 `outcome_unknown`, `failed`).
 
+### Hub status
+
+The [status projection](../../crates/l2tunnel-client-core/src/service/hub_backend.rs)
+distinguishes a `hub-client` from a `hub-server`. A client reports the
+control lane's effective carrier and negotiated settings. Wire budgets
+use bits per second. The outer connection count is independent of the
+logical MUX widths. A paired peer can have two active lanes.
+
+For a server, `carrier` and `local` summarize bound listeners. The last
+runtime sample supplies `configured_peers`, `active_peers`, the number
+of authenticated lanes and whether any of those lanes uses QUIC DATAGRAM.
+A bound QUIC socket alone says nothing about the selected channel.
+The server has no session-wide engine, FEC or MTU. The two numeric MTU
+fields are zero on listeners, and server rate fields do not describe
+a per-peer budget. The v5 byte-sized `outer_connections` is absent
+before a sample or above 255 lanes. Use `session_list` for individual
+lanes. The [CLI and desktop summaries](../../crates/l2tunnel-client-core/src/local/describe.rs)
+also ignore peer settings from older listeners.
+
+### Request identity
+
 A supplied `service` that differs from the instance identifier returns
 `service_restarted` without touching state. Request keys keep the existing
 sequential/idempotent service rule: an identical retry returns the original

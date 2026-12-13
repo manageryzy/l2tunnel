@@ -330,16 +330,11 @@ pub fn carrier_text(model: &Model) -> Option<String> {
 
 /// Concise active protocol summary for the top bar (e.g. `swift · ARQ` or `hub · swift-fec`).
 pub fn active_protocol_short(model: &Model) -> Option<String> {
-    let obs = model.status()?.observation.as_ref()?;
-    if let Some(hub) = obs.hub.as_ref() {
-        let eng = hub.engine.as_deref().unwrap_or("hub-v2");
-        let fec = hub.fec.as_deref().unwrap_or("auto");
-        return Some(if hub.quic_datagram {
-            format!("hub · {eng} · DATAGRAM · FEC {fec}")
-        } else {
-            format!("hub · {eng} · FEC {fec}")
-        });
+    let status = model.status()?;
+    if let Some(hub) = status.active_hub() {
+        return Some(hub.protocol_summary());
     }
+    let obs = status.observation.as_ref()?;
     let current = obs.common.as_ref()?.current.as_ref()?;
     let full = local::configuration_summary(current);
     let mut parts = full.split(" · ");
@@ -530,11 +525,7 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
         .as_ref()
         .and_then(|observation| observation.common.as_ref())
         .cloned();
-    let hub = status
-        .observation
-        .as_ref()
-        .and_then(|observation| observation.hub.as_ref())
-        .cloned();
+    let hub = status.active_hub();
     let view = model.view();
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -556,7 +547,7 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
                 });
             }
         });
-        if connected && let Some(hub) = &hub {
+        if let Some(hub) = hub {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("Multi-Client Hub ({})", hub.role));
@@ -580,14 +571,7 @@ fn connect_card(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Ve
                     ui.colored_label(egui::Color32::from_rgb(60, 180, 90), "· QUIC DATAGRAM");
                 }
             });
-            ui.weak(format!(
-                "Local: {} · Remote/Mode: {} · MTU {}/{} · FEC {}",
-                hub.local,
-                hub.peer,
-                hub.device_mtu,
-                hub.path_mtu,
-                hub.fec.as_deref().unwrap_or("auto"),
-            ));
+            ui.weak(hub.connection_summary());
         }
         if connected && let Some(common) = &common {
             ui.add_space(4.0);

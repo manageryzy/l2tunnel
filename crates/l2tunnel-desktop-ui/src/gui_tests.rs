@@ -979,6 +979,50 @@ fn hub_snapshot(role: &str) -> Result<local::Snapshot, String> {
 }
 
 #[test]
+fn hub_listener_status_keeps_peer_settings_out_of_overview() -> Result<(), String> {
+    let mut model = online_model("connected", Some("office"));
+    let mut harness = HeadlessHarness::new();
+    let mut state = UiState::default();
+    let mut listener = hub_snapshot("hub-server")?;
+    let hub = listener.hub.as_mut().ok_or("missing hub")?;
+    hub.active_peers = 1;
+    hub.configured_peers = 4;
+    hub.outer_connections = Some(2);
+    observe(&mut model, listener)?;
+    assert_eq!(
+        pages::active_protocol_short(&model).as_deref(),
+        Some("hub · 1/4 peers")
+    );
+    let (output, _) = harness.render(&mut model, &mut state, Page::Overview);
+    assert!(HeadlessHarness::has_text(&output, "2 active lanes"));
+    assert!(!HeadlessHarness::has_text(&output, "MTU 1500/1400"));
+    assert!(!HeadlessHarness::has_text(&output, "FEC off"));
+    let mut client = hub_snapshot("hub-client")?;
+    let hub = client.hub.as_mut().ok_or("missing hub")?;
+    hub.carrier = "media-like".into();
+    hub.engine = Some("packed".into());
+    hub.record_epoch = Some(3);
+    observe(&mut model, client.clone())?;
+    assert_eq!(
+        pages::carrier_text(&model).as_deref(),
+        Some("UDP / media-like")
+    );
+    assert_eq!(model.view().rows[6], "3");
+    let (output, _) = harness.render(&mut model, &mut state, Page::Overview);
+    assert!(HeadlessHarness::has_text(&output, "MTU 1500/1400"));
+    assert!(HeadlessHarness::has_text(&output, "FEC off"));
+    let hub = client.hub.as_mut().ok_or("missing hub")?;
+    hub.carrier = "quic".into();
+    observe(&mut model, client.clone())?;
+    assert_eq!(pages::carrier_text(&model).as_deref(), Some("quic"));
+    client.hub.as_mut().ok_or("missing hub")?.exit_reason = Some("shutdown".into());
+    observe(&mut model, client)?;
+    assert_eq!(pages::carrier_text(&model), None);
+    assert_eq!(pages::active_protocol_short(&model), None);
+    Ok(())
+}
+
+#[test]
 fn hub_tuning_discards_superseded_reads_and_handles_a_single_alternative() -> Result<(), String> {
     let mut harness = HeadlessHarness::new();
     let mut model = online_model("connected", Some("office"));

@@ -13,7 +13,8 @@ use crate::local::{
 };
 use l2tunnel::live_tuning::{Repair, Setting};
 use l2tunnel_hub::{
-    HubCompression, HubLaneState, HubMuxMapping, HubNegotiatedProfile, HubProtectionSuite,
+    HubCompression, HubLaneState, HubLaneTransportChannel, HubMuxMapping, HubNegotiatedProfile,
+    HubProtectionSuite,
 };
 use l2tunnel_meters::Table as MeterTable;
 use l2tunnel_runtime::hub::{
@@ -445,21 +446,29 @@ impl HubClientFrame {
     }
 }
 
+/// Read-only copy published by the runner. A retained status or metrics
+/// reader cannot hold the live listeners open across a reconnect.
+struct ListenerSample {
+    at: Instant,
+    snapshot: HubSnapshot,
+    active_peers: usize,
+    quic_datagram: bool,
+}
+
 /// Live multi-client Hub server backend owned by the daemon service.
 pub(crate) struct HubServerBackend {
-    server: Arc<HubServer>,
     mode: String,
     layer: String,
     listeners: String,
     configured_peers: usize,
     generation: u64,
     started: Instant,
-    cached: Mutex<Option<(Instant, HubSnapshot)>>,
+    cached: Mutex<Option<Arc<ListenerSample>>>,
 }
 
 impl HubServerBackend {
     pub(crate) fn new(
-        server: Arc<HubServer>,
+        server: &HubServer,
         mode: String,
         layer: String,
         configured_peers: usize,
@@ -485,7 +494,6 @@ impl HubServerBackend {
             parts.push(format!("raw:{a}"));
         }
         Self {
-            server,
             mode,
             layer,
             listeners: parts.join(", "),
@@ -496,23 +504,40 @@ impl HubServerBackend {
         }
     }
 
-    pub(crate) fn server(&self) -> Arc<HubServer> {
-        Arc::clone(&self.server)
+    fn sample(&self) -> Option<Arc<ListenerSample>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    pub(crate) fn store_snapshot(&self, snap: HubSnapshot) {
+    pub(super) fn has_sample(&self) -> bool {
+        self.sample().is_some()
+    }
+
+    pub(crate) fn store_snapshot(&self, snapshot: HubSnapshot) {
+        let sample = Arc::new(ListenerSample {
+            at: Instant::now(),
+            active_peers: snapshot
+                .peer_bindings
+                .values()
+                .filter(|b| b.active_outer_connections > 0)
+                .count(),
+            quic_datagram: snapshot
+                .active_sessions
+                .iter()
+                .any(|s| s.channel == HubLaneTransportChannel::QuicDatagram),
+            snapshot,
+        });
         *self
             .cached
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), snap));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sample);
     }
 
     fn aggregate_metrics(&self) -> Option<(Instant, HubPeerMetrics)> {
-        let guard = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (at, snap) = guard.as_ref()?;
+        let sample = self.sample()?;
+        let snap = &sample.snapshot;
         let mut agg = HubPeerMetrics::default();
         for m in snap.peer_metrics.values() {
             agg.mux_admitted_packets = agg
@@ -534,24 +559,12 @@ impl HubServerBackend {
             agg.swift_recovered = agg.swift_recovered.saturating_add(m.swift_recovered);
             agg.swift_duplicates = agg.swift_duplicates.saturating_add(m.swift_duplicates);
         }
-        Some((*at, agg))
+        Some((sample.at, agg))
     }
 
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
-        let (active_peers, outer_flows) = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map_or((0, 0), |(_, snap)| {
-                (
-                    snap.peer_bindings
-                        .values()
-                        .filter(|b| b.active_outer_connections > 0)
-                        .count(),
-                    snap.active_sessions.len(),
-                )
-            });
+        let sample = self.sample();
+        let live = sample.as_deref();
         HubStatusSnapshot {
             role: "hub-server".to_owned(),
             carrier: self.listeners.clone(),
@@ -566,15 +579,17 @@ impl HubServerBackend {
             domain_id: None,
             vrf_id: None,
             isolated: false,
-            engine: Some("hub-v2".to_owned()),
+            engine: None,
             protection: None,
             fec: None,
-            quic_datagram: self.server.quic_addr().is_some(),
-            device_mtu: 9000,
-            path_mtu: 1500,
+            quic_datagram: live.is_some_and(|s| s.quic_datagram),
+            // Peers can negotiate different limits on the same listener.
+            device_mtu: 0,
+            path_mtu: 0,
             rate_budget_bps: 0,
             receive_rate_budget_bps: 0,
-            outer_connections: u8::try_from(outer_flows).ok(),
+            outer_connections: live
+                .and_then(|s| u8::try_from(s.snapshot.active_sessions.len()).ok()),
             tx_mux_channels: None,
             rx_mux_channels: None,
             mux_mapping: None,
@@ -583,8 +598,8 @@ impl HubServerBackend {
             uplink_lane_state: None,
             downlink_lane_state: None,
             exit_reason: None,
-            active_peers,
-            configured_peers: self.configured_peers,
+            active_peers: live.map_or(0, |s| s.active_peers),
+            configured_peers: live.map_or(self.configured_peers, |s| s.snapshot.configured_peers),
             carrier_warnings: Vec::new(),
         }
     }
@@ -624,13 +639,10 @@ impl HubServerBackend {
     }
 
     pub(crate) fn sessions_view(&self, profile: Option<String>) -> Vec<SessionState> {
-        let guard = self
-            .cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((_, snap)) = guard.as_ref() else {
+        let Some(sample) = self.sample() else {
             return Vec::new();
         };
+        let snap = &sample.snapshot;
         snap.active_sessions
             .iter()
             .map(|s| {

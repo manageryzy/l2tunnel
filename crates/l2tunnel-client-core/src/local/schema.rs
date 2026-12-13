@@ -175,13 +175,13 @@ pub struct HubStatusSnapshot {
     /// Negotiated FEC repair ratio (`off`, `1/8`, `1/4`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fec: Option<String>,
-    /// Whether QUIC RFC 9221 DATAGRAM data plane is active.
+    /// Whether a QUIC DATAGRAM channel is active. On listeners this covers any authenticated lane.
     #[serde(default)]
     pub quic_datagram: bool,
-    /// Effective inner device MTU.
+    /// Client device MTU. Zero when unavailable or on a listener.
     #[serde(default)]
     pub device_mtu: u16,
-    /// Effective outer path MTU.
+    /// Client path MTU. Zero when unavailable or on a listener.
     #[serde(default)]
     pub path_mtu: u16,
     /// Effective wire send rate budget in bits/sec (`0` = uncapped).
@@ -190,7 +190,7 @@ pub struct HubStatusSnapshot {
     /// Effective wire receive rate budget in bits/sec (`0` = uncapped).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub receive_rate_budget_bps: u64,
-    /// Active authenticated outer connections (`1` full-duplex, `2` paired directional, or total server flows).
+    /// Active authenticated outer connections. Absent without a sample or above the v5 limit of 255.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outer_connections: Option<u8>,
     /// Negotiated client->hub logical MUX channel count (`1..=16`, distinct from outer connections).

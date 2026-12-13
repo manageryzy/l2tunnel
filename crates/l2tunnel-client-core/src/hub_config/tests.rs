@@ -924,6 +924,9 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
     };
     assert_eq!(srv_hub.active_peers, 1);
     assert_eq!(srv_hub.outer_connections, Some(2));
+    assert_eq!((srv_hub.device_mtu, srv_hub.path_mtu), (0, 0));
+    assert!(!srv_hub.quic_datagram);
+    assert!(srv_hub.engine.is_none());
 
     let srv_sessions = srv_handle
         .operations_request(OperationRequest {
@@ -975,6 +978,10 @@ async fn daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_b
 }
 
 fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
+    client_fixture_on(tag, "quic-like")
+}
+
+fn client_fixture_on(tag: &str, carrier: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     let dir = temp_dir(tag)?;
     init_hub_bundle(&HubInitRequest {
         output_dir: dir.clone(),
@@ -983,7 +990,11 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
         noise_profile: "ik".to_owned(),
         udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
         tcp_bind: None,
-        quic_bind: None,
+        quic_bind: if carrier == "quic" {
+            Some("127.0.0.1:0".parse().map_err(io::Error::other)?)
+        } else {
+            None
+        },
         raw_bind: None,
         udp_obfs_bind: None,
         https_bind: None,
@@ -994,7 +1005,7 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     let alice = add_hub_peer(&HubAddPeerRequest {
         hub_dir: dir.clone(),
         name: "alice".to_owned(),
-        carrier: "quic-like".to_owned(),
+        carrier: carrier.to_owned(),
         remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
         device: None,
         l2: None,
@@ -1010,6 +1021,53 @@ fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     })?;
 
     Ok((dir, alice))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hub_listener_status_tracks_quic_channels_not_socket_availability() -> io::Result<()> {
+    use crate::service::hub_backend::HubServerBackend;
+    let (dir, alice) = client_fixture_on("listener-status", "quic")?;
+    for datagram in [false, true] {
+        let file = HubServerFileConfig::load(&alice.server_config)?;
+        let (config, fabric) = file.build_runtime(&dir)?;
+        let server = HubServer::start(config, fabric).await?;
+        let backend = HubServerBackend::new(&server, file.mode, "tun".into(), file.peers.len(), 1);
+        let mut profile = HubClientFileConfig::load(&alice.client_config)?;
+        profile.remote = server
+            .quic_addr()
+            .ok_or_else(|| io::Error::other("no QUIC socket"))?;
+        profile.quic_datagram = datagram;
+        profile.engine = "direct".into();
+        backend.store_snapshot(server.snapshot().await?);
+        let idle = backend.hub_status();
+        let client = profile.connection_plan(&dir)?.connect().await?;
+        let negotiated = client
+            .control()
+            .negotiated_profile()
+            .ok_or_else(|| io::Error::other("no negotiated profile"))?;
+        backend.store_snapshot(server.snapshot().await?);
+        let active = backend.hub_status();
+        client.close().await;
+        server.shutdown().await;
+        assert_eq!(
+            active,
+            backend.hub_status(),
+            "last sample survives shutdown"
+        );
+        assert_eq!(negotiated.use_quic_datagram, datagram);
+        assert_eq!(idle.outer_connections, Some(0));
+        assert!(!idle.quic_datagram, "listening has no active channels");
+        assert_eq!(active.active_peers, 1);
+        assert_eq!(active.outer_connections, Some(1));
+        assert_eq!(active.quic_datagram, datagram);
+        for status in [idle, active] {
+            assert_eq!((status.device_mtu, status.path_mtu), (0, 0));
+            assert!(status.engine.is_none());
+            assert!(status.fec.is_none());
+        }
+    }
+    fs::remove_dir_all(dir)
 }
 
 #[test]

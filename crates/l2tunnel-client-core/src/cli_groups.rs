@@ -861,6 +861,25 @@ fn write_status(
             common.catalog_members,
             common.generation
         )?;
+    } else if let Some(hub) = observation.and_then(|value| value.hub.as_ref()) {
+        writeln!(out, "backend       {}", hub.role)?;
+        if let Some(live) = status.active_hub() {
+            writeln!(out, "protocol      {}", live.protocol_summary())?;
+            writeln!(out, "connection    {}", live.connection_summary())?;
+            if live.role == "hub-client" {
+                writeln!(out, "carrier       {}", live.carrier)?;
+                writeln!(out, "epoch         {}", dash(live.record_epoch))?;
+                if live.rate_budget_bps > 0 || live.receive_rate_budget_bps > 0 {
+                    writeln!(
+                        out,
+                        "send/receive  {}/{} bit/s",
+                        live.rate_budget_bps, live.receive_rate_budget_bps
+                    )?;
+                }
+            }
+        } else if let Some(reason) = &hub.exit_reason {
+            writeln!(out, "hub exit      {reason}")?;
+        }
     } else if let Some(proxy) = observation.and_then(|value| value.proxy.as_ref()) {
         writeln!(out, "backend       proxy {}", proxy.digest)?;
         writeln!(
