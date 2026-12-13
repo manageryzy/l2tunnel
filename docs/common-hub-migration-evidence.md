@@ -1496,3 +1496,29 @@ unchanged from the main checklist. All 147 local links in the new log
 and checklist section resolved in this checkout. The task rows matched
 the preceding revision. The index retains the old cost and mixed-version
 anchors. Logs under `work/` are local and may be absent in a fresh clone.
+
+#### Verification at `2753937`, 2026-12-13
+
+The Linux working tree included the seven pre-existing edits, byte-for-byte
+identical to the baseline patch. `python3 tools/check.py` passed with
+offline Cargo, serial Rust tests, test optimization level 1, debug
+assertions and overflow checks enabled. Rust reported 3,262 passes across
+invocations, six ignored and no failures. The runtime passed 552 tests.
+Python groups ran 152 (five skipped), 73, 132 and 295 tests. The simulator
+passed 1,895 cases and two subtests. The [embedding compatibility notes](implementation-plan.md#embedding-compatibility)
+were edited during the run. The final link and task checks passed separately.
+
+Both Linux release binaries built and their SHA-256 checks passed. The
+host set `no_new_privs`. Both isolated commands exited 1 before their
+first cell. Namespace inventories were empty before and after. Throughput,
+classification and native performance remain unverified for this change.
+No release was cut. Local files under `work/common-hub-migration-20261213/`
+include `check-budget12.log`, `release-budget12.sha256` and `labs-budget12.log`.
+
+```sh
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b2 \
+  --output-dir work/common-hub-migration-20261213/ogfw-budget12
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-budget12
+```
