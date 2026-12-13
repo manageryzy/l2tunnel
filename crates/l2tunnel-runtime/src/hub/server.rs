@@ -169,8 +169,7 @@ impl HubServer {
         let shutdown = ShutdownOnDrop(shutdown_tx);
         let mut tasks = Vec::new();
 
-        // 1. Spawn the fabric owner loop (fair batch draining + immediate host-uplink polling,
-        // eliminating both upload->download ACK starvation and the old 1 ms latency penalty!).
+        // Service return traffic after each ingress batch and on idle ticks.
         let mut fab_shutdown = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_micros(200));
@@ -221,24 +220,12 @@ impl HubServer {
                                 }
                             }
                         }
-                        // Immediately service host TAP/TUN/VXLAN uplinks after every ingress batch
-                        // so return traffic / TCP ACKs are never starved under heavy upload!
-                        if fabric.has_host_uplinks() {
-                            for _ in 0..4 {
-                                if fabric.poll_host_uplinks(512) < 512 {
-                                    break;
-                                }
-                            }
-                        }
                     }
-                    _ = ticker.tick() => {
-                        if fabric.has_host_uplinks() {
-                            for _ in 0..4 {
-                                if fabric.poll_host_uplinks(512) < 512 {
-                                    break;
-                                }
-                            }
-                        }
+                    _ = ticker.tick() => {}
+                }
+                for _ in 0..4 {
+                    if fabric.poll_host_uplinks(512) < 512 {
+                        break;
                     }
                 }
             }

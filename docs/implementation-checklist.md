@@ -605,6 +605,19 @@ host able to run the isolated matrices. Recheck native lifecycle and
 mixed-version behavior before removing platform paths. The full lossy
 matrix remains a separate pre-release requirement.
 
+#### Hub fabric and port isolation, 2026-12-13
+
+* Phases 4 and 5, FIX-07 / HUB-PAR-02. Two saturated host TUNs previously
+  split a 512-read turn 512/0. With one read per turn a stalled per-peer
+  port starved its neighbor. [Fabric polling](../crates/l2tunnel-runtime/src/hub/fabric.rs)
+  keeps one slot per attachment, shares the turn, rotates the next start
+  and reuses spare reads on busy inputs. Timer and ingress paths now use
+  one polling loop. [Three tests](../crates/l2tunnel-runtime/src/hub/fabric/tests.rs)
+  verified a 256/256 split after replacing a TUN, 32 ordered deliveries
+  alongside 16 neighbor drops in both per-peer modes, and all 513 reads
+  reaching a lone busy source. All 73 selected Linux Hub tests passed,
+  including loopback VXLAN. The pressure tests use injected devices.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
