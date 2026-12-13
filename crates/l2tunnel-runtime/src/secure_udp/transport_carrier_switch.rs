@@ -546,15 +546,10 @@ fn bind_standby_udp(local_ip: std::net::IpAddr) -> io::Result<(UdpSocket, Socket
 impl super::Driver {
     pub(super) fn install_carrier_switch<R: super::raw_carrier::RawBacking>(
         &mut self,
-        requests: &super::Requests,
+        shared: Option<Arc<Shared>>,
+        protector: Option<UdpSocketProtector>,
         socket: &IoOwner<R>,
     ) {
-        if self.common.is_none() {
-            return;
-        }
-        let super::Requests::Common(requests) = requests;
-        let shared = requests.as_ref().map(|req| req.5.clone());
-        let protector = requests.as_ref().and_then(|req| req.6.clone());
         let is_udp = matches!(socket, IoOwner::Udp(_));
         self.carrier_switch = Some(Box::new(Port::new(
             shared,

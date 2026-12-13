@@ -113,12 +113,7 @@ impl Drop for Port {
 }
 
 impl super::Driver {
-    pub(super) fn install_remote_meters(&mut self, requests: &super::Requests) {
-        if self.common.is_none() {
-            return;
-        }
-        let super::Requests::Common(requests) = requests;
-        let shared = requests.as_ref().map(|req| req.3.clone());
+    pub(super) fn install_remote_meters(&mut self, shared: Option<Arc<Shared>>) {
         self.remote_meters = Some(Box::new(Port::new(shared)));
     }
 

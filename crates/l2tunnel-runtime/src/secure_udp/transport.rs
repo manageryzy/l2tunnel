@@ -140,27 +140,6 @@ struct LoopCompletion {
     reason: StopReason,
     at: u64,
 }
-enum Requests {
-    Common(Option<CommonControlRequests>),
-}
-// One bounded complete canonical request crosses the channel without a new heap owner.
-#[allow(clippy::large_enum_variant)]
-enum Request {
-    Common(common::Command),
-}
-impl Requests {
-    fn enabled(&self) -> bool {
-        match self {
-            Self::Common(value) => value.is_some(),
-        }
-    }
-    fn close(&mut self) {
-        match self {
-            Self::Common(value) => *value = None,
-        }
-    }
-}
-
 /// Immutable authenticated full-wire bucket, including control and feedback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WireBudget {
@@ -216,7 +195,7 @@ async fn run_driver_clock<D, R: raw_carrier::RawBacking>(
     mut socket: carrier::IoOwner<R>,
     driver: &mut Driver,
     setup_deadline: Instant,
-    mut requests: Requests,
+    mut requests: Option<CommonControlRequests>,
     shutdown: impl Future<Output = ()> + Send,
     mut observe: impl FnMut(&Driver, u64, bool) -> io::Result<()> + Send,
     mut sample: impl FnMut() -> Instant + Send,
@@ -244,11 +223,20 @@ where
         transferred,
     } = &mut execution_owner;
     let driver = &mut **driver;
-    driver.install_tunnel_tests(device.layer(), &requests);
-    driver.install_remote_meters(&requests);
-    driver.install_rate_budget(&requests);
-    driver.install_carrier_switch(&requests, &socket);
-    driver.install_device_mtu(device.layer(), &requests);
+    driver.common_runtime()?;
+    let services = requests.as_ref().map(|requests| &requests.services);
+    driver.install_tunnel_tests(device.layer(), services.map(|s| s.tests.clone()));
+    driver.install_remote_meters(services.map(|s| s.meters.clone()));
+    driver.install_rate_budget(services.map(|s| s.rate_budget.clone()));
+    driver.install_carrier_switch(
+        services.map(|s| s.carrier_switch.clone()),
+        requests.as_ref().and_then(|req| req.protector.clone()),
+        &socket,
+    );
+    driver.install_device_mtu(
+        device.layer(),
+        requests.as_ref().and_then(|req| req.device_mtu.clone()),
+    );
     let mut device =
         NativeReady::with_interest(device, Interest::READABLE.add(Interest::WRITABLE))?;
     let mut inputs = driver.take_inputs()?;
@@ -507,17 +495,13 @@ where
                     driver.performance.counters.request_events =
                         driver.performance.counters.request_events.saturating_add(1);
                     match request {
-                        Some(Request::Common(common::Command::Switch(configuration, reply))) => {
+                        Some(common::Command::Switch(configuration, reply)) => {
                             driver.request_common(clock(origin, sample())?, configuration, reply)?
                         }
-                        Some(Request::Common(common::Command::Reuse(request, reply))) => driver
+                        Some(common::Command::Reuse(request, reply)) => driver
                             .request_connection_reuse(clock(origin, sample())?, request, reply)?,
-                        // The next turn takes the queued test, meter read, or rate update from shared state.
-                        Some(Request::Common(common::Command::TestWake))
-                        | Some(Request::Common(common::Command::MetersWake))
-                        | Some(Request::Common(common::Command::RateBudgetWake))
-                        | Some(Request::Common(common::Command::CarrierSwitchWake)) => {}
-                        None => requests.close(),
+                        Some(common::Command::Wake) => {}
+                        None => requests = None,
                     }
                 }
                 Selected::Io(event) => match event? {
@@ -930,7 +914,7 @@ where
 #[allow(clippy::large_enum_variant)]
 enum Selected<'a, D: NativeDevice> {
     Shutdown,
-    Request(Option<Request>),
+    Request(Option<common::Command>),
     Io(io::Result<IoEvent<'a, D>>),
 }
 impl<D: NativeDevice> Selected<'_, D> {
@@ -959,7 +943,7 @@ async fn next_selected<
     socket: &mut carrier::IoOwner<R>,
     device: &'a mut NativeReady<D>,
     shutdown: std::pin::Pin<&mut S>,
-    requests: &mut Requests,
+    requests: &mut Option<CommonControlRequests>,
     interest: Interest,
     native: bool,
     udp: ReceiveInterest,
@@ -969,7 +953,7 @@ async fn next_selected<
     tokio::select! {
         biased;
         () = shutdown => Selected::Shutdown,
-        request = next_selected_request(requests), if requests.enabled() => Selected::Request(request),
+        request = async { requests.as_mut()?.receiver.recv().await }, if requests.is_some() => Selected::Request(request),
         event = next_io(socket,device,interest,native,udp,wake,native_first) => Selected::Io(event),
     }
 }
@@ -1071,13 +1055,6 @@ async fn begin_driver_turn<R: raw_carrier::RawBacking, S: Future<Output = ()> + 
         .await);
     }
     Ok(false)
-}
-
-async fn next_selected_request(requests: &mut Requests) -> Option<Request> {
-    match requests {
-        Requests::Common(Some(requests)) => requests.0.recv().await.map(Request::Common),
-        _ => std::future::pending().await,
-    }
 }
 
 /// Finite work admitted before another event/timer/cancellation turn.

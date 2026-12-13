@@ -785,10 +785,7 @@ mod tests;
 // The session loop's side: install the port, run it each turn, carry its
 // control messages and admit its packets like device reads.
 impl super::Driver {
-    pub(super) fn install_tunnel_tests(&mut self, layer: PacketLayer, requests: &super::Requests) {
-        if self.common.is_none() {
-            return;
-        }
+    pub(super) fn install_tunnel_tests(&mut self, layer: PacketLayer, shared: Option<Arc<Shared>>) {
         let mut seed = [0; 8];
         let seed = match ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
         {
@@ -796,9 +793,8 @@ impl super::Driver {
             Err(_) => self.origin.elapsed().as_nanos() as u64 ^ 0x5DEE_CE66_D1CE_4E5B,
         };
         let mut port = Port::new(layer, seed);
-        let super::Requests::Common(requests) = requests;
-        if let Some(requests) = requests {
-            port.attach(requests.1.clone());
+        if let Some(shared) = shared {
+            port.attach(shared);
         }
         self.tunnel_tests = Some(Box::new(port));
     }

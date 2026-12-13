@@ -866,10 +866,10 @@ async fn observed_actual_selection_preserves_shutdown_request_and_alternating_io
     let origin = Instant::now();
     let mut timing = Timing::try_new(Owner::CommonExecution, origin)?;
     let (handle, requests) = common_channel();
-    let mut requests = Requests::Common(Some(requests));
+    let mut requests = Some(requests);
     let (reply, _receive) = oneshot::channel();
     handle
-        .0
+        .sender
         .try_send(common::Command::Switch(*current, reply))
         .map_err(|_| "fixture request admission")?;
     let shutdown = std::future::ready(());
@@ -922,7 +922,7 @@ async fn observed_actual_selection_preserves_shutdown_request_and_alternating_io
         .await;
     assert!(matches!(
         selected,
-        Selected::Request(Some(Request::Common(common::Command::Switch(..))))
+        Selected::Request(Some(common::Command::Switch(..)))
     ));
     drop(selected);
     for native_first in [true, false] {
@@ -1010,6 +1010,29 @@ async fn observed_actual_selection_preserves_shutdown_request_and_alternating_io
             .find(|row| row["winner"] == winner)
             .ok_or("actual winner")?;
         assert_eq!(row["count"], 1);
+    }
+    // Closing the last sender wins once. Disabling the branch leaves the
+    // ordinary I/O wake runnable instead of spinning on a closed receiver.
+    drop(handle);
+    for closed in [true, false] {
+        let selected = next_selected(
+            &mut socket,
+            &mut a.device,
+            shutdown.as_mut(),
+            &mut requests,
+            Interest::READABLE,
+            false,
+            ReceiveInterest::Disabled,
+            std::future::ready(true),
+            false,
+        )
+        .await;
+        if closed {
+            assert!(matches!(selected, Selected::Request(None)));
+            requests = None;
+        } else {
+            assert!(matches!(selected, Selected::Io(Ok(IoEvent::Work))));
+        }
     }
     Ok(())
 }

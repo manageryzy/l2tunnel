@@ -31,7 +31,13 @@ impl<Q, R, E: Copy> Slot<Q, R, E> {
         }
     }
 
-    pub(super) fn request(&self, request: Q) -> Result<oneshot::Receiver<Result<R, E>>, E> {
+    pub(super) async fn submit(&self, request: Q, wake: impl FnOnce()) -> Result<R, E> {
+        let receiver = self.request(request)?;
+        wake();
+        receiver.await.unwrap_or(Err(self.closed))
+    }
+
+    fn request(&self, request: Q) -> Result<oneshot::Receiver<Result<R, E>>, E> {
         let mut state = self.state.lock().map_err(|_| self.closed)?;
         let id = match *state {
             State::Idle(next) => next,

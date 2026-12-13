@@ -73,16 +73,26 @@ async fn common_requests_keep_independent_ids_and_service_errors() -> Result<(),
         handle.set_rate_budget(rate, rate).await,
         Err(RateBudgetError::Busy)
     );
-    assert_eq!(requests.4.take_queued(), Some((1, (rate, rate + 1))));
-    assert_eq!(requests.3.take_queued(), Some((1, ("rx".into(), None, 7))));
     assert_eq!(
-        requests.5.take_queued(),
+        requests.services.rate_budget.take_queued(),
+        Some((1, (rate, rate + 1)))
+    );
+    assert_eq!(
+        requests.services.meters.take_queued(),
+        Some((1, ("rx".into(), None, 7)))
+    );
+    assert_eq!(
+        requests.services.carrier_switch.take_queued(),
         Some((1, CarrierTarget::UdpMediaLike))
     );
-    requests.4.finish(Ok((rate, rate + 1)));
-    requests.3.finish(Err(RemoteMeterError::Malformed));
+    requests.services.rate_budget.finish(Ok((rate, rate + 1)));
     requests
-        .5
+        .services
+        .meters
+        .finish(Err(RemoteMeterError::Malformed));
+    requests
+        .services
+        .carrier_switch
         .finish(Err(CarrierSwitchError::UnsupportedCarrier));
     assert_eq!(rates.await, Ok((rate, rate + 1)));
     assert!(matches!(meters.await, Err(RemoteMeterError::Malformed)));
@@ -92,7 +102,10 @@ async fn common_requests_keep_independent_ids_and_service_errors() -> Result<(),
     ));
     let mut next = std::pin::pin!(handle.set_rate_budget(rate, rate));
     assert!(next.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(requests.4.take_queued(), Some((2, (rate, rate))));
+    assert_eq!(
+        requests.services.rate_budget.take_queued(),
+        Some((2, (rate, rate)))
+    );
     drop(requests);
     assert_eq!(next.await, Err(RateBudgetError::Closed));
     Ok(())

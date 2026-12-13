@@ -4,6 +4,7 @@ use super::common_actions::ActionWork;
 use super::*;
 use l2tunnel::record_configuration::Configuration as C;
 use l2tunnel::{record_bank::storage, record_engine as engine};
+use std::sync::Arc;
 
 #[path = "transport_compact_arq_trace.rs"]
 pub(super) mod compact_arq_trace;
@@ -395,35 +396,35 @@ pub struct CommonStopped {
 
 pub(super) type TransactionReply = oneshot::Sender<Result<core::Epoch, SwitchError>>;
 
-/// Shared producer of complete supported generic configurations, built-in
-/// tunnel tests, in-band remote CSR meter reads, live speed-budget updates,
-/// and live in-session carrier switching.
 #[derive(Clone)]
-pub struct CommonControlHandle(
-    pub(super) mpsc::Sender<Command>,
-    pub(super) std::sync::Arc<super::tunnel_tests::Shared>,
-    pub(super) std::sync::Arc<super::remote_meters::Shared>,
-    pub(super) std::sync::Arc<super::rate_budget::Shared>,
-    pub(super) std::sync::Arc<super::carrier_switch::Shared>,
-);
+pub(super) struct Services {
+    pub(super) tests: Arc<super::tunnel_tests::Shared>,
+    pub(super) meters: Arc<super::remote_meters::Shared>,
+    pub(super) rate_budget: Arc<super::rate_budget::Shared>,
+    pub(super) carrier_switch: Arc<super::carrier_switch::Shared>,
+}
 
-/// Unique bounded complete-configuration request receiver.
-pub struct CommonControlRequests(
-    pub(super) mpsc::Receiver<Command>,
-    pub(super) std::sync::Arc<super::tunnel_tests::Shared>,
-    pub(super) Option<std::sync::Arc<dyn super::DeviceMtu>>,
-    pub(super) std::sync::Arc<super::remote_meters::Shared>,
-    pub(super) std::sync::Arc<super::rate_budget::Shared>,
-    pub(super) std::sync::Arc<super::carrier_switch::Shared>,
-    pub(super) Option<super::carrier_switch::UdpSocketProtector>,
-);
+/// Producer for Common switches, connection reuse and session controls.
+#[derive(Clone)]
+pub struct CommonControlHandle {
+    pub(super) sender: mpsc::Sender<Command>,
+    services: Services,
+}
+
+/// Unique bounded receiver and optional platform hooks for one session.
+pub struct CommonControlRequests {
+    pub(super) receiver: mpsc::Receiver<Command>,
+    pub(super) services: Services,
+    pub(super) device_mtu: Option<Arc<dyn super::DeviceMtu>>,
+    pub(super) protector: Option<super::carrier_switch::UdpSocketProtector>,
+}
 // The receiver exists before any session port. Failed setup or an unpolled
 // future must release queued callers too. Closing an installed port is idempotent.
 impl Drop for CommonControlRequests {
     fn drop(&mut self) {
-        self.3.close();
-        self.4.close();
-        self.5.close();
+        self.services.meters.close();
+        self.services.rate_budget.close();
+        self.services.carrier_switch.close();
     }
 }
 impl CommonControlRequests {
@@ -431,7 +432,7 @@ impl CommonControlRequests {
     /// (docs/modules/live-tuning.md, decision 9).
     #[must_use]
     pub fn with_device_mtu(mut self, setter: std::sync::Arc<dyn super::DeviceMtu>) -> Self {
-        self.2 = Some(setter);
+        self.device_mtu = Some(setter);
         self
     }
 
@@ -442,7 +443,7 @@ impl CommonControlRequests {
         mut self,
         protector: super::carrier_switch::UdpSocketProtector,
     ) -> Self {
-        self.6 = Some(protector);
+        self.protector = Some(protector);
         self
     }
 }
@@ -450,57 +451,52 @@ impl CommonControlRequests {
 pub(super) enum Command {
     Switch(C, TransactionReply),
     Reuse(super::common_reuse::Request, super::common_reuse::Reply),
-    /// A tunnel test was queued in the shared state; wake the loop.
-    TestWake,
-    /// A remote CSR meter read was queued in the shared state; wake the loop.
-    MetersWake,
-    /// A live speed-budget update was queued in the shared state; wake the loop.
-    RateBudgetWake,
-    /// A live carrier switch was queued in the shared state; wake the loop.
-    CarrierSwitchWake,
+    /// The next turn drains all services, even when several wakes coalesce.
+    Wake,
 }
 
 /// Allocate exactly one queued request; dropping a waiter never cancels custody.
 pub fn common_channel() -> (CommonControlHandle, CommonControlRequests) {
     let (sender, receiver) = mpsc::channel(1);
-    let tests = std::sync::Arc::new(super::tunnel_tests::Shared::default());
-    let meters = std::sync::Arc::new(super::remote_meters::Shared::new(
-        RemoteMeterError::Busy,
-        RemoteMeterError::Closed,
-    ));
-    let rate_budget = std::sync::Arc::new(super::rate_budget::Shared::new(
-        RateBudgetError::Busy,
-        RateBudgetError::Closed,
-    ));
-    let carrier_switch = std::sync::Arc::new(super::carrier_switch::Shared::new(
-        CarrierSwitchError::Busy,
-        CarrierSwitchError::Closed,
-    ));
+    let services = Services {
+        tests: Arc::new(super::tunnel_tests::Shared::default()),
+        meters: Arc::new(super::remote_meters::Shared::new(
+            RemoteMeterError::Busy,
+            RemoteMeterError::Closed,
+        )),
+        rate_budget: Arc::new(super::rate_budget::Shared::new(
+            RateBudgetError::Busy,
+            RateBudgetError::Closed,
+        )),
+        carrier_switch: Arc::new(super::carrier_switch::Shared::new(
+            CarrierSwitchError::Busy,
+            CarrierSwitchError::Closed,
+        )),
+    };
     (
-        CommonControlHandle(
+        CommonControlHandle {
             sender,
-            tests.clone(),
-            meters.clone(),
-            rate_budget.clone(),
-            carrier_switch.clone(),
-        ),
-        CommonControlRequests(
+            services: services.clone(),
+        },
+        CommonControlRequests {
             receiver,
-            tests,
-            None,
-            meters,
-            rate_budget,
-            carrier_switch,
-            None,
-        ),
+            services,
+            device_mtu: None,
+            protector: None,
+        },
     )
 }
 
 impl CommonControlHandle {
+    fn wake(&self) {
+        // A full channel already wakes the loop. Receiver drop closes each slot.
+        let _ = self.sender.try_send(Command::Wake);
+    }
+
     /// Wait for actual negotiated completion of one complete supported value.
     pub async fn switch(&self, configuration: C) -> Result<core::Epoch, SwitchError> {
         let (sender, receiver) = oneshot::channel();
-        self.0
+        self.sender
             .try_send(Command::Switch(configuration, sender))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => SwitchError::Busy,
@@ -515,31 +511,30 @@ impl CommonControlHandle {
         &self,
         request: super::tunnel_tests::TunnelTestRequest,
     ) -> Result<u64, super::tunnel_tests::TunnelTestRefusal> {
-        let id = self.1.start(request)?;
-        // A full channel already holds a request that wakes the loop.
-        let _ = self.0.try_send(Command::TestWake);
+        let id = self.services.tests.start(request)?;
+        self.wake();
         Ok(id)
     }
     /// The latest tunnel test of this session.
     pub fn tunnel_test_report(&self) -> Option<super::tunnel_tests::TunnelTestReport> {
-        self.1.report()
+        self.services.tests.report()
     }
     /// Cancel tunnel test `id`; false when it is not running.
     pub fn tunnel_test_cancel(&self, id: u64) -> bool {
-        let cancelled = self.1.cancel(id);
+        let cancelled = self.services.tests.cancel(id);
         if cancelled {
-            let _ = self.0.try_send(Command::TestWake);
+            self.wake();
         }
         cancelled
     }
     /// Why this session cannot run tunnel tests, when it cannot.
     pub fn tunnel_test_unavailable(&self) -> Option<String> {
-        self.1.unavailable()
+        self.services.tests.unavailable()
     }
     /// Install the host check that keeps agreed test addresses off
     /// addresses an interface or route on this host uses.
     pub fn tunnel_test_address_check(&self, check: super::tunnel_tests::AddressCheck) {
-        self.1.set_check(check);
+        self.services.tests.set_check(check);
     }
     /// Read one page of the authenticated peer's CSR meters over the in-band
     /// `Liveness` control stream (`ProfileTag::MetersV1`, MCSR-09).
@@ -550,12 +545,10 @@ impl CommonControlHandle {
         limit: u16,
     ) -> Result<super::remote_meters::RemoteMeterReply, super::remote_meters::RemoteMeterError>
     {
-        let receiver = self.2.request((prefix, cursor, limit))?;
-        // A full channel already holds a request that wakes the loop.
-        let _ = self.0.try_send(Command::MetersWake);
-        receiver
+        self.services
+            .meters
+            .submit((prefix, cursor, limit), || self.wake())
             .await
-            .unwrap_or(Err(super::remote_meters::RemoteMeterError::Closed))
     }
     /// Negotiate a live wire speed-budget update (bytes/s for local send and
     /// peer send) with the authenticated peer (`ProfileTag::RateBudgetV1`).
@@ -569,11 +562,10 @@ impl CommonControlHandle {
         {
             return Err(RateBudgetError::InvalidRate);
         }
-        let receiver = self.3.request((send_rate, receive_rate))?;
-        let _ = self.0.try_send(Command::RateBudgetWake);
-        receiver
+        self.services
+            .rate_budget
+            .submit((send_rate, receive_rate), || self.wake())
             .await
-            .unwrap_or(Err(super::rate_budget::RateBudgetError::Closed))
     }
     /// Negotiate a make-before-break live carrier / UDP cover switch with the
     /// authenticated peer (`ProfileTag::CarrierSwitchV1`, `DGUI-14`).
@@ -581,11 +573,10 @@ impl CommonControlHandle {
         &self,
         target: super::CarrierTarget,
     ) -> Result<super::CarrierSwitchOutcome, super::CarrierSwitchError> {
-        let receiver = self.4.request(target)?;
-        let _ = self.0.try_send(Command::CarrierSwitchWake);
-        receiver
+        self.services
+            .carrier_switch
+            .submit(target, || self.wake())
             .await
-            .unwrap_or(Err(super::CarrierSwitchError::Closed))
     }
 }
 
@@ -748,7 +739,7 @@ where
         socket,
         &mut driver,
         setup_deadline,
-        Requests::Common(requests),
+        requests,
         shutdown,
         move |driver, now, running| {
             observe(&driver.snapshot_common(now, running)?);

@@ -992,7 +992,7 @@ async fn quic_terminal_close(already_observed: bool, cancel: bool) -> Result {
         socket,
         &mut driver,
         deadline,
-        Requests::Common(None),
+        None,
         async {
             let _ = shutdown.await;
         },

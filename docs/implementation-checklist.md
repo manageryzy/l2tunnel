@@ -1161,6 +1161,21 @@ duplicate completion, a dropped waiter, ID wrap, independent service IDs,
 typed failures, invalid rates and a full wake channel. Runtime all-target
 all-feature Clippy passed with warnings denied.
 
+#### Common control receiver and dispatch, 2026-12-13
+
+Phases 3 and 6, FIX-12 / CL-38. The loop now selects the optional
+[Common command receiver](../crates/l2tunnel-runtime/src/secure_udp/transport_common.rs)
+directly. Removed two single-case enums. The sender and receiver share
+named service handles. Device MTU and UDP protection hooks remain specific
+to the receiver. One wake causes the loop to check all services. A full
+channel already schedules that turn. Channel capacity, shutdown priority
+and alternating socket and device selection are unchanged.
+
+Twelve focused Linux cases passed, including first closure of the last
+sender, continued I/O with the request branch disabled, work wakes,
+cancellation and maintained carrier termination. Runtime Clippy and
+Windows GNU x86-64 and Android arm64 Rust checks passed.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

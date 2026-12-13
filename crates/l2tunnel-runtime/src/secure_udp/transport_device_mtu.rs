@@ -152,15 +152,16 @@ impl Gate {
 
 impl Driver {
     /// Take the setter from the service's requests when the loop starts.
-    pub(super) fn install_device_mtu(&mut self, layer: PacketLayer, requests: &super::Requests) {
-        let super::Requests::Common(Some(requests)) = requests else {
-            return;
-        };
-        let (Some(setter), Some(_)) = (&requests.2, &self.common) else {
+    pub(super) fn install_device_mtu(
+        &mut self,
+        layer: PacketLayer,
+        setter: Option<Arc<dyn DeviceMtu>>,
+    ) {
+        let Some(setter) = setter else {
             return;
         };
         let role = common_contract::mg_role(self.info.role);
-        self.device_mtu = Some(Box::new(Gate::new(setter.clone(), layer, role)));
+        self.device_mtu = Some(Box::new(Gate::new(setter, layer, role)));
     }
     /// The MTU change the loop should make now, if any.
     pub(super) fn device_mtu_due(&mut self) -> Option<(Arc<dyn DeviceMtu>, u32)> {

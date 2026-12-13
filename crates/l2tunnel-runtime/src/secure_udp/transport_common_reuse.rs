@@ -161,7 +161,7 @@ impl common::CommonControlHandle {
             return Err(ConnectionReuseError::Expired);
         }
         let (tx, rx) = oneshot::channel();
-        self.0
+        self.sender
             .try_send(common::Command::Reuse(
                 Request {
                     owner,
