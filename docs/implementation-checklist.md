@@ -1134,6 +1134,18 @@ remains test-only for the independent control contract. All 42 controls and
 the three new cases passed with serial Linux test threads after the change.
 Runtime Clippy passed with all targets and features and warnings denied.
 
+#### Common command setup cancellation, 2026-12-13
+
+Phase 3, FIX-12 / CL-38. Before driver startup the command receiver already
+exists but its meter, rate and carrier ports do not. At `1e58b59` both new
+[handle tests](../crates/l2tunnel-runtime/src/secure_udp/transport_common_command_tests.rs)
+failed. Dropping the receiver could strand queued calls and leave the
+producer accepting new calls. Its destructor now closes all three services
+even if setup never reaches port installation. The installed port close
+paths remain idempotent. The two deterministic first-poll and cancellation
+cases passed after the change, including a full wake channel. Runtime
+all-target all-feature Clippy passed with warnings denied.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

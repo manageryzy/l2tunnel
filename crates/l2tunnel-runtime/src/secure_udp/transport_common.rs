@@ -417,6 +417,15 @@ pub struct CommonControlRequests(
     pub(super) std::sync::Arc<super::carrier_switch::Shared>,
     pub(super) Option<super::carrier_switch::UdpSocketProtector>,
 );
+// The receiver exists before any session port. Failed setup or an unpolled
+// future must release queued callers too. Closing an installed port is idempotent.
+impl Drop for CommonControlRequests {
+    fn drop(&mut self) {
+        self.3.close();
+        self.4.close();
+        self.5.close();
+    }
+}
 impl CommonControlRequests {
     /// Let the session set its device MTU around live inner-size switches
     /// (docs/modules/live-tuning.md, decision 9).
@@ -1567,3 +1576,7 @@ impl Runtime {
             .and_then(|owner| owner.controller())
     }
 }
+
+#[cfg(test)]
+#[path = "transport_common_command_tests.rs"]
+mod command_tests;

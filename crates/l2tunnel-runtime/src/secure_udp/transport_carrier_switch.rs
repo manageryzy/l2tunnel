@@ -444,7 +444,7 @@ impl Shared {
         }
     }
 
-    fn close(&self) {
+    pub(super) fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
             if let Some(queued) = state.queued.take() {
