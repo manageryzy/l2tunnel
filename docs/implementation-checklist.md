@@ -1073,6 +1073,49 @@ passed with warnings denied. Offline locked checks for `l2tunnel-windows`
 on `x86_64-pc-windows-gnu` and `l2tunnel-android` on `aarch64-linux-android`
 passed. Neither cross-target check exercises a physical device.
 
+#### Verification at `a27035d`, 2026-12-13
+
+The five checkpoints from `60e0bcc` through `a27035d` cover the private
+transaction implementation, admitted settings, driver ownership, failed
+device writes and native module layout. The working tree included the seven
+pre-existing tracked edits. Their added and removed lines still match the
+saved patch. The following results apply to that combined tree on Linux.
+
+* `python3 tools/check.py` passed with the temporary offline Python
+  environment and the serial Rust test settings below. Rust reported
+  3,228 passes, six ignored and zero failures across invocations.
+  Python unittest groups ran 152 (five skipped), 73, 132 and 295 cases.
+  The simulator reported 1,895 passes plus two subtests. The checklist
+  validator reported 1,916 unique IDs, 1,274 checked and 49 parity gates.
+* The release build succeeded. Both SHA-256 checks passed against
+  `work/common-hub-migration-20261213/release-common8.sha256`. No publication
+  or release was performed.
+* Both isolated commands exited 1 before the first cell. The host set
+  `no_new_privs`, preventing sudo elevation. Both namespace inventories
+  were empty. No classification, speed or throughput regression conclusion
+  follows. The logs are in `work/common-hub-migration-20261213/` under
+  `check-common8.log`, `release-common8.log` and `labs-common8.log`.
+
+```sh
+CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true \
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=8 CARGO_NET_OFFLINE=true python3 tools/check.py
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a7 \
+  --output-dir work/common-hub-migration-20261213/ogfw-common8
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-common8
+```
+
+The remaining [driver](../crates/l2tunnel-runtime/src/secure_udp/transport.rs)
+branches around `has_transactions`, input allocation and wake selection
+need a separate call-path check. The transaction state is permanent, but
+progress and connection reuse temporarily take the runtime. Preserve that
+borrow boundary and test reentry and missing-input errors before retiring
+fallbacks. Common and Hub still require independent native completion and
+mixed-version qualification before a live adapter change.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
