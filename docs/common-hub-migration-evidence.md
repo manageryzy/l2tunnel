@@ -1480,3 +1480,19 @@ focused debug tests passed, along with strict Linux runtime Clippy and
 offline Rust checks for Windows GNU x86-64 and Android arm64. See
 `red-recv12.log`, `green-recv12.log`, `clippy-recv12.log` and
 `targets-final12.log`. These builds do not exercise native devices.
+
+#### Public compatibility and evidence index, 2026-12-13
+
+Phase 6, FIX-07 / BASE-07. The [source project map](implementation-plan.md#embedding-compatibility)
+separates the client inventory from the three-backend library selector
+and the base TLS entry points. The workspace has a public transport
+re-export and delivery tests. This audit cannot establish the absence
+of external consumers. No symbol was removed or deprecated. The two
+selector cases, three client carrier cases and five TLS delivery cases
+passed in the Linux workspace run.
+
+At `f0b9dd1` the first 1,473 lines of dated migration entries moved
+unchanged from the main checklist. All 147 local links in the new log
+and checklist section resolved in this checkout. The task rows matched
+the preceding revision. The index retains the old cost and mixed-version
+anchors. Logs under `work/` are local and may be absent in a fresh clone.

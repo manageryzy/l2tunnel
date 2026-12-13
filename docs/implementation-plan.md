@@ -203,7 +203,7 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `crates/l2tunnel-cover` | Explicit UDP/raw cover appearance | Pure codecs for `quic-like`, `media-like`, and `tls-like` (no transport-interoperability or ISP classification claim) |
 | `crates/l2tunnel-swift` | Systematic sliding-window packing/recovery & policy | Pure multi-channel Swift codec with SIMD GF(2^8), base-first rotating gap requests, tighter RTT retries, and bounded HoL retry copy protection |
 | `crates/l2tunnel-aligned` | Aligned/packed frame codec & compact endpoint owners | Aligned/Packed ARQ, Cauchy FEC, and Compact/KCP-like L2 endpoints |
-| `crates/l2tunnel-transport` | Carrier selection semantics | Capability-aware explicit fallback contract |
+| `crates/l2tunnel-transport` | Public carrier selection contract | Contract-tested three-backend selector. See [embedding compatibility](#embedding-compatibility). |
 | `crates/l2tunnel-mux`, `crates/l2tunnel-packet`, `crates/l2tunnel-pipeline` | Classification, connection affinity, common admission | Parsed frames, bounded affinity/channel scheduling and DRR composition |
 | `crates/l2tunnel-codec` | L2/L3 fragmentation and compression | None/LZ4 frames, bounded reassembly, Python timestamp/delta and aligned body primitives |
 | `crates/l2tunnel-recovery`, `crates/l2tunnel-fec`, `crates/l2tunnel-reliable` | Feedback, ARQ, Cauchy/Rolling/Striped/Research FEC | Selective repeat, CompactARQ/KCP-like, Cauchy, Rolling, Striped, Research, and Legacy Sliding recovery |
@@ -230,7 +230,25 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `tools/` | Local checks, isolated namespace labs and native campaign runners | Source-hashed checks, `common_native_campaign.py`, `opengfw_lab.py` (80-cell DPI lab), `hub_netns_lab.py` (4-scenario multi-client hub lab), `verify_android_real_ui_e2e.py`, `local_real_pair.py`, `fake_local_service.py`, golden generators |
 | `config/` | Mode requirement catalog (49 entries) | Inventory validated by `tools/check.py` |
 
-Remaining unfinished source and qualification boundaries:
+### Embedding compatibility
+
+Use the [client carrier inventory](../crates/l2tunnel-client-core/src/carriers.rs)
+for Common and Hub profile choices and live-operation refusals. The
+[public facade](../crates/l2tunnel/src/lib.rs) also exports
+`l2tunnel::transport`. Its [selector](../crates/l2tunnel-transport/src/lib.rs)
+takes caller-supplied availability for raw TCP, TCP/TLS and authenticated
+UDP. Explicit selection cannot fall back. Missing cover excludes UDP, and
+the delivery requirement can rule out an otherwise available backend.
+These rules describe that library API only. An application needs the
+selected session's negotiated capabilities to determine live operations.
+
+Keep the [base TLS connection helpers](../crates/l2tunnel-client-core/src/lib.rs)
+available to library callers. Their [delivery tests](../crates/l2tunnel-client-core/src/delivery_tests.rs)
+cover full and paired connections, policy mismatches and one setup
+deadline across both lanes. Neither public surface has a replacement
+for all callers. Removing either requires a separate compatibility decision.
+
+### Remaining source and qualification work
 
 | Unfinished boundary | Responsibility |
 | --- | --- |
