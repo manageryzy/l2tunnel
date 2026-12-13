@@ -1058,6 +1058,21 @@ packet. Runtime Clippy passed with all targets and features. This used
 an injected Unix device with a real datagram peer. Physical device and
 throughput qualification remain open.
 
+#### Common device module, 2026-12-13
+
+Phases 4 and 6, FIX-07 / MBS-05. [Native admission and completion](../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs)
+now own the original queue, readiness handling, scan and write grants
+together. Removed three forwarding methods and the redundant queue space
+accessor. Direct and ACK-coalesced reads share device accounting while
+retaining their separate post-read clock, generation and admission order.
+The loop still owns selection, direction priority and the remaining grant.
+
+The serial Linux runtime filter `secure_udp::transport::` passed 168/168
+with the new device fault case. Runtime all-target all-feature Clippy
+passed with warnings denied. Offline locked checks for `l2tunnel-windows`
+on `x86_64-pc-windows-gnu` and `l2tunnel-android` on `aarch64-linux-android`
+passed. Neither cross-target check exercises a physical device.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

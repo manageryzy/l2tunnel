@@ -462,7 +462,7 @@ where
                     let mut wake = driver.wake_selected_io(&socket, now)?;
                     if now >= driver.native_retry_at
                         && (native_spent > 0
-                            || (driver.native_deliverable()? && driver.native_room()))
+                            || (driver.native_deliverable()? && driver.native.can_acquire()))
                     {
                         wake.at = wake.at.min(sample());
                     }
@@ -1077,85 +1077,6 @@ async fn next_selected_request(requests: &mut Requests) -> Option<Request> {
     match requests {
         Requests::Common(Some(requests)) => requests.0.recv().await.map(Request::Common),
         _ => std::future::pending().await,
-    }
-}
-
-fn is_transient_native_device_error(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::NetworkDown
-    ) {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if matches!(error.raw_os_error(), Some(5 | 100 | 105)) {
-        // Linux /dev/net/tun returns EIO (5) / ENETDOWN (100) while a TAP/TUN
-        // interface is momentarily down (e.g. MAC, address, or netns update),
-        // and ENOBUFS (105) under queue pressure.
-        return true;
-    }
-    false
-}
-fn try_native_write<D: NativeDevice>(
-    ready: &mut NativeGuard<'_, D>,
-    packet: &[u8],
-) -> io::Result<bool> {
-    match ready.get_inner_mut().transmit(packet) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            ready.clear_ready_matching(tokio::io::Ready::WRITABLE);
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-fn try_native_read<D: NativeDevice>(
-    ready: &mut NativeGuard<'_, D>,
-    output: &mut [u8],
-) -> io::Result<Option<usize>> {
-    match ready.get_inner_mut().receive(output) {
-        Ok(Some(bytes)) => Ok(Some(bytes)),
-        Ok(None) => {
-            ready.clear_ready_matching(tokio::io::Ready::READABLE);
-            Ok(None)
-        }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            ready.clear_ready_matching(tokio::io::Ready::READABLE);
-            Ok(None)
-        }
-        Err(error) if is_transient_native_device_error(&error) => {
-            ready.clear_ready_matching(tokio::io::Ready::READABLE);
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-mod transient_error_tests {
-    use super::is_transient_native_device_error;
-    use crate::secure_udp::establish::path_loss;
-    use std::io;
-
-    #[test]
-    fn linux_transient_device_and_udp_path_errors_are_nonfatal() {
-        assert!(path_loss(&io::Error::from_raw_os_error(90))); // EMSGSIZE
-        assert!(path_loss(&io::Error::from_raw_os_error(105))); // ENOBUFS
-        assert!(!path_loss(&io::Error::from_raw_os_error(9))); // EBADF
-        assert!(is_transient_native_device_error(
-            &io::Error::from_raw_os_error(5) // EIO (IFF_UP transition)
-        ));
-        assert!(is_transient_native_device_error(
-            &io::Error::from_raw_os_error(100) // ENETDOWN
-        ));
-        assert!(is_transient_native_device_error(
-            &io::Error::from_raw_os_error(105) // ENOBUFS
-        ));
-        assert!(!is_transient_native_device_error(
-            &io::Error::from_raw_os_error(9) // EBADF
-        ));
-        assert!(!is_transient_native_device_error(
-            &io::Error::from_raw_os_error(22) // EINVAL
-        ));
     }
 }
 
@@ -2597,108 +2518,6 @@ impl Driver {
             }
         }
         Ok(())
-    }
-    fn native_room(&self) -> bool {
-        self.native.can_acquire()
-    }
-    fn collect_native(&mut self, now: u64) -> io::Result<()> {
-        self.collect_common_native(now)
-    }
-    fn read_native<D: NativeDevice>(
-        &mut self,
-        ready: &mut NativeGuard<'_, D>,
-        output: &mut [u8],
-        now: impl FnMut() -> io::Result<u64>,
-    ) -> io::Result<bool> {
-        self.read_common_native(ready, output, now)
-    }
-    async fn flush_native_ready<D: NativeDevice>(
-        &mut self,
-        device: &mut NativeReady<D>,
-        mut now: impl FnMut() -> io::Result<u64>,
-    ) -> io::Result<usize> {
-        if self.native_retry_at != 0 && now()? < self.native_retry_at {
-            return Ok(0);
-        }
-        // Rolling can publish a record after this turn's collection. A writable
-        // device can spend the existing batch grant to prepare and hand it off.
-        if self.native.is_empty() && (!self.native_room() || !self.native_deliverable()?) {
-            return Ok(0);
-        }
-        // Observe cached writable readiness once without awaiting the device.
-        // The guard never escapes this closure and Pending returns immediately,
-        // so blocked output cannot hold opposite-direction input or control.
-        std::future::poll_fn(|cx| {
-            use std::task::Poll;
-            let mut ready = match device.poll_write_ready_mut(cx) {
-                Poll::Pending => return Poll::Ready(Ok(0)),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(ready)) => ready,
-            };
-            self.performance.counters.native_ready_events = self
-                .performance
-                .counters
-                .native_ready_events
-                .saturating_add(1);
-            let before = self.performance.counters.native_write_batch_packets;
-            let spent =
-                self.write_native_batch(&mut ready, self.config.work.native_write_batch, &mut now);
-            if self
-                .performance
-                .counters
-                .native_write_batch_packets
-                .saturating_sub(before)
-                == self.config.work.native_write_batch as u64
-            {
-                self.performance.counters.native_write_batch_limit_hits = self
-                    .performance
-                    .counters
-                    .native_write_batch_limit_hits
-                    .saturating_add(1);
-            }
-            Poll::Ready(spent)
-        })
-        .await
-    }
-    /// Drain actual native custody within the caller's remaining turn allowance.
-    /// An empty-queue channel scan consumes a slot even when it produces no packet;
-    /// context progress cannot create an unbounded loop or another write budget.
-    fn write_native_batch<D: NativeDevice>(
-        &mut self,
-        ready: &mut NativeGuard<'_, D>,
-        maximum: usize,
-        mut now: impl FnMut() -> io::Result<u64>,
-    ) -> io::Result<usize> {
-        let mut spent = 0;
-        for _ in 0..maximum {
-            if self.native.is_empty() {
-                if !self.native_deliverable()? || !self.native_room() {
-                    break;
-                }
-                spent += 1;
-                let observed = now()?;
-                self.service_due_acks(observed)?;
-                self.collect_native(observed)?;
-                if self.native.is_empty() {
-                    continue;
-                }
-            } else {
-                spent += 1;
-            }
-            // Only a complete successful write releases the Engine token and
-            // permits a later iteration to prepare another native packet.
-            if !self.write_native(ready, &mut now)? {
-                break;
-            }
-        }
-        Ok(spent)
-    }
-    fn write_native<D: NativeDevice>(
-        &mut self,
-        ready: &mut NativeGuard<'_, D>,
-        now: impl FnMut() -> io::Result<u64>,
-    ) -> io::Result<bool> {
-        self.write_common_native(ready, now)
     }
     #[cfg(test)]
     fn handed(

@@ -18,8 +18,10 @@ not their completion or a new owner decision/default.
 ## Actual ownership and public surface
 
 `l2tunnel::record_bank` owns two inline slots containing actual reserved
-`record_engine::Engine` values. Each occupied slot selects exactly one real Swift,
-Aligned or Packed duplex owner. No unused Swift Set, mutable Engine escape,
+`record_engine::Engine` values. Each occupied slot holds one duplex owner for
+its selected configuration. The original transition tests below cover Swift,
+Aligned and Packed. See the [current profile inventory](../implementation-status.md#implemented-subsystems)
+for the broader runtime scope. No unused Swift Set, mutable Engine escape,
 replacement, into-inner, clone, allocating fallback or third slot is exposed.
 The runtime alone retains current/staged/draining roles and the existing leased
 Peer/transaction FSM. This pure owner uses no OS handle, Tokio, I/O, real clock,
@@ -90,11 +92,16 @@ empty sealed/native/feedback/proof ownership and whole-message confirmation rema
 separate runtime retirement obligations. Local counts, RecordId+1 and publication
 do not manufacture those proofs.
 
-One actual Engine currently permits one pending native packet. The original
-runtime's configured P-slot batching remains required integration work; do not
-reduce P or commit at queue publication. Full CSE-07, CRE-06/07, GSU-05, SRS-07,
-literal CRS-06, SW-11, retained recovery/fresh-DH, RLNC/parity/rolling/packed/proxy,
-all47, carrier/native/platform and 80 Mbit/s requirements remain unchanged.
+Each engine permits one pending native packet. The [Common device
+path](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native.rs)
+can refill a channel and complete multiple writes within a single bounded
+turn. Each scan consumes part of the grant, even if it produces no packet.
+An accepted packet commits its own token before the next refill. WouldBlock
+clears writable readiness. Transient errors retain the packet and arm a
+1 ms retry under the original deadlines. The [batch and fault
+tests](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_native_batch_tests.rs)
+cover these cases with Unix sockets. Concurrent physical device qualification,
+the parent resource requirements and the 80 Mbit/s gate remain open.
 
 ## Stable acceptance tasks
 
@@ -103,11 +110,6 @@ all47, carrier/native/platform and 80 Mbit/s requirements remain unchanged.
 - [x] [MBS-03] Implement restricted actual packet/native operations with foreign/stale/consumed guard/ID/token refusal, original native deadlines and real-drain retirement. Evidence: [split identity/retirement passes; failed aggregate](../../work/common-mixed-bank-20261115/affected-tests-attempt-1/validation.json), [exact repaired token/Lease pass](../../work/common-mixed-bank-20261115/facade-repair-attempt-1/record_bank_tests_actual_pending_native_lease_keeps_custody_and_rejects_foreign_and_recycled_tokens.log).
 - [x] [MBS-04] Pass focused actual-family transition, exact/one-short/+1 capacity, current-held queue/native custody, local build failure/drop and foreign/recycled identity regressions in a source-frozen affected batch; distinguish local gates from nested allocator proof. Evidence: [split six Bank passes; failed aggregate](../../work/common-mixed-bank-20261115/affected-tests-attempt-1/validation.json), [split repaired Bank pass; failed two-case aggregate](../../work/common-mixed-bank-20261115/facade-repair-attempt-1/validation.json), [named pure checkpoint and exact reuse](../../work/parallel-features-20261115/pure-scoped-checkpoint-validation.json).
 - [ ] [MBS-05] Integrate the same real prepared instance into the actual generic leased State/selected runtime, complete real external owners, authenticated physical/native/control/fence retirement and full parent acceptance without shrinking any definition.
-
-This lane owns only the new facade Bank/children and this module document. Root
-owns exports/master ledgers and all formatting/build/check/test/Git/native
-execution. Source/test authorship alone cannot check implementation/evidence
-gates; the executed scope below supports the checked pure leaves, not MBS-05 or its parents.
 
 ## Focused pure cases with executed evidence
 

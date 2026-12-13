@@ -931,7 +931,7 @@ fn aligned_context_progress_revisits_one_channel_after_ingress_stops() -> Result
                 let endpoint = &mut fixture.endpoints[1];
                 assert_eq!(endpoint.driver.counters.native_written, 0);
                 assert!(endpoint.driver.native.is_empty());
-                endpoint.driver.collect_common_native(fixture.now)?;
+                endpoint.driver.collect_native(fixture.now)?;
                 if endpoint.driver.native.is_empty() {
                     assert!(
                         endpoint.driver.native_deliverable()?,
@@ -942,7 +942,7 @@ fn aligned_context_progress_revisits_one_channel_after_ingress_stops() -> Result
                     if !endpoint.driver.native.is_empty() {
                         break;
                     }
-                    endpoint.driver.collect_common_native(fixture.now)?;
+                    endpoint.driver.collect_native(fixture.now)?;
                 }
                 assert!(
                     !endpoint.driver.native.is_empty(),

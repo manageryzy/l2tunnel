@@ -258,7 +258,7 @@ fn promoted_smaller_burst_keeps_real_old_reader_feedback_and_native_counts() -> 
                 receive_one(&mut fixture.endpoints[receiver], fixture.now).await?;
                 {
                     let endpoint = &mut fixture.endpoints[receiver];
-                    endpoint.driver.collect_common_native(fixture.now)?;
+                    endpoint.driver.collect_native(fixture.now)?;
                     assert!(endpoint.driver.native.is_empty());
                     let engine = endpoint.driver.transaction.engine(epoch)?;
                     assert!(engine.drained()?);

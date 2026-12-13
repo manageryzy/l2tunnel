@@ -175,24 +175,7 @@ impl Driver {
             .local(common_contract::mg_role(self.info.role))
             .send()
             .max_native();
-        let received = try_native_read(ready, output);
-        match &received {
-            Ok(Some(_)) => {
-                self.performance.counters.native_read_batch_packets = self
-                    .performance
-                    .counters
-                    .native_read_batch_packets
-                    .saturating_add(1)
-            }
-            Ok(None) => {
-                self.performance.counters.native_read_would_block = self
-                    .performance
-                    .counters
-                    .native_read_would_block
-                    .saturating_add(1)
-            }
-            Err(_) => {}
-        }
+        let received = self.read_native_packet(ready, output);
         let Some(bytes) = received? else {
             return Ok(false);
         };
