@@ -6,13 +6,12 @@
 
 mod client;
 mod client_operations;
+mod membership;
 mod peer_registry;
 mod server;
 pub use client_operations::PartialLaneUpdate;
-use peer_registry::{
-    LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, rebuild_allowlist, register_lane,
-};
-pub(crate) use peer_registry::{SharedAllowlist, SharedPeerPsks, SharedRegistry};
+use membership::{Membership, PeerLease, SharedRegistry};
+use peer_registry::{LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, register_lane};
 pub use server::HubServer;
 
 /// Pluggable L2/VXLAN/L3 server data-plane fabric.
@@ -566,11 +565,17 @@ pub struct HubServerConfig {
     pub transport_policy: HubServerTransportPolicy,
 }
 
+pub(crate) enum Disconnect {
+    Kick,
+    Revoke,
+}
+
 pub(crate) enum FabricCommand {
     AttachClientLane(Box<peer_registry::LaneRequest>),
     FinishLane(LaneKey),
-    Kick {
+    Disconnect {
         peer_id: HubPeerId,
+        action: Disconnect,
         reply: tokio::sync::oneshot::Sender<io::Result<bool>>,
     },
     ClientPacket {

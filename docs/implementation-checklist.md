@@ -807,6 +807,18 @@ python3 tools/benchmark_protocol_matrix.py \
   mismatched identities and successful legacy and negotiated sessions.
   All 95 selected Linux Hub tests passed.
 
+* Phases 1 and 4, FIX-07 / FIX-12. A queued lane at `dd4c62e` could
+  attach after revocation and re-addition of an identical record.
+  [Live membership](../crates/l2tunnel-runtime/src/hub/membership.rs)
+  now publishes registry, allowlist and PSK changes under one lock.
+  The admission challenge and lane request carry a per-peer generation
+  and quota. The fabric checks that generation before attachment and
+  handles revocation and cleanup together. Failed additions preserve
+  the previous list. A staged key survives initial addition and is
+  removed on revocation. All 96 selected Linux Hub tests passed,
+  including the [queued registration regression](../crates/l2tunnel-runtime/src/hub/tests/registration.rs),
+  an unaffected peer, rejection of an outdated key and live QUIC revocation.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

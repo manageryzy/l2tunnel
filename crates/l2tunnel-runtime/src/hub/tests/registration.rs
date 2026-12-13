@@ -49,7 +49,11 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     let sessions = Arc::new(Mutex::new(
         SessionTable::new(2).map_err(|e| io::Error::other(format!("{e:?}")))?,
     ));
-    let registry = Arc::new(RwLock::new(registry));
+    let members = Membership::new(registry, BTreeMap::new())?;
+    let (_, lease, _) = members
+        .resolve(record.noise_key, record.member_key, NoiseProfile::Ik)
+        .ok_or_else(|| io::Error::other("missing lease"))?;
+    let registry = Arc::new(RwLock::new(members));
     let (tx, mut rx) = mpsc::channel(3);
     let mut lanes = LaneRegistry::new(&sessions, &registry, &tx);
     let mut fabric = HubFabric::new(HubFabricMode::L3SharedTun(
@@ -57,13 +61,12 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     ))?;
     let start = |id: u32| {
         let tx = tx.clone();
-        let record = record.clone();
         async move {
             let mut pipeline =
                 HubSessionPipeline::new_with_role(PacketLayer::Ip, None, 0, false, 0)?;
             register_lane(
                 &tx,
-                record,
+                lease,
                 &mut pipeline,
                 LaneEndpoint {
                     cid: SessionCid(u64::from(id)),
@@ -133,6 +136,21 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     );
     assert!(lanes.snapshot()?.peer_metrics.is_empty());
     assert_eq!(tx.capacity(), 3);
+    // Registration was queued under the old authorization. Even an
+    // identical record added after revocation is a new membership.
+    let pending = tokio::spawn(start(5));
+    let request = rx.recv().await;
+    {
+        let mut directory = registry.write().map_err(|_| io::Error::other("registry"))?;
+        assert!(directory.revoke(record.id)?);
+        directory.add(record, None)?;
+    }
+    attach(&mut lanes, &mut fabric, request)?;
+    assert!(
+        matches!(pending.await?, Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "stale registration survived revoke and re-add"
+    );
+    assert!(lanes.snapshot()?.active_sessions.is_empty());
     Ok(())
 }
 
@@ -277,5 +295,49 @@ async fn psk_admission_matches_registered_peer_on_stream_and_udp() -> io::Result
     assert!(second.negotiated_profile().is_none());
     assert_eq!(server.snapshot().await?.active_sessions.len(), 1);
     server.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn membership_changes_are_atomic_and_local_to_one_peer() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let mut peers = fx.registry(200_000_000)?;
+    let bob = peers
+        .remove(HubPeerId(2))
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let alice = peers
+        .get(HubPeerId(1))
+        .cloned()
+        .ok_or_else(|| io::Error::other("Alice"))?;
+    let staged = BTreeMap::from([(bob.id, Zeroizing::new([0x19; 32]))]);
+    let mut directory = Membership::new(peers, staged)?;
+    let (_, first, _) = directory
+        .resolve(alice.noise_key, alice.member_key, NoiseProfile::Ik)
+        .ok_or_else(|| io::Error::other("original grant"))?;
+    directory.add(bob.clone(), None)?;
+    let (_, second, _) = directory
+        .resolve(bob.noise_key, bob.member_key, NoiseProfile::IkPsk2)
+        .ok_or_else(|| io::Error::other("provisioned key missing"))?;
+    let prior = directory.allowlist();
+    let mut conflicting = bob.clone();
+    conflicting.name = alice.name.clone();
+    assert!(directory.add(conflicting, None).is_err());
+    assert!(Arc::ptr_eq(&prior, &directory.allowlist()));
+    assert!(directory.current(second).is_some());
+    assert!(directory.revoke(bob.id)?);
+    assert!(!directory.revoke(bob.id)?);
+    directory.add(bob.clone(), None)?;
+    assert!(directory.current(second).is_none());
+    assert!(
+        directory
+            .resolve(bob.noise_key, bob.member_key, NoiseProfile::IkPsk2)
+            .is_none()
+    );
+    assert!(
+        directory
+            .resolve(bob.noise_key, bob.member_key, NoiseProfile::Ik)
+            .is_some()
+    );
+    assert_eq!(directory.current(first), Some(&alice));
     Ok(())
 }

@@ -106,12 +106,12 @@ impl Workers<'_> {
             challenge,
             transport,
         } = pending;
-        let peer_id = challenge.record.id;
+        let peer_id = challenge.lease.id;
         let (cid, ssrc, carrier) = (challenge.cid, challenge.ssrc, challenge.carrier);
         let Confirmed {
             mut pipeline,
             crypto,
-            record,
+            lease,
             confirmation,
         } = self
             .admission
@@ -133,7 +133,7 @@ impl Workers<'_> {
                 cancel_rx,
                 telemetry,
             },
-        ) = register_lane(&self.admission.fabric_tx, record, &mut pipeline, endpoint).await?;
+        ) = register_lane(&self.admission.fabric_tx, lease, &mut pipeline, endpoint).await?;
         let key = guard.key;
         let generation = key.generation;
         let mut bind = |ids: &[DatagramId]| {

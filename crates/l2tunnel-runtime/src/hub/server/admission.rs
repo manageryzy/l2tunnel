@@ -11,7 +11,6 @@ pub(in crate::hub) struct Admission {
     pub secret: Arc<Zeroizing<[u8; 32]>>,
     pub public: PeerKey,
     pub registry: SharedRegistry,
-    pub psks: SharedPeerPsks,
     pub fabric_tx: mpsc::Sender<FabricCommand>,
     pub timeout: Duration,
 }
@@ -59,7 +58,7 @@ impl Origin<'_> {
 
 pub(super) struct Challenge {
     responder: HubResponder,
-    pub record: PeerRecord,
+    pub lease: PeerLease,
     pub carrier: ActiveCarrier,
     pub cid: SessionCid,
     pub ssrc: SessionSsrc,
@@ -69,7 +68,7 @@ pub(super) struct Challenge {
 pub(super) struct Confirmed {
     pub pipeline: HubSessionPipeline,
     pub crypto: HubDataCrypto,
-    pub record: PeerRecord,
+    pub lease: PeerLease,
     pub confirmation: Confirmation,
 }
 
@@ -82,6 +81,13 @@ pub(in crate::hub) struct StreamLane {
 }
 
 impl Admission {
+    pub fn allowlist(&self) -> io::Result<Arc<MemberAllowlist>> {
+        self.registry
+            .read()
+            .map(|members| members.allowlist())
+            .map_err(|_| io::Error::other("registry poisoned"))
+    }
+
     pub fn clamp_path_mtu(&mut self, mtu: u16) {
         self.policy.max_path_mtu = self
             .policy
@@ -138,20 +144,12 @@ impl Admission {
                     }
                 };
                 let registry = self.registry.read().ok()?;
-                let record = registry.lookup_by_noise(NoiseKey(noise.0))?;
-                if !registry.verify_member_binding(record.id, member) {
-                    return None;
-                }
+                let (record, lease, psk) =
+                    registry.resolve(NoiseKey(noise.0), member, self.profile)?;
                 if matches!(origin, Origin::Datagram(..)) {
                     let transcript = member_transcript(session, noise, self.public);
                     verify_signature(member, &transcript, payload.get(32..96)?).ok()?;
                 }
-                let psk = if matches!(self.profile, NoiseProfile::IkPsk2) {
-                    let psks = self.psks.read().ok()?;
-                    Some(Psk::new(Zeroizing::new(**psks.get(&record.id)?)))
-                } else {
-                    None
-                };
                 let mut policy = self.policy;
                 // A route query belongs after member verification, on bare UDP only.
                 if let Origin::Datagram(Datagram::Bare(_), req, _) = &origin
@@ -178,7 +176,7 @@ impl Admission {
                 let meta = make_assigned_debug_info(record, cid, ssrc, negotiated)
                     .encode()
                     .ok()?;
-                resolved = Some((record.clone(), offer, negotiated));
+                resolved = Some((lease, offer, negotiated));
                 Some(PeerAdmission {
                     psk,
                     policy_digest: policy_digest_from_metadata(&meta),
@@ -186,10 +184,10 @@ impl Admission {
                 })
             })
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
-        let (record, offer, negotiated) = resolved.ok_or(io::ErrorKind::PermissionDenied)?;
+        let (lease, offer, negotiated) = resolved.ok_or(io::ErrorKind::PermissionDenied)?;
         if let Origin::Datagram(_, req, seen) = origin
             && !seen.check_and_record(
-                record.id,
+                lease.id,
                 offer.as_ref(),
                 req.digest,
                 self.policy.udp_replay_window_secs,
@@ -206,7 +204,7 @@ impl Admission {
         Ok((
             Challenge {
                 responder,
-                record,
+                lease,
                 carrier,
                 cid,
                 ssrc,
@@ -269,11 +267,11 @@ impl Admission {
         let Confirmed {
             mut pipeline,
             crypto,
-            record,
+            lease,
             confirmation,
         } = self.confirm(challenge, &c_conf, endpoint.now_micros, 0)?;
         let (vport, registered) =
-            register_lane(&self.fabric_tx, record, &mut pipeline, endpoint).await?;
+            register_lane(&self.fabric_tx, lease, &mut pipeline, endpoint).await?;
         Ok(StreamLane {
             pipeline,
             crypto,
@@ -292,7 +290,7 @@ impl Admission {
     ) -> io::Result<Confirmed> {
         let Challenge {
             mut responder,
-            record,
+            lease,
             carrier,
             negotiated,
             ..
@@ -322,12 +320,12 @@ impl Admission {
             negotiated,
             pipeline_start,
             false,
-            record.quotas.max_bps,
+            lease.quotas.max_bps,
         )?;
         Ok(Confirmed {
             pipeline,
             crypto,
-            record,
+            lease,
             confirmation: Confirmation { bytes, len },
         })
     }

@@ -48,8 +48,6 @@ pub struct HubServer {
     udp_obfs_addr: Option<SocketAddr>,
     https_addr: Option<SocketAddr>,
     registry: SharedRegistry,
-    peer_psks: SharedPeerPsks,
-    allowlist: SharedAllowlist,
     udp_stats: Arc<HubUdpStats>,
     fabric_tx: mpsc::Sender<FabricCommand>,
     shutdown: ShutdownOnDrop,
@@ -117,10 +115,10 @@ impl HubServer {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?,
         ));
         let udp_stats = Arc::new(HubUdpStats::default());
-        let initial_allowlist = rebuild_allowlist(&config.registry)?;
-        let registry: SharedRegistry = Arc::new(RwLock::new(config.registry));
-        let peer_psks: SharedPeerPsks = Arc::new(RwLock::new(config.peer_psks));
-        let allowlist: SharedAllowlist = Arc::new(RwLock::new(initial_allowlist));
+        let registry = Arc::new(RwLock::new(Membership::new(
+            config.registry,
+            config.peer_psks,
+        )?));
         let server_secret = Arc::new(config.server_noise_secret);
         let server_pub = LocalSecret::new(Zeroizing::new(**server_secret)).public_key();
         let transport_policy = config.transport_policy;
@@ -134,7 +132,6 @@ impl HubServer {
             secret: server_secret,
             public: server_pub,
             registry: Arc::clone(&registry),
-            psks: Arc::clone(&peer_psks),
             fabric_tx: fabric_tx.clone(),
             timeout: config.handshake_timeout,
         };
@@ -166,8 +163,12 @@ impl HubServer {
                             match cmd {
                                 FabricCommand::AttachClientLane(request) => lanes.attach(&mut fabric, *request),
                                 FabricCommand::FinishLane(key) => lanes.finish(&mut fabric, key),
-                                FabricCommand::Kick {peer_id, reply} => {
-                                    let _ = reply.send(lanes.kick(&mut fabric, peer_id));
+                                FabricCommand::Disconnect {peer_id, action, reply} => {
+                                    let result = match action {
+                                        Disconnect::Kick => lanes.kick(&mut fabric, peer_id),
+                                        Disconnect::Revoke => lanes.revoke(&mut fabric, peer_id),
+                                    };
+                                    let _ = reply.send(result);
                                 }
                                 FabricCommand::ClientPacket { source, packet, .. } => {
                                     if lanes.is_current(source) {
@@ -230,7 +231,6 @@ impl HubServer {
                 ));
             };
             let mut tcp_admission = admission.clone();
-            let tcp_allowlist = Arc::clone(&allowlist);
             let tcp_capsule_demux = if transport_policy.tcp_raw_capsule == TcpRawCapsuleMode::Off {
                 None
             } else {
@@ -263,11 +263,7 @@ impl HubServer {
                             };
                             tune_tcp_stream(&stream);
                             let Some(setup) = clients.accept(&tcp_shutdown) else { continue; };
-                            let cur_allowlist = tcp_allowlist
-                                .read()
-                                .map(|g| Arc::clone(&*g))
-                                .ok();
-                            let Some(cur_allowlist) = cur_allowlist else {
+                            let Ok(cur_allowlist) = tcp_admission.allowlist() else {
                                 continue;
                             };
                             let tls = Arc::clone(&tls);
@@ -311,7 +307,6 @@ impl HubServer {
                 .local_addr()
                 .map_err(|e| io::Error::other(format!("hub QUIC local_addr: {e}")))?;
             let q_admission = admission.clone();
-            let q_allowlist = Arc::clone(&allowlist);
             let mut q_shutdown = shutdown_rx.clone();
             let base_session_cfg = SessionConfig {
                 layer: q_admission.mode.packet_layer(),
@@ -332,11 +327,7 @@ impl HubServer {
                                 continue;
                             };
                             let Some(mut setup) = clients.accept(&q_shutdown) else { continue; };
-                            let cur_allowlist = q_allowlist
-                                .read()
-                                .map(|g| Arc::clone(&*g))
-                                .ok();
-                            let Some(cur_allowlist) = cur_allowlist else {
+                            let Ok(cur_allowlist) = q_admission.allowlist() else {
                                 continue;
                             };
                             let admission = q_admission.clone();
@@ -375,7 +366,6 @@ impl HubServer {
                 config.raw_tls_like_cover,
                 admission.clone(),
                 tls,
-                Arc::clone(&allowlist),
                 shutdown_rx.clone(),
             )?;
             tasks.push(raw_task);
@@ -436,7 +426,6 @@ impl HubServer {
             let actual = listener.local_addr()?;
             let https_tls = Arc::new(https_tls);
             let mut h_admission = admission.clone();
-            let h_allowlist = Arc::clone(&allowlist);
             h_admission.policy.tcp_raw_capsule = TcpRawCapsuleMode::Off;
             h_admission.policy.allowed_capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
             let mut h_shutdown = shutdown_rx.clone();
@@ -460,8 +449,7 @@ impl HubServer {
                                 HUB_TCP_NOTSENT_LOWAT,
                             );
                             let Some(setup) = clients.accept(&h_shutdown) else { continue; };
-                            let cur_allowlist = h_allowlist.read().map(|g| Arc::clone(&*g)).ok();
-                            let Some(cur_allowlist) = cur_allowlist else {
+                            let Ok(cur_allowlist) = h_admission.allowlist() else {
                                 continue;
                             };
                             let tls = Arc::clone(&https_tls);
@@ -498,8 +486,6 @@ impl HubServer {
             udp_obfs_addr,
             https_addr,
             registry,
-            peer_psks,
-            allowlist,
             udp_stats,
             fabric_tx,
             shutdown,
@@ -543,57 +529,32 @@ impl HubServer {
         record: PeerRecord,
         psk: Option<Zeroizing<[u8; 32]>>,
     ) -> io::Result<()> {
-        let peer_id = record.id;
-        let new_allowlist = {
-            let mut reg = self
-                .registry
-                .write()
-                .map_err(|_| io::Error::other("registry lock poisoned"))?;
-            reg.insert(record)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
-            rebuild_allowlist(&reg)?
-        };
-        if let Some(p) = psk {
-            let mut psks = self
-                .peer_psks
-                .write()
-                .map_err(|_| io::Error::other("peer_psks lock poisoned"))?;
-            psks.insert(peer_id, p);
-        }
-        if let Ok(mut al) = self.allowlist.write() {
-            *al = new_allowlist;
-        }
-        Ok(())
+        self.registry
+            .write()
+            .map_err(|_| io::Error::other("registry poisoned"))?
+            .add(record, psk)
     }
 
     /// Live-revoke an authorized peer from the running hub server AND immediately kick any active session
     /// so the revoked peer cannot reconnect without restarting `hub-serve`.
     pub async fn revoke_peer_live(&self, peer_id: HubPeerId) -> io::Result<bool> {
-        let (existed, new_allowlist) = {
-            let mut reg = self
-                .registry
-                .write()
-                .map_err(|_| io::Error::other("registry lock poisoned"))?;
-            let existed = reg.remove(peer_id).is_ok();
-            let al = rebuild_allowlist(&reg)?;
-            (existed, al)
-        };
-        if let Ok(mut psks) = self.peer_psks.write() {
-            psks.remove(&peer_id);
-        }
-        if let Ok(mut al) = self.allowlist.write() {
-            *al = new_allowlist;
-        }
-        let _ = self.kick_peer(peer_id).await?;
-        Ok(existed)
+        self.disconnect_peer(peer_id, Disconnect::Revoke).await
     }
 
     /// Administratively disconnect/kick an active peer from both the session table and fabric,
     /// immediately cancelling its carrier session task.
     pub async fn kick_peer(&self, peer_id: HubPeerId) -> io::Result<bool> {
+        self.disconnect_peer(peer_id, Disconnect::Kick).await
+    }
+
+    async fn disconnect_peer(&self, peer_id: HubPeerId, action: Disconnect) -> io::Result<bool> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.fabric_tx
-            .send(FabricCommand::Kick { peer_id, reply })
+            .send(FabricCommand::Disconnect {
+                peer_id,
+                action,
+                reply,
+            })
             .await
             .map_err(|_| io::Error::other("hub fabric task stopped"))?;
         rx.await

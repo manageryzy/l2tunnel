@@ -16,7 +16,7 @@ use crate::hub::session_pipeline::{HubDataCrypto, HubSessionPipeline};
 use crate::hub::session_runner::{self, HubClientCommand, SharedPeerTelemetry};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::hub::virtual_port::virtual_port_pair;
-use crate::hub::{HubClient, MaybeProtector, SharedAllowlist};
+use crate::hub::{HubClient, MaybeProtector};
 use l2tunnel_auth::{ClientTls, ServerTls};
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::{PeerKey, Profile as NoiseProfile};
@@ -122,7 +122,6 @@ pub(super) fn spawn_raw_hub_listener(
     tls_like_cover: bool,
     admission: Admission,
     server_tls: Arc<ServerTls>,
-    allowlist: SharedAllowlist,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let SocketAddr::V4(bind_v4) = bind_addr else {
@@ -197,7 +196,6 @@ pub(super) fn spawn_raw_hub_listener(
                                     let sock_c = Arc::clone(&raw_sock);
                                     let tls_c = Arc::clone(&tls);
                                     let admission = admission.clone();
-                                    let al_c = Arc::clone(&allowlist);
                                     clients.tasks.spawn(async move {
                                         let _ = handle_raw_client(
                                             sock_c,
@@ -207,7 +205,6 @@ pub(super) fn spawn_raw_hub_listener(
                                             tls_like_cover,
                                             admission,
                                             tls_c,
-                                            al_c,
                                             setup,
                                         )
                                         .await;
@@ -240,7 +237,6 @@ pub(super) fn spawn_raw_hub_listener(
     _tls_like_cover: bool,
     _admission: Admission,
     _server_tls: Arc<ServerTls>,
-    _allowlist: SharedAllowlist,
     _shutdown: watch::Receiver<bool>,
 ) -> io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     Err(io::Error::new(
@@ -259,7 +255,6 @@ async fn handle_raw_client(
     tls_like_cover: bool,
     admission: Admission,
     server_tls: Arc<ServerTls>,
-    allowlist: SharedAllowlist,
     mut setup: crate::hub::server::accepted::Setup,
 ) -> io::Result<()> {
     use crate::hub::server::admission::{Stream, StreamLane};
@@ -337,10 +332,7 @@ async fn handle_raw_client(
         let _ = driver.run().await;
     });
 
-    let cur_allowlist = allowlist
-        .read()
-        .map_err(|_| io::Error::other("allowlist lock poisoned"))?
-        .clone();
+    let cur_allowlist = admission.allowlist()?;
     let session_cfg = SessionConfig {
         layer: admission.mode.packet_layer(),
         digest: ConfigDigest([0x42; 32]),

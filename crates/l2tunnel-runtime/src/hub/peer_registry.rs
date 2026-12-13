@@ -4,10 +4,6 @@
 use super::*;
 use tokio::sync::oneshot;
 
-pub(crate) type SharedRegistry = Arc<RwLock<PeerRegistry>>;
-pub(crate) type SharedPeerPsks = Arc<RwLock<BTreeMap<HubPeerId, Zeroizing<[u8; 32]>>>>;
-pub(crate) type SharedAllowlist = Arc<RwLock<Arc<MemberAllowlist>>>;
-
 #[derive(Clone, Copy)]
 pub(crate) struct LaneKey {
     pub(super) peer_id: HubPeerId,
@@ -35,7 +31,7 @@ pub(super) struct LaneEndpoint {
 
 pub(crate) struct LaneRequest {
     endpoint: LaneEndpoint,
-    record: PeerRecord,
+    lease: PeerLease,
     role: HubLaneRole,
     channel: HubLaneTransportChannel,
     sender: Option<FabricPortSender>,
@@ -67,11 +63,11 @@ impl Drop for LaneGuard {
 
 pub(super) async fn register_lane(
     tx: &mpsc::Sender<FabricCommand>,
-    record: PeerRecord,
+    lease: PeerLease,
     pipeline: &mut HubSessionPipeline,
     endpoint: LaneEndpoint,
 ) -> io::Result<(VirtualPort, RegisteredLane)> {
-    let (vport, sender) = VirtualPort::for_peer(pipeline.layer(), record.quotas)?;
+    let (vport, sender) = VirtualPort::for_peer(pipeline.layer(), lease.quotas)?;
     let role = pipeline.lane_role();
     let (ready, reply) = oneshot::channel();
     let request = LaneRequest {
@@ -80,7 +76,7 @@ pub(super) async fn register_lane(
             pipeline.negotiated().as_ref(),
         ),
         endpoint,
-        record,
+        lease,
         role,
         sender: role.carries_downlink_data().then_some(sender),
         telemetry: SharedPeerTelemetry::for_port(pipeline, &vport),
@@ -160,7 +156,7 @@ impl LaneRegistry {
     pub fn attach(&mut self, fabric: &mut HubFabric, request: LaneRequest) {
         let LaneRequest {
             endpoint,
-            record,
+            lease,
             role,
             channel,
             sender,
@@ -183,13 +179,10 @@ impl LaneRegistry {
                 .registry
                 .read()
                 .map_err(|_| io::Error::other("registry poisoned"))?;
-            let id = record.id;
-            if registry.get(id) != Some(&record) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "peer changed during setup",
-                ));
-            }
+            let id = lease.id;
+            let record = registry.current(lease).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "peer changed during setup")
+            })?;
             let mut sessions = self
                 .sessions
                 .lock()
@@ -213,7 +206,7 @@ impl LaneRegistry {
                 }
             }
             let companion = sessions.peer_lanes(id).len() > 1;
-            if let Err(error) = fabric.attach_client_lane(&record, role, sender, companion) {
+            if let Err(error) = fabric.attach_client_lane(record, role, sender, companion) {
                 sessions.remove_lane(id, session.lane_id, session.generation);
                 if !companion {
                     fabric.detach_client(id);
@@ -261,6 +254,18 @@ impl LaneRegistry {
         }
     }
 
+    // Membership removal and lane cleanup share a fabric turn. No later
+    // admission can attach between the two and be kicked by an old request.
+    pub fn revoke(&mut self, fabric: &mut HubFabric, id: HubPeerId) -> io::Result<bool> {
+        let existed = self
+            .registry
+            .write()
+            .map_err(|_| io::Error::other("registry poisoned"))?
+            .revoke(id)?;
+        self.kick(fabric, id)?;
+        Ok(existed)
+    }
+
     pub fn kick(&mut self, fabric: &mut HubFabric, id: HubPeerId) -> io::Result<bool> {
         let removed = self
             .sessions
@@ -276,18 +281,4 @@ impl LaneRegistry {
         fabric.detach_client(id);
         Ok(!removed.is_empty())
     }
-}
-
-pub(super) fn rebuild_allowlist(registry: &PeerRegistry) -> io::Result<Arc<MemberAllowlist>> {
-    let members: Vec<MemberPublicKey> = registry.iter().map(|p| p.member_key).collect();
-    if members.is_empty() {
-        // Keep a dummy zero allowlist if the last peer was revoked; lookups still fail closed.
-        return Ok(Arc::new(
-            MemberAllowlist::new(&[MemberPublicKey([0u8; 32])])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?,
-        ));
-    }
-    Ok(Arc::new(MemberAllowlist::new(&members).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}"))
-    })?))
 }
