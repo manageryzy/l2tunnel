@@ -995,12 +995,17 @@ python3 tools/benchmark_protocol_matrix.py \
   --output work/common-hub-migration-20261213/speed-client7
 ```
 
-The next independent phase 6 candidate is the private Common
-[transaction family](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction_family.rs).
-The sole family binds the Common catalog and engine bank. Hub has a
-different delivery boundary. Check reservation identity, cancellation,
-expiry, stage, commit, abort and retirement before removing indirection.
-Keep both live delivery adapters until the native gates pass.
+#### Common transaction ownership, 2026-12-13
+
+Phase 6, FIX-07 / CTS-02 / CTS-03 / MBS-05. The private family, backend
+and reservation traits had one implementation each. [CommonState](../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+now owns the concrete Bank and typed Peer directly. The public leased Peer,
+complete catalog and envelope checks, stage ordering and Hub adapter remain
+unchanged. Runtime tests for `common_engines::` and `transactions::` passed
+10/10 before and after specialization, including three new cases covering
+stale and mismatched leases, matching retirement, interruption and expiry.
+Runtime Clippy passed with all targets, all features and warnings denied.
+The parent lifecycle and native gates remain open.
 
 ## Handoff status
 

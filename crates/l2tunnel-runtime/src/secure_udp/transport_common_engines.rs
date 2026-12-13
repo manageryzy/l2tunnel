@@ -2,7 +2,6 @@
 //! No method supplies authentication, a physical fence or a second transaction FSM.
 
 use super::common_contract;
-use super::transaction_family::{Backend, Reservation as ReservationContract};
 use l2tunnel::{
     record_bank as storage, record_configuration::Configuration as C, record_engine as records,
     session::Ticket,
@@ -81,28 +80,16 @@ pub(super) struct Prepared {
     storage: storage::Prepared,
     consumed: bool,
 }
-impl ReservationContract<C> for Prepared {
-    fn matches(&self, intent: &tx::Preparation<C>) -> bool {
+impl Prepared {
+    pub(super) fn matches(&self, intent: &tx::Preparation<C>) -> bool {
         !self.consumed && Intent::from_preparation(&self.intent) == Intent::from_preparation(intent)
     }
-    fn identity(&self) -> tx::Identity {
-        self.intent.identity()
-    }
-    fn ticket(&self) -> Ticket {
-        self.intent.ticket()
-    }
-    fn origin(&self) -> Scope {
-        self.intent.origin()
-    }
-    fn expires(&self) -> tx::Tick {
-        self.intent.expires()
-    }
-    fn config(&self) -> &C {
-        self.intent.config()
+    pub(super) fn intent(&self) -> &tx::Preparation<C> {
+        &self.intent
     }
 }
 
-/// Actual compiled common backend; selected Driver consumption remains required.
+/// Holds the active engine and at most one reserved, staged or draining engine.
 pub(super) struct Bank {
     owner: u64,
     identity: tx::Identity,
@@ -371,27 +358,24 @@ impl Bank {
         }
         Ok(reservation)
     }
-}
 
-impl Backend<C> for Bank {
-    type Prepared = Prepared;
-    fn identity(&self) -> tx::Identity {
+    pub(super) fn identity(&self) -> tx::Identity {
         self.identity
     }
-    fn current(&self) -> &C {
+    pub(super) fn current(&self) -> &C {
         &self.current.config
     }
-    fn epoch(&self) -> Epoch {
+    pub(super) fn epoch(&self) -> Epoch {
         self.current.epoch
     }
-    fn retained_limit(&self) -> usize {
+    pub(super) fn retained_limit(&self) -> usize {
         self.storage.usage().limit_bytes
     }
-    fn contains_epoch(&self, epoch: Epoch) -> bool {
+    pub(super) fn contains_epoch(&self, epoch: Epoch) -> bool {
         self.generation(epoch).is_ok()
     }
 
-    fn prepare(&mut self, intent: tx::Preparation<C>) -> io::Result<Prepared> {
+    pub(super) fn prepare(&mut self, intent: tx::Preparation<C>) -> io::Result<Prepared> {
         if self.reservation.is_some() || self.secondary.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -439,7 +423,7 @@ impl Backend<C> for Bank {
             consumed: false,
         })
     }
-    fn cancel(&mut self, prepared: &mut Prepared) -> io::Result<()> {
+    pub(super) fn cancel(&mut self, prepared: &mut Prepared) -> io::Result<()> {
         self.check_prepared(prepared)?;
         self.storage
             .cancel(&mut prepared.storage)
@@ -448,7 +432,11 @@ impl Backend<C> for Bank {
         prepared.consumed = true;
         Ok(())
     }
-    fn stage(&mut self, prepared: &mut Prepared, operation: tx::Operation) -> io::Result<()> {
+    pub(super) fn stage(
+        &mut self,
+        prepared: &mut Prepared,
+        operation: tx::Operation,
+    ) -> io::Result<()> {
         let reservation = self.check_prepared(prepared)?;
         if !reservation.intent.operation_matches(operation) || self.secondary.is_some() {
             return Err(invalid(
@@ -484,7 +472,7 @@ impl Backend<C> for Bank {
         prepared.consumed = true;
         Ok(())
     }
-    fn commit(&mut self, operation: tx::Operation) -> io::Result<()> {
+    pub(super) fn commit(&mut self, operation: tx::Operation) -> io::Result<()> {
         let Some(Secondary::Staged {
             generation,
             operation: expected,
@@ -507,7 +495,7 @@ impl Backend<C> for Bank {
         });
         Ok(())
     }
-    fn abort(&mut self, operation: tx::Operation) -> io::Result<()> {
+    pub(super) fn abort(&mut self, operation: tx::Operation) -> io::Result<()> {
         let Some(Secondary::Staged {
             generation,
             operation: expected,
@@ -526,7 +514,7 @@ impl Backend<C> for Bank {
         self.secondary = None;
         Ok(())
     }
-    fn retire(&mut self, operation: tx::Operation) -> io::Result<()> {
+    pub(super) fn retire(&mut self, operation: tx::Operation) -> io::Result<()> {
         let Some(Secondary::Draining {
             generation,
             operation: expected,

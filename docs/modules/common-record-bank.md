@@ -79,11 +79,10 @@ verified actual capacities and complete failure cleanup.
 ## Runtime and unchanged parent requirements
 
 The actual `transport_common_engines::Bank` adapter owns the immutable
-`tx::Preparation` and pure Bank guard. The same generic leased TransactionState
-uses this backend, revalidates identity/full ticket/origin/expiry/configuration
+`tx::Preparation` and pure Bank guard. The private leased CommonState
+uses this bank, revalidates identity/full ticket/origin/expiry/configuration
 after allocation, publishes that same virgin instance at stage and switches
-retained IDs at commit. This is one actual backend of the existing transaction
-FSM. The selected Common Driver consumes it with original security/member/replay/
+retained IDs at commit. The selected Common Driver consumes it with original security/member/replay/
 key owners and fixed Control; stopped admission, old feedback/receiver/tombstone/
 native deadlines and final Control custody remain required through retirement.
 Actual protocol drain is necessary, while authenticated full-width fence equality,

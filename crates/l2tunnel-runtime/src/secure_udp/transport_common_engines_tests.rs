@@ -351,3 +351,86 @@ fn complete_envelope_mismatch_refuses_before_any_common_reservation() -> Result 
     assert!(peer.operation().is_none());
     Ok(())
 }
+
+#[test]
+fn stale_or_wrong_lease_cannot_consume_a_reused_reservation() -> Result {
+    let configs = values()?;
+    let mut bank = bank(Role::Client)?;
+    let mut client = peer(Role::Client, &configs)?;
+    let now = tx::Tick(1);
+    let until = tx::Tick(5000);
+    let next = Epoch(11);
+    let initial = bank.usage();
+    let prepare = || client.preview_propose_until(&configs[1], now, until);
+    let mut stale = bank.prepare(prepare()?)?;
+    assert!(stale.matches(&prepare()?));
+    bank.cancel(&mut stale)?;
+    assert_eq!(bank.usage().capacity_bytes, initial.capacity_bytes);
+    assert!(!stale.matches(&prepare()?));
+
+    let mut current = bank.prepare(prepare()?)?;
+    let reserved = bank.usage();
+    let pointer = bank.storage.prepared_engine(&current.storage)? as *const records::Engine;
+    assert!(bank.cancel(&mut stale).is_err());
+    assert!(bank.prepare(prepare()?).is_err());
+    let mut other = peer(Role::Client, &configs)?;
+    other.propose_until(configs[1], now, tx::Tick(4999))?;
+    let foreign = other.operation().ok_or("missing shorter lease")?;
+    assert!(bank.stage(&mut current, foreign).is_err());
+    assert_eq!(bank.usage(), reserved);
+    assert!(current.matches(&prepare()?));
+    assert!(!bank.contains_epoch(next));
+
+    client.propose_until(configs[1], now, until)?;
+    let op = client.operation().ok_or("missing operation")?;
+    assert_eq!(op.ticket(), foreign.ticket());
+    assert_ne!(op.expires(), foreign.expires());
+    bank.stage(&mut current, op)?;
+    assert!(bank.stage(&mut current, op).is_err());
+    assert!(bank.retire(op).is_err());
+    assert!(bank.abort(foreign).is_err());
+    assert!(bank.commit(foreign).is_err());
+    assert_eq!(bank.engine(next)? as *const records::Engine, pointer);
+    bank.abort(op)?;
+    assert_eq!(bank.usage().capacity_bytes, initial.capacity_bytes);
+    assert_eq!(bank.current(), &configs[0]);
+    assert!(!bank.contains_epoch(next));
+    assert!(bank.abort(op).is_err());
+    Ok(())
+}
+
+#[test]
+fn promoted_bank_keeps_the_original_engine_until_matching_retirement() -> Result {
+    let configs = values()?;
+    let mut bank = bank(Role::Client)?;
+    let (old, next) = (Epoch(10), Epoch(11));
+    let original = bank.engine(old)? as *const records::Engine;
+    let mut client = peer(Role::Client, &configs)?;
+    let now = tx::Tick(1);
+    let cap = tx::Tick(5000);
+    let mut target = bank.prepare(client.preview_propose_until(&configs[2], now, cap)?)?;
+    let promoted = bank.storage.prepared_engine(&target.storage)? as *const records::Engine;
+    client.propose_until(configs[2], now, cap)?;
+    let op = client.operation().ok_or("missing operation")?;
+    let mut other = peer(Role::Client, &configs)?;
+    other.propose_until(configs[1], now, cap)?;
+    let wrong = other.operation().ok_or("missing other operation")?;
+
+    // Exercise storage transitions only. The transaction test supplies the real fences.
+    bank.stage(&mut target, op)?;
+    let retained = bank.usage();
+    bank.commit(op)?;
+    assert!(bank.commit(op).is_err());
+    assert!(bank.abort(op).is_err());
+    assert!(bank.retire(wrong).is_err());
+    assert_eq!(bank.usage(), retained);
+    assert_eq!(bank.engine(old)? as *const records::Engine, original);
+    assert_eq!(bank.engine(next)? as *const records::Engine, promoted);
+    bank.retire(op)?;
+    assert!(bank.retire(op).is_err());
+    assert!(!bank.contains_epoch(old));
+    assert_eq!(bank.engine(next)? as *const records::Engine, promoted);
+    assert_eq!(bank.current(), &configs[2]);
+    assert!(bank.usage().capacity_bytes < retained.capacity_bytes);
+    Ok(())
+}

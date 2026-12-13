@@ -31,8 +31,7 @@ still arrive through the returned future. The original Parts setup deadline is
 checked before and after construction and again before readiness; a late first
 poll cannot renew it. The existing sole `run_driver_clock` borrows that actual
 Driver. No second loop, task, crypto owner or transaction FSM is introduced.
-Legacy/Swift-generic entries retain their existing constructors and borrow the
-same continuation. The Driver payload remains charged once; its actual cell
+The Driver payload remains charged once; its actual cell
 header is added once to the known external subtotal. Complete resource
 preallocation remains explicitly false.
 
@@ -46,22 +45,18 @@ all original parent requirements remain unchanged.
 
 ## Exact reuse and canonical contract
 
-`transport_transaction::TransactionState<F>` contains the existing State
-implementation once. A sealed runtime-private Family selects the exact canonical
-Value, typed envelope, complete catalog and actual Bank backend. Reservation and
-Backend expose only original intent metadata and bounded storage lifecycle.
-There is no generic mutable Engine, erased configuration or fallback converter.
-The old `State` and `Action` aliases select SwiftFamily, preserving the existing
-Swift Driver contract. CommonState and CommonAction select the complete common value.
+The private [CommonState](../../crates/l2tunnel-runtime/src/secure_udp/transport_transaction.rs)
+owns the leased Peer over complete record configurations and the actual
+[Common Bank](../../crates/l2tunnel-runtime/src/secure_udp/transport_common_engines.rs).
+CommonAction carries a typed event. Prepared retains the original preparation
+and the storage guard. The single runtime family no longer needs dispatch
+traits. The protocol Peer remains generic. Hub uses its own delivery boundary.
 
-Each family constructs its exact initial and supported values and checks both
-the typed envelope and full canonical catalog membership. Common C remains
-CompleteV2 with1304 bytes,1272 descriptor bytes and1..=64 sorted complete catalog
-entries. Its digest is never replaced by the304-byte Swift digest or a profile
-tag. Both actual old global sender widths come from the same canonical value:
-Swift up to64, Aligned up to256 and Packed up to255. They are not padded to a
-maximum or derived from the target width. State management decoding uses the
-existing type-specific `configuration_limits` helper.
+Admission checks the typed envelope and full canonical catalog membership.
+CompleteV2 has 1304 bytes, 1272 descriptor bytes and 1..=64 sorted complete
+catalog entries. The complete digest and both old global sender widths come
+from that value. Swift supports up to 64, Aligned up to 256 and Packed up to
+255. Management decoding uses the configuration-specific limits.
 
 Actual width256 common PREPARE is3474 L2MC bytes,3554 including L2SC80. READY is
 2250 whole bytes. These are whole-message admission bounds, not a single-source
@@ -92,8 +87,8 @@ to another profile's configuration.
 State keeps the original operation after Peer can release its own handle and
 until final incoming/outgoing whole-message custody settles. The three frozen
 output slots, exact cached retry context, borrowed Accepted/Confirmed proofs,
-original phase/operation/session/message caps and error ordering are shared with
-the existing Swift implementation. A second post-allocation sample at the cap
+original phase/operation/session/message caps and error ordering apply to
+all supported Common configurations. A second post-allocation sample at the cap
 must cancel only the actual virgin target without consuming a Peer operation.
 
 Actual Bank usage counts its two inline Engine extents once, nested heaps once
@@ -196,8 +191,8 @@ packed/rolling independent-short behavior.
   Full deliverable: freeze the actual
   CommonBank/record_bank ownership contract before implementation, with current
   source binding and explicit unchanged Swift compatibility.
-  Evidence: the source-bound proposal above and the actual sealed Family/Backend/Reservation
-  source used by the runtime interface build and focused attempts.
+  Evidence: the source-bound proposal above and the original sealed traits used by
+  the interface build. The 2026-12-13 migration specialized that private layer.
 - [ ] [CTS-02] Instantiate the one actual State/leased Peer over complete common
   C and real reserved common generations; prove exact intent/foreign/stale guard
   handling, instance continuity, two-slot retention, atomic plan/budget/refusal

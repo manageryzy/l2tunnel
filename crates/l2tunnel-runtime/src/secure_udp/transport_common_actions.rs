@@ -1,4 +1,4 @@
-//! Physical Common adapter of the same leased TransactionState implementation.
+//! Physical staging and drain checks for the leased Common transaction.
 //! Counts become a barrier only with stopped ingress and real full-generation drain.
 use super::*;
 use l2tunnel::{record_configuration::Configuration as C, record_engine as engine};

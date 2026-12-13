@@ -1,4 +1,4 @@
-//! One actual generic State, actual common Banks and complete reserved Control.
+//! Common transaction state, engine banks and reserved control streams.
 //! Empty record owners give genuine zero fences; no encrypted/native-I/O claim.
 use super::super::common_engines::{Bank as CommonBank, tests as fixture};
 use super::*;
@@ -520,10 +520,7 @@ fn held_complete_common_prepare_keeps_exact_custody_while_liveness_confirms() ->
         }
     }
     let original = pending.ok_or("complete real common PREPARE never arrived")?;
-    assert_eq!(
-        management_kind_for::<common::Configuration>(&original.2)?,
-        mg::MessageKind::Prepare
-    );
+    assert_eq!(management_kind_for(&original.2)?, mg::MessageKind::Prepare);
     let operation_cap = lab.states[0].operation_deadline();
     for nonce in 1..=16 {
         let ping = lab.owners[0]
@@ -595,5 +592,40 @@ fn held_complete_common_prepare_keeps_exact_custody_while_liveness_confirms() ->
     lab.settle()?;
     assert_eq!(lab.states[0].current(), &fixture::values()?[1]);
     assert_eq!(lab.states[1].current(), &fixture::values()?[1]);
+    Ok(())
+}
+
+#[test]
+fn issued_stage_cannot_be_cancelled_without_interruption_or_applied_at_expiry() -> Result {
+    let mut lab = Lab::new()?;
+    lab.propose(fixture::values()?[1])?;
+    let state = &mut lab.states[0];
+    let owner = &mut lab.owners[0];
+    state.service(owner, lab.now)?;
+    let mut action = state.take_action().ok_or("missing stage")?;
+    assert!(matches!(action.event(), tx::Event::Stage { .. }));
+    let charge = state.usage();
+    assert!(
+        state
+            .complete_action(owner, &mut action, Completion::Cancelled, lab.now)
+            .is_err()
+    );
+    let width = state.peer().sender_channels(mg::Role::Client);
+    let fence = tx::Fence::new(&vec![0; usize::from(width)])?;
+    let expiry = duration(action.operation().expires());
+    let error = state
+        .complete_action(
+            owner,
+            &mut action,
+            Completion::Staged { admitted: &fence },
+            expiry,
+        )
+        .err()
+        .ok_or("published after expiry")?;
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(state.usage(), charge);
+    assert_eq!(state.epoch(), Epoch(10));
+    assert!(state.engine(Epoch(11)).is_err());
+    assert!(!state.can_admit_data());
     Ok(())
 }

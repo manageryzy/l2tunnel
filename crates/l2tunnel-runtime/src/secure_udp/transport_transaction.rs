@@ -4,8 +4,9 @@
 use super::super::control as control_owner;
 use super::{
     TransactionSettings,
-    transaction_family::{Backend, CommonFamily, Family, Reservation},
+    common_engines::{Bank, Prepared},
 };
+use l2tunnel::record_configuration::{Catalog, Configuration, EnvelopeDigest};
 use l2tunnel_core::Epoch;
 use l2tunnel_management::{
     self as mg, control_streams, delivery, session_control as sc, transaction as tx,
@@ -31,17 +32,17 @@ pub(super) struct WorkId {
     serial: u64,
 }
 
-pub(super) struct ActionFor<C: tx::Configuration> {
+pub(super) struct CommonAction {
     id: WorkId,
     operation: tx::Operation,
-    event: tx::Event<C>,
+    event: tx::Event<Configuration>,
     finished: bool,
 }
-impl<C: tx::Configuration> ActionFor<C> {
+impl CommonAction {
     pub(super) fn operation(&self) -> tx::Operation {
         self.operation
     }
-    pub(super) fn event(&self) -> &tx::Event<C> {
+    pub(super) fn event(&self) -> &tx::Event<Configuration> {
         &self.event
     }
 }
@@ -77,7 +78,7 @@ enum WorkKind {
     Applied,
 }
 impl WorkKind {
-    fn of<C: tx::Configuration>(event: &tx::Event<C>) -> Self {
+    fn of(event: &tx::Event<Configuration>) -> Self {
         match event {
             tx::Event::Stage { .. } => Self::Stage,
             tx::Event::Drain { .. } => Self::Drain,
@@ -87,8 +88,8 @@ impl WorkKind {
 }
 // Fixed inline Action custody avoids allocating during semantic admission.
 #[allow(clippy::large_enum_variant)]
-enum Work<C: tx::Configuration> {
-    Ready(ActionFor<C>),
+enum Work {
+    Ready(CommonAction),
     Issued {
         serial: u64,
         operation: tx::Operation,
@@ -103,9 +104,9 @@ struct AwaitingAcceptance {
     operation: tx::Operation,
     terminal: bool,
 }
-struct Effect<C: tx::Configuration> {
+struct Effect {
     operation: tx::Operation,
-    effects: tx::Effects<C>,
+    effects: tx::Effects<Configuration>,
     incoming: Option<AwaitingAcceptance>,
     emergency: bool,
 }
@@ -120,23 +121,23 @@ struct PendingAdmission {
     deadline: Duration,
     cap: tx::Tick,
 }
-struct Contract<F: Family> {
+struct Contract {
     identity: tx::Identity,
-    envelope: F::Envelope,
-    catalog: F::Catalog,
+    envelope: EnvelopeDigest,
+    catalog: Catalog,
     settings: TransactionSettings,
     binding: delivery::Binding,
     session_expires: Duration,
 }
 
-pub(super) struct TransactionState<F: Family> {
-    peer: tx::Peer<F::Value>,
-    bank: F::Bank,
-    contract: Contract<F>,
+pub(super) struct CommonState {
+    peer: tx::Peer<Configuration>,
+    bank: Bank,
+    contract: Contract,
     operation: Option<tx::Operation>,
-    prepared: Option<<F::Bank as Backend<F::Value>>::Prepared>,
-    effect: Option<Effect<F::Value>>,
-    work: Option<Work<F::Value>>,
+    prepared: Option<Prepared>,
+    effect: Option<Effect>,
+    work: Option<Work>,
     acceptance: Option<AwaitingAcceptance>,
     pending_admission: Option<PendingAdmission>,
     outputs: [Option<Output>; 3],
@@ -149,21 +150,21 @@ pub(super) struct TransactionState<F: Family> {
     failed: bool,
 }
 
-impl<F: Family> TransactionState<F> {
+impl CommonState {
     #[allow(clippy::too_many_arguments)] // Every original contract owner is explicit.
     pub(super) fn new(
         identity: tx::Identity,
         epoch: Epoch,
-        envelope: F::Envelope,
-        catalog: F::Catalog,
+        envelope: EnvelopeDigest,
+        catalog: Catalog,
         settings: TransactionSettings,
         transaction_binding: delivery::Binding,
         now: Duration,
         session_expires: Duration,
-        bank: F::Bank,
+        bank: Bank,
     ) -> io::Result<Self> {
         settings.protocol.validate().map_err(invalid)?;
-        let initial = F::initial(envelope, &catalog)?;
+        let initial = Configuration::new(envelope, catalog.initial()).map_err(invalid)?;
         let base_epoch = transaction_binding
             .control_epoch
             .checked_sub(control_streams::Stream::Transaction as u64)
@@ -194,7 +195,7 @@ impl<F: Family> TransactionState<F> {
             ));
         }
         u64::try_from(settings.retained_bytes).map_err(invalid)?;
-        let supported = F::supported(envelope, &catalog)?;
+        let supported = catalog.configurations(envelope).map_err(invalid)?;
         let peer = tx::Peer::new_leased_directional(
             identity,
             epoch,
@@ -245,7 +246,7 @@ impl<F: Family> TransactionState<F> {
     pub(super) fn propose(
         &mut self,
         owner: &mut control_owner::Owner,
-        value: F::Value,
+        value: Configuration,
         cap: tx::Tick,
         mut sample: impl FnMut() -> io::Result<Duration>,
     ) -> io::Result<Progress> {
@@ -256,7 +257,13 @@ impl<F: Family> TransactionState<F> {
         if !self.can_start() {
             return Ok(Progress::Blocked);
         }
-        if !F::contains(self.contract.envelope, &self.contract.catalog, &value) {
+        if value.envelope() != self.contract.envelope
+            || !self
+                .contract
+                .catalog
+                .descriptors()
+                .contains(value.descriptor())
+        {
             return Err(invalid("target is outside the exact authenticated catalog"));
         }
         if owner.preview_transaction(&self.peer, now, cap)?.is_some() {
@@ -338,7 +345,7 @@ impl<F: Family> TransactionState<F> {
         &mut self,
         owner: &mut control_owner::Owner,
         allow_preparation: bool,
-        mut admit: impl FnMut(&F::Value) -> bool,
+        mut admit: impl FnMut(&Configuration) -> bool,
         mut sample: impl FnMut() -> io::Result<Duration>,
     ) -> io::Result<Progress> {
         let now = sample()?;
@@ -379,7 +386,7 @@ impl<F: Family> TransactionState<F> {
         } else {
             self.pending_admission = Some(pending);
         }
-        let kind = management_kind_for::<F::Value>(view.envelope())?;
+        let kind = management_kind_for(view.envelope())?;
         let intent = view.into_preparation();
         // The target is acknowledged only once the local side is ready for
         // it (a lowered device MTU); the peer's message stays pending.
@@ -532,7 +539,7 @@ impl<F: Family> TransactionState<F> {
         })
     }
 
-    pub(super) fn take_action(&mut self) -> Option<ActionFor<F::Value>> {
+    pub(super) fn take_action(&mut self) -> Option<CommonAction> {
         match self.work.take()? {
             Work::Ready(action) => {
                 self.work = Some(Work::Issued {
@@ -549,10 +556,7 @@ impl<F: Family> TransactionState<F> {
         }
     }
 
-    pub(super) fn interruption(
-        &self,
-        action: &ActionFor<F::Value>,
-    ) -> Option<&tx::Event<F::Value>> {
+    pub(super) fn interruption(&self, action: &CommonAction) -> Option<&tx::Event<Configuration>> {
         if !self.action_matches(action) {
             return None;
         }
@@ -570,7 +574,7 @@ impl<F: Family> TransactionState<F> {
     pub(super) fn complete_action(
         &mut self,
         owner: &mut control_owner::Owner,
-        action: &mut ActionFor<F::Value>,
+        action: &mut CommonAction,
         completion: Completion<'_>,
         now: Duration,
     ) -> io::Result<Progress> {
@@ -624,11 +628,12 @@ impl<F: Family> TransactionState<F> {
                     .prepared
                     .as_mut()
                     .ok_or_else(|| protocol("Stage lost actual Prepared engine"))?;
-                if prepared.identity() != self.contract.identity
-                    || prepared.origin() != operation.origin()
-                    || prepared.expires() != operation.expires()
-                    || prepared.ticket() != *ticket
-                    || prepared.config() != config
+                let intent = prepared.intent();
+                if intent.identity() != self.contract.identity
+                    || intent.origin() != operation.origin()
+                    || intent.expires() != operation.expires()
+                    || intent.ticket() != *ticket
+                    || intent.config() != config
                     || self.peer.operation() != Some(operation)
                 {
                     return Err(protocol(
@@ -774,13 +779,13 @@ impl<F: Family> TransactionState<F> {
             && self.bank.epoch() == self.peer.active_epoch()
             && self.bank.current() == self.peer.active_config()
     }
-    pub(super) fn peer(&self) -> &tx::Peer<F::Value> {
+    pub(super) fn peer(&self) -> &tx::Peer<Configuration> {
         &self.peer
     }
     pub(super) fn take_outcome(&mut self) -> Option<Outcome> {
         self.outcome.take()
     }
-    pub(super) fn current(&self) -> &F::Value {
+    pub(super) fn current(&self) -> &Configuration {
         self.bank.current()
     }
     pub(super) fn epoch(&self) -> Epoch {
@@ -883,10 +888,7 @@ impl<F: Family> TransactionState<F> {
         self.operation = Some(operation);
         Ok(())
     }
-    fn cancel_virgin(
-        &mut self,
-        prepared: &mut Option<<F::Bank as Backend<F::Value>>::Prepared>,
-    ) -> io::Result<()> {
+    fn cancel_virgin(&mut self, prepared: &mut Option<Prepared>) -> io::Result<()> {
         if let Some(mut target) = prepared.take() {
             self.bank.cancel(&mut target)?;
         }
@@ -975,13 +977,13 @@ impl<F: Family> TransactionState<F> {
         };
         Ok(!outbound || cached_final || self.normal_output_room()?)
     }
-    fn action_matches(&self, action: &ActionFor<F::Value>) -> bool {
+    fn action_matches(&self, action: &CommonAction) -> bool {
         !action.finished
             && action.id.owner == self.owner
             && matches!(self.work,
             Some(Work::Issued {serial,operation,..}) if serial==action.id.serial && operation==action.operation)
     }
-    fn finish_action(&mut self, action: &mut ActionFor<F::Value>) {
+    fn finish_action(&mut self, action: &mut CommonAction) {
         action.finished = true;
         self.work = None;
     }
@@ -1005,7 +1007,8 @@ impl<F: Family> TransactionState<F> {
                         .prepared
                         .as_ref()
                         .ok_or_else(|| protocol("Stage event has no actual prepared engine"))?;
-                    if prepared.ticket() != *ticket || prepared.config() != config {
+                    let intent = prepared.intent();
+                    if intent.ticket() != *ticket || intent.config() != config {
                         return Err(protocol("prepared engine differs from Stage event"));
                     }
                 }
@@ -1014,7 +1017,7 @@ impl<F: Family> TransactionState<F> {
                     .event
                     .take()
                     .ok_or_else(|| protocol("lifecycle event disappeared"))?;
-                self.work = Some(Work::Ready(ActionFor {
+                self.work = Some(Work::Ready(CommonAction {
                     id: WorkId {
                         owner: self.owner,
                         serial: self.next_work,
@@ -1214,13 +1217,7 @@ impl<F: Family> TransactionState<F> {
             self.physical_terminal = None;
         }
     }
-}
 
-/// Same actual Peer/custody implementation over complete common values.
-pub(super) type CommonState = TransactionState<CommonFamily>;
-pub(super) type CommonAction = ActionFor<l2tunnel::record_configuration::Configuration>;
-
-impl TransactionState<CommonFamily> {
     pub(super) fn engine(&self, epoch: Epoch) -> io::Result<&l2tunnel::record_engine::Engine> {
         self.bank.engine(epoch)
     }
@@ -1232,8 +1229,8 @@ impl TransactionState<CommonFamily> {
     }
 }
 
-fn current_output<C: tx::Configuration>(
-    peer: &tx::Peer<C>,
+fn current_output(
+    peer: &tx::Peer<Configuration>,
     role: mg::Role,
     output: &Output,
     now: tx::Tick,
@@ -1268,7 +1265,7 @@ fn current_output<C: tx::Configuration>(
     }
     Ok(true)
 }
-fn management_kind_for<C: tx::Configuration>(bytes: &[u8]) -> io::Result<mg::MessageKind> {
+fn management_kind_for(bytes: &[u8]) -> io::Result<mg::MessageKind> {
     let envelope = sc::Envelope::decode(
         bytes,
         sc::Limits {
@@ -1281,12 +1278,13 @@ fn management_kind_for<C: tx::Configuration>(bytes: &[u8]) -> io::Result<mg::Mes
     let sc::Body::Management(command) = envelope.body else {
         return Err(protocol("nonmanagement Transaction view"));
     };
-    Ok(
-        mg::Frame::decode(command, tx::configuration_limits::<C>().map_err(protocol)?)
-            .map_err(protocol)?
-            .header
-            .kind,
+    Ok(mg::Frame::decode(
+        command,
+        tx::configuration_limits::<Configuration>().map_err(protocol)?,
     )
+    .map_err(protocol)?
+    .header
+    .kind)
 }
 fn tick(now: Duration) -> io::Result<tx::Tick> {
     u64::try_from(now.as_millis())

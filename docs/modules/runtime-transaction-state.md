@@ -1,4 +1,9 @@
-# Selected generic transaction custody
+# Historical generic transaction custody
+
+This page records the original Swift integration and its evidence. The current
+[Common transaction state](common-transaction-state.md) owns the Common record
+bank directly. References below to the prior State and Bank describe that
+earlier integration.
 
 Status: **implemented; fourteen focused State cases and finite selected-Driver integration pass**. Implements
 the existing actual leased Peer and Control-owner composition, not another FSM,

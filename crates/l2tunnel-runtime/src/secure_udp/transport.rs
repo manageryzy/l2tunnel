@@ -57,9 +57,6 @@ mod reverse_trace;
 #[path = "transport_transaction.rs"]
 mod transactions;
 
-#[path = "transport_transaction_family.rs"]
-mod transaction_family;
-
 #[path = "transport_common_engines.rs"]
 mod common_engines;
 
