@@ -1638,8 +1638,26 @@ ARM64 passed offline Rust cross-checks. Neither target was executed.
 Local logs in `work/common-hub-migration-20261213/` include `clired14.log`,
 `deskred14.log`, `focused14run.log` and `cross14run.log`.
 
-Offline Gradle  `:app:testDebugUnitTest` with JDK 21 passed
+Offline Gradle `:app:testDebugUnitTest` with JDK 21 passed
 48 JVM tests. `python3 -m unittest tools.test_verify_android_real_ui_e2e`
 passed four tests. Those four tests are now in `tools/check.py`.
 See `red14.log` and `jvm14b.log` in the same directory. This check did
 not run an emulator, physical Android device or native speed test.
+
+The full Linux `python3 tools/check.py` passed for `8d20d35` and
+`c7205a5` with the seven existing patches retained. Rust reported
+3,265 passes across invocations, six ignored and zero failures. The
+external Common CLI probe passed. Python groups ran 152 (five skipped),
+73, 132 and 299 tests. The simulator passed 1,895 cases and two subtests.
+`check-tuning14.log` and `tuning14.sources.sha256` record this run and
+the checked source hashes. No protocol, runtime or transport code changed
+in this checkpoint. Privileged regressions and native platform execution
+remain open.
+
+```sh
+cargo check --offline --locked --target x86_64-pc-windows-gnu -p l2tunnel-windows --features gui
+cargo check --offline --locked --target aarch64-linux-android -p l2tunnel-android
+CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG=0 \
+  CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true \
+  RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=8 CARGO_NET_OFFLINE=true python3 tools/check.py
+```
