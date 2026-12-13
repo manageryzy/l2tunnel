@@ -725,6 +725,7 @@ pub(crate) async fn read_framed<R: AsyncReadExt + Unpin>(
 
 /// Client carrier transport selection when connecting to a multi-client [`HubServer`].
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 pub enum HubClientCarrier {
     /// Direct UDP with appearance cover (`QuicLike`, `MediaLike`, or `TlsLike`).
     Udp {
@@ -820,6 +821,7 @@ impl HubClientCarrier {
 }
 
 /// Client configuration for connecting to a multi-client [`HubServer`].
+#[derive(Clone)]
 pub struct HubClientConfig {
     /// Selected inner layer (`Ethernet` for L2/VXLAN, `Ip` for L3).
     pub layer: PacketLayer,

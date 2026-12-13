@@ -126,6 +126,27 @@ data class PrivilegeStatus(
     }
 }
 
+// The app closes the monitor before calling stop. Give the native owner
+// time to release its session, routes and socket within the old 1.5 s cap.
+internal fun Process.stopNativeOwner(): Int {
+    try {
+        if (!waitFor(1000L, TimeUnit.MILLISECONDS)) {
+            destroy()
+            if (!waitFor(250L, TimeUnit.MILLISECONDS)) {
+                destroyForcibly()
+                if (!waitFor(250L, TimeUnit.MILLISECONDS)) return -1
+            }
+        }
+        return exitValue()
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    } catch (_: Exception) {
+        // A failed wait must not leave the supervised process running.
+    }
+    runCatching { destroyForcibly() }
+    return -1
+}
+
 /** Unified lifecycle handle for unprivileged, `su`, and Shizuku-hosted native service processes. */
 interface ManagedNativeProcess {
     val backendLabel: String
@@ -177,13 +198,7 @@ class UnprivilegedNativeProcess(
     }
 
     override fun stop() {
-        try {
-            process.destroy()
-            if (!process.waitFor(1500L, TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly()
-            }
-        } catch (_: Exception) {
-        }
+        process.stopNativeOwner()
     }
 }
 
@@ -235,13 +250,7 @@ class SuNativeProcess(
     }
 
     override fun stop() {
-        try {
-            process.destroy()
-            if (!process.waitFor(1500L, TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly()
-            }
-        } catch (_: Exception) {
-        }
+        process.stopNativeOwner()
     }
 }
 

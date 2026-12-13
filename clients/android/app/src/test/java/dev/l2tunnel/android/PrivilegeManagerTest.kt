@@ -7,6 +7,37 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class PrivilegeManagerTest {
+    private class Owner(private val exitOn: Int) : Process() {
+        val actions = mutableListOf<String>()
+        private var waits = 0
+        override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean {
+            actions.add("wait " + unit.toMillis(timeout))
+            return ++waits >= exitOn
+        }
+
+        override fun destroy() { actions.add("terminate") }
+        override fun destroyForcibly(): Process {
+            actions.add("force")
+            return this
+        }
+
+        override fun exitValue() = 7
+        override fun waitFor(): Int = error("unbounded wait")
+        override fun getOutputStream(): java.io.OutputStream = error("unexpected pipe")
+        override fun getInputStream(): java.io.InputStream = error("unexpected pipe")
+        override fun getErrorStream(): java.io.InputStream = error("unexpected pipe")
+    }
+
+    @Test
+    fun monitorClosePrecedesBoundedTerminationAndReaping() {
+        val steps = listOf("wait 1000", "terminate", "wait 250", "force", "wait 250")
+        for (exitOn in 1..4) {
+            val owner = Owner(exitOn)
+            assertEquals(if (exitOn <= 3) 7 else -1, owner.stopNativeOwner())
+            assertEquals(steps.take(2 * exitOn - 1), owner.actions)
+        }
+    }
+
 
     @Test
     fun autoBackendPrefersShizukuRootOverSuAndFallsBackCleanly() {

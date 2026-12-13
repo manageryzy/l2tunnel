@@ -1949,3 +1949,75 @@ python3 tools/benchmark_protocol_matrix.py \
 Local receipts under `work/common-hub-migration-20261213/` include
 `owner18.sources.sha256`, `check-owner18.log`, `release-owner18.sha256`,
 `ogfw-owner18.log`, `speed-owner18.log` and `labs-owner18.log`.
+
+#### Android Hub lifecycle, 2026-12-13
+
+Phases 3 and 4, FIX-12, CL-38 and FIX-07. At `b84ec70` the Android
+Hub API removed a regular file at the requested socket path. A second
+reconnect returned `accepted` while the only pending slot was occupied
+(`androidred19.log`, two failed, one passed). The [Android API](../apps/l2tunnel-android/src/android/hub_api.rs)
+now uses the [shared local transport](../crates/l2tunnel-client-core/src/local/transport.rs)
+for private binding, UID checks, bounded framing, concurrent requests,
+read and write deadlines, and owned socket cleanup. Android still uses
+its [v5 extension fields](modules/local-operations.md#android-hub-lifecycle)
+and maps legacy command spellings to typed operations. A stalled reader
+no longer outlives the owner. The same three tests passed on Linux after
+the transport change (`androidgreen19.log`).
+
+The [session owner](../apps/l2tunnel-android/src/android/hub_owner.rs)
+drives the monitor, API and tunnel together. Disconnect completes its
+bounded reply attempt before ending the API. Explicit reconnect signals
+only the owner. It uses one pending slot and sequential keys so replay
+does not stop the replacement. A retained [connection plan](../crates/l2tunnel-client-core/src/hub_config/client.rs)
+keeps trust material available after the app clears its staging directory.
+Each generation authenticates from scratch and runs the original socket
+protector. Controlled exits use the same [termination handling](../crates/l2tunnel-client-core/src/hub_config/runner.rs)
+as standalone and daemon sessions. Returning from attachment, readiness
+or session work runs TAP route cleanup, including error returns. An
+abruptly dropped future can only signal the session and close tests.
+
+The UI checks reconnect results before reporting acceptance. Ordinary,
+su and Shizuku process owners share the stop sequence after the app
+closes the broker. The launcher waits up to one second, then allows
+250 ms after termination and 250 ms after forced termination. Offline
+JDK 21 Gradle `:app:testDebugUnitTest --rerun` passed 51 JVM tests with
+zero skips or failures (`jvmstop19.log` and XML). These include event
+decoding and simulated child exits at each wait. No rooted Android,
+real VpnService, device route or Shizuku run was performed.
+
+The Linux Android-service test binary passed all 13 tests. Six Hub
+tests each passed 50 consecutive runs (`repeat19.log`). They cover the
+private API, rejected keys, queue pressure, an unrelated stalled client,
+a silent first handshake interrupted by monitor loss or disconnect,
+readiness failure, device EOF and reconnect over real loopback TCP/TLS
+after deleting the test certificate. The socket protector ran once per
+generation in the TLS test. The device and broker were test doubles.
+The Android Hub retry loop still has no attempt count cap. Automatic
+recovery policy, full operation history and native qualification remain
+open. The daemon's strict operation schema remains separate from the
+private Android compatibility response.
+
+`python3 tools/check.py` passed formatting, Clippy, 3,286 Rust tests
+(six ignored), Python groups of 152 (five skipped), 73, 132 and 301, and
+1,895 simulator tests with two subtests. Rust tests ran serially at
+opt-level 1 with debug assertions and overflow checks. Both compiler
+checks and the Linux release build succeeded.
+
+```sh
+cargo check --offline --locked --target x86_64-pc-windows-gnu -p l2tunnel-windows --features gui
+cargo check --offline --locked --target aarch64-linux-android -p l2tunnel-android
+cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13b9 \
+  --output-dir work/common-hub-migration-20261213/ogfw-android19
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-android19
+```
+
+Both rebuilt binary checksums verified. The approved process still
+reported `NoNewPrivs: 1` and `sudo -n id -u` failed. Both lab commands
+exited 1 before any cells ran. The namespace lists were empty before
+and after. No throughput or classification result, native Windows run,
+remote CI run or release. Local receipts under `work/common-hub-migration-20261213/`
+include `android19.sources.sha256`, `check-android19.log`,
+`release-android19.sha256`, `ogfw-android19.log`, `speed-android19.log`
+and `labs-android19.log`.

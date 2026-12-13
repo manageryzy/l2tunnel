@@ -55,10 +55,9 @@ pub use provision::{
     HubAddPeerRequest, HubAddPeerResult, HubInitRequest, HubInitResult, HubRemovePeerResult,
     add_hub_peer, init_hub_bundle, remove_hub_peer,
 };
-pub use runner::drive_hub_client_session;
-pub(crate) use runner::finish_session;
 #[cfg(unix)]
 pub use runner::hub_control_request;
+pub use runner::{drive_hub_client_session, finish_session};
 pub use schema::{
     HubClientFileConfig, HubDomainConfig, HubExternalVtepConfig, HubHostTunConfig,
     HubPeerFileConfig, HubPeerL2Config, HubPeerL3Config, HubPeerPlacementConfig,

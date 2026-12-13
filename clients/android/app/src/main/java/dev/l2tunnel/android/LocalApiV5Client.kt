@@ -276,6 +276,7 @@ object LocalApiV5Codec {
                     "operation_accepted" -> "op#${body?.optLong("operation")} ${body?.optString("kind")} accepted"
                     "operation_progress" -> "op#${body?.optLong("operation")} stage=${body?.optString("stage")}"
                     "operation_completed" -> "op#${body?.optLong("operation")} outcome=${body?.optString("outcome")}"
+                    "hub_disconnected" -> "hub_disconnected " + body.optString("detail", "")
                     else -> type
                 }
                 out.add("#$seq $detail")
@@ -543,11 +544,13 @@ class LocalApiV5Client(
         val key = status().nextRequestKey
             ?: throw IOException("Local API v5 status did not supply next_request_key")
         return request(JSONObject().put("command", "reconnect").put("request_key", key))
+            .also { LocalApiV5Codec.requireChangeReply(it) }
     }
 
     fun disconnect(): JSONObject {
         val key = status().nextRequestKey
             ?: throw IOException("Local API v5 status did not supply next_request_key")
         return request(JSONObject().put("command", "disconnect").put("request_key", key))
+            .also { LocalApiV5Codec.requireChangeReply(it) }
     }
 }

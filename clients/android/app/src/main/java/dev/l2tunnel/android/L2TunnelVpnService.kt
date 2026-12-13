@@ -15,6 +15,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process as AndroidProcess
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -193,6 +196,18 @@ class L2TunnelVpnService : VpnService() {
         super.onDestroy()
     }
 
+    // A killed previous child can leave a socket in the app's private run
+    // directory. Never remove a regular file, symlink or another UID's entry.
+    private fun prepareSocketPath(file: File): Boolean {
+        val entry = try {
+            Os.lstat(file.absolutePath)
+        } catch (error: ErrnoException) {
+            return error.errno == OsConstants.ENOENT
+        }
+        return entry.st_uid == AndroidProcess.myUid() &&
+            OsConstants.S_ISSOCK(entry.st_mode) && file.delete()
+    }
+
     private fun startTunnel(profileDir: File) {
         // Android requires startForeground() synchronously on every startForegroundService()
         // entry path (even if we abort immediately), otherwise API 26+ throws
@@ -281,8 +296,9 @@ class L2TunnelVpnService : VpnService() {
                 KeystoreSecretStore.setOwnerOnlyDir(this)
             }
             val sockFile = File(runDir, "service.sock")
-            if (sockFile.exists()) {
-                sockFile.delete()
+            if (!prepareSocketPath(sockFile)) {
+                teardownLocked(token, "Local control socket path is occupied", true, null, true)
+                return
             }
             apiSocketFile = sockFile
             apiClient = LocalApiV5Client(sockFile)
@@ -794,9 +810,8 @@ class L2TunnelVpnService : VpnService() {
 
         scrubEphemeralSecrets()
 
-        apiSocketFile?.let { file ->
-            if (file.exists()) file.delete()
-        }
+        // Rust removes its own socket by inode. A forced exit is handled
+        // on the next start after checking the remaining entry's type.
         apiSocketFile = null
         apiClient = null
 

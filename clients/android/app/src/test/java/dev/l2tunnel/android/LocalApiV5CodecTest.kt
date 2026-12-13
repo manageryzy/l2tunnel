@@ -30,6 +30,15 @@ class LocalApiV5CodecTest {
     }
 
     @Test
+    fun hubDisconnectShowsTheRightSequenceAndReason() {
+        val event = JSONObject().put("type", "hub_disconnected").put("detail", "shutdown")
+        val row = JSONObject().put("sequence", 7).put("seq", 7).put("event", event)
+        val page = JSONObject().put("next", 7).put("events", org.json.JSONArray().put(row))
+        val reply = JSONObject().put("ok", true).put("events", page)
+        assertEquals(7L to listOf("#7 hub_disconnected shutdown"), LocalApiV5Codec.parseEvents(reply))
+    }
+
+    @Test
     fun changeRefusalsAndIncompleteRepliesAreErrors() {
         val reply = JSONObject().put("code", "peer_refused").put("ok", false)
         assertEquals("peer_refused", runCatching { LocalApiV5Codec.requireChangeReply(reply) }.exceptionOrNull()?.message)

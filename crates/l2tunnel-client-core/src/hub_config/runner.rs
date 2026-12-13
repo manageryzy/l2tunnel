@@ -40,10 +40,7 @@ pub fn hub_control_request(
 
 /// Reap both lanes and preserve the cause observed before requesting shutdown.
 /// A paired delivery channel can close while the primary is still alive.
-pub(crate) async fn finish_session(
-    client: HubClient,
-    end: HubForwardExit,
-) -> HubSessionTermination {
+pub async fn finish_session(client: HubClient, end: HubForwardExit) -> HubSessionTermination {
     if end == HubForwardExit::SessionEnded {
         if let Some(existing) = client.termination() {
             client.close().await;

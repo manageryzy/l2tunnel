@@ -12,6 +12,7 @@ use l2tunnel_runtime::initialization_timing::{
 use platform::{Listener, ServerStream};
 use std::future::Future;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 #[cfg(all(test, unix))]
 use std::path::PathBuf;
@@ -108,6 +109,76 @@ impl Server {
         F: FnMut(Incoming) -> Fut + Send,
         Fut: Future<Output = Outgoing> + Send + 'f,
     {
+        self.serve_frames(move |bytes| {
+            let incoming = decode_request(bytes)?;
+            let limit = match &incoming {
+                Incoming::Legacy(request) => response_limit(request.version),
+                Incoming::Operations(_) => COMMON_RESPONSE_LIMIT,
+            };
+            // Read-only long-poll waits can be cancelled when the client
+            // closes its connection so closed GUI/CLI followers free
+            // their concurrency slot immediately. Mutating submissions
+            // always run to completion regardless of client disconnect.
+            let cancel_on_eof = matches!(
+                &incoming,
+                Incoming::Operations(request)
+                    if matches!(
+                        request.action,
+                        OperationAction::Events { .. }
+                            | OperationAction::OperationWait { .. }
+                            | OperationAction::TestGet { .. }
+                    )
+            );
+            let future = handler(incoming);
+            Some(Dispatch {
+                limit,
+                cancel_on_eof,
+                reply: async move { ControlFlow::Continue(future.await) },
+            })
+        })
+        .await
+    }
+
+    /// Serve a private v5 endpoint with an application-specific action decoder
+    /// and extra response fields. The daemon uses the strict `serve_service`
+    /// schema. A `Break` response ends the endpoint after its bounded write,
+    /// even if the caller disconnects partway through the reply.
+    #[cfg(unix)]
+    pub async fn serve_v5_extension<F, Fut>(&self, mut handler: F) -> io::Result<()>
+    where
+        F: FnMut(serde_json::Value) -> Fut + Send,
+        Fut: Future<Output = ControlFlow<serde_json::Value, serde_json::Value>> + Send,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            version: u16,
+            action: serde_json::Value,
+        }
+        self.serve_frames(move |bytes| {
+            let Envelope { version, action } = serde_json::from_slice(bytes).ok()?;
+            if version != OPERATIONS_VERSION || !action.is_object() {
+                return None;
+            }
+            let command = action
+                .get("command")
+                .or_else(|| action.get("type"))?
+                .as_str()?;
+            Some(Dispatch {
+                limit: COMMON_RESPONSE_LIMIT,
+                cancel_on_eof: matches!(command, "events" | "operation_wait" | "test_get"),
+                reply: handler(action),
+            })
+        })
+        .await
+    }
+
+    async fn serve_frames<'f, F, Fut, T>(&'f self, mut dispatch: F) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> Option<Dispatch<Fut>> + Send,
+        Fut: Future<Output = ControlFlow<T, T>> + Send + 'f,
+        T: serde::Serialize + Send + Sync + 'f,
+    {
         let mut timing = Timing::from_environment(TimingOwner::LocalApi, Instant::now());
         let mut tasks: Vec<Pin<Box<dyn Future<Output = Step> + Send + 'f>>> =
             Vec::with_capacity(CONCURRENT_CONNECTIONS);
@@ -149,17 +220,16 @@ impl Server {
                         continue;
                     }
                     tasks.push(Box::pin(async move {
-                        let incoming = tokio::time::timeout(
+                        let frame = tokio::time::timeout(
                             Duration::from_secs(5),
                             read_frame(&mut stream, REQUEST_LIMIT),
                         )
                         .await
                         .ok()
-                        .and_then(Result::ok)
-                        .and_then(|bytes| decode_request(&bytes));
+                        .and_then(Result::ok);
                         Step::Read {
                             stream,
-                            incoming,
+                            frame,
                             accepted_at,
                             read_at: Instant::now(),
                         }
@@ -167,34 +237,20 @@ impl Server {
                 }
                 Wake::Step(Step::Read {
                     mut stream,
-                    incoming,
+                    frame,
                     accepted_at,
                     read_at,
                 }) => {
-                    let Some(incoming) = incoming else {
+                    let Some(Dispatch {
+                        limit,
+                        cancel_on_eof,
+                        reply: future,
+                    }) = frame.as_deref().and_then(&mut dispatch)
+                    else {
                         timing.accepted_at(accepted_at);
                         timing.end_request_at(read_at, TimingOutcome::Failed);
                         continue;
                     };
-                    let limit = match &incoming {
-                        Incoming::Legacy(request) => response_limit(request.version),
-                        Incoming::Operations(_) => COMMON_RESPONSE_LIMIT,
-                    };
-                    // Read-only long-poll waits can be cancelled when the client
-                    // closes its connection so closed GUI/CLI followers free
-                    // their concurrency slot immediately. Mutating submissions
-                    // always run to completion regardless of client disconnect.
-                    let cancel_on_eof = matches!(
-                        &incoming,
-                        Incoming::Operations(request)
-                            if matches!(
-                                request.action,
-                                OperationAction::Events { .. }
-                                    | OperationAction::OperationWait { .. }
-                                    | OperationAction::TestGet { .. }
-                            )
-                    );
-                    let future = handler(incoming);
                     tasks.push(Box::pin(async move {
                         let outgoing = if cancel_on_eof {
                             let mut byte = [0u8; 1];
@@ -213,20 +269,19 @@ impl Server {
                                 handled_at: now,
                                 replied_at: now,
                                 success: false,
+                                stop: false,
                             };
                         };
                         let handled_at = Instant::now();
                         // A disconnected or non-reading client cannot block the API.
-                        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-                            match &outgoing {
-                                Outgoing::Legacy(response) => {
-                                    write_json(&mut stream, response.as_ref(), limit).await
-                                }
-                                Outgoing::Operations(reply) => {
-                                    write_json(&mut stream, reply.as_ref(), limit).await
-                                }
-                            }
-                        })
+                        let (reply, stop) = match outgoing {
+                            ControlFlow::Break(value) => (value, true),
+                            ControlFlow::Continue(value) => (value, false),
+                        };
+                        let reply = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            write_json(&mut stream, &reply, limit),
+                        )
                         .await;
                         Step::Done {
                             accepted_at,
@@ -234,6 +289,7 @@ impl Server {
                             handled_at,
                             replied_at: Instant::now(),
                             success: matches!(reply, Ok(Ok(()))),
+                            stop,
                         }
                     }));
                 }
@@ -243,6 +299,7 @@ impl Server {
                     handled_at,
                     replied_at,
                     success,
+                    stop,
                 }) => {
                     // Replay the request's original timestamps as one unit so
                     // concurrent requests keep single-request accounting.
@@ -250,6 +307,9 @@ impl Server {
                     timing.enter_at(TimingStage::ApiHandler, read_at);
                     timing.enter_at(TimingStage::ApiReply, handled_at);
                     timing.replied_at(replied_at, success);
+                    if stop {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -257,6 +317,13 @@ impl Server {
 }
 /// Connections served at once by one [`Server`].
 pub const CONCURRENT_CONNECTIONS: usize = 8;
+struct Dispatch<Fut> {
+    limit: usize,
+    cancel_on_eof: bool,
+    reply: Fut,
+}
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 enum Outgoing {
     // Boxed: Common/proxy observations make both reply types large.
     Legacy(Box<Response>),
@@ -265,7 +332,7 @@ enum Outgoing {
 enum Step {
     Read {
         stream: ServerStream,
-        incoming: Option<Incoming>,
+        frame: Option<Vec<u8>>,
         accepted_at: Instant,
         read_at: Instant,
     },
@@ -275,6 +342,7 @@ enum Step {
         handled_at: Instant,
         replied_at: Instant,
         success: bool,
+        stop: bool,
     },
 }
 enum Wake {

@@ -475,6 +475,9 @@ impl HubClientFileConfig {
 
 /// One complete single or paired configuration, built before acquiring
 /// transport sockets. The optional lane always has an authoritative uplink.
+/// Clones retain validated credentials and trust policy for hosts that wipe
+/// staging files on readiness. They contain no live socket or session state.
+#[derive(Clone)]
 pub struct HubConnectionPlan {
     primary: HubClientConfig,
     downlink: Option<HubClientConfig>,

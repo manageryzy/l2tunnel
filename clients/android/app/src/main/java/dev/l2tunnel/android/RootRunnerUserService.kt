@@ -4,7 +4,6 @@ import android.os.Process
 import androidx.annotation.Keep
 import java.io.File
 import java.util.ArrayDeque
-import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -121,19 +120,7 @@ class RootRunnerUserService : IRootRunnerService.Stub() {
     private fun stopLocked() {
         val proc = child ?: return
         child = null
-        try {
-            proc.destroy()
-            if (!proc.waitFor(1500L, TimeUnit.MILLISECONDS)) {
-                proc.destroyForcibly()
-                proc.waitFor(500L, TimeUnit.MILLISECONDS)
-            }
-            lastExitCode = try {
-                proc.exitValue()
-            } catch (_: IllegalThreadStateException) {
-                -1
-            }
-        } catch (_: Exception) {
-        }
+        lastExitCode = proc.stopNativeOwner()
     }
 
     private fun appendOutput(line: String) {

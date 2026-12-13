@@ -175,6 +175,39 @@ fields remain outside the strict daemon schema. During authentication
 the Android socket reports no effective carrier, active Hub observation
 or connected duration. A new installation starts a new generation.
 
+#### Android Hub lifecycle
+
+The app-private Hub API shares the [local server](../../crates/l2tunnel-client-core/src/local/transport.rs)
+with Common. It accepts v5 in an owned private directory, serves up to
+eight connections and enforces the 4,096-byte request and 32,768-byte
+response limits. Read and write timeouts are five seconds each. The
+[Android handler](../../apps/l2tunnel-android/src/android/hub_api.rs)
+supports the older `type` spelling for `command` and the local meter
+defaults. Its event pages accept zero wait and up to 32 entries, preserve
+the flat Android fields and supply the sequence and event object used by
+the UI. A nonzero wait or service-instance filter returns `unsupported`.
+
+Use the current `next_request_key` for reconnect and disconnect.
+A reconnect reserves the single pending slot. `accepted` means the
+request was queued. Repeating its key returns that result without a
+second reconnect. A full queue returns `busy` and a closed queue returns
+`not_running`. Neither consumes a key. Disconnect ends this private API
+after the bounded reply attempt. The Android owner observes disconnect
+and monitor loss during authentication, forwarding and retry waits.
+The API does not expose the daemon's full operation history.
+
+The [Android owner](../../apps/l2tunnel-android/src/android/hub_owner.rs)
+prepares TLS trust before readiness so Android can wipe its staging
+directory. Each reconnect creates a fresh authenticated session using the
+original platform socket protection policy. The initial connection fails
+on setup error. Later failed attempts still back off from one second to
+30 seconds without a retry count limit. Normal exits join the session
+and record one `hub_disconnected` reason for each installed generation.
+The app closes the monitor before waiting for the process to exit. Forced
+termination after the grace period can interrupt cleanup.
+
+#### Hub changes and listener status
+
 Inline carrier, MTU/FEC and budget changes return the effective status
 of that generation. Carrier and tuning changes include their updated
 control views. If the session changes during the peer round trip, the
