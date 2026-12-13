@@ -658,6 +658,40 @@ matrix remains a separate pre-release requirement.
   Replacement still retires displaced sessions. A failed attachment does
   not restore a displaced connection.
 
+#### Verification at `c558f5d`, 2026-12-13
+
+* `python3 tools/check.py` passed on the working tree using the serial
+  optimized test profile with debug assertions and overflow checks.
+  The logs in `work/common-hub-migration-20261213/` record 3,191 passing
+  Rust test executions, six ignored and zero failures, plus 1,895 simulator
+  tests and two subtests. The seven prior edits remained unstaged.
+  The unmodified Git archive passed all 80 selected Hub tests with
+  `cargo test --offline --locked -j 6 -p l2tunnel-runtime --lib -- hub::`.
+  The three additional working-tree tests cover pacing, adaptive FEC
+  and paired FEC metrics.
+* The loopback comparison between archived `d62e9e2` and `c558f5d`
+  passed 72/72 combinations of client and server revision, UDP, TCP/TLS
+  and QUIC, and legacy, Direct, Swift ARQ/FEC, Aligned and Packed.
+  Four separate interrupted Swift reconnect cases passed. The local
+  `mixed4/README.md` documents the injected fixture and receipt hashes.
+  Offline Windows GNU x86-64 and Android arm64 Rust cross-checks passed.
+  Device behavior remains unqualified.
+* The working-tree release build of `l2tunneld` and `l2tunnelctl`
+  passed with `cargo build --offline --locked --release -j 6` targeting
+  those two packages. Both hashes verified in `release-ports4.sha256`.
+  The commands below each exited 1 before the first cell. The host
+  enforced no-new-privileges on sudo. Both `ip netns list` outputs
+  were empty. Classification, native slow-peer performance and
+  throughput regression remain unverified. Retain the live adapters
+  pending the native gates. No release was cut.
+
+```sh
+sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm13a2 \
+  --output-dir work/common-hub-migration-20261213/ogfw-ports4
+python3 tools/benchmark_protocol_matrix.py \
+  --output work/common-hub-migration-20261213/speed-ports4
+```
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
