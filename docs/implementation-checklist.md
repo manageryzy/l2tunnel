@@ -819,6 +819,12 @@ python3 tools/benchmark_protocol_matrix.py \
   including the [queued registration regression](../crates/l2tunnel-runtime/src/hub/tests/registration.rs),
   an unaffected peer, rejection of an outdated key and live QUIC revocation.
 
+* Phase 6, FIX-07. Scoped the raw listener's channel import to the
+  Linux and Android implementations after removing it from the portable
+  signature. Offline locked Cargo checks for `l2tunnel-windows` on
+  `x86_64-pc-windows-gnu` and `l2tunnel-android` on
+  `aarch64-linux-android` passed without warnings. These are compile checks.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

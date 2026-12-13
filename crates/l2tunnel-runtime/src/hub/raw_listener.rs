@@ -25,7 +25,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
