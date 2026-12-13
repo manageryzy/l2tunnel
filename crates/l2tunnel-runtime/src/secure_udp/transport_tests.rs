@@ -3,7 +3,7 @@
 #[path = "transport_common_carrier_tests.rs"]
 mod common_carrier;
 #[path = "transport_common_tests.rs"]
-mod common_selected;
+pub(super) mod common_selected;
 #[path = "transport_envelope_tests.rs"]
 mod envelope;
 

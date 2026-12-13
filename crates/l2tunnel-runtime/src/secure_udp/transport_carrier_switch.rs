@@ -18,9 +18,9 @@
 //!    token)` on the active `Control` stream. Responder swaps `IoOwner::Udp` to
 //!    the verified standby socket and sends `L2CK` + authenticated `CommitAck`
 //!    on the new socket; Initiator swaps `IoOwner::Udp` upon receiving `L2CK`
-//!    or the first Common packet on its standby socket.
-//! 6. Any failure or timeout (3 s original deadline) drops only the standby
-//!    socket and leaves the active carrier untouched.
+//!    or a fresh, strongly authenticated Common record on its standby socket.
+//! 6. The local deadline drops a pending standby. A timeout after Commit
+//!    cannot establish whether the remote endpoint already swapped.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -235,10 +235,20 @@ impl WireFrame {
         let port = u16::from_be_bytes([bytes[8], bytes[9]]);
         let mut token = [0_u8; 32];
         token.copy_from_slice(&bytes[12..44]);
-        Some(Self {
+        let code = bytes[3];
+        let empty = port == 0 && token == [0; 32];
+        let valid = match (kind, code) {
+            (KIND_PROPOSE, CODE_OK)
+            | (KIND_REFUSE, CODE_UNSUPPORTED | CODE_BUSY | CODE_BIND_FAILED) => empty,
+            (KIND_READY | KIND_COMMIT | KIND_COMMIT_ACK, CODE_OK) | (KIND_REFUSE, CODE_INVALID) => {
+                port != 0
+            }
+            _ => false,
+        };
+        valid.then_some(Self {
             kind,
             target,
-            code: bytes[3],
+            code,
             id,
             port,
             token,
@@ -585,6 +595,39 @@ impl super::Driver {
         result
     }
 
+    fn receive_standby_record(
+        &mut self,
+        packet: &[u8],
+        now: u64,
+        instant: Instant,
+    ) -> io::Result<bool> {
+        use super::record::compact::Kind;
+        let Some(kind) = packet
+            .first()
+            .and_then(|&b| self.records.compact_layout().kind(b).ok())
+        else {
+            return Ok(false);
+        };
+        // Keep weak data out of the active replay window and user queues.
+        // Strong feedback and Control remain eligible under every data suite.
+        if kind == Kind::Data && self.records.compact_selection().protection.tag_bytes() < 16 {
+            return Ok(false);
+        }
+        if super::clock(self.origin, instant)? != now {
+            return Err(super::invalid("standby input arrived after observation"));
+        }
+        self.receive_selected_inner_carrier(
+            packet,
+            now,
+            now,
+            instant,
+            instant,
+            None,
+            Some(super::carrier::InputFraming::Final),
+            |_| Ok(()),
+        )
+    }
+
     async fn drive_carrier_switch<R: super::raw_carrier::RawBacking>(
         &mut self,
         port: &mut Port,
@@ -640,7 +683,6 @@ impl super::Driver {
         }
 
         // 3. Submit outgoing initiator frames & drive standby UDP probing / commit swap.
-        let mut early_packet: Option<Vec<u8>> = None;
         if let Some(active) = port.initiator.take() {
             let InitiatorActive {
                 id,
@@ -825,45 +867,41 @@ impl super::Driver {
                             commit_submitted = true;
                         }
                     }
+                    let obfs = match socket {
+                        IoOwner::Udp(u) => u.obfs_clone(),
+                        _ => None,
+                    };
                     let mut buf = [0_u8; 2048];
                     let mut swap_now = false;
                     for _ in 0..8 {
-                        match standby.try_recv(&mut buf) {
-                            Ok(n) => {
-                                if decode_probe(
-                                    target,
-                                    &token,
-                                    true,
-                                    PROBE_MAGIC_COMMIT,
-                                    id,
-                                    &buf[..n],
-                                ) {
-                                    swap_now = true;
-                                    break;
-                                }
-                                // Ignore any late L2CA probe ack; any real Common record on the
-                                // standby socket proves the responder has already swapped.
-                                if !decode_probe(
-                                    target,
-                                    &token,
-                                    true,
-                                    PROBE_MAGIC_ACK,
-                                    id,
-                                    &buf[..n],
-                                ) {
-                                    early_packet = Some(buf[..n].to_vec());
-                                    swap_now = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
+                        let Ok(n) = standby.try_recv(&mut buf) else {
+                            break;
+                        };
+                        if !commit_submitted {
+                            continue;
+                        }
+                        let packet = &mut buf[..n];
+                        if decode_probe(target, &token, true, PROBE_MAGIC_COMMIT, id, packet) {
+                            swap_now = true;
+                            break;
+                        }
+                        if decode_probe(target, &token, true, PROBE_MAGIC_ACK, id, packet) {
+                            continue;
+                        }
+                        let packet = if let Some(mask) = &obfs {
+                            let Ok(plain) = mask.open_in_place(packet) else {
+                                continue;
+                            };
+                            plain
+                        } else {
+                            packet
+                        };
+                        if self.receive_standby_record(packet, now, instant)? {
+                            swap_now = true;
+                            break;
                         }
                     }
                     if swap_now {
-                        let obfs = match socket {
-                            IoOwner::Udp(u) => u.obfs_clone(),
-                            _ => None,
-                        };
                         let new_udp = UdpIo::new_with_obfs(standby, obfs);
                         self.credit_mark_buffers_dirty();
                         self.credit_observe_udp(&new_udp)?;
@@ -899,12 +937,6 @@ impl super::Driver {
                     }
                 }
             }
-        }
-
-        // If a Common packet arrived on the initiator's standby socket right after the
-        // responder swapped, feed it immediately so zero packets are dropped.
-        if let Some(packet) = early_packet {
-            self.receive_selected_with_arrival(&packet, now, now, instant, instant)?;
         }
 
         // 4. Bind & protect any pending responder standby socket, then drive probing & commit swap.
@@ -1061,19 +1093,15 @@ impl super::Driver {
     }
 
     pub(super) fn receive_carrier_switch(&mut self, now: u64, bytes: &[u8]) -> io::Result<()> {
-        let Some(mut port) = self.carrier_switch.take() else {
+        let Some(port) = self.carrier_switch.as_deref_mut() else {
             return Ok(());
         };
         let deadline_us = now.saturating_add(DEADLINE_US);
         let Some(frame) = WireFrame::decode(bytes) else {
-            if port.initiator.is_some() {
-                port.complete_initiator(Err(CarrierSwitchError::Malformed));
-            }
-            self.carrier_switch = Some(port);
             return Ok(());
         };
         match frame.kind {
-            KIND_PROPOSE => {
+            KIND_PROPOSE if self.info.role == Role::Responder => {
                 if !port.is_udp {
                     let refuse = WireFrame {
                         kind: KIND_REFUSE,
@@ -1102,22 +1130,26 @@ impl super::Driver {
                 if let Some(active) = &mut port.initiator
                     && active.id == frame.id
                     && active.target == frame.target
-                    && matches!(active.phase, InitiatorPhase::Proposed { .. })
+                    && now < active.deadline_us
+                    && matches!(
+                        active.phase,
+                        InitiatorPhase::Proposed {
+                            submitted: true,
+                            ..
+                        }
+                    )
                 {
-                    if frame.port == 0 {
-                        port.complete_initiator(Err(CarrierSwitchError::Malformed));
-                    } else {
-                        let peer_addr = SocketAddr::new(port.peer_addr.ip(), frame.port);
-                        active.phase = InitiatorPhase::PendingBind {
-                            peer_addr,
-                            token: frame.token,
-                        };
-                    }
+                    active.phase = InitiatorPhase::PendingBind {
+                        peer_addr: SocketAddr::new(port.peer_addr.ip(), frame.port),
+                        token: frame.token,
+                    };
                 }
             }
-            KIND_COMMIT => {
+            KIND_COMMIT if self.info.role == Role::Responder => {
                 if let Some(standby) = &mut port.responder
                     && standby.id == frame.id
+                    && now < standby.deadline_us
+                    && standby.local_addr.port() == frame.port
                     && standby.target == frame.target
                     && constant_time_eq(&standby.token, &frame.token)
                     && standby.peer_addr.is_some()
@@ -1133,18 +1165,30 @@ impl super::Driver {
                     port.push_outgoing(refuse, deadline_us);
                 }
             }
-            KIND_COMMIT_ACK => {
-                // CommitAck on the reliable Control stream acts as an additional
-                // acknowledgement if L2CK was not already observed.
+            // Only a verified datagram on the standby proves a path change.
+            // CommitAck delivered on the old reliable stream has no such authority.
+            KIND_REFUSE => {
                 if let Some(active) = &port.initiator
                     && active.id == frame.id
                     && active.target == frame.target
+                    && now < active.deadline_us
+                    && match &active.phase {
+                        InitiatorPhase::Proposed {
+                            submitted: true, ..
+                        } => matches!(frame.code, CODE_UNSUPPORTED | CODE_BUSY | CODE_BIND_FAILED),
+                        InitiatorPhase::Committing {
+                            commit_submitted: true,
+                            token,
+                            peer_addr,
+                            ..
+                        } => {
+                            frame.code == CODE_INVALID
+                                && frame.port == peer_addr.port()
+                                && constant_time_eq(token, &frame.token)
+                        }
+                        _ => false,
+                    }
                 {
-                    // Swap already happened on L2CK/first standby packet; nothing more needed.
-                }
-            }
-            KIND_REFUSE => {
-                if port.initiator.as_ref().is_some_and(|a| a.id == frame.id) {
                     let err = match frame.code {
                         CODE_UNSUPPORTED => CarrierSwitchError::UnsupportedCarrier,
                         CODE_BUSY => CarrierSwitchError::Busy,
@@ -1156,7 +1200,6 @@ impl super::Driver {
             }
             _ => {}
         }
-        self.carrier_switch = Some(port);
         Ok(())
     }
 }
@@ -1240,3 +1283,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "transport_carrier_switch_state_tests.rs"]
+mod state_tests;

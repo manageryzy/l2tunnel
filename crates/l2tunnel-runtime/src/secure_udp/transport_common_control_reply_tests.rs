@@ -31,7 +31,7 @@ fn meter_refusal(id: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn fill_liveness(driver: &mut Driver, now: u64) -> Result {
+pub(super) fn fill_liveness(driver: &mut Driver, now: u64) -> Result {
     for nonce in 1..=32 {
         if driver
             .submit(

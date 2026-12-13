@@ -1195,6 +1195,26 @@ These tests exercise profile dispatch and real Control backpressure with
 locally supplied decoded messages. The existing wire protocol still
 does not guarantee paired atomic application if the ACK is lost.
 
+#### Common UDP switch evidence, 2026-12-13
+
+Phases 1 and 4, DGUI-14 / FIX-05 / FIX-07. On the pre-fix driver at
+`78a04f0`, all six new [socket and dispatch cases](../crates/l2tunnel-runtime/src/secure_udp/transport_carrier_switch_state_tests.rs)
+failed and both existing controls passed. The first debug run exhausted
+the test stack. An 8 MiB rerun isolated the assertions and boxing the
+nested test setup restored the default stack.
+
+Only a responder accepts a proposal. Ready and Refuse must match a
+submitted, live operation and its phase. Commit binds the standby port,
+token, target and deadline. After Commit admission, either a matching
+confirmation or a fresh full-tag record on the standby can promote it.
+The fallback removes configured UDP masking and uses the same single
+Records open, replay window and delivery path as normal input. Short-tag
+and CRC data wait for path confirmation and cannot advance the replay
+window there. All eight filtered tests and runtime Clippy passed on Linux.
+The tests inject decoded control and use connected loopback sockets.
+Timeout after submission cannot establish the remote outcome. No change
+to wire bytes or claim of two-sided recovery after lost confirmations.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |

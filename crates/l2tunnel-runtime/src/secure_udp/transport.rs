@@ -2257,6 +2257,7 @@ impl Driver {
             None,
             |_| Ok(()),
         )
+        .map(|_| ())
     }
     #[allow(clippy::too_many_arguments)]
     fn receive_selected_on_carrier(
@@ -2281,6 +2282,7 @@ impl Driver {
             Some(framing.into()),
             |_| Ok(()),
         )
+        .map(|_| ())
     }
     /// Keep untrusted raw input in its original owner until the sole Records verifier decides.
     #[allow(clippy::too_many_arguments)]
@@ -2300,19 +2302,21 @@ impl Driver {
             Ok(arrived) if received > now || original > instant || arrived != received => {
                 Err(invalid("raw input arrived after observation"))
             }
-            Ok(_) => self.receive_selected_inner_carrier(
-                packet,
-                received,
-                now,
-                original,
-                instant,
-                Some(metadata),
-                None,
-                |verdict| {
-                    committed = true;
-                    socket.commit_final_input(metadata, Some(verdict))
-                },
-            ),
+            Ok(_) => self
+                .receive_selected_inner_carrier(
+                    packet,
+                    received,
+                    now,
+                    original,
+                    instant,
+                    Some(metadata),
+                    None,
+                    |verdict| {
+                        committed = true;
+                        socket.commit_final_input(metadata, Some(verdict))
+                    },
+                )
+                .map(|_| ()),
         };
         if !committed {
             socket.commit_final_input(metadata, None)?;
@@ -2320,6 +2324,8 @@ impl Driver {
         result
     }
     #[allow(clippy::too_many_arguments)]
+    /// True only for a delivered record with a full authentication tag.
+    /// Standby UDP requires this evidence before changing the active socket.
     fn receive_selected_inner_carrier(
         &mut self,
         packet: &[u8],
@@ -2330,7 +2336,7 @@ impl Driver {
         carrier: Option<raw_compact::FinalMetadata>,
         framing: Option<carrier::InputFraming>,
         mut commit: impl FnMut(raw_compact::FinalAcceptance<()>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if received > now {
             return Err(invalid("authenticated input arrived after observation"));
         }
@@ -2344,12 +2350,12 @@ impl Driver {
                 || raw_compact::FinalKind::inspect(packet) != Some(metadata.kind())
             {
                 self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
         } else if carrier_control {
             // Only an actual raw candidate owns the carrier Window/Ping/Pong branch.
             self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-            return Ok(());
+            return Ok(false);
         }
         if carrier.is_none() && framing != Some(carrier::InputFraming::Final) {
             // The authenticated selection uses appearance only for setup tails;
@@ -2358,13 +2364,13 @@ impl Driver {
                 && (self.bootstrap.receive(decoded, instant).map_err(protocol)?
                     || self.joining.receive(decoded, instant)?)
             {
-                return Ok(());
+                return Ok(false);
             }
             if framing == Some(carrier::InputFraming::Bootstrap) {
                 // Explicit bootstrap framing never falls through to a final record,
                 // even when its inner media header overlaps a final route selector.
                 self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
         }
         let opened = if let Some(metadata) = carrier {
@@ -2382,7 +2388,7 @@ impl Driver {
             Ok(opened) => opened,
             Err(record::Error::Security(security::Error::Replay)) => {
                 self.counters.replay_rejections = self.counters.replay_rejections.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
             // Receive-side usage/generation guards inspect unauthenticated
             // lengths/numbers. They cannot make a peer-origin terminal claim.
@@ -2393,12 +2399,12 @@ impl Driver {
             ) => return Err(record_error(error)),
             Err(_) => {
                 self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
         };
         if !self.validate_common_compact_route(opened)? {
             self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-            return Ok(());
+            return Ok(false);
         }
         let strong_carrier = carrier
             .is_some_and(|metadata| metadata.kind() != raw_compact::FinalKind::Data)
@@ -2409,7 +2415,7 @@ impl Driver {
                 || opened.scope != self.records.control_scope()
             {
                 self.counters.rejected_packets = self.counters.rejected_packets.saturating_add(1);
-                return Ok(());
+                return Ok(false);
             }
             let control =
                 match raw_compact::FinalControl::decode(&self.buffers.plain[..opened.bytes]) {
@@ -2417,13 +2423,13 @@ impl Driver {
                     Err(_) => {
                         self.counters.rejected_packets =
                             self.counters.rejected_packets.saturating_add(1);
-                        return Ok(());
+                        return Ok(false);
                     }
                 };
             commit(raw_compact::FinalAcceptance::control((), control))?;
             self.live.last_verified_micros = Some(now);
             self.restore_common_path();
-            return Ok(());
+            return Ok(opened.strongly_authenticated);
         }
         if carrier.is_some() {
             // Even CCM4 data grants no raw retirement/liveness authority.
@@ -2450,7 +2456,7 @@ impl Driver {
                     }
                     body.copy_from_slice(plain);
                     self.credit_receive(&body, now)?;
-                    return Ok(());
+                    return Ok(opened.strongly_authenticated);
                 }
                 self.control
                     .receive(
@@ -2480,10 +2486,10 @@ impl Driver {
                 {
                     self.credit_processed(number, bytes, now)?;
                 }
-                return result;
+                result?;
             }
         }
-        Ok(())
+        Ok(opened.strongly_authenticated)
     }
     #[cfg(test)]
     fn handed(

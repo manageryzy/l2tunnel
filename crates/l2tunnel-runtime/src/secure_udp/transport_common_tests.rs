@@ -1209,3 +1209,14 @@ async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Resu
 
 #[path = "transport_common_control_reply_tests.rs"]
 mod control_replies;
+
+pub(in crate::secure_udp::transport) async fn switch_pair(
+    blocked: bool,
+) -> Result<(Box<Driver>, tokio::net::UdpSocket, Box<Driver>, u64)> {
+    let fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let [mut client, server] = fixture.endpoints;
+    if blocked {
+        control_replies::fill_liveness(&mut client.driver, fixture.now)?;
+    }
+    Ok((client.driver, client.socket, server.driver, fixture.now))
+}
