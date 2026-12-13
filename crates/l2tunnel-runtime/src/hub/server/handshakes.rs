@@ -6,11 +6,20 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Request {
     id: [u8; 16],
-    source: SocketAddr,
+    pub source: SocketAddr,
     pub digest: [u8; 32],
 }
 
 impl Request {
+    pub fn response(self, tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(21 + payload.len());
+        body.extend_from_slice(&HUB_UDP_HANDSHAKE_MAGIC);
+        body.push(tag);
+        body.extend_from_slice(&self.id);
+        body.extend_from_slice(payload);
+        body
+    }
+
     pub fn new(id: [u8; 16], source: SocketAddr, payload: &[u8]) -> Self {
         Self {
             id,

@@ -19,21 +19,24 @@ pub(super) async fn run_udp_obfs_demux_loop(
     handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    struct PendingObfsHandshake {
-        responder: HubResponder,
-        peer_id: HubPeerId,
-        cid: SessionCid,
-        ssrc: SessionSsrc,
-        negotiated: Option<HubNegotiatedProfile>,
-    }
-
     let origin = Instant::now();
     let mut rx_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut open_buf = vec![0u8; MAX_HUB_DATAGRAM];
     let mut obfs_cache =
-        Handshakes::<PendingObfsHandshake>::new(&socket, &udp_stats, &sessions, handshake_timeout);
+        Handshakes::<Pending>::new(&socket, &udp_stats, &sessions, handshake_timeout);
     let mut seen_m1 = SeenM1Cache::default();
-    let mut routes = DatagramRoutes::default();
+    let mut workers = Workers {
+        socket: &socket,
+        registry: &registry,
+        mode,
+        sessions: &sessions,
+        stats: &udp_stats,
+        fabric_tx: &fabric_tx,
+        origin,
+        shutdown: shutdown.clone(),
+        routes: DatagramRoutes::default(),
+        scratch: Vec::new(),
+    };
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -62,7 +65,7 @@ pub(super) async fn run_udp_obfs_demux_loop(
 
                 match opened {
                     obfs_carrier::OpenedObfsPacket::Data { cid, protected } => {
-                        routes.forward(DatagramId::Cid(cid), src_addr, protected, &udp_stats);
+                        workers.routes.forward(DatagramId::Cid(cid), src_addr, protected, &udp_stats);
                     }
                     obfs_carrier::OpenedObfsPacket::Handshake(body) => {
                         if body.len() < 21 || body[0..4] != HUB_UDP_HANDSHAKE_MAGIC {
@@ -188,129 +191,21 @@ pub(super) async fn run_udp_obfs_demux_loop(
                                 udp_stats.m1_rejected.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let mut resp_body = Vec::with_capacity(21 + f2.bytes);
-                            resp_body.extend_from_slice(&HUB_UDP_HANDSHAKE_MAGIC);
-                            resp_body.push(HUB_MSG_M2);
-                            resp_body.extend_from_slice(&sess_bytes);
-                            resp_body.extend_from_slice(&m2_buf[..f2.bytes]);
+                            let resp_body = request.response(HUB_MSG_M2,&m2_buf[..f2.bytes]);
                             let Ok(m2_wire) = obfs_carrier::seal_obfs_handshake(&obfs, &resp_body) else {
                                 continue;
                             };
-                            obfs_cache.respond(request, m2_wire, PendingObfsHandshake {
+                            obfs_cache.respond(request, m2_wire, Pending {
                                 responder,
                                 peer_id,
                                 cid: assigned_cid,
                                 ssrc: assigned_ssrc,
                                 negotiated: negotiated_profile,
+                                transport: Transport::Obfs(Arc::clone(&obfs)),
                             }).await;
                         } else if msg_kind == HUB_MSG_C_CONF {
                             let request = HandshakeRequest::new(sess_bytes, src_addr, payload);
-                            let Some(mut pend) = obfs_cache.confirm(request).await else {
-                                continue;
-                            };
-                            if pend.responder.read_confirmation(Time(now_micros), payload).is_err() {
-                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let mut sconf_buf = [0u8; 256];
-                            let Ok(fs) = pend.responder.write_confirmation(Time(now_micros), &mut sconf_buf) else {
-                                continue;
-                            };
-                            let Ok(est) = pend.responder.finish_with_confirmation(Time(now_micros)) else {
-                                continue;
-                            };
-                            let mut root = est.root;
-                            let suite = pend
-                                .negotiated
-                                .map_or(HubProtectionSuite::ChaCha20Poly1305, |n| n.protection);
-                            let Ok(crypto) = HubDataCrypto::from_root(&mut root, suite) else {
-                                continue;
-                            };
-                            let Some(record) = registry
-                                .read()
-                                .ok()
-                                .and_then(|r| r.get(pend.peer_id).cloned())
-                            else {
-                                continue;
-                            };
-                            let Ok(mut pipeline) = HubSessionPipeline::new_with_role(
-                                mode.packet_layer(),
-                                pend.negotiated,
-                                now_micros,
-                                false,
-                                record.quotas.max_bps,
-                            ) else {
-                                continue;
-                            };
-                            let peer_id = pend.peer_id;
-                            let endpoint = LaneEndpoint {
-                                cid: pend.cid,
-                                ssrc: pend.ssrc,
-                                carrier: ActiveCarrier::UdpObfs,
-                                remote_addr: src_addr,
-                                now_micros,
-                            };
-                            let Ok((vport, RegisteredLane {guard, cancel_rx, telemetry})) =
-                                register_lane(&fabric_tx, record, &mut pipeline, endpoint).await
-                            else {
-                                udp_stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            let key = guard.key;
-                            let generation = guard.key.generation;
-                            let ingress_rx = routes.bind(
-                                [DatagramId::Cid(pend.cid.0)],
-                                &cancel_rx,
-                                vport.capacity(),
-                            );
-
-                            let s_sock = Arc::clone(&socket);
-                            let s_obfs = Arc::clone(&obfs);
-                            let s_sess = Arc::clone(&sessions);
-                            let s_stats = Arc::clone(&udp_stats);
-                            let s_ftx = fabric_tx.clone();
-                            let s_sd = shutdown.clone();
-                            let cid_val = pend.cid.0;
-                            tokio::spawn(async move {
-                                let deliver = vport.server_delivery(guard.key, s_ftx.clone(), Some(Arc::clone(&s_stats)));
-                                let tx_stats = Arc::clone(&s_stats);
-                                let aerr = session_runner::run_udp_obfs_server_peer_session(
-                                    s_sock,
-                                    s_obfs,
-                                    peer_id,
-                                    generation,
-                                    cid_val,
-                                    pipeline,
-                                    crypto,
-                                    src_addr,
-                                    vport,
-                                    ingress_rx,
-                                    Arc::clone(&s_sess),
-                                    deliver,
-                                    move |wlen| {
-                                        tx_stats.tx_datagrams.fetch_add(1, Ordering::Relaxed);
-                                        HubUdpStats::observe_max(&tx_stats.tx_max_datagram_bytes, wlen);
-                                    },
-                                    telemetry,
-                                    origin,
-                                    s_sd,
-                                    cancel_rx,
-                                )
-                                .await;
-                                if aerr > 0 {
-                                    s_stats.rx_aead_open_errors.fetch_add(aerr, Ordering::Relaxed);
-                                }
-                                drop(guard);
-                            });
-
-                            let mut sconf_body = Vec::with_capacity(21 + fs.bytes);
-                            sconf_body.extend_from_slice(&HUB_UDP_HANDSHAKE_MAGIC);
-                            sconf_body.push(HUB_MSG_S_CONF);
-                            sconf_body.extend_from_slice(&sess_bytes);
-                            sconf_body.extend_from_slice(&sconf_buf[..fs.bytes]);
-                            if let Ok(s_conf_wire) = obfs_carrier::seal_obfs_handshake(&obfs, &sconf_body) {
-                                obfs_cache.complete(request, s_conf_wire, key).await;
-                            }
+                            workers.confirm(&mut obfs_cache, request, payload, now_micros).await;
                         } else {
                             udp_stats.rx_peek_rejected.fetch_add(1, Ordering::Relaxed);
                         }

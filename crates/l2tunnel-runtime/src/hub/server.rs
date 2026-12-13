@@ -7,6 +7,7 @@ mod handshakes;
 mod obfs;
 mod streams;
 mod udp;
+mod workers;
 
 use datagrams::{DatagramId, DatagramRoutes};
 use handshakes::{Handshakes, Request as HandshakeRequest};
@@ -14,28 +15,7 @@ use obfs::run_udp_obfs_demux_loop;
 use streams::{handle_https_client, handle_quic_client, handle_tcp_client};
 use udp::run_udp_demux_loop;
 
-struct PendingOpenVpnHandshake {
-    responder: HubResponder,
-    session_id: SessionId,
-    peer_id: HubPeerId,
-    cid: SessionCid,
-    ssrc: SessionSsrc,
-    ovpn_pid: u32,
-    server_sid: [u8; 8],
-    client_sid: [u8; 8],
-    negotiated: Option<HubNegotiatedProfile>,
-}
-
-struct PendingUdpHandshake {
-    responder: HubResponder,
-    session_id: SessionId,
-    peer_id: HubPeerId,
-    appearance: Appearance,
-    cid: SessionCid,
-    ssrc: SessionSsrc,
-    client_cid: u64,
-    negotiated: Option<HubNegotiatedProfile>,
-}
+use workers::{Pending, Transport, Workers};
 
 /// The unique owner, independent of cloned API handles. Dropping a join
 /// handle alone detaches it, and a closed watch with a false last value

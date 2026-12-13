@@ -10,8 +10,7 @@ mod peer_registry;
 mod server;
 pub use client_operations::PartialLaneUpdate;
 use peer_registry::{
-    LaneEndpoint, LaneGuard, LaneKey, LaneRegistry, RegisteredLane, rebuild_allowlist,
-    register_lane,
+    LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, rebuild_allowlist, register_lane,
 };
 pub(crate) use peer_registry::{SharedAllowlist, SharedPeerPsks, SharedRegistry};
 pub use server::HubServer;

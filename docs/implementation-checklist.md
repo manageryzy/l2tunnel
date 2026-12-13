@@ -733,6 +733,15 @@ python3 tools/benchmark_protocol_matrix.py \
   generations, capacity eviction and exact expiry. All 89 selected serial
   Linux Hub tests passed.
 
+* Phase 4, FIX-07 / FIX-12. The three UDP formats now share the
+  [confirmation and worker transition](../crates/l2tunnel-runtime/src/hub/server/workers.rs).
+  It verifies the client confirmation, builds the negotiated pipeline,
+  prepares the exact carrier reply and awaits successful registration
+  before publishing a worker. Encoding failure therefore cannot leave a
+  newly registered lane. The transport-specific packet runners remain
+  separate. Runtime all-target all-feature Clippy and 89 serial Linux Hub
+  tests passed. The forced SSRC collision test passed again after this move.
+
 ## Handoff status
 
 | Workstream | Verified scope | Remaining work |
