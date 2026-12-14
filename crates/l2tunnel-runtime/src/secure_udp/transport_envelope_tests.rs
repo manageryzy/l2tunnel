@@ -445,7 +445,7 @@ const INVALID_RUNTIME: &[Change<Config>] = &[
         c.receive.bytes_per_second = 1_250_000_001
     }),
     ("inconsistent repair fraction", |c| {
-        c.send.records.codec.repair_numerator = 5
+        c.send.records.codec.repair_numerator = 9
     }),
     ("zero repair denominator", |c| {
         c.receive.records.codec.repair_denominator = 0

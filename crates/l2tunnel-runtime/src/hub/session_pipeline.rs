@@ -48,7 +48,9 @@ use l2tunnel_security::{
     Metadata as SecurityMetadata, Protection as LegacyProtection, Purpose,
     Receiver as LegacyReceiver, Sender as LegacySender, SessionRoot,
 };
-use l2tunnel_swift::{Config as SwiftConfig, Receiver as SwiftReceiver, Sender as SwiftSender};
+use l2tunnel_swift::{
+    AdaptiveFec, Config as SwiftConfig, Receiver as SwiftReceiver, Sender as SwiftSender,
+};
 use ring::digest::{SHA256, digest};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -402,8 +404,10 @@ impl RatePacer {
             return f64::INFINITY;
         }
         let bytes_per_sec = (rate_bps / 8) as f64;
-        // 10 ms burst floor of 64 KiB, capped at 2 MiB.
-        (bytes_per_sec * 0.010).clamp(65_536.0, 2.0 * 1024.0 * 1024.0)
+        // 2 ms pacing burst (floor 8 KiB, cap 2 MiB): absorbs OS timer wakeup
+        // jitter across 10 Mbps..10 Gbps without blasting 10 ms / 100-packet
+        // micro-bursts into transit policers or tight wire shapers.
+        (bytes_per_sec * 0.002).clamp(8_192.0, 2.0 * 1024.0 * 1024.0)
     }
 
     fn set_rate(&mut self, rate_bps: u64, now_micros: u64) {
@@ -670,6 +674,21 @@ fn record_frame(tag: u8, epoch: u32, body_len: usize) -> Vec<u8> {
 
 const MAX_SWITCH_HOLD_PACKETS: usize = 256;
 
+fn adaptive_fec(
+    now: u64,
+    profile: Option<HubNegotiatedProfile>,
+    sender: Option<&SwiftSender>,
+) -> Option<AdaptiveFec> {
+    let profile = profile?;
+    if profile.mode == HubDataPlaneMode::SwiftFec
+        && profile.capabilities & capabilities::ADAPTIVE_FEC != 0
+    {
+        Some(AdaptiveFec::new(now, sender?))
+    } else {
+        None
+    }
+}
+
 /// Unified per-peer Hub v2 data & control plane engine.
 ///
 /// Pure clock-injected (`now_micros: u64`), zero-socket state machine powering
@@ -710,12 +729,7 @@ pub struct HubSessionPipeline {
     last_rx_micros: u64,
     last_keepalive_tx_micros: u64,
     keepalive_seq: u64,
-    adaptive_last_check_micros: u64,
-    adaptive_last_sources: u64,
-    adaptive_last_retransmits: u64,
-    adaptive_clean_windows: u8,
-    adaptive_lossy_windows: u8,
-    adaptive_downstep_threshold: u8,
+    adaptive_fec: Option<AdaptiveFec>,
 }
 
 impl HubSessionPipeline {
@@ -756,7 +770,7 @@ impl HubSessionPipeline {
                 } else {
                     (prof.receive_rate_budget_bps, prof.rate_budget_bps)
                 };
-                let mut m = HubPeerMetrics {
+                let m = HubPeerMetrics {
                     fec_numerator: prof.fec_numerator,
                     fec_denominator: prof.fec_denominator,
                     device_mtu: prof.device_mtu,
@@ -769,12 +783,6 @@ impl HubSessionPipeline {
                     ..HubPeerMetrics::default()
                 };
                 let staged = build_epoch_state(layer, &prof, record_epoch, is_client)?;
-                if staged.swift_sender.is_some()
-                    && let Ok(scfg) = swift_config_for(&prof, record_epoch)
-                {
-                    m.fec_numerator = u16::try_from(scfg.repair_numerator).unwrap_or(0);
-                    m.fec_denominator = u16::try_from(scfg.repair_denominator).unwrap_or(8);
-                }
                 (
                     staged.swift_sender,
                     staged.swift_receiver,
@@ -805,6 +813,7 @@ impl HubSessionPipeline {
             peer_max_bps,
             negotiated,
             record_epoch,
+            adaptive_fec: adaptive_fec(now_micros, negotiated, swift_sender.as_ref()),
             swift_sender,
             swift_receiver,
             swift_seed: 1,
@@ -834,12 +843,6 @@ impl HubSessionPipeline {
             last_rx_micros: now_micros,
             last_keepalive_tx_micros: now_micros,
             keepalive_seq: 0,
-            adaptive_last_check_micros: now_micros,
-            adaptive_last_sources: 0,
-            adaptive_last_retransmits: 0,
-            adaptive_clean_windows: 0,
-            adaptive_lossy_windows: 0,
-            adaptive_downstep_threshold: 8,
         })
     }
 
@@ -945,6 +948,10 @@ impl HubSessionPipeline {
         }
         if let Some(s) = &self.swift_sender {
             let st = s.stats();
+            // Hub floors fit in u16. The adaptive tiers are smaller still.
+            let (num, den) = s.repair_ratio();
+            m.fec_numerator = num as u16;
+            m.fec_denominator = den as u16;
             m.swift_sources = st.sources;
             m.swift_repairs = st.repairs.saturating_add(st.tail_repairs);
             m.swift_retransmits = st.retransmits;
@@ -1392,7 +1399,8 @@ impl HubSessionPipeline {
         if frame.strong_control {
             self.pending_probes = self.pending_probes.saturating_sub(1);
         }
-        self.pacer.charge(now_micros, frame.bytes.len());
+        self.pacer
+            .charge(now_micros, self.pacer_wire_bytes(frame.bytes.len()));
         self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
         self.metrics.wire_tx_bytes = self
             .metrics
@@ -1841,7 +1849,15 @@ impl HubSessionPipeline {
         self.metrics.tx_mux_channels = staged.profile.tx_mux_channels;
         self.metrics.rx_mux_channels = staged.profile.rx_mux_channels;
         self.metrics.record_epoch = next_epoch;
+        self.adaptive_fec = adaptive_fec(now_micros, self.negotiated, self.swift_sender.as_ref());
         self.install_rate_budgets_local(now_micros, staged.profile);
+    }
+
+    fn pacer_wire_bytes(&self, frame_len: usize) -> usize {
+        let overhead = self.negotiated.map_or(0, |prof| {
+            usize::from(prof.path_mtu.saturating_sub(prof.max_datagram_payload)).min(128)
+        });
+        frame_len.saturating_add(overhead)
     }
 
     fn clamp_to_peer_quota(&self, bps: u64) -> u64 {
@@ -1859,12 +1875,17 @@ impl HubSessionPipeline {
     }
 
     fn install_tuning_local(&mut self, now_micros: u64, prof: HubNegotiatedProfile) {
-        self.negotiated = Some(prof);
+        let previous = self.negotiated;
         self.metrics.fec_numerator = prof.fec_numerator;
         self.metrics.fec_denominator = prof.fec_denominator;
         self.metrics.device_mtu = prof.device_mtu;
         self.metrics.path_mtu = prof.path_mtu;
         self.install_rate_budgets_local(now_micros, prof);
+        if previous.is_some_and(|p| {
+            (p.fec_numerator, p.fec_denominator) == (prof.fec_numerator, prof.fec_denominator)
+        }) {
+            return;
+        }
         if let Some(s) = &mut self.swift_sender {
             let _ = s.set_repair_ratio(
                 u32::from(prof.fec_numerator),
@@ -1877,6 +1898,7 @@ impl HubSessionPipeline {
                 u32::from(prof.fec_denominator),
             );
         }
+        self.adaptive_fec = adaptive_fec(now_micros, self.negotiated, self.swift_sender.as_ref());
     }
 
     /// Current queued outbound frame count in `Direct` mode.
@@ -2129,124 +2151,8 @@ impl HubSessionPipeline {
             }
         }
 
-        // Loss-driven adaptive FEC scaling (only when ADAPTIVE_FEC is enabled and mode == SwiftFec).
-        // Respects the negotiated (fec_numerator, fec_denominator) as the floor (which defaults to
-        // 0/8 on QUIC so clean links carry zero repair overhead, while ramping up immediately on
-        // genuine loss and stepping down gently with hysteresis once loss clears).
-        let check_interval = if self.metrics.fec_numerator == 0 {
-            50_000
-        } else {
-            250_000
-        };
-        if prof.mode == HubDataPlaneMode::SwiftFec
-            && (prof.capabilities & capabilities::ADAPTIVE_FEC) != 0
-            && now_micros.saturating_sub(self.adaptive_last_check_micros) >= check_interval
-            && let Some(sender) = &mut self.swift_sender
-        {
-            self.adaptive_last_check_micros = now_micros;
-            let st = sender.stats();
-            let d_src = st.sources.saturating_sub(self.adaptive_last_sources);
-            let d_retx = st
-                .retransmits
-                .saturating_sub(self.adaptive_last_retransmits);
-            let min_samples = if self.metrics.fec_numerator == 0 {
-                48
-            } else {
-                256
-            };
-            if d_src >= min_samples {
-                self.adaptive_last_sources = st.sources;
-                self.adaptive_last_retransmits = st.retransmits;
-                let residual_permille = (d_retx.saturating_mul(1000)) / d_src.max(1);
-                let base_num = prof.fec_numerator;
-                let base_den = prof.fec_denominator.max(1);
-                let cur_num = self.metrics.fec_numerator;
-                let cur_den = self.metrics.fec_denominator.max(1);
-                // Require at least 3 retransmits before leaving 0/8 so an isolated stray drop
-                // on a clean policed LAN does not engage persistent FEC overhead. On low-RTT
-                // LANs (<15 ms), also require two consecutive lossy windows so a brief Startup
-                // burst against a hard policer never locks in repair overhead, and cap the
-                // initial jump from 0/8 at 1/4 until sustained loss is confirmed over 250 ms.
-                let low_rtt_lan = st.smoothed_rtt_micros > 0 && st.smoothed_rtt_micros < 15_000;
-                let from_zero_noise = cur_num == 0 && (d_retx < 3 || residual_permille < 20);
-                let (new_num, new_den): (u16, u16) = if from_zero_noise {
-                    self.adaptive_lossy_windows = 0;
-                    self.adaptive_clean_windows = self.adaptive_clean_windows.saturating_add(1);
-                    (0, base_den)
-                } else if cur_num == 0 {
-                    self.adaptive_clean_windows = 0;
-                    self.adaptive_lossy_windows = self.adaptive_lossy_windows.saturating_add(1);
-                    if low_rtt_lan && self.adaptive_lossy_windows < 2 {
-                        (0, base_den)
-                    } else if residual_permille >= 35 {
-                        (1, 4)
-                    } else {
-                        (1, 6)
-                    }
-                } else if residual_permille >= 250 {
-                    self.adaptive_clean_windows = 0;
-                    (1, 2) // >=25% sustained residual ARQ loss -> 50% FEC
-                } else if residual_permille >= 150 {
-                    self.adaptive_clean_windows = 0;
-                    (1, 3) // >=15% sustained residual ARQ loss -> 33% FEC
-                } else if residual_permille >= 35 {
-                    self.adaptive_clean_windows = 0;
-                    (1, 4) // 3.5..15% residual ARQ loss -> 25% FEC
-                } else if residual_permille >= 12 {
-                    self.adaptive_clean_windows = 0;
-                    // Keep current ratio if already stronger than 1/6 (FEC is actively absorbing loss).
-                    if u32::from(cur_num) * 6 >= u32::from(cur_den) {
-                        (cur_num, cur_den)
-                    } else {
-                        (1, 6)
-                    }
-                } else if residual_permille >= 5 {
-                    self.adaptive_clean_windows = 0;
-                    if u32::from(cur_num) * 8 >= u32::from(cur_den) {
-                        (cur_num, cur_den)
-                    } else {
-                        (1, 8)
-                    }
-                } else {
-                    self.adaptive_lossy_windows = 0;
-                    self.adaptive_clean_windows = self.adaptive_clean_windows.saturating_add(1);
-                    if self.adaptive_clean_windows >= self.adaptive_downstep_threshold {
-                        self.adaptive_clean_windows = 0;
-                        // Step down one tier at a time so lossy links where FEC absorbed loss
-                        // do not oscillate sharply to 0%.
-                        match (cur_num, cur_den) {
-                            (1, 2) => (1, 3),
-                            (1, 3) => (1, 4),
-                            (1, 4) => (1, 6),
-                            (1, 6) => (1, 8),
-                            _ => (base_num, base_den),
-                        }
-                    } else {
-                        (cur_num, cur_den)
-                    }
-                };
-                // If stepping down caused loss to reappear immediately, lengthen future cooldown.
-                let stepping_up = u32::from(new_num) * u32::from(cur_den)
-                    > u32::from(cur_num) * u32::from(new_den);
-                if stepping_up && cur_num > 0 {
-                    self.adaptive_downstep_threshold =
-                        self.adaptive_downstep_threshold.saturating_mul(2).min(64);
-                }
-                // Never go below the negotiated baseline ratio (cross-multiply to compare).
-                let (new_num, new_den) = if u32::from(new_num) * u32::from(base_den)
-                    >= u32::from(base_num) * u32::from(new_den)
-                {
-                    (new_num, new_den)
-                } else {
-                    (base_num, base_den)
-                };
-                if new_num != self.metrics.fec_numerator || new_den != self.metrics.fec_denominator
-                {
-                    let _ = sender.set_repair_ratio(u32::from(new_num), u32::from(new_den));
-                    self.metrics.fec_numerator = new_num;
-                    self.metrics.fec_denominator = new_den;
-                }
-            }
+        if let (Some(policy), Some(sender)) = (&mut self.adaptive_fec, &mut self.swift_sender) {
+            policy.update(now_micros, sender);
         }
     }
 
@@ -2644,6 +2550,170 @@ mod tests {
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_fec_climbs_monotonically_under_heavy_loss_and_steps_down_when_clean()
+    -> io::Result<()> {
+        let above = |a: (u16, u16), b: (u16, u16)| {
+            u32::from(a.0) * u32::from(b.1) > u32::from(b.0) * u32::from(a.1)
+        };
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::RawPacket);
+        offer.fec_numerator = 1;
+        offer.fec_denominator = 4;
+        offer.device_mtu = 1400;
+        offer.path_mtu = 1400;
+        let policy = HubServerTransportPolicy::default();
+        let neg = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &policy,
+            0,
+            ActiveCarrier::RawPacket,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+
+        let mut tx = HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(neg), 0, false, 0)?;
+        let mut rx = HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(neg), 0, true, 0)?;
+
+        let mut disabled = neg;
+        disabled.capabilities &= !capabilities::ADAPTIVE_FEC;
+        assert!(adaptive_fec(0, Some(disabled), tx.swift_sender.as_ref()).is_none());
+        let arq = HubNegotiatedProfile {
+            mode: HubDataPlaneMode::SwiftArq,
+            ..neg
+        };
+        assert!(adaptive_fec(0, Some(arq), tx.swift_sender.as_ref()).is_none());
+
+        // Phase 1: sustained ~40% forward loss for 3 seconds must climb well past 1/2
+        // (fixing both the 1/2 ceiling and the inverted downstep oscillation).
+        let payload = vec![0x5Au8; 1350];
+        let mut rx_pkts = Vec::new();
+        let mut evs = Vec::new();
+        let mut drop_seq = 0u64;
+        let mut peak_ratio = (1u16, 4u16);
+        let mut min_ratio_after_climb = (3u16, 2u16);
+        let mut climbed_past_half = false;
+        let mut clock = 0u64;
+        for step in 0u64..1500 {
+            clock = step * 2_000;
+            for _ in 0..4 {
+                let _ = tx.enqueue_inner_packet(clock, &payload);
+            }
+            while let Some(frame) = tx.poll_outbound(clock) {
+                drop_seq = drop_seq.wrapping_add(1);
+                // Deterministic 40% loss: drop 2 out of every 5 data datagrams.
+                if !frame.strong_control && (drop_seq.is_multiple_of(5) || drop_seq % 5 == 2) {
+                    continue;
+                }
+                rx.on_wire_payload(clock, &frame.bytes, true, &mut rx_pkts, &mut evs);
+            }
+            while let Some(fb) = rx.poll_outbound(clock) {
+                tx.on_wire_payload(clock, &fb.bytes, true, &mut Vec::new(), &mut evs);
+            }
+            let cur = (tx.metrics().fec_numerator, tx.metrics().fec_denominator);
+            if above(cur, peak_ratio) {
+                peak_ratio = cur;
+            }
+            if above(cur, (1, 2)) {
+                climbed_past_half = true;
+            }
+            if climbed_past_half && above(min_ratio_after_climb, cur) {
+                min_ratio_after_climb = cur;
+            }
+        }
+        assert!(
+            !above((2, 3), peak_ratio),
+            "expected adaptive FEC to climb to >= 2/3 under 40% loss, peak was {}/{}",
+            peak_ratio.0,
+            peak_ratio.1
+        );
+        assert!(
+            !above((2, 3), min_ratio_after_climb),
+            "adaptive FEC oscillated back down under 40% loss to {}/{}",
+            min_ratio_after_climb.0,
+            min_ratio_after_climb.1
+        );
+
+        // A control update unrelated to repairs must preserve the learned ratio.
+        let active = (tx.metrics().fec_numerator, tx.metrics().fec_denominator);
+        let tuned = tx.tune_target(
+            neg.fec_numerator,
+            neg.fec_denominator,
+            neg.compression,
+            1390,
+            neg.path_mtu,
+            neg.rate_budget_bps,
+        )?;
+        tx.install_tuning_local(clock, tuned);
+        assert_eq!(tx.metrics().device_mtu, 1390);
+        assert_eq!(
+            (tx.metrics().fec_numerator, tx.metrics().fec_denominator),
+            active
+        );
+
+        // Phase 2: once loss clears to 0%, adaptive FEC must step down cleanly back to 1/4 floor.
+        for step in 1u64..20_000 {
+            clock += 2_000;
+            for _ in 0..4 {
+                let _ = tx.enqueue_inner_packet(clock, &payload);
+            }
+            while let Some(frame) = tx.poll_outbound(clock) {
+                rx.on_wire_payload(clock, &frame.bytes, true, &mut rx_pkts, &mut evs);
+            }
+            while let Some(fb) = rx.poll_outbound(clock) {
+                tx.on_wire_payload(clock, &fb.bytes, true, &mut Vec::new(), &mut evs);
+            }
+            if step > 50 && (tx.metrics().fec_numerator, tx.metrics().fec_denominator) == (1, 4) {
+                break;
+            }
+        }
+        assert_eq!(
+            (tx.metrics().fec_numerator, tx.metrics().fec_denominator),
+            (1, 4),
+            "adaptive FEC failed to step back down to baseline floor when path cleared"
+        );
+        let changed = tx.tune_target(
+            1,
+            3,
+            neg.compression,
+            1390,
+            neg.path_mtu,
+            neg.rate_budget_bps,
+        )?;
+        tx.install_tuning_local(clock, changed);
+        tx.maintenance_tick(clock + 250_000);
+        assert_eq!(
+            (tx.metrics().fec_numerator, tx.metrics().fec_denominator),
+            (1, 3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rate_pacer_bounds_microbursts_and_accounts_for_outer_overhead() -> io::Result<()> {
+        // At 100 Mbps, two milliseconds permit a burst of 25,000 bytes.
+        assert_eq!(RatePacer::burst_for(100_000_000), 25_000.0);
+        assert_eq!(RatePacer::burst_for(10_000_000), 8_192.0);
+        assert_eq!(RatePacer::burst_for(1_000_000_000), 250_000.0);
+
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::RawPacket);
+        offer.device_mtu = 1400;
+        offer.path_mtu = 1400;
+        offer.rate_budget_bps = 100_000_000;
+        let policy = HubServerTransportPolicy::default();
+        let neg = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &policy,
+            0,
+            ActiveCarrier::RawPacket,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+        let pipe = HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(neg), 0, false, 0)?;
+        // RawPacket path_mtu(1400) - max_datagram_payload(1312) = 88 bytes outer overhead.
+        assert_eq!(pipe.pacer_wire_bytes(1312), 1400);
         Ok(())
     }
 }

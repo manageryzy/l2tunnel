@@ -3788,3 +3788,136 @@ passed 16/16 with the shared setup. The earlier OpenGFW evidence belongs
 to the same binaries. There was no new OpenGFW run, platform build or
 release. Durable local inputs, logs and receipts are in
 `work/common-hub-migration-20261214/proxy-labs/`.
+
+#### Adaptive Swift sender integration, 2026-12-14
+
+**FIX-07 phases 0 and 4.** Integrated the seven previously local Rust
+edits after reviewing their effects on Common and Hub. The pre-review
+patch SHA-256 was `d91984a02ff2c62424f27da045684f5719d8561e956beaf789f5a7ed1fec2003`.
+The [sender](../crates/l2tunnel-swift/src/sender.rs) now protects the
+oldest missing source at ratios of 1/2 or higher, bounds tail repair
+bursts by the coding window and records accepted gap samples. The
+[controller](../crates/l2tunnel-swift/src/sender/adaptive.rs) takes time
+from its caller and owns the observation windows, tier selection and
+cooldown. [Hub](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+enables it only with SwiftFec and negotiated adaptive repair. Common uses
+the shared sender with its configured ratio. The authenticated profile
+limit stays 1/1, adaptive tiers stop at 3/2 and the codec supports 2/1.
+The Hub pacer uses a 2 ms burst allowance clamped to 8 KiB through 2 MiB
+and charges an estimate of outer overhead capped at 128 bytes. Paired
+meters select a single ratio from the lane with more Swift sources in
+the current counters. Primary wins ties.
+
+**Review findings.** Both added reproductions failed against the local
+patch in `red.log`. Updating just the device MTU reduced an active 3/2
+ratio to 1/4. Hub now reads the effective ratio from the sender, keeps
+the controller across unrelated updates and starts sampling afresh on
+a new floor or epoch. An impossible gap report previously succeeded.
+Swift now rejects counts beyond the reported range or the newest window
+before changing state. One existing storage test counted 64 retry
+requests as 64 recent gaps in a four-source window. Its helper now
+counts only distinct requested gaps inside that window and retains the
+original long and duplicate request lists.
+
+**Verification.** Nine focused tests passed locally and in a fresh
+`git archive 362c358` with only the merged Rust diff applied. They cover
+the two regressions, disabled adaptation, tier transitions under 40%
+deterministic loss and recovery to the floor, pacing, lane choice,
+configuration limits, queue bounds, retry copies and byte-exact delivery
+at 5/4, 3/2 and 2/1 against a 1/4 receiver with simulated 45% forward
+loss. Offline all-feature client-core checks for Windows GNU x64 and
+Android ARM64 passed in that archive. No native device tests or release
+publication were performed.
+
+`python3 tools/check.py` passed 3,310 Rust tests (six ignored),
+698 Python unit tests (five skipped), and 1,895 simulator tests plus
+two subtests. The vendored KCP build emitted unused parameter warnings
+and the existing UDP echo test emitted socket warnings. The check
+included formatting, Clippy, generated fixtures and local CLI probes.
+
+**Linux comparisons.** Compared three daemon builds from `362c358`
+using the same benchmark scripts. The clean archive produced
+`561375055ab5`, the preserved original edits produced `bbca11bf584f`
+and the reviewed release build produced `6042ca611db8`. The reviewed
+CLI was `cf55be8e7d30`. Rebuilt both apps with
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+Each comparison rotates the three builds on the same CPU set. The
+lossy cases reset the two directional kernel seeds before each stream.
+The first set uses 31248, 48761 and 91507. Clean Common trials use
+these numbers as run labels only. Longer trials use 153863, 41577
+and 96621. Other isolated tests could run on separate CPUs.
+
+Median Mbit/s for three runs of each build. Hub columns show download
+then upload. Common columns show the three-second tunnel-test download then
+the TCP upload. Both use four streams. Durations in Common rows
+apply to the upload only.
+
+| Linux case | Clean | Original edits | Reviewed |
+| --- | ---: | ---: | ---: |
+| Hub TUN QUIC-like, 70 ms, 40% loss each way, 8 s | 2.18 / 2.07 | 29.77 / 25.70 | 32.74 / 27.11 |
+| Hub TUN QUIC, 10% loss each way, 4 s | 434.80 / 419.59 | 416.19 / 438.67 | 407.92 / 434.69 |
+| Hub TUN QUIC, 70 ms, 10% loss each way, 4 s | 58.07 / 57.96 | 64.87 / 42.30 | 48.25 / 43.70 |
+| Hub TUN QUIC, 70 ms, 10% loss each way, 8 s | 52.79 / 66.01 | 53.04 / 42.87 | 49.79 / 44.95 |
+| Hub TAP QUIC, 100/10 Mbps, 70 ms, 10% loss each way, 6 s | 44.01 / 6.64 | 65.05 / 6.55 | 62.19 / 5.50 |
+| Common 4096 over 1400, 3.5 s | 430.29 / 398.21 | 451.75 / 379.94 | 460.69 / 402.83 |
+| Common 4096 over 1300 with FEC, 3.5 s | 387.67 / 342.32 | 406.13 / 340.84 | 436.37 / 308.43 |
+| Common 4096 over 1300 with FEC, 6 s | 390.26 / 345.04 | 418.02 / 341.71 | 350.96 / 378.55 |
+
+The largest repeatable benefit in these runs was on the 40% loss
+QUIC-like path. Byte counts matched on all 18 directional transfers.
+The first Common matrix showed a 37.7% lower individual TCP rate
+on the FEC case than the saved local run. In matched trials the
+three-run median was lower with 3.5-second uploads and higher with
+six-second uploads. The 40 Common measurements across the matrix
+and repeats had matching per-port byte counts. The 10% QUIC results
+vary across seeds and transfer lengths. At 70 ms RTT, the reviewed
+QUIC upload median exceeded the original edits at both lengths and
+fell below the clean archive at both lengths. Track this as an open
+performance risk. These small samples do not
+establish a general throughput improvement or rule out regressions.
+
+**Regression matrices.** The privileged OpenGFW matrix ran in six
+disjoint groups of six carriers with eight rulesets each. All 288
+verdicts matched the earlier release binaries (229 survived, 59 blocked,
+zero cell errors, all 36 observation cases passed). All 120 Hub UDP
+snapshots were complete with no receive-worker queue overflow.
+`python3 tools/benchmark_protocol_matrix.py` passed 13/13 cases.
+`tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248` passed
+16/16. Compared with the preserved local binaries, the median per-case
+change was −7.4% in the Common four-stream test, +3.4% in Common TCP,
++8.2% in Hub download and +4.0% in Hub upload.
+
+`tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248`
+initially passed 16/17. Hub TAP QUIC downloaded at 26.92 Mbps against
+the unchanged 50 Mbps target. A substring filter also selected QUIC-like
+during the first control repeat. Retained that receipt separately and
+called the exact original case for the comparison. All three reviewed
+and original-edit trials met both floors. Two clean-build downloads
+missed them. The second complete run also passed 16/17.
+Hub TAP QUIC recovered to 60.96 Mbps. Common TUN QUIC fell from 63.20
+to 48.87 Mbps. Three matched single-stream repeats per build passed
+for Common TUN QUIC, with median downloads of 63.81, 66.22 and 66.29
+Mbps for clean, original and reviewed respectively. These repeats
+used three separate CPU sets, one for each seed, with all builds
+sharing the same CPUs within each seed. Neither full asymmetric
+matrix passed all targets.
+
+All matrix and comparison runs used owned Linux namespaces. Final
+namespace lists were empty. No release qualification or 304-case
+release matrix is claimed. Local patches, hash lists, complete logs,
+comparison scripts and raw receipts are in
+`work/common-hub-migration-20261214/swift-merge/` and the six
+OpenGFW groups are in `work/lmm140` through `work/lmm145`.
+
+**Separate Common proxy diagnostic.** A disposable copy of the reviewed
+source added branch traces to Aligned ARQ, outside the merge. In the
+paired-half TLS pressure trial, [wide ACK validation](../crates/l2tunnel-recovery/src/arq.rs)
+rejected source 141 with one attempt, physical confirmation enabled,
+no armed retry timer and prefix equal to the next source (142).
+The peer ACK covered an attempted source before local acceptance was
+recorded. This specific trace excludes a future range and a never-attempted
+source. The repeat instead ended in a handoff timeout. Both full-duplex
+debug cases exhausted the status sample budget. The four diagnostic
+runs cleaned up successfully. These remain failures. Keep validation
+intact while investigating how to retain feedback until the matching
+carrier completion. See `work/common-hub-migration-20261214/proxy-ack/`.

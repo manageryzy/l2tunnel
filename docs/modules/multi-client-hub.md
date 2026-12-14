@@ -120,8 +120,8 @@ Cancelling setup after the first lane connects requests its shutdown.
        TLS/QUIC, `ChaCha20Poly1305`, or Compact v3 `Aes128Ccm4` /
        `ChaCha20Crc32c` / `HmacSha256` with strong `Purpose::Management`
        control/feedback), LZ4 compression, inner MTU fragmentation up to
-       `9000 B` jumbo frames, proportional + loss-driven adaptive Swift GF(2^8)
-       FEC, per-peer wire rate budget (`PeerQuotas::max_bps`, 10 Gbps default
+       `9000 B` jumbo frames, [adaptive Swift FEC](swift.md#repair-limits-and-adaptive-sending),
+       per-peer wire rate budget (`PeerQuotas::max_bps`, 10 Gbps default
        with optional explicit cap), keepalive/RTT/dead-peer expiry, live
        in-band [tuning within the negotiated record limits](#hub-v2-transition-limits),
        live UDP cover switching (`quic-like` / `media-like`

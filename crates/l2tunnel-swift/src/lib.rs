@@ -3,10 +3,10 @@
 //! This is the pure protocol engine of the `swift` profile. It follows the
 //! design that performed best in the Python simulator: native packets are
 //! packed back to back into fixed-capacity source symbols, every source is
-//! sent once as-is, and whatever is lost is requested again explicitly, which
-//! costs exactly one extra datagram per loss. An optional proportion of random
-//! linear repairs over the most recent window can recover losses without a
-//! round trip at a higher byte cost; the same repairs probe an idle tail.
+//! sent once as-is, and receivers can request missing sources explicitly.
+//! A stalled head-of-line source can receive extra retry copies. Optional
+//! random linear repairs over the newest window can recover losses without
+//! a round trip at a higher byte cost. The same repairs probe an idle tail.
 //!
 //! The engine has no sockets, clocks, keys or devices. The caller supplies
 //! monotonic microseconds, a unique per-datagram number (used as the repair
@@ -31,7 +31,7 @@ mod sender;
 pub mod storage;
 
 pub use receiver::Receiver;
-pub use sender::Sender;
+pub use sender::{AdaptiveFec, Sender};
 
 /// Datagram kind byte of an original source symbol.
 pub const KIND_SOURCE: u8 = 0;
@@ -67,7 +67,7 @@ pub struct Config {
     pub datagram_bytes: usize,
     /// Sources covered by one repair, in `1..=255`.
     pub window: usize,
-    /// Repairs earned per source sent, as `numerator / denominator`.
+    /// Repairs earned per source sent, as `numerator / denominator` (up to `2 / 1`).
     pub repair_numerator: u32,
     /// Denominator of the repair proportion, in `1..=65536`.
     pub repair_denominator: u32,
@@ -96,7 +96,7 @@ impl Config {
         let valid = (64..=65_000).contains(&self.datagram_bytes)
             && (1..=255).contains(&self.window)
             && (1..=65_536).contains(&self.repair_denominator)
-            && self.repair_numerator <= self.repair_denominator
+            && self.repair_numerator <= self.repair_denominator.saturating_mul(2)
             && (self.window..=65_535).contains(&self.flow_sources)
             && (1..=65_535).contains(&self.max_packet)
             && self.queue_bytes >= self.max_packet + FRAME_PREFIX

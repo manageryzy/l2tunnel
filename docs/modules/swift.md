@@ -48,6 +48,27 @@ saved `work/` receipts for historical traceability; the wire format of the pure
 `l2tunnel-swift` source/repair/feedback bodies remains active inside Common
 records.
 
+## Repair limits and adaptive sending
+
+Common record policies and Hub offers, profiles and live tuning accept
+at most one repair per source. The shared [sender](../../crates/l2tunnel-swift/src/sender.rs)
+can generate up to two repairs per source locally. This does not change
+the coding window, the wire format or the authenticated configuration.
+
+Both modes protect the oldest missing source with extra retry copies
+when the active ratio reaches 1/2. Idle probes then include a repair
+margin bounded by the coding window. A feedback block reports gaps
+inside the newest window. Its count must fit both the window and the
+reported sequence range. Explicit retry requests can cover older gaps.
+
+Only Hub peers using SwiftFec with the negotiated `ADAPTIVE_FEC` capability
+enable the [loss controller](../../crates/l2tunnel-swift/src/sender/adaptive.rs).
+It uses retransmissions and peer gap reports to adjust the sender between
+the negotiated floor and 3/2. The receiver keeps its negotiated settings.
+An unrelated MTU or budget update preserves the learned ratio. A new
+floor or record epoch starts a fresh observation interval. Common
+continues to send at its configured repair proportion.
+
 ## Why this design
 
 `simulator/README.md` documents the 80/20 candidate as compact selective-repeat

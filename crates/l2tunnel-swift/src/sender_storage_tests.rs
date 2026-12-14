@@ -36,7 +36,12 @@ fn feedback(base: u64, end: u64, requests: &[u16]) -> Vec<u8> {
     let mut bytes = vec![KIND_FEEDBACK];
     bytes.extend_from_slice(&(base as u32).to_be_bytes());
     bytes.extend_from_slice(&(end as u32).to_be_bytes());
-    bytes.extend_from_slice(&(requests.len() as u16).to_be_bytes());
+    // The request list can include gaps older than the newest coding window.
+    let first = end.saturating_sub(config().window as u64).max(base);
+    let missing = (first..end)
+        .filter(|seq| requests.contains(&((*seq - base) as u16)))
+        .count();
+    bytes.extend_from_slice(&(missing as u16).to_be_bytes());
     bytes.push(requests.len() as u8);
     for request in requests {
         bytes.extend_from_slice(&request.to_be_bytes());

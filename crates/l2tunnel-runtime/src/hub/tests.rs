@@ -3985,3 +3985,47 @@ async fn hub_client_observable_exit_reasons_idle_peer_and_shutdown() -> io::Resu
     server.shutdown().await;
     Ok(())
 }
+
+#[test]
+fn merge_lane_metrics_reports_active_sending_lane_fec() {
+    let primary = HubPeerMetrics {
+        swift_sources: 0,
+        fec_numerator: 1,
+        fec_denominator: 4,
+        ..HubPeerMetrics::default()
+    };
+    let secondary = HubPeerMetrics {
+        swift_sources: 50_000,
+        swift_repairs: 37_500,
+        fec_numerator: 3,
+        fec_denominator: 4,
+        ..HubPeerMetrics::default()
+    };
+    let merged = super::merge_lane_metrics(primary, secondary);
+    assert_eq!((merged.fec_numerator, merged.fec_denominator), (3, 4));
+    assert_eq!(merged.swift_sources, 50_000);
+    assert_eq!(merged.swift_repairs, 37_500);
+
+    let uplink_heavy = HubPeerMetrics {
+        swift_sources: 10_000,
+        fec_numerator: 2,
+        fec_denominator: 3,
+        ..HubPeerMetrics::default()
+    };
+    let idle_secondary = HubPeerMetrics {
+        swift_sources: 0,
+        fec_numerator: 1,
+        fec_denominator: 4,
+        ..HubPeerMetrics::default()
+    };
+    let merged_up = super::merge_lane_metrics(uplink_heavy, idle_secondary);
+    assert_eq!((merged_up.fec_numerator, merged_up.fec_denominator), (2, 3));
+    let tied = super::merge_lane_metrics(
+        uplink_heavy,
+        HubPeerMetrics {
+            swift_sources: uplink_heavy.swift_sources,
+            ..secondary
+        },
+    );
+    assert_eq!((tied.fec_numerator, tied.fec_denominator), (2, 3));
+}

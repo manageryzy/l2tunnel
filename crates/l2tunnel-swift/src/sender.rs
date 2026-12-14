@@ -5,6 +5,9 @@ use super::{
 };
 use std::collections::VecDeque;
 
+mod adaptive;
+pub use adaptive::AdaptiveFec;
+
 /// Kind selected at the actual sender emission branch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DataKind {
@@ -86,6 +89,8 @@ pub struct Sender {
     probe_interval: u64,
     probe_burst: u32,
     peer_missing: u32,
+    feedback_samples: u64,
+    feedback_missing_sum: u64,
     spare: Vec<Vec<u8>>,
     stats: SenderStats,
 }
@@ -167,6 +172,8 @@ impl Sender {
             probe_interval: config.tail_micros,
             probe_burst: 0,
             peer_missing: 0,
+            feedback_samples: 0,
+            feedback_missing_sum: 0,
             spare,
             stats: SenderStats::default(),
         }
@@ -214,6 +221,21 @@ impl Sender {
     pub fn stats(&self) -> SenderStats {
         self.stats
     }
+    /// Cumulative `(samples, missing_sum)` reported by accepted peer feedback.
+    ///
+    /// Adaptive FEC controllers can compare deltas across windows to distinguish
+    /// a genuinely clean link (`missing == 0`) from a lossy link where active
+    /// proportional repairs are solving in-window erasures before ARQ fires.
+    pub const fn feedback_missing_totals(&self) -> (u64, u64) {
+        (self.feedback_samples, self.feedback_missing_sum)
+    }
+    /// Effective repair ratio, which can exceed the negotiated floor.
+    pub const fn repair_ratio(&self) -> (u32, u32) {
+        (self.config.repair_numerator, self.config.repair_denominator)
+    }
+    fn heavy_fec(&self) -> bool {
+        self.config.repair_numerator.saturating_mul(2) >= self.config.repair_denominator
+    }
     /// Update the live proportional FEC repair ratio (`numerator / denominator`)
     /// without discarding in-flight sources or resetting sequence numbers.
     pub fn set_repair_ratio(
@@ -225,9 +247,14 @@ impl Sender {
         next.repair_numerator = repair_numerator;
         next.repair_denominator = repair_denominator;
         next.validate()?;
-        self.config = next;
-        self.credit %= repair_denominator;
+        self.install_repair_ratio(repair_numerator, repair_denominator);
         Ok(())
+    }
+
+    fn install_repair_ratio(&mut self, numerator: u32, denominator: u32) {
+        self.config.repair_numerator = numerator;
+        self.config.repair_denominator = denominator;
+        self.credit %= denominator;
     }
     /// Observe current occupancy without polling, allocating or advancing time.
     pub fn observation(&self) -> Observation {
@@ -528,18 +555,30 @@ impl Sender {
         if self.probe_burst == 0 && self.probe_at.is_some_and(|at| now >= at) {
             // With proportional repairs, enough independent equations for
             // everything the peer still reports missing inside the window.
-            // Otherwise one equation: it reveals the newest sequence and the
-            // peer then asks for exactly what it lacks.
+            // At >= 1/2 add a bounded margin for lost probes. With no
+            // proportional repair, one equation reveals the newest sequence
+            // so the peer can request the gaps.
+            let heavy = self.heavy_fec();
             self.probe_burst = if self.config.repair_numerator == 0 {
                 1
             } else {
-                self.peer_missing.clamp(1, self.config.window as u32)
+                let need = self.peer_missing.max(1);
+                let margin = if heavy {
+                    need.saturating_mul(self.config.repair_numerator)
+                        .div_ceil(self.config.repair_denominator)
+                        .max(1)
+                } else {
+                    0
+                };
+                need.saturating_add(margin)
+                    .clamp(1, self.config.window as u32)
             };
-            tail_interval = Some(
-                self.probe_interval
-                    .saturating_mul(2)
-                    .clamp(self.rto(), self.config.max_rto_micros),
-            );
+            let next_interval = if heavy && self.peer_missing > 0 {
+                self.probe_interval.saturating_add(self.probe_interval / 2)
+            } else {
+                self.probe_interval.saturating_mul(2)
+            };
+            tail_interval = Some(next_interval.clamp(self.rto(), self.config.max_rto_micros));
         }
         if self.probe_burst > 0 {
             self.probe_burst -= 1;
@@ -629,6 +668,8 @@ impl Sender {
         let requests = usize::from(body[11]);
         if base > end
             || end > self.next
+            || u64::from(missing) > end - base
+            || usize::from(missing) > self.config.window
             || requests > MAX_REQUESTS
             || body.len() != FEEDBACK_HEADER + 2 * requests
         {
@@ -743,6 +784,8 @@ impl Sender {
             self.acked += 1;
         }
         self.peer_missing = u32::from(missing);
+        self.feedback_samples = self.feedback_samples.saturating_add(1);
+        self.feedback_missing_sum = self.feedback_missing_sum.saturating_add(u64::from(missing));
         if self.sources.is_empty() {
             self.probe_at = None;
             self.probe_burst = 0;
@@ -751,15 +794,19 @@ impl Sender {
         let unconfirmed = self.sources.len();
         let high_pressure = unconfirmed >= self.config.flow_sources / 2;
         let critical_pressure = unconfirmed >= (self.config.flow_sources * 3) / 4;
+        let heavy = self.heavy_fec();
         for sequence in enqueue[..enqueue_count].iter().copied() {
             // First requests are immediate; repeats use the prospective RTT
             // above, exactly as the original post-sample scheduling did.
-            // Under window pressure, protect head-of-line retries with one
-            // extra copy so 15% loss cannot pin `acked` for 3-5 RTTs.
+            // Protect head-of-line retries with extra copies under window
+            // pressure or heavy-loss FEC so a dropped retry cannot pin `acked`
+            // for multiple RTTs even when inner TCP cwnd keeps `unconfirmed < 256`.
             let offset = sequence.saturating_sub(self.acked);
             let source = self.source(sequence).ok_or(Error::Storage)?;
-            source.extra_copies = if (source.retransmitted
-                && (high_pressure || (offset < 64 && unconfirmed >= 256)))
+            source.extra_copies = if heavy && offset == 0 {
+                if source.retransmitted { 2 } else { 1 }
+            } else if (source.retransmitted
+                && (high_pressure || (offset < 64 && unconfirmed >= 256) || (heavy && offset < 16)))
                 || (critical_pressure && offset < 16)
             {
                 1

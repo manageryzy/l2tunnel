@@ -730,3 +730,175 @@ fn high_bdp_15_percent_loss_70ms_rtt_scales_across_budgets() -> TestResult {
     }
     Ok(())
 }
+
+/// Exercise high repair ratios against a baseline receiver with
+/// deterministic loss. Verify exact delivery through the existing wire codec.
+#[test]
+fn high_ratio_fec_over_one_to_one_recovers_heavy_loss_wire_compatibly() -> TestResult {
+    let mut bad = config();
+    bad.repair_numerator = 9;
+    bad.repair_denominator = 4;
+    assert_eq!(bad.validate(), Err(Error::Configuration));
+
+    for (num, den, seed) in [
+        (5_u32, 4_u32, 701_u64),
+        (3_u32, 2_u32, 702_u64),
+        (2, 1, 703),
+    ] {
+        let tx_cfg = Config {
+            repair_numerator: num,
+            repair_denominator: den,
+            ..config()
+        };
+        let rx_cfg = Config {
+            repair_numerator: 1,
+            repair_denominator: 4,
+            ..config()
+        };
+        let mut sender = Sender::new(tx_cfg)?;
+        let mut receiver = Receiver::new(rx_cfg)?;
+        let mut random = Random(seed);
+        let mut forward = Link::new(45_000, 45, 5);
+        let mut reverse = Link::new(45_000, 2, 0);
+        let mut offered = 0u32;
+        let mut delivered = 0u32;
+        let mut offered_random = Random(seed ^ 0x1234_5678);
+        let mut expected = Random(seed ^ 0x1234_5678);
+        let mut number = 0u64;
+        let mut body = Vec::new();
+        let mut native = Vec::new();
+        let mut now = 0u64;
+        while delivered < 2_000 {
+            now += 1_000;
+            assert!(now < 120_000_000, "stalled at {delivered} for {num}/{den}");
+            for (_, fb) in reverse.deliver(now) {
+                sender.on_feedback(now, &fb)?;
+            }
+            while offered < 2_000 && sender.has_room() {
+                let bytes = packet(offered, &mut offered_random);
+                assert!(sender.push_packet(now, &bytes)?);
+                offered += 1;
+            }
+            for _ in 0..8 {
+                number += 1;
+                if !sender.poll(now, number, &mut body)? {
+                    break;
+                }
+                forward.send(now, number, body.clone(), &mut random);
+            }
+            for (pkt_seed, dg) in forward.deliver(now) {
+                receiver.on_datagram(pkt_seed, &dg)?;
+                while receiver.pop_packet(&mut native)? {
+                    assert_eq!(native, packet(delivered, &mut expected));
+                    delivered += 1;
+                }
+            }
+            if receiver.feedback(now, &mut body) {
+                reverse.send(now, 0, body.clone(), &mut random);
+            }
+        }
+        assert!(sender.stats().repairs > sender.stats().sources);
+        assert!(receiver.stats().recovered > 0);
+        let (fb_samples, fb_missing) = sender.feedback_missing_totals();
+        assert!(fb_samples > 0);
+        assert!(fb_missing > 0);
+    }
+    Ok(())
+}
+
+/// Under heavy FEC (`>= 1/2`), head-of-line retransmissions and idle tail
+/// probes must carry redundant copies even when `unconfirmed < 256` (as happens
+/// when inner TCP cwnd collapses during a stall).
+#[test]
+fn heavy_fec_protects_hol_blocker_and_tail_probes_under_low_unconfirmed() -> TestResult {
+    let cfg = Config {
+        repair_numerator: 2,
+        repair_denominator: 3,
+        window: 64,
+        flow_sources: 1024,
+        tail_micros: 80_000,
+        min_rto_micros: 50_000,
+        max_rto_micros: 1_000_000,
+        ..config()
+    };
+    let mut sender = Sender::new(cfg)?;
+    let mut body = Vec::new();
+    let payload = vec![0xAB; cfg.symbol_bytes() - FRAME_PREFIX];
+    // Send only 4 sources (`unconfirmed = 4 << 256`).
+    let mut seed = 1u64;
+    for _ in 0..4 {
+        assert!(sender.push_packet(1_000, &payload)?);
+        while sender.poll(1_000, seed, &mut body)? {
+            seed += 1;
+        }
+    }
+    assert_eq!(sender.unconfirmed(), 4);
+
+    // Feedback requests seq 0 (the HoL blocker, offset == 0) with missing=2.
+    let mut fb = vec![KIND_FEEDBACK];
+    fb.extend_from_slice(&0u32.to_be_bytes());
+    fb.extend_from_slice(&4u32.to_be_bytes());
+    fb.extend_from_slice(&2u16.to_be_bytes());
+    fb.push(1);
+    fb.extend_from_slice(&0u16.to_be_bytes());
+    sender.on_feedback(50_000, &fb)?;
+    assert_eq!(sender.feedback_missing_totals(), (1, 2));
+
+    // First HoL retransmit under heavy FEC must emit 2 copies (1 + extra_copies=1).
+    let mut retx_count = 0usize;
+    while sender.poll(50_000, seed, &mut body)? {
+        seed += 1;
+        assert_eq!(body[0], KIND_SOURCE);
+        retx_count += 1;
+    }
+    assert_eq!(retx_count, 2);
+
+    // Repeat HoL retransmit after RTO (~60.1 ms) and before probe_at (130 ms) must emit 3 copies.
+    sender.on_feedback(120_000, &fb)?;
+    assert_eq!(sender.feedback_missing_totals(), (2, 4));
+    let mut repeat_count = 0usize;
+    while sender.poll(120_000, seed, &mut body)? {
+        seed += 1;
+        assert_eq!(body[0], KIND_SOURCE);
+        repeat_count += 1;
+    }
+    assert_eq!(repeat_count, 3);
+
+    // Idle tail probe with `peer_missing = 2` and `2/3` FEC must emit 2 + ceil(4/3) = 4 repairs.
+    let probe_at = sender.deadline().ok_or("missing probe deadline")?;
+    let mut tail_repairs = 0usize;
+    while sender.poll(probe_at, seed, &mut body)? {
+        seed += 1;
+        assert_eq!(body[0], KIND_REPAIR);
+        tail_repairs += 1;
+    }
+    assert_eq!(tail_repairs, 4);
+    Ok(())
+}
+
+#[test]
+fn feedback_missing_count_must_fit_the_reported_range_and_coding_window() -> TestResult {
+    let cfg = Config {
+        window: 4,
+        repair_numerator: 0,
+        ..config()
+    };
+    let mut sender = Sender::new(cfg)?;
+    let mut out = Vec::new();
+    for n in 0..6 {
+        assert!(sender.push_packet(n, &[1; 16])?);
+        assert!(sender.poll(n, n + 1, &mut out)?);
+    }
+    let before = sender.observation();
+    for (base, missing) in [(6u32, 1u16), (4, 3), (0, 5)] {
+        let mut fb = vec![KIND_FEEDBACK];
+        fb.extend_from_slice(&base.to_be_bytes());
+        fb.extend_from_slice(&6u32.to_be_bytes());
+        fb.extend_from_slice(&missing.to_be_bytes());
+        fb.push(0);
+        assert_eq!(sender.on_feedback(100, &fb), Err(Error::Malformed));
+        assert_eq!(sender.observation(), before);
+        assert_eq!(sender.feedback_missing_totals(), (0, 0));
+    }
+    Ok(())
+}

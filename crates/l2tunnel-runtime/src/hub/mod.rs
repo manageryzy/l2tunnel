@@ -197,6 +197,12 @@ fn decode_udp_offer(init_payload: &[u8]) -> Option<Option<HubClientOffer>> {
 }
 
 fn merge_lane_metrics(primary: HubPeerMetrics, secondary: HubPeerMetrics) -> HubPeerMetrics {
+    // Report both fields from the busier Swift sender. Prefer primary on ties.
+    let fec = if secondary.swift_sources > primary.swift_sources {
+        &secondary
+    } else {
+        &primary
+    };
     HubPeerMetrics {
         tx_packets: primary.tx_packets.saturating_add(secondary.tx_packets),
         tx_bytes: primary.tx_bytes.saturating_add(secondary.tx_bytes),
@@ -236,8 +242,8 @@ fn merge_lane_metrics(primary: HubPeerMetrics, secondary: HubPeerMetrics) -> Hub
         swift_duplicates: primary
             .swift_duplicates
             .saturating_add(secondary.swift_duplicates),
-        fec_numerator: primary.fec_numerator,
-        fec_denominator: primary.fec_denominator,
+        fec_numerator: fec.fec_numerator,
+        fec_denominator: fec.fec_denominator,
         device_mtu: primary.device_mtu.max(secondary.device_mtu),
         path_mtu: primary.path_mtu.max(secondary.path_mtu),
         rate_budget_bps: primary.rate_budget_bps.max(secondary.rate_budget_bps),
