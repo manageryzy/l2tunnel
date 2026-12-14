@@ -312,7 +312,7 @@ def transfer(run, summary, client, peer, seconds):
     return row
 
 
-def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIRECTIONS):
+def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIRECTIONS, stepped=False):
     """Require each requested direction through the first missed rate or the final step."""
     check_deployment(doc, ready, client, peer)
     audit.require(0 < audit.integer(seconds, "seconds", 3600) and carriers and rates
@@ -341,11 +341,18 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIR
         index = pending.pop(key, None)
         audit.require(index is not None and rates[index] == row["offered_mbps"],
                       "unexpected rate, carrier or retry")
-        # A fixed-rate comparison has no advancement decision.
-        decision = summary.get("advance_eligible", row["met_rate"])
-        audit.require(decision is row["met_rate"] or (len(rates) == 1 and decision is None),
-                      "incorrect advancement decision")
-        if row["met_rate"] and index + 1 < len(rates):
+        if stepped:
+            # Fresh-session steps use a byte safety cutoff independent of goodput.
+            eligible = row["received_bytes"] * 4 >= row["target_bytes"] * 3
+            audit.require(summary.get("advance_eligible") is eligible, "incorrect step advancement decision")
+            row["advance_eligible"] = eligible
+        else:
+            eligible = row["met_rate"]
+            # A fixed-rate comparison has no advancement decision.
+            decision = summary.get("advance_eligible", eligible)
+            audit.require(decision is eligible or (len(rates) == 1 and decision is None),
+                          "incorrect advancement decision")
+        if eligible and index + 1 < len(rates):
             pending[key] = index + 1
         rows.append(row)
     audit.require(not pending, "missing scheduled transfers")
@@ -374,14 +381,14 @@ def verify_meter(doc, rows, seconds):
         data.update(meter_sha256=source["meter_sha256"], worker_sha256=source["worker_sha256"])
 
 
-def download_series(documents, ready, schedule, *, client, peer, rates, seconds, directions):
+def download_series(documents, ready, schedule, *, client, peer, seconds, directions, stepped=False):
     """Verify a sequence of fresh sessions on one sender clock and host baseline."""
     meters = set()
     baseline = None
     end = 0
-    for carrier, doc in zip(schedule, documents, strict=True):
-        row, = report(doc, ready, client=client, peer=peer, carriers=[carrier], rates=rates,
-                      seconds=seconds, directions=directions)
+    for (carrier, rate), doc in zip(schedule, documents, strict=True):
+        row, = report(doc, ready, client=client, peer=peer, carriers=[carrier], rates=[rate],
+                      seconds=seconds, directions=directions, stepped=stepped)
         current = doc["cleanup"]["baseline_sha256"], row.get("client_route")
         audit.require(baseline is None or current == baseline, "host baseline changed or service route changed")
         baseline = current
@@ -398,21 +405,74 @@ def download_series(documents, ready, schedule, *, client, peer, rates, seconds,
         yield row, doc, dict(sender_seconds=tx["sender_seconds"], drain_seconds=drain)
 
 
+def cyclic_downloads(carriers, rates, stopped):
+    """Rotate the first carrier at each rate, omitting only previously stopped carriers."""
+    for i, rate in enumerate(rates):
+        for j in range(len(carriers)):
+            carrier = carriers[(i + j) % len(carriers)]
+            if carrier not in stopped:
+                yield carrier, rate
+
+
+def fixed_profiles(series):
+    """Require the same negotiated profile and requested MSS on each repeat."""
+    profiles = {}
+    for row, doc, timing in series:
+        summary = doc["summary"][0]
+        profile = (summary["negotiated"], summary["requested_client_mss"])
+        audit.require(profiles.setdefault(row["carrier"], profile) == profile, "carrier profile changed")
+        yield row, doc, timing
+
+
+def receiver_timing(rx, row):
+    """Include the authenticated receiver's initial wait, using only its own clock."""
+    start, first, end = (audit.number(rx[key], key) for key in
+                         ("start_monotonic", "first_byte_monotonic", "eof_monotonic"))
+    audit.require(start <= first < end, "invalid receiver clock order")
+    audit.same_number(end - first, row["receiver_seconds"], "first byte to EOF")
+    bins = rx["receiver_bins_bytes"][1:row["full_receiver_seconds"]]
+    eligible = max(0, row["full_receiver_seconds"] - 1)
+    dips = eligible - sum(n * 16 >= row["offered_mbps"] * 1_000_000 for n in bins)
+    return dict(first_payload_ms=(first - start) * 1000, meter_seconds=end - start,
+                meter_mbps=row["received_bytes"] * 8e-6 / (end - start),
+                after_first_seconds=eligible, after_first_below_half_rate=dips)
+
+
+def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, directions):
+    """Check serial download steps. Stop a carrier below 75% byte completion."""
+    audit.require(len(carriers) >= 2 and len(set(carriers)) == len(carriers)
+                  and len(rates) >= 2 and len(carriers) * len(rates) <= audit.MAX_CASES
+                  and all(audit.integer(rate, "Mbps", 100_000) > 0 for rate in rates)
+                  and list(rates) == sorted(set(rates)) and list(directions) == ["download"],
+                  "expected distinct carriers, increasing rates and download only")
+    stopped = {}
+    rows = []
+    schedule = cyclic_downloads(carriers, rates, stopped)
+    series = download_series(documents, ready, schedule, client=client, peer=peer,
+                             seconds=seconds, directions=directions, stepped=True)
+    for row, doc, timing in fixed_profiles(series):
+        carrier = row["carrier"]
+        audit.require("pacing" in row and (carrier != "quic" or "server_download" in row),
+                      "missing pacing or QUIC observations")
+        rx = doc["runs"][0]["endpoints"][client]["meter"]
+        rows.append(dict(row, **timing, **receiver_timing(rx, row)))
+        if not row["advance_eligible"]:
+            stopped[carrier] = row["offered_mbps"]
+    return dict(client=client, peer=peer, rates=rates, planned_sender_seconds=seconds,
+                stopped_at_mbps=stopped, transfers=rows)
+
+
 def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
     """Check one cyclic rotation on a single route using the sender's clock."""
     n = len(carriers)
     audit.require(n >= 2 and n * n <= audit.MAX_CASES and len(set(carriers)) == n
                   and len(rates) == 1 and list(directions) == ["download"],
                   "rotation requires distinct carriers, one rate and download only")
-    profiles = {}
     rows = []
-    schedule = (carriers[(i + j) % n] for i in range(n) for j in range(n))
-    series = download_series(documents, ready, schedule, client=client, peer=peer, rates=rates,
+    schedule = cyclic_downloads(carriers, [rates[0]] * n, set())
+    series = download_series(documents, ready, schedule, client=client, peer=peer,
                              seconds=seconds, directions=directions)
-    for index, (row, doc, timing) in enumerate(series):
-        summary = doc["summary"][0]
-        profile = (summary["negotiated"], summary["requested_client_mss"])
-        audit.require(profiles.setdefault(row["carrier"], profile) == profile, "carrier profile changed")
+    for index, (row, _, timing) in enumerate(fixed_profiles(series)):
         i, j = divmod(index, n)
         rows.append(dict(row, round=i + 1, position=j + 1, **timing))
 
@@ -471,8 +531,8 @@ def mtu_pairs(documents, ready, *, client, peer, carriers, rates, seconds, direc
                   and mtus[0] < mtus[1], "expected unique carriers, one download rate and two increasing MTUs")
     schedule = [(c, m) for c in carriers for m in mtus]
     schedule += schedule[::-1]
-    series = download_series(documents, ready, (c for c, _ in schedule), client=client, peer=peer,
-                             rates=rates, seconds=seconds, directions=directions)
+    series = download_series(documents, ready, ((c, rates[0]) for c, _ in schedule),
+                             client=client, peer=peer, seconds=seconds, directions=directions)
     profiles = {}
     route_mtus = None
     rows = []
@@ -504,6 +564,8 @@ def main(argv=None):
                       help="Direct downloads at each MTU per carrier, then repeat in reverse order")
     mode.add_argument("--rotation", action="store_true",
                       help="One download receipt per leg in order, rotating the first carrier each round")
+    mode.add_argument("--rate-steps", action="store_true",
+                      help="Rotate carriers at each download rate, stopping each below 75%% of target bytes")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
     parser.add_argument("--client", required=True)
     parser.add_argument("--peer", required=True)
@@ -519,14 +581,16 @@ def main(argv=None):
         ready = inputs.json(args.pop("ready"))
         mtus = args.pop("mtu_pairs")
         rotate = args.pop("rotation")
-        if mtus:
+        if args.pop("rate_steps"):
+            rows = rate_steps((inputs.json(path) for path in paths), ready, **args)
+        elif mtus:
             audit.require(len(paths) == 4 * len(args["carriers"]), "expected two MTU pairs per carrier")
             rows = mtu_pairs((inputs.json(path) for path in paths), ready, mtus=mtus, **args)
         elif rotate:
             audit.require(len(paths) == len(args["carriers"]) ** 2, "expected one complete rotation")
             rows = rotation((inputs.json(path) for path in paths), ready, **args)
         else:
-            audit.require(len(paths) == 1, "multiple receipts require --rotation or --mtu-pairs")
+            audit.require(len(paths) == 1, "multiple receipts require --rotation, --rate-steps or --mtu-pairs")
             rows = report(inputs.json(paths[0]), ready, **args)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         parser.error(f"invalid WAN evidence: {exc}")

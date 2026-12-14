@@ -600,12 +600,35 @@ to distinguish brief dips from sustained low delivery. They cannot
 identify a network policy or measure packet loss.
 A verified partial transfer has a measured rate but cannot pass a step.
 `met_rate` requires full delivery
-at 90% or more of the offered rate. Each direction on each carrier
+at 90% or more of the offered rate. In a single receipt with
+multiple rates, each direction on each carrier
 advances independently until the first miss or the end of the list.
 A successful command means the evidence matches the schedule.
 Inspect the individual results to see which targets were met.
 An unverified result, inconsistent total or missing scheduled leg
 causes the command to fail.
+
+### Checking fresh sessions at higher rates
+
+Use `--rate-steps` for a download series with one receipt per
+session and at least two increasing offers. The first carrier moves
+one position forward at each step. With `--carriers tcp quic https`
+and `--rates 10 20 40`, the orders are TCP/TLS, QUIC, HTTPS at 10,
+then QUIC, HTTPS, TCP/TLS at 20, then HTTPS, TCP/TLS, QUIC at 40.
+Supply the receipts in execution order. Omit later sessions for a
+carrier only after a verified transfer delivered strictly less than
+75% of that session's target bytes. A missing observation or failed
+setup cannot justify a skip.
+
+The byte cutoff controls `advance_eligible`. A full but slow transfer
+can advance even if `met_rate` is false. The report checks both
+decisions separately, requires consistent pacing and carrier settings,
+and checks QUIC observations across the transfer. The sender clock
+establishes session order. On the receiver's own clock,
+`first_payload_ms` measures the initial wait after meter authentication.
+`meter_mbps` includes that wait through EOF. For delivery after
+startup, compare `after_first_below_half_rate` to `after_first_seconds`.
+Both exclude the first second and any partial final second.
 
 ### Reading an isolated TUN result
 

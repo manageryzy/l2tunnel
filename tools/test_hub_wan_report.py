@@ -91,21 +91,22 @@ def compare(docs, **changes):
     return wan.rotation(iter(docs), READY, **(options | changes))
 
 
-def paced_download():
-    run = leg("download", 1)
+def paced_download(rate=1, count=None):
+    run = leg("download", rate, count=count)
     tx = run["endpoints"]["b"]["meter"]
-    tx.update(send_calls=31, pacing=dict(schedule="remainder_first", helper_sha256=HASH,
-                                        block_bytes=4096, first_request_bytes=2120,
-                                        last_send_start_seconds=0.97))
-    args = dict(client="a", peer="b", carriers=["quic"], rates=[1], seconds=1, directions=["download"])
+    tx.update(send_calls=(tx["target"] + 4095) // 4096,
+              pacing=dict(schedule="remainder_first", helper_sha256=HASH, block_bytes=4096,
+                          first_request_bytes=tx["target"] % 4096 or 4096,
+                          last_send_start_seconds=1 - 0.03 / rate))
+    args = dict(client="a", peer="b", carriers=["quic"], rates=[rate], seconds=1, directions=["download"])
     source = dict(helper_embedded_verbatim=True, schedule="remainder_first", block_bytes=4096,
                   window_seconds=1, helper_sha256=HASH, meter_sha256="b" * 64, worker_sha256="c" * 64)
     doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
     return doc, args
 
 
-def isolated_download():
-    doc, args = paced_download()
+def isolated_download(rate=1, count=None):
+    doc, args = paced_download(rate, count)
     run, = doc["runs"]
     baseline = {"a": HASH, "b": HASH}
     cleanup = dict.fromkeys(wan.OWNED_CLEANUP, True)
@@ -130,6 +131,86 @@ def isolated_download():
     run["summary"].update(isolation_verified=True, pacing_verified=True, routes_before=route,
                           pacing=run["endpoints"]["b"]["meter"]["pacing"])
     return doc, args
+
+
+def stepped_downloads(first_count=None):
+    docs = []
+    for i, (carrier, rate) in enumerate([("tcp", 1), ("https", 1), ("https", 2), ("tcp", 2)]):
+        doc, args = isolated_download(rate, first_count if i == 0 else None)
+        run, = doc["runs"]
+        ep = run["endpoints"]
+        ep["a"]["info"]["carrier"] = carrier
+        ep["a"]["info"]["negotiated"]["mode"] = "Direct"
+        run["summary"]["advance_eligible"] = i > 0 or first_count is None or first_count >= 93_750
+        run["summary"].update(active_carrier=carrier, requested_client_mss=1400, drain_seconds=0.25)
+        ep["b"]["meter"].update(start_monotonic=i * 2, drain_seconds=0.25)
+        ep["a"]["meter"].update(start_monotonic=10, first_byte_monotonic=10.25, eof_monotonic=11.25)
+        docs.append(doc)
+    return docs, dict(args, carriers=["tcp", "https"], rates=[1, 2])
+
+
+class HubWanStepTests(unittest.TestCase):
+    def test_full_but_slow_may_advance_without_meeting_rate(self):
+        docs, args = stepped_downloads()
+        run = docs[0]["runs"][0]
+        run["endpoints"]["a"]["meter"].update(receiver_seconds=2, receiver_mbps=0.5, eof_monotonic=12.25)
+        run["summary"].update(receiver_seconds=2, receiver_mbps=0.5)
+        first = wan.rate_steps(iter(docs), READY, **args)["transfers"][0]
+        self.assertTrue(first["advance_eligible"])
+        self.assertFalse(first["met_rate"])
+        for decision in (False, None, 1):
+            run["summary"]["advance_eligible"] = decision
+            with self.assertRaisesRegex(ValueError, "advancement"):
+                wan.rate_steps(iter(docs), READY, **args)
+
+    def test_exact_threshold_continues_and_one_byte_less_stops_only_that_carrier(self):
+        docs, args = stepped_downloads(93_750)
+        result = wan.rate_steps(iter(docs), READY, **args)
+        self.assertEqual(result["stopped_at_mbps"], {})
+        first = result["transfers"][0]
+        self.assertFalse(first["met_rate"])
+        self.assertEqual(first["first_payload_ms"], 250)
+        self.assertAlmostEqual(first["meter_mbps"], 0.6)
+        docs, args = stepped_downloads(93_749)
+        result = wan.rate_steps(iter(docs[:-1]), READY, **args)
+        self.assertEqual(result["stopped_at_mbps"], {"tcp": 1})
+        self.assertEqual([r["carrier"] for r in result["transfers"]], ["tcp", "https", "https"])
+        with self.assertRaises(ValueError):
+            wan.rate_steps(iter(docs), READY, **args)
+
+    def test_reject_missing_reordered_retried_or_misconfigured_steps(self):
+        docs, args = stepped_downloads()
+        for invalid in (docs[:-1], docs[:2] + docs[2:][::-1], docs[:2] + docs[:2]):
+            with self.assertRaises(ValueError):
+                wan.rate_steps(iter(invalid), READY, **args)
+        for changes in (dict(rates=[1, 1]), dict(rates=[2, 1]), dict(directions=["upload"])):
+            with self.assertRaises(ValueError):
+                wan.rate_steps(iter(docs), READY, **(args | changes))
+        docs[-1]["summary"][0]["requested_client_mss"] = 1300
+        with self.assertRaisesRegex(ValueError, "carrier profile"):
+            wan.rate_steps(iter(docs), READY, **args)
+
+    def test_reject_receiver_clock_mismatch_and_missing_quic_samples(self):
+        for field, value in (("start_monotonic", 10.5), ("eof_monotonic", 11.5)):
+            docs, args = stepped_downloads()
+            docs[0]["runs"][0]["endpoints"]["a"]["meter"][field] = value
+            with self.assertRaises(ValueError):
+                wan.rate_steps(iter(docs), READY, **args)
+        docs, args = stepped_downloads()
+        args["carriers"][0] = "quic"
+        docs[0]["summary"][0]["active_carrier"] = "quic"
+        docs[0]["runs"][0]["endpoints"]["a"]["info"]["carrier"] = "quic"
+        with self.assertRaisesRegex(ValueError, "QUIC observations"):
+            wan.rate_steps(iter(docs), READY, **args)
+
+    def test_dips_exclude_first_and_partial_seconds_and_include_silent_tail(self):
+        rx = dict(start_monotonic=0, first_byte_monotonic=1, eof_monotonic=5.5,
+                  receiver_bins_bytes=[10, 62_500, 62_499])
+        row = dict(offered_mbps=1, received_bytes=125_009, receiver_seconds=4.5, full_receiver_seconds=4)
+        timing = wan.receiver_timing(rx, row)
+        self.assertEqual((timing["after_first_seconds"], timing["after_first_below_half_rate"]), (3, 2))
+        rx["receiver_bins_bytes"] = [10, 62_500, 62_499, 0, 1]
+        self.assertEqual(wan.receiver_timing(rx, row)["after_first_below_half_rate"], 2)
 
 
 class HubWanIsolationTests(unittest.TestCase):

@@ -7031,3 +7031,166 @@ passed. The UDP echo test emitted socket resource warnings.
 See `wan-owned-tun/owned-check.log` and `wan-owned-rotation/tests.log`.
 Only the offline reporter, tests and documentation changed in the
 workspace. The isolated adapter remains a private test build.
+
+#### JP2 to Linux build host at higher rates, 2026-12-14
+
+**FIX-07, serial rate steps.** Used the [same private diagnostic
+binaries and Linux service route](#linux-build-host-and-jp2-route-2026-12-14).
+The route lookup still selected Mihomo at MTU 1500. Both end hosts
+matched their earlier baselines. The carrier profiles, owner observer,
+remainder-first pacing helper, 12-second sender window and 16-second
+drain limit matched the 5 Mbps runs. The controller changed the rate
+and target guards, worker hash pin and schedule. It verified full
+writes, short writes and a late final request offline at each rate.
+
+Each step used a new Hub session for each eligible carrier. After a
+verified download below 75% of target bytes, the controller omitted
+that carrier from higher rates. An incomplete transfer can still
+confirm every byte the sender actually wrote. For a speed pass the
+receiver needs the full target and at least 90% of the offered rate
+between first payload and EOF. Meter Mbps also includes the wait for
+first payload after authentication. Dips count complete seconds below
+half the offer after the first full second.
+
+| Leg | Carrier | Offered Mbps | Received / target bytes | Receiver Mbps | Meter Mbps | Drain ms | Dips / seconds | Speed pass |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | TCP/TLS | 10 | 15,000,000 / 15,000,000 | 9.99 | 9.73 | 323 | 2/11 | Yes |
+| 2 | QUIC | 10 | 15,000,000 / 15,000,000 | 8.67 | 8.47 | 2,165 | 2/12 | No |
+| 3 | HTTPS | 10 | 15,000,000 / 15,000,000 | 10.03 | 9.74 | 292 | 1/10 | Yes |
+| 4 | QUIC | 20 | 14,074,752 / 30,000,000 | 8.33 | 8.13 | 1,844 | 8/12 | No |
+| 5 | HTTPS | 20 | 30,000,000 / 30,000,000 | 17.66 | 17.26 | 1,912 | 4/12 | No |
+| 6 | TCP/TLS | 20 | 13,411,200 / 30,000,000 | 7.49 | 7.32 | 2,649 | 10/13 | No |
+| 7 | HTTPS | 40 | 60,000,000 / 60,000,000 | 36.06 | 35.03 | 1,657 | 2/12 | Yes |
+
+All seven downloads matched their authenticated receipts. The sender
+and receiver totals were 162,485,952 bytes. For legs 4 and 6, the
+sender ran out of time with 46.92% and 44.70% of the planned bytes
+written, respectively. Both reached EOF with every written byte.
+Slots 8 and 9 record the two 40 Mbps skips, with zero application
+bytes, no deployment and the last verified cleanup. No Hub deadline
+events or TUN drops were observed. Independent checks of the host's
+routing tables, rules, links, qdiscs and namespaces matched the
+starting state after the campaign.
+
+**Interpreting the short runs.** HTTPS at 40 Mbps passed by a small
+margin. Its first three complete receiver seconds delivered 0.80,
+3.17 and 12.96 Mbps before later bursts caught up. The sender had
+up to 13.21 MB unsent on its inner TCP socket at sample times.
+The 20 Mbps TCP/TLS transfer, despite a slower average, reported
+zero retransmissions at both outer sockets. None of the five JP2
+outer TCP samples at transfer end reported retries. On the client
+the two higher HTTPS runs recorded two and one retransmissions.
+There was one inner TCP retransmission on the 20 Mbps HTTPS leg.
+
+QUIC at 10 and 20 Mbps respectively recorded 109 and 108 observer
+samples without errors. Quinn reported 1,022/26,098 and 547/25,262
+packets lost (3.92% and 2.17%). Swift sent 286 and 55 retransmits,
+with 7,056 and 3,824 repairs. Server UDP payload cost was 1.75 and
+1.48 bytes per application byte. No sampled UDP socket drops or
+JP2 peer transmit drops appeared. Inner TCP RTT peaked at 2.65 and
+1.18 seconds during the active sender windows. Lower reported
+packet loss alone did not predict higher delivered throughput.
+
+Aggregate CPU busy time on the shared build host ranged from 33% to
+60% per transfer while low-priority workspace validation was active.
+The earlier 5 Mbps campaign measured 12–29%. There was one session
+per tested combination. Rate, timing, host load and the existing
+Mihomo path can all affect the comparison. The two skipped slots
+supply no capacity measurement. These results do not establish
+transport-specific shaping, filtering or a stable carrier preference.
+
+**Offline verification.** The [step reader](modules/multi-client-hub.md#checking-fresh-sessions-at-higher-rates)
+recomputes the advancement decisions and checks only the measured
+sessions. The independent script also checks both skip files against
+their source transfers, the final controller totals, observer identity
+and host state. Run in Bash with the local receipts and binaries.
+
+```bash
+c=work/common-hub-migration-20261214/wan-owned-steps
+python3 -B tools/hub_wan_report.py "$c"/leg-{1..7}/results.json --rate-steps \
+  --ready "$c/ready.json" --client ubuntu-dev --peer JP2 \
+  --carriers tcp quic https --rates 10 20 40 --seconds 12 --directions download
+python3 -B "$c/analyze.py"
+```
+
+The 39 WAN reporter tests passed. Twelve altered copies of the
+measured series failed as expected, including a route change
+consistent within one session, an incorrect advancement decision,
+missing observations and an extra skip supplied as a transfer.
+The original 5 Mbps build-host rotation, 80 Mbps HK rotation and
+95 Mbps HK MTU comparison produced byte-identical reports.
+`python3 tools/check.py` passed locally with 3,329 Rust tests
+passed and six ignored, 775 Python tests including five skips, and
+1,895 simulator tests plus two subtests passed. The UDP echo test
+again issued socket resource warnings. The changes cover the offline
+reporter, tests and documentation. See `wan-owned-steps/check.log`,
+`negative.txt`, `verified.txt`, `details.json` and `evidence.sha256`.
+
+#### Matched JP2 build-host downloads at 15 Mbps, 2026-12-14
+
+**FIX-07, fixed-rate comparison.** The [higher-rate steps](#jp2-to-linux-build-host-at-higher-rates-2026-12-14)
+had a single session per combination. To measure variation between
+sessions, repeated the original 5 Mbps carrier order at 15 Mbps.
+Each carrier ran once in every position across three rounds. Each
+new 12-second session targeted 22,500,000 bytes, regardless of the
+previous outcome. The same build, observer, route, profiles, pacing
+and drain limit were verified. The meter and worker guards changed
+to accept the new fixed target. Build-host CPU busy time was 13–16%
+during these transfers. The local test suite overlapped part of the run.
+
+The receiver rate starts with the first application byte. The meter
+rate includes the initial wait from the end of authentication. The
+first three seconds are measured from first payload. Each dip is
+a full second below 7.5 Mbps. The two dip columns report counts
+over eligible full seconds, first excluding one second per transfer,
+then excluding three to examine the startup effect.
+
+| Carrier | Receiver Mbps by round | Full targets | Median meter Mbps | Median first wait ms | Median first 3 s Mbps | Dips after first second | Dips after third second |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TCP/TLS | 15.08, 14.72, 15.01 | 3/3 | 14.39 | 330 | 2.14 | 6/31 | 0/25 |
+| QUIC | 15.05, 15.02, 15.01 | 3/3 | 14.63 | 313 | 15.05 | 2/30 | 1/24 |
+| HTTPS | 14.59, 14.82, 6.37 | 2/3 | 14.21 | 347 | 2.14 | 12/37 | 6/31 |
+
+All six Direct sessions started below half rate for three consecutive
+seconds. The median over seconds 4–6 rose to 23.40 Mbps for TCP/TLS
+and 22.55 for HTTPS as buffered bytes arrived. All six later HTTPS
+dips came from the third round. That session wrote 13,460,128 bytes
+by the deadline and took 5.24 seconds to drain. Both sockets reported
+zero outer TCP retries, as did the other five Direct sessions.
+No inner TCP retries, Hub deadline events or TUN drops appeared.
+
+QUIC had the highest median meter rate and the smallest spread of
+receiver rates. Its three opening intervals averaged 15.21, 15.05
+and 8.86 Mbps respectively. The 283 valid JP2 observations showed
+no observer errors or sampled kernel socket drops. Quinn reported
+3,435 packets lost out of 106,012 sent (3.24%). Swift sent 296
+retransmits and 18,360 repairs. UDP payload cost ranged from 1.43
+to 1.53 bytes per application byte, including control traffic.
+
+The 193,460,128 received bytes matched both the authenticated sender
+totals and the terminal record. All nine sessions verified cleanup.
+Host network snapshots matched before and after the run. Across the
+two new campaigns, 16 measured downloads delivered 355,946,080
+bytes. The two skipped slots are excluded.
+
+This rotation demonstrates that QUIC can exceed the 8–9 Mbps seen
+in the earlier steps. It also shows TCP/TLS catching up after slow
+starts and HTTPS varying considerably between sessions. Three short
+trials per carrier on an existing Mihomo path leave maximum rates,
+long-duration behavior and the causes of variation open. Repeat
+matched longer transfers while sampling queues and host scheduling
+before changing defaults. No upload or new JP2–HK run is included.
+
+**Reproduction.** In Bash, with the local diagnostics and receipts,
+run the following from the repository root.
+
+```bash
+c=work/common-hub-migration-20261214/wan-owned-15
+sha256sum --quiet -c "$c/evidence.sha256"
+python3 -B tools/hub_wan_report.py "$c"/leg-{1..9}/results.json --rotation \
+  --ready "$c/ready.json" --client ubuntu-dev --peer JP2 \
+  --carriers tcp quic https --rates 15 --seconds 12 --directions download
+python3 -B "$c/analyze.py"
+python3 -B "$c/startup.py"
+python3 -B "$c/table.py"
+```
