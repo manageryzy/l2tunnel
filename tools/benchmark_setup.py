@@ -24,6 +24,17 @@ def record_failure(row: dict, phase: str):
         row["ok"] = False
 
 
+def measure_direction(row: dict, trial: stream.Trial, direction: str, port: int, duration: float) -> float:
+    """Retain endpoint observations even when the transfer cannot publish a rate."""
+    try:
+        sample = trial.measure(direction, port, duration)
+    except stream.TransferError as exc:
+        row["failed_transfer"] = {"direction": direction, "observations": exc.observations}
+        raise
+    row[direction] = sample
+    return sample["mbps"]
+
+
 def run(*args: str) -> None:
     # Never copy stdout from key generation into a receipt.
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, timeout=30)

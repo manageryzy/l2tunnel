@@ -13,6 +13,7 @@ Never modifies host routes, interfaces, sysctls, or firewalls.
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import math
 import os
@@ -85,24 +86,25 @@ def run_cell(
             )
         else:
             raise ValueError(f"unsupported topology {kind}")
-        trial.start(SRV_NS, srv_args, tmp / "srv.log")
-        time.sleep(0.35)
-        trial.start(CLI_NS, cli_args, tmp / "cli.log")
+        trial.start_pair(tmp, srv_args, cli_args, delay=0.35)
         with setup.record_failure(result, "measurement"):
             result["avg_ping_ms"] = PAIR.ping(wait=20, interval=0.15)
+            misses = []
             for direction, key, port, rate in (
                 ("download", "dl", 29101, dl_mbit), ("upload", "ul", 29102, ul_mbit),
             ):
                 if direction == "upload":
                     time.sleep(0.3)
-                sample = trial.measure(direction, port, duration_secs)
-                result[direction] = sample
-                result[key + "_mbps"] = sample["mbps"]
-                result[key + "_pct"] = round(100.0 * sample["mbps"] / rate, 1)
-            dl, ul = result["dl_mbps"], result["ul_mbps"]
-            result["ok"] = dl >= dl_mbit * 0.5 and ul >= ul_mbit * 0.5
-            if not result["ok"]:
-                result["error"] = f"below 50% target (DL={dl:.2f}/{dl_mbit*0.5:.1f}, UL={ul:.2f}/{ul_mbit*0.5:.1f})"
+                result[key + "_mbps"] = setup.measure_direction(result, trial, direction, port, duration_secs)
+                sample = result[direction]
+                # Bytes * 8000 / nanoseconds is Mbit/s. Round only for display.
+                share = Fraction(sample["bytes"] * 8000, sample["elapsed_ns"]) / Fraction(str(rate))
+                result[key + "_pct"] = float(round(100 * share, 1))
+                if share < 0.5:
+                    misses.append(direction)
+            result["ok"] = not misses
+            if misses:
+                result["error"] = "below 50% target on " + " and ".join(misses)
     return result
 
 

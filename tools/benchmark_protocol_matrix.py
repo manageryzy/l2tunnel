@@ -232,9 +232,7 @@ def run_cell(
         time.sleep(0.2)
 
     env = dict(os.environ, L2TUNNEL_TRACE_FAILURE="1")
-    trial.start(PAIR.server, srv_args, cdir / "srv.log", env=env)
-    time.sleep(0.35)
-    trial.start(PAIR.client, cli_args, cdir / "cli.log", env=env)
+    trial.start_pair(cdir, srv_args, cli_args, delay=0.35, env=env)
 
     result = {}
     with setup.record_failure(result, "measurement"):

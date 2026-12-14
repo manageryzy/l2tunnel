@@ -3321,3 +3321,104 @@ includes `red.log`, `repeat.log`, `clean.log`, the old and new probe logs,
 `check.log`, hashes, the four lab scripts, receipts and verified reports
 for `stalls`, `single`, `matched` and `offset`. No platform or release
 qualification is implied.
+
+#### TCP stream timing and rate thresholds, 2026-12-14
+
+**FIX-07, phases 1 and 4.** The Common and Hub speed tools now use
+[one daemon startup sequence](../tools/benchmark_stream.py) with the
+existing per-lab delays, namespaces and tracing options. Hub and the
+100/10 matrix share [per-direction recording](../tools/benchmark_setup.py).
+Single-stream receipts now retain endpoint ports, counts and clock
+readings like the four-stream Common runs. A failed worker transfer
+with endpoint results keeps those observations under `failed_transfer`
+without publishing a rate for the failed direction.
+
+Worker timestamps use the same Linux monotonic clock. Each sender must
+run for the requested duration. Requested send windows must overlap
+even if a blocked write or shutdown returns late. First receive cannot
+precede the sender and EOF cannot precede the scheduled end. EOF can
+precede the return from shutdown. Goodput still uses the interval from
+the first received byte through the last EOF across all flows.
+
+The [asymmetric matrix](../tools/benchmark_100_10_single_stream.py)
+compares the ratio of delivered bytes to elapsed nanoseconds against
+the exact 50% floor before rounding. At one second, 6,249,999 and
+624,999 bytes display as 50.00 and 5.00 Mbit/s. Both were incorrectly
+accepted. The [tests](../tools/test_benchmark_stream.py) reject both and
+accept the exact boundaries. Recomputing 68 transfers from the prior
+two full asymmetric runs changed no historical decisions.
+
+**Local Linux measurements.** The daemon and CLI were unchanged
+(`57228582313f` and `390f168fd20a`). Private namespace runs used
+fresh outputs. We independently checked per-port totals, send windows,
+receiver intervals, CLI download reports, seeded process identities
+and CPU counter arithmetic.
+
+- `python3 tools/benchmark_protocol_matrix.py --output <directory>`
+  passed 13/13 including all five oversized cases and outer captures.
+- `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output <file>`
+  passed 16/16. That suite checks positive delivery in both directions.
+- `python3 tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248 --output <file>`
+  completed all 34 transfers and passed 10/17. The misses were Hub
+  L3 TLS-like, OpenVPN-like, QUIC and TCP, and Common QUIC-like,
+  OpenVPN-like and QUIC. Hub OpenVPN-like downloaded at 27.39 Mbit/s
+  with 6.37 seconds between sender shutdown and receiver EOF. The
+  same bytes over the sender interval give 54.74 Mbit/s. Common QUIC
+  measured 46.21 at the receiver and 48.94 over the sender interval,
+  so removing the drain alone would still leave it below 50.
+
+Repeating the seven misses twice at the same settings passed 11/14.
+Hub TCP upload, Common OpenVPN-like download and Common QUIC
+download each missed once. The filters also selected two Hub QUIC-like
+controls, which passed. We separately alternated the old, updated,
+updated and old tools on CPUs 132–143. Both updated runs of Hub
+TLS-like and Common QUIC-like passed. The older tools showed one
+ping setup timeout and a 6.01 Mbit/s Common QUIC-like download.
+These short repeats do not isolate a tool effect or replace the full
+matrix result. All private and host namespace checks were empty.
+
+**Duration comparison.** The same daemons ran short and 12-second
+trials at seeds 31248, 48761, 91507 and 153863 with the starting order
+alternated. The scheduled delay was 35 ms each way with 10% loss.
+The Common filter `p2p-l3-quic` also selects QUIC-like. QUIC passed
+2/8, QUIC-like 6/8. One short QUIC run timed out at ping setup.
+Another timed out during upload after sending 3,638,856 and receiving
+2,465,944 bytes. Both rows were retained without an upload rate.
+Across available QUIC downloads the short and long medians were 40.09
+and 38.36 Mbit/s. At seed 31248 the long transfer measured 42.66 at
+the receiver and 43.76 over the sender interval. Longer runs do not
+consistently recover the floor. The separate uncapped Hub QUIC v2 WAN
+case passed 8/8, with four- and twelve-second download medians of
+44.34 and 45.29 Mbit/s.
+
+**Hub queue sensitivity.** The unshaped Hub lab uses a 1,000-packet
+netem queue. In a temporary copy we changed only its limit and the
+corresponding readback requirement to 8,192. The first temporary copy
+lacked the CPU helper and was discarded from comparison. The second
+used identical verified binaries, four-second runs on CPUs 156–167,
+`--filter l3-quic-v2-70ms-10pct`, the four seeds above plus 41577
+and 7318, alternating which size ran first.
+
+Five of six pairs completed both setups. In those five, median download
+rose from 33.81 to 194.21 Mbit/s. Median server qdisc drop share fell
+from 29.57% to 9.97% and median time from sender shutdown to receiver
+EOF fell from 605 to 114 ms. Drop share is the change in drops divided
+by the combined change in packets and drops, from the seeded snapshots.
+This includes all traffic on the interface. The counts do not distinguish
+random loss from a full queue. The sixth standard run timed out at
+ping setup. Repeating that pair alone reversed the throughput result
+(60.53 versus 36.14 Mbit/s), while the drop share still fell from
+38.01% to 10.08%. Upload changes also varied. Keep lab defaults
+unchanged and report queue size when comparing results. The separate
+rate-limited 100/10 lab already uses a 40,000-packet queue.
+
+**Scope.** Other checks and labs ran on this shared Linux host.
+`python3 tools/check.py` passed 3,304 Rust tests (six ignored), 693
+Python unit tests (five skipped) and 1,895 simulator tests plus two
+subtests. A clean archive of `739a42d` plus only the tooling patch
+passed 42 focused tests and 12 repeats of the one- and four-stream
+loopback tests in both directions. No runtime, release or device
+qualification changed. Local evidence in
+`work/common-hub-migration-20261214/stream-intervals/` includes
+`red.log`, `check.log`, `historic.txt`, `verify.py`, `additional.py`,
+`queue-pairs/edits.diff`, input hashes and the individual receipts.

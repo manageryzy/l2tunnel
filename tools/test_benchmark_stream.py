@@ -81,6 +81,67 @@ class StreamTest(unittest.TestCase):
             with self.subTest(sent=sent, count=count, elapsed=elapsed), self.assertRaises(ValueError):
                 meter.verify_transfer(sent, {"bytes": count, "elapsed_ns": elapsed})
 
+    def test_transfer_requires_full_sender_duration_and_concurrent_streams(self):
+        def flow(port, start, end):
+            return dict(port=port, start_ns=start, end_ns=end, bytes=125000)
+
+        for name, sent, received in (
+            ("short sender", [flow(101, 1, 1_000_000_000)], [flow(101, 2, 1_500_000_000)]),
+            ("serial with slow shutdown", [flow(101, 1, 1_200_000_001), flow(102, 1_000_000_001, 2_000_000_001)],
+             [flow(101, 2, 1_000_000_002), flow(102, 1_000_000_002, 2_000_000_002)]),
+            ("receive before send", [flow(101, 2, 1_000_000_002)], [flow(101, 1, 1_000_000_003)]),
+            ("early EOF", [flow(101, 1, 1_000_000_001)], [flow(101, 2, 1_000_000_000)]),
+        ):
+            def command(ns, *args):
+                script = "print('ready', flush=True);" if ns == "server" else ""
+                script += f"print({json.dumps(received if ns == 'server' else sent)!r})"
+                return [sys.executable, "-c", script]
+
+            with self.subTest(name=name), patch.object(meter, "ns_cmd", side_effect=command):
+                with self.assertRaises(meter.TransferError) as rejected:
+                    PAIR.measure("upload", 29101, 1, streams=len(sent))
+                self.assertEqual(rejected.exception.observations, {"sender": sent, "receiver": received})
+
+    def test_asymmetric_threshold_uses_exact_byte_and_time_counts(self):
+        def sample(count):
+            return meter.verify_transfer(count, {"bytes": count, "elapsed_ns": 1_000_000_000})
+
+        for dl, ul, passed in ((6250000, 625000, True), (6249999, 625000, False), (6250000, 624999, False)):
+            with self.subTest(dl=dl, ul=ul), patch.object(meter.Pair, "network") as network, \
+                    patch.object(meter.time, "sleep"), patch.object(meter.Pair, "ping", return_value=8), \
+                    patch.object(limited.setup, "hub_commands", return_value=([], [])):
+                trial = network.return_value.__enter__.return_value
+                trial.measure.side_effect = [sample(dl), sample(ul)]
+                row = limited.run_cell(name="exact", kind="hub", layer="tun", carrier="quic", engine="legacy",
+                                       fec="off", duration_secs=1, dl_mbit=100, ul_mbit=10,
+                                       loss_pct=10, one_way_delay_ms=35)
+                self.assertEqual((row["dl_mbps"], row["ul_mbps"]), (50.0, 5.0))
+                self.assertEqual(row["ok"], passed)
+                if not passed:
+                    self.assertIn("below 50% target", row["error"])
+
+    def test_single_stream_failure_preserves_direction_and_both_observations(self):
+        failure = meter.TransferError("partial flow", [{"bytes": 300}], [{"bytes": 250}])
+        for module, direction in ((hub, "upload"), (limited, "download")):
+            with self.subTest(module=module), patch.object(meter.Pair, "network") as network, \
+                    patch.object(meter.time, "sleep"), patch.object(meter.Pair, "ping", return_value=8), \
+                    patch.object(module.setup, "hub_commands", return_value=([], [])):
+                trial = network.return_value.__enter__.return_value
+                trial.measure.side_effect = failure
+                options = dict(device_mtu=1500) if module == hub else dict(kind="hub", dl_mbit=100, ul_mbit=10)
+                row = module.run_cell(name="reset", layer="tun", carrier="quic", engine="legacy", fec="off",
+                                      duration_secs=1, loss_pct=10, one_way_delay_ms=35, **options)
+                self.assertFalse(row["ok"])
+                self.assertNotIn(direction, row)
+                self.assertEqual(row.get("failed_transfer"),
+                                 {"direction": direction, "observations": failure.observations})
+
+    def test_receiver_can_observe_eof_before_shutdown_returns(self):
+        sent = [dict(port=19001, start_ns=10, end_ns=1_010_000_010, bytes=100)]
+        received = [dict(port=19001, start_ns=50010, end_ns=1_000_000_010, bytes=100)]
+        sample = meter.verify_streams(sent, received, 1, 1)
+        self.assertEqual(sample["elapsed_ns"], 999_950_000)
+
     def test_loopback_both_directions(self):
         with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
             for direction in ("upload", "download"):
@@ -89,6 +150,11 @@ class StreamTest(unittest.TestCase):
                 sample = PAIR.measure(direction, port, 0.05)
                 self.assertGreater(sample["mbps"], 0)
                 self.assertGreaterEqual(sample["bytes"], 65536)
+                self.assertIn("observations", sample)
+                sent, = sample["observations"]["sender"]
+                received, = sample["observations"]["receiver"]
+                self.assertGreaterEqual(sent["end_ns"] - sent["start_ns"], 50_000_000)
+                self.assertEqual(received["end_ns"] - received["start_ns"], sample["elapsed_ns"])
 
     def test_four_stream_loopback_records_each_connection_in_both_directions(self):
         with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
@@ -106,15 +172,15 @@ class StreamTest(unittest.TestCase):
                                  max(r["end_ns"] for r in received) - min(r["start_ns"] for r in received))
 
     def test_reordered_connections_match_individually_and_partial_evidence_survives(self):
-        sent = [{"port": 19000+i, "bytes": 100+i, "start_ns": 42, "end_ns": 101} for i in range(4)]
+        sent = [{"port": 19000+i, "bytes": 100+i, "start_ns": 42, "end_ns": 1_000_000_042} for i in range(4)]
         received = list(reversed(sent))
-        self.assertEqual(meter.verify_streams(sent, received, 4)["bytes"], 406)
+        self.assertEqual(meter.verify_streams(sent, received, 4, 1)["bytes"], 406)
         for bad in (sent[:-1], sent[:-1] + [sent[0]], sent[1:] + [sent[0] | {"port": 99}],
                     [sent[0] | {"bytes": 101}, sent[1] | {"bytes": 100}, *sent[2:]],
                     [sent[0] | {"end_ns": 42}, *sent[1:]],
                     [sent[0] | {"error": "TimeoutError"}, *sent[1:]]):
             with self.subTest(bad=bad), self.assertRaises(meter.TransferError) as caught:
-                meter.verify_streams(sent, bad, 4)
+                meter.verify_streams(sent, bad, 4, 1)
             with patch.object(meter.Pair, "measure", side_effect=caught.exception):
                 sample = matrix.measure_tcp_throughput(1, 19000)
             self.assertFalse(sample["ok"])
@@ -352,7 +418,7 @@ class StreamTest(unittest.TestCase):
             sent = meter._worker("download", "127.0.0.1", 0, 10, True, 1)
             self.assertEqual(sent[0]["bytes"], 32767)
             with self.assertRaisesRegex(meter.TransferError, "ConnectionResetError"):
-                meter.verify_streams(sent, [dict(port=50101, bytes=32767, start_ns=1, end_ns=2)], 1)
+                meter.verify_streams(sent, [dict(port=50101, bytes=32767, start_ns=1, end_ns=2)], 1, 10)
             self.assertEqual(stream.send.call_count, 2)
 
     def test_listener_reports_exit_and_timeout_separately(self):
@@ -383,7 +449,7 @@ class StreamTest(unittest.TestCase):
 
     def test_failed_client_never_qualifies_the_rate_target(self):
         trial = MagicMock()
-        trial.measure.side_effect = [{"mbps": 90}, RuntimeError("failed")]
+        trial.measure.side_effect = [{"mbps": 90, "bytes": 11250000, "elapsed_ns": 10**9}, RuntimeError("failed")]
         with patch.object(meter.Pair, "network") as network, patch.object(limited.time, "sleep"), \
                 patch.object(limited.setup, "hub_commands", return_value=([], [])), \
                 patch.object(meter.Pair, "ping", return_value=8):

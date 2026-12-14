@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 
 if __package__:
     from . import benchmark_setup as setup, benchmark_stream as stream
@@ -66,15 +65,11 @@ def run_cell(
             CTL, DAEMON, PAIR, tmp, carrier=carrier, layer=layer, engine=engine, fec=fec, device_mtu=device_mtu,
             port=port, tcp_raw_capsule=False, size_tap_frames=True,
         )
-        trial.start(SRV_NS, srv_args, tmp / "srv.log")
-        time.sleep(0.3)
-        trial.start(CLI_NS, cli_args, tmp / "cli.log")
+        trial.start_pair(tmp, srv_args, cli_args, delay=0.3)
         with setup.record_failure(row, "measurement"):
             row["avg_ping_ms"] = PAIR.ping(wait=12, interval=0.1)
             for direction, meter_port in (("upload", 29001), ("download", 29002)):
-                sample = trial.measure(direction, meter_port, duration_secs)
-                row[direction] = sample
-                row[direction + "_mbps"] = sample["mbps"]
+                row[direction + "_mbps"] = setup.measure_direction(row, trial, direction, meter_port, duration_secs)
             row["ok"] = row["upload_mbps"] > 0 and row["download_mbps"] > 0
             if not row["ok"]:
                 row["error"] = "zero TCP goodput"

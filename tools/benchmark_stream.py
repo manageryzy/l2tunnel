@@ -152,7 +152,7 @@ class Pair:
             if server.returncode:
                 raise RuntimeError(f"server TCP meter exited {server.returncode}: {error[-240:]}")
             tx, rx = (client.stdout, output) if direction == "upload" else (output, client.stdout)
-            return verify_streams(json.loads(tx), json.loads(rx), streams)
+            return verify_streams(json.loads(tx), json.loads(rx), streams, duration)
 
 
 class Trial:
@@ -168,6 +168,12 @@ class Trial:
             process = subprocess.Popen(ns_cmd(namespace, *args), stdout=output, stderr=subprocess.STDOUT, env=env)
         self.stack.callback(stop, process)
         self.children.append((namespace, process))
+
+    def start_pair(self, directory: Path, server_args: list[str], client_args: list[str], *,
+                   delay: float, env=None) -> None:
+        self.start(self.pair.server, server_args, directory / "srv.log", env=env)
+        time.sleep(delay)
+        self.start(self.pair.client, client_args, directory / "cli.log", env=env)
 
     def reset_loss(self) -> dict:
         """Read back the kernel RNG state before each stream, independently of setup traffic."""
@@ -260,17 +266,18 @@ class TransferError(ValueError):
         self.observations = {"sender": sent, "receiver": received}
 
 
-def verify_streams(sent: list, received: list, streams: int) -> dict:
+def verify_streams(sent: list, received: list, streams: int, duration: float) -> dict:
     """Match each flow by client TCP port, independent of accept order."""
     try:
+        requested_ns = math.ceil(duration * 1_000_000_000)
         tx = {r["port"]: r for r in sent}
         rx = {r["port"]: r for r in received}
         if not (len(tx) == len(rx) == len(sent) == len(received) == streams and tx.keys() == rx.keys()):
             raise ValueError("missing, repeated or unmatched TCP streams")
         for port, source in tx.items():
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError("invalid TCP client port")
             sink = rx[port]
+            if type(port) is not int or type(sink["port"]) is not int or not 1 <= port <= 65535:
+                raise ValueError("invalid TCP client port")
             for role, row in (("sender", source), ("receiver", sink)):
                 if row.get("error"):
                     raise ValueError(f"TCP {role} port {port} failed: {row['error']}")
@@ -278,14 +285,24 @@ def verify_streams(sent: list, received: list, streams: int) -> dict:
                     raise ValueError("invalid TCP stream timestamp")
                 if row["end_ns"] <= row["start_ns"]:
                     raise ValueError("invalid TCP stream interval")
+            # The Linux workers share CLOCK_MONOTONIC across network namespaces.
+            # EOF may arrive before the sender returns from shutdown, but cannot
+            # precede the end of the requested sending interval.
+            due = source["start_ns"] + requested_ns
+            if source["end_ns"] < due:
+                raise ValueError(f"TCP sender port {port} stopped before the requested duration")
+            if sink["start_ns"] < source["start_ns"] or sink["end_ns"] < due:
+                raise ValueError(f"TCP receiver port {port} timing contradicts the sender")
             verify_transfer(source["bytes"], {"bytes": sink["bytes"],
                                              "elapsed_ns": sink["end_ns"] - sink["start_ns"]})
-        # All receiver timestamps come from one process. Include the slowest drain.
+        # A blocked send or slow shutdown cannot make serial send windows overlap.
+        if max(r["start_ns"] for r in sent) - min(r["start_ns"] for r in sent) >= requested_ns:
+            raise ValueError("TCP senders did not run concurrently")
+        # Keep the original receiver interval including the slowest drain.
         elapsed = max(r["end_ns"] for r in received) - min(r["start_ns"] for r in received)
         result = verify_transfer(sum(r["bytes"] for r in sent),
                                  {"bytes": sum(r["bytes"] for r in received), "elapsed_ns": elapsed})
-        if streams > 1:
-            result["observations"] = {"sender": sent, "receiver": received}
+        result["observations"] = {"sender": sent, "receiver": received}
         return result
     except (KeyError, TypeError, ValueError) as error:
         raise TransferError(str(error), sent, received) from error
@@ -298,8 +315,8 @@ def _transfer(stream, direction, server, duration, deadline, barrier, row):
             stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             barrier.wait(timeout=_remaining(deadline))
         row["start_ns"] = time.monotonic_ns()
-        end = time.monotonic() + duration
-        while time.monotonic() < end:
+        end_ns = row["start_ns"] + math.ceil(duration * 1_000_000_000)
+        while time.monotonic_ns() < end_ns:
             stream.settimeout(_remaining(deadline))
             size = stream.send(payload)
             if not size:
