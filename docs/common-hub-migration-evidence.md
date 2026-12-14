@@ -2336,3 +2336,20 @@ exited 1 before any cells ran. Sudo reported NoNewPrivs. Both namespace
 inventories were empty. See `release-attachment.log` and `labs-attachment.log`.
 Endpoint address checks still ran only when attaching the actual VXLAN
 port in this revision.
+
+#### VXLAN endpoint validation, 2026-12-14
+
+Phase 2, FIX-07. The [shared validator](../crates/l2tunnel-platform-vxlan/src/multi_vni.rs)
+runs against both the configured bind address and the eventual socket.
+At `67bc654`, port zero, an unspecified IP, the bind endpoint itself and
+conflicting endpoints for one ID across domains all produced TLS bundles.
+The combined release build rejected those four cases without writing files.
+It accepted the same ID with a consistent address across two VNIs.
+The [configuration test](../crates/l2tunnel-client-core/src/hub_config/server.rs)
+also covers a family mismatch and independent peer IDs. Binding with port
+zero remains valid for the local socket.
+
+See `vtep-before.log`, `vtep-after.log`, `attachment-final.log` and
+`standalone-vtep.log` under `work/common-hub-migration-20261214/`.
+The full check, release and isolated lab attempts covered these changes
+together with the standalone Hub control changes.

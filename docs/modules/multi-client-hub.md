@@ -267,7 +267,10 @@ Each server device name must be nonempty and unique in the file.
 `--igmp-snooping` requires at least one bridge domain. Before upgrading,
 remove unused attachments and duplicate VRF mappings from older files.
 `hub init` checks the configuration before writing the server bundle.
-Device availability and socket binding are checked when the server starts.
+The external peer address must be specified, use a nonzero port, match the
+bind address family and differ from the local endpoint. An external peer
+ID may span domains only with the same endpoint. The server checks the
+actual bound address again on startup, when device availability is known.
 
 The Unix socket's live `add_peer` command updates membership only.
 To attach a new dedicated device, provision it in the server file and

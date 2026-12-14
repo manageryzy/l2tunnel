@@ -118,6 +118,27 @@ impl MultiVniVtepHost {
         Ok(())
     }
 
+    /// Check a remote endpoint against either the proposed bind address
+    /// or the actual socket, and any address already assigned to this peer.
+    pub fn validate_peer_address(
+        local: SocketAddr,
+        addr: SocketAddr,
+        previous: Option<SocketAddr>,
+    ) -> io::Result<()> {
+        if addr == local || addr.port() == 0 || addr.ip().is_unspecified() {
+            return Err(invalid("invalid or self-loop VTEP peer address"));
+        }
+        if addr.is_ipv6() != local.is_ipv6() {
+            return Err(invalid("VTEP peer address family mismatch"));
+        }
+        if let Some(existing) = previous
+            && existing != addr
+        {
+            return Err(invalid("conflicting address for VTEP peer ID"));
+        }
+        Ok(())
+    }
+
     /// Reserve exclusive access until the caller has attached the switch port.
     /// Dropping the returned commit leaves every registration unchanged.
     pub fn prepare_peer(
@@ -129,17 +150,7 @@ impl MultiVniVtepHost {
         if !self.domain_to_vni.contains_key(&domain) {
             return Err(invalid("unknown domain for VTEP peer"));
         }
-        if addr == self.local_addr || addr.port() == 0 || addr.ip().is_unspecified() {
-            return Err(invalid("invalid or self-loop VTEP peer address"));
-        }
-        if addr.is_ipv6() != self.local_addr.is_ipv6() {
-            return Err(invalid("VTEP peer address family mismatch"));
-        }
-        if let Some(&existing) = self.peers_by_id.get(&peer)
-            && existing != addr
-        {
-            return Err(invalid("conflicting address for VTEP peer ID"));
-        }
+        Self::validate_peer_address(self.local_addr, addr, self.peers_by_id.get(&peer).copied())?;
         Ok(move || {
             self.peers_by_id.insert(peer, addr);
             self.domain_peers.entry(domain).or_default().insert(peer);

@@ -413,12 +413,20 @@ impl HubServerFileConfig {
         }
         let mut domains: BTreeMap<u32, DomainPolicy> = BTreeMap::new();
         let mut seen_vnis = BTreeSet::new();
+        let mut addresses = BTreeMap::new();
         for dom in &self.domains {
-            if !dom.external_vteps.is_empty() && (self.vxlan_bind.is_none() || dom.vni.is_none()) {
-                return Err(invalid(format!(
-                    "domain {} external_vteps require vxlan_bind and a domain VNI",
-                    dom.domain_id
-                )));
+            for ext in &dom.external_vteps {
+                let (Some(bind), Some(_)) = (self.vxlan_bind, dom.vni) else {
+                    return Err(invalid(format!(
+                        "domain {} external_vteps require vxlan_bind and a domain VNI",
+                        dom.domain_id
+                    )));
+                };
+                MultiVniVtepHost::validate_peer_address(
+                    bind,
+                    ext.addr,
+                    addresses.insert(ext.peer_id, ext.addr),
+                )?;
             }
             let stp = parse_stp_policy(&dom.stp)?;
             let vni = match dom.vni {
@@ -765,6 +773,24 @@ mod tests {
         assert!(file.validate().is_err());
         file.vxlan_bind = Some("127.0.0.1:0".parse().map_err(io::Error::other)?);
         file.validate()?;
+        let mut other = file.domains[0].clone();
+        other.domain_id = 2;
+        other.vni = Some(18);
+        other.host_tap = None;
+        file.domains.push(other);
+        file.validate()?;
+        file.domains[1].external_vteps[0].addr.set_port(4790);
+        assert!(file.validate().is_err());
+        file.domains[1].external_vteps[0].peer_id = 2;
+        file.validate()?;
+        for addr in ["127.0.0.1:0", "0.0.0.0:4789", "[::1]:4789"] {
+            file.domains[1].external_vteps[0].addr = addr.parse().map_err(io::Error::other)?;
+            assert!(file.validate().is_err(), "{addr}");
+        }
+        file.domains.pop();
+        file.vxlan_bind = Some(file.domains[0].external_vteps[0].addr);
+        assert!(file.validate().is_err());
+        file.vxlan_bind = Some("127.0.0.1:0".parse().map_err(io::Error::other)?);
         file.domains[0].vni = None;
         assert!(file.validate().is_err());
         file.domains.clear();
