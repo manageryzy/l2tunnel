@@ -103,6 +103,80 @@ def paced_download():
     doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
     return doc, args
 
+
+def isolated_download():
+    doc, args = paced_download()
+    run, = doc["runs"]
+    baseline = {"a": HASH, "b": HASH}
+    cleanup = dict.fromkeys(wan.OWNED_CLEANUP, True)
+    cleanup.update(baseline_sha256=baseline, after_sha256=baseline.copy())
+    owners = {}
+    checks = {}
+    for host, ep in run["endpoints"].items():
+        owners[host] = dict(leases_distinct=True, ownership_verified=True, unprivileged_exec=True)
+        checks[host] = dict(ok=True, dynamic_users_distinct=True, tungetiff_and_fdinfo=True,
+                            unprivileged_daemon_tun_stdin=True, unprivileged_meter_namespace=True,
+                            no_capabilities=True, dev_tun_visible=True)
+        ep.setdefault("info", {}).update(owned_namespace=True, tungetiff_checked=True, nonblocking_checked=True,
+                                         hub_unprivileged=True, meter_unprivileged_in_owned_ns=True,
+                                         descriptors_released=True)
+    checks["a"].update(root_and_service_checked=True, route_device="tun0", route_mtu=1500)
+    owners["a"].update(service_route_verified=True, service_route_device="tun0", service_route_mtu=1500)
+    doc["meter_provenance"].update(client="a", peer="b", daemon_sha256=HASH, cli_sha256=HASH,
+                                    preflight=checks, preflight_cleanup=cleanup.copy())
+    route = {"a": dict(service_identity_checked=True, egress_unknown=True, dev="tun0", route_mtu=1500)}
+    doc.update(ownership=owners, cleanup=cleanup)
+    run.update(ownership=owners, cleanup_verified=True, routes_before=route)
+    run["summary"].update(isolation_verified=True, pacing_verified=True, routes_before=route,
+                          pacing=run["endpoints"]["b"]["meter"]["pacing"])
+    return doc, args
+
+
+class HubWanIsolationTests(unittest.TestCase):
+    def test_route_and_preflight_must_agree_with_actual_service_user(self):
+        doc, args = isolated_download()
+        row, = wan.report(doc, READY, **args)
+        self.assertEqual(row["client_route"], dict(device="tun0", mtu=1500, egress_unknown=True))
+        for field, change in [("dev", "eth0"), ("route_mtu", 1400), ("egress_unknown", False),
+                              ("service_identity_checked", False)]:
+            doc, args = isolated_download()
+            doc["runs"][0]["routes_before"]["a"][field] = change
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "service route"):
+                wan.report(doc, READY, **args)
+
+    def test_legacy_cleanup_cannot_replace_isolation_evidence(self):
+        doc, args = isolated_download()
+        del doc["ownership"]
+        doc["cleanup"] = receipt(*doc["runs"])["cleanup"]
+        with self.assertRaisesRegex(ValueError, "session ownership"):
+            wan.report(doc, READY, **args)
+
+    def test_refuse_weak_or_mixed_cleanup_and_failed_setup(self):
+        for key in (*wan.OWNED_CLEANUP, "legacy", "preflight", "setup", "meter"):
+            doc, args = isolated_download()
+            if key == "preflight":
+                doc["meter_provenance"]["preflight_cleanup"]["units_stopped"] = False
+            elif key == "legacy":
+                doc["cleanup"].update(dict.fromkeys(wan.CLEANUP, True))
+            elif key == "setup":
+                doc["summary"][0]["failure_phases"] = {"b": "ready"}
+            elif key == "meter":
+                doc["summary"][0]["pacing_verified"] = False
+            else:
+                doc["cleanup"][key] = False
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                wan.report(doc, READY, **args)
+
+    def test_both_hosts_require_unprivileged_processes_and_released_descriptors(self):
+        for host in ("a", "b"):
+            for field in ("descriptors_released", "hub_unprivileged", "meter_unprivileged_in_owned_ns",
+                          "nonblocking_checked", "tungetiff_checked", "owned_namespace"):
+                doc, args = isolated_download()
+                doc["runs"][0]["endpoints"][host]["info"][field] = False
+                with self.subTest(field=field, host=host), self.assertRaisesRegex(ValueError, "device or privilege"):
+                    wan.report(doc, READY, **args)
+
+
 def paired_downloads():
     docs = []
     for i, carrier in enumerate(("tcp", "tcp", "https", "https", "https", "https", "tcp", "tcp")):

@@ -19,6 +19,8 @@ else:
 CLEANUP = ("test_units_inactive", "test_listener_absent", "temporary_tun_and_files_removed",
            "main_ipv4_route_digests_unchanged", "link_mtu_and_qdisc_digests_unchanged",
            "production_l2t_jp2_pid_and_activation_unchanged")
+OWNED_CLEANUP = ("units_stopped", "temporary_files_and_credentials_removed", "temporary_tun_released",
+                 "listener_absent", "links_routes_rules_qdiscs_and_service_baselines_match")
 DIRECTIONS = ("upload", "download")
 METER_HASHES = ("helper_sha256", "meter_sha256", "worker_sha256")
 
@@ -30,10 +32,59 @@ def check_deployment(doc, ready, client, peer):
     audit.require(doc["verified_on_both_hosts"] is True and doc["sha256"] == expected
                   and all(audit.HEX.fullmatch(h) for h in expected.values()), "release mismatch")
     cleanup = doc["cleanup"]
-    audit.require(all(cleanup[k] is True for k in CLEANUP), "incomplete cleanup")
+    if "ownership" in doc or any(k in cleanup for k in OWNED_CLEANUP):
+        audit.require(not any(k in cleanup for k in CLEANUP), "mixed cleanup records")
+        check_owned_session(doc, client, peer)
+    else:
+        audit.require(all(cleanup[k] is True for k in CLEANUP), "incomplete cleanup")
     before = cleanup["baseline_sha256"]
     audit.require(set(before) == {client, peer} and before == cleanup["after_sha256"]
                   and all(audit.HEX.fullmatch(h) for h in before.values()), "host state changed")
+
+
+def check_owned_session(doc, client, peer):
+    """Verify isolated inner devices and the unprivileged outer socket identities."""
+    source = doc.get("meter_provenance")
+    owners = doc.get("ownership")
+    audit.require(isinstance(source, dict) and isinstance(owners, dict) and set(owners) == {client, peer}
+                  and source["client"] == client and source["peer"] == peer
+                  and source["daemon_sha256"] == doc["sha256"]["l2tunneld"]
+                  and source["cli_sha256"] == doc["sha256"]["l2tunnelctl"],
+                  "unverified isolated deployment")
+    before = doc["cleanup"]["baseline_sha256"]
+    for record in (source["preflight_cleanup"], doc["cleanup"]):
+        audit.require(isinstance(record, dict) and all(record.get(k) is True for k in OWNED_CLEANUP)
+                      and record["baseline_sha256"] == record["after_sha256"] == before,
+                      "incomplete namespace cleanup")
+    run, = doc["runs"]
+    summary = run["summary"]
+    audit.require(run["cleanup_verified"] is True and run["ownership"] == owners
+                  and summary.get("isolation_verified") is True and not summary.get("failure_phases"),
+                  "unverified isolated session")
+    for host in (client, peer):
+        preflight = source["preflight"][host]
+        info = run["endpoints"][host]["info"]
+        audit.require(all(isinstance(v, dict) for v in (preflight, owners[host], info))
+                      and all(preflight.get(k) is True for k in
+                              ("ok", "dynamic_users_distinct", "tungetiff_and_fdinfo", "unprivileged_daemon_tun_stdin",
+                               "unprivileged_meter_namespace", "no_capabilities", "dev_tun_visible"))
+                      and all(owners[host].get(k) is True for k in
+                              ("leases_distinct", "ownership_verified", "unprivileged_exec"))
+                      and all(info.get(k) is True for k in
+                              ("owned_namespace", "tungetiff_checked", "nonblocking_checked", "hub_unprivileged",
+                               "meter_unprivileged_in_owned_ns", "descriptors_released")),
+                      "incomplete device or privilege checks")
+    route = run["routes_before"][client]
+    preflight = source["preflight"][client]
+    owner = owners[client]
+    audit.require(run["routes_before"] == summary["routes_before"]
+                  and preflight["root_and_service_checked"] is True and owner["service_route_verified"] is True
+                  and route["service_identity_checked"] is True and route["egress_unknown"] is True
+                  and isinstance(route["dev"], str) and route["dev"]
+                  and route["dev"] == owner["service_route_device"] == preflight["route_device"]
+                  and 0 < audit.integer(route["route_mtu"], "route MTU", 65535)
+                  and route["route_mtu"] == owner["service_route_mtu"] == preflight["route_mtu"],
+                  "inconsistent service route")
 
 
 def meter(endpoint, summary, role, target):
@@ -251,6 +302,11 @@ def transfer(run, summary, client, peer, seconds):
                seconds_below_half_rate=sum(n * 16 < offered * 1_000_000 for n in bins),
                slowest_full_second_mbps=min(bins) * 8e-6 if whole else None,
                met_rate=met)
+    if "ownership" in run:
+        audit.require(summary.get("pacing_verified") is True and "pacing" in tx
+                      and summary["pacing"] == tx["pacing"], "missing isolated pacing evidence")
+        route = run["routes_before"][client]
+        row["client_route"] = dict(device=route["dev"], mtu=route["route_mtu"], egress_unknown=True)
     if "pacing" in tx:
         row["pacing"] = sender_pacing(tx, offered * 125_000, seconds)
     return row
@@ -275,6 +331,8 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIR
         case = run["case"]
         audit.require(isinstance(case, str) and case and case not in seen, "duplicate or empty case")
         seen.add(case)
+        audit.require(("ownership" in doc) == ("ownership" in run) == ("isolation_verified" in summary),
+                      "inconsistent session ownership")
         row = transfer(run, summary, client, peer, seconds)
         if row["direction"] == "download" and "quic_samples" in run:
             audit.require(row["carrier"] == "quic", "unexpected QUIC observations")
@@ -324,8 +382,8 @@ def download_series(documents, ready, schedule, *, client, peer, rates, seconds,
     for carrier, doc in zip(schedule, documents, strict=True):
         row, = report(doc, ready, client=client, peer=peer, carriers=[carrier], rates=rates,
                       seconds=seconds, directions=directions)
-        current = doc["cleanup"]["baseline_sha256"]
-        audit.require(baseline is None or current == baseline, "host baseline changed between transfers")
+        current = doc["cleanup"]["baseline_sha256"], row.get("client_route")
+        audit.require(baseline is None or current == baseline, "host baseline changed or service route changed")
         baseline = current
         meters.add(tuple(row.get("pacing", {}).get(k) for k in METER_HASHES))
         audit.require(len(meters) == 1, "sender pacing profile changed")

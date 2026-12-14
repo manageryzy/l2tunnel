@@ -607,6 +607,30 @@ Inspect the individual results to see which targets were met.
 An unverified result, inconsistent total or missing scheduled leg
 causes the command to fail.
 
+### Reading an isolated TUN result
+
+The [Linux build-host experiment](../common-hub-migration-evidence.md#linux-build-host-and-jp2-route-2026-12-14)
+used an experimental adapter to separate the inner IP namespace from
+the transport sockets. These receipts identify the client as
+`ubuntu-dev`. Earlier `VM3925` receipts describe a different machine.
+
+For these sessions the checker compares the preflight and run
+baselines on both hosts. It requires distinct unprivileged users,
+a verified TUN handoff, a meter inside the owned namespace, matching
+descriptor release and cleanup evidence, and matching binary hashes.
+It cross-checks the local service user's route device and MTU at
+preflight and session time. `client_route` describes this local
+lookup. The onward path can include other transport connections.
+For example, if endpoints report different TCP segment sizes,
+retain both observations separately.
+
+Run the standalone Hub peer observer as the daemon's owner. An
+unprivileged server [checks the Unix peer UID](../../crates/l2tunnel-client-core/src/local/transport/unix.rs#L110)
+and rejects a root supervisor's direct request. An observation failure
+can prevent a measurement even after the Hub handshake completes.
+Exclude that session from rate calculations and keep its failure
+receipt. Use a separate complete rotation after fixing the observer.
+
 ### Pacing the Hub WAN sender
 
 The active sender window bounds write initiation. Keep the byte

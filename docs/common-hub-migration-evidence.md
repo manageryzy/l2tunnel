@@ -5,6 +5,11 @@ before using a dated result. Counts, paths and limitations describe the
 revision under test. Logs under `work/` stay local to the checkout that
 ran the tests.
 
+For public measurements, `VM3925` identifies the historical SSH
+client. The [Linux build host](#linux-build-host-and-jp2-route-2026-12-14)
+is a separate machine. Keep results for those two clients and HK
+separate.
+
 ## Baseline and first changes
 
 The [review and migration sequence](common-hub-migration-review.md) records the
@@ -6858,3 +6863,171 @@ results were unchanged. The full check emitted two existing UDP
 echo socket warnings. The local namespace list was empty.
 See `check.log`, `final-group.log` and `evidence.sha256`.
 This checkpoint changes only offline reporting, tests and documentation.
+
+#### Linux build host and JP2 route, 2026-12-14
+
+**FIX-07, client identity.** Compared a fresh challenge bound to
+the current Linux boot with the deployment controller's build
+connection. The proof, hostname `ubuntu-dev` and default device
+`enp6s18` matched. The boot also matched the earlier build record.
+The historical `VM3925` SSH target had a different boot identity
+and device. The WAN reader rejected relabeling its six matched
+transfers or HK's four 80 Mbps transfers as `ubuntu-dev`.
+
+The build host's route lookup for JP2 selected the existing
+`Mihomo` TUN, MTU 1500, for both the login user and root. This
+identifies the local interface. It cannot establish the onward
+path, exit address or traffic policy. No routing changes were made.
+
+**Isolation preflight.** The original release opens its named
+TUN in the same network namespace as its transport sockets.
+An empty namespace has no route through the host's Mihomo.
+The controller stopped before contacting JP2 or staging secrets.
+All nine planned transfers were skipped. Independent hashes of
+the main and policy routing tables, IPv4 rules, links, queue
+disciplines and namespace inventory matched the starting snapshot.
+No application traffic was sent during this preflight. The local
+records are in `work/common-hub-migration-20261214/wan-build-host/`
+under `preflight.json`, `status.json`, `before.json` and `after.json`.
+
+**Private adapter experiment.** Used a separate source archive
+of `0db04e4`. Its libraries and apps match `a4db912`, the revision
+with the [Quinn transport observations](#hub-quic-transport-observations-2026-12-14).
+Verified 1,436 Git objects in the extracted source set. Only
+`crates/l2tunnel-platform-linux/src/lib.rs` differed, by the
+temporary patch recorded under `wan-owned-tun/adapter.patch`.
+Built with `cargo build --release --locked --offline --jobs 14 -p l2tunneld`.
+The diagnostic daemon hash starts with `5b3e34920ebc`. The existing
+`3de7abaaa988` control binary was unchanged. The build warned about
+two unused functions for opening a TUN by name. Neither this adapter
+nor the modified daemon is part of the shipping workspace.
+
+The private launcher creates a nonpersistent IP TUN in its own
+network namespace and checks the kernel device name and flags using
+`TUNGETIFF`. A local Unix socket pair passes the descriptor to the
+outer process. The daemon receives it on standard input. Instead
+of opening a host interface, the test adapter duplicates the file,
+checks its device number against `/dev/net/tun`, and verifies the
+interface name, access mode and nonblocking flag from Linux fdinfo.
+The launcher remains responsible for validating `IFF_TUN | IFF_NO_PI`
+and namespace ownership. A name check alone cannot prove either.
+
+**Local verification.** Ran `bash "$b/test.sh" 1` with `b` set to
+`work/common-hub-migration-20261214/wan-owned-tun`. The harness
+started in an isolated namespace containing only loopback, created
+two further unnamed namespaces for the inner devices, then dropped
+supplementary groups, GID and UID before running the Hub processes.
+Neither daemon had effective capabilities. The client rejected
+a non-TUN input, the wrong TUN name and a blocking descriptor.
+TCP/TLS, native QUIC and HTTPS each delivered 7,500,000 bytes to
+the client and returned an exact SHA-256 digest. The launcher sent
+SIGTERM after verification. Clients exited on that signal, servers
+exited successfully, and all temporary processes were reaped.
+The host state digests still matched and no named namespace remained.
+These loopback tests qualify the descriptor handoff only.
+
+**First public attempt and observer repair.** Both endpoints passed
+the isolated descriptor and service-user checks. The TCP/TLS download
+delivered all 7,500,000 bytes in 11.868 receiver seconds (5.056 Mbps
+including drain). This uses the interval from first payload through
+EOF. The sender's own window was 12.000 seconds. Outer TCP MSS values
+were 1448 on JP2 and 1388 on the client. Retain these as separate
+observations given the existing local route.
+
+QUIC established a Hub session with Swift FEC 1/4. The JP2 peer
+sampler recorded 121 errors and no valid samples. Its 24-second
+readiness wait expired before meter authentication. The campaign
+stopped with no QUIC application data and no HTTPS attempt.
+Both receipts and terminal records matched. Temporary resources
+were released and host state matched the preflight. Exclude this
+attempt from the corrected rotation.
+
+The observer was running as root while the Hub owned a non-root
+[administration socket](../crates/l2tunnel-client-core/src/local/transport/unix.rs#L110).
+The original error count alone did not establish why requests failed.
+In a new isolated QUIC session, a UID 0 request was reset. The same
+`peers` query as the daemon owner returned QUIC transport counters.
+The controller independently reproduced three resets with the old
+sampler and collected 13 valid samples with no errors from its
+replacement in the same session. The revised observer runs under
+the daemon UID and checks the server process and credentials. Socket
+permissions, server authorization and the measurement gates stayed
+unchanged. See `wan-owned-tun/observer-review.json`, `uid-test.log`,
+`leg-1.checked.json` and the two original `leg-*/results.json` files.
+
+**Corrected build-host rotation.** Used fresh sessions for JP2 to
+`ubuntu-dev` downloads. The three orders were TCP/TLS, QUIC, HTTPS
+then QUIC, HTTPS, TCP/TLS then HTTPS, TCP/TLS, QUIC. Each sender
+offered 5 Mbps over 12 seconds with up to 16 seconds for drain.
+Both negotiated MTUs were 1400, with one channel each way, no
+compression and a 100 Mbps peer budget. TCP/TLS and HTTPS used
+Direct with a client MSS request of 1400. QUIC used Swift FEC 1/4.
+
+The receiver clock starts at first payload and ends at EOF.
+Buffered data can arrive in bursts, giving a rate above the sender
+offer over this shorter interval. The second rate includes the wait
+from the authenticated meter start to first payload. It excludes
+initial connection and authentication time. Count dips below 2.5 Mbps
+only in complete one-second bins after the first full second.
+
+| Carrier | Full transfers | Median receiver Mbps (range) | Median Mbps including first wait | Median wait ms | Dips / eligible seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TCP/TLS | 3/3 | 5.098 (4.830–5.123) | 4.857 | 584 | 4/31 |
+| QUIC | 3/3 | 5.014 (5.009–5.014) | 4.876 | 332 | 0/30 |
+| HTTPS | 3/3 | 5.014 (5.007–5.017) | 4.864 | 351 | 2/30 |
+
+All nine first seconds were below half rate. Including them gives
+the report's 7/34, 3/33 and 5/33 respectively. All 67,500,000
+application bytes arrived. The longest transfer took 12.744 seconds
+from meter start through EOF (TCP/TLS, leg 6). No inner TCP retries,
+TUN drops or Hub deadline events were observed. The shared client's
+aggregate busy CPU fraction ranged from 12% to 29% across transfers.
+These host totals cannot exclude delays on an individual thread.
+
+The corrected observer supplied 304 QUIC samples with zero errors.
+Across the three JP2 measurement windows, Quinn reported 1,242
+packets lost and 50,771 sent (2.45%). Swift sent 139 retransmits
+and 8,951 repairs. JP2 sent 1.62–1.72 UDP payload bytes per received
+application byte. These are transport counters. They cannot establish
+where losses occurred or how many repairs were needed for delivery.
+For TCP/TLS and HTTPS, neither outer socket reported retransmissions.
+JP2 reported MSS 1448 and RTT 109–115 ms. The local socket reported
+MSS 1388 and RTT 13–16 ms. The two views do not establish one
+end-to-end TCP connection through the existing Mihomo route.
+
+QUIC was the steadiest of these short downloads and incurred
+substantial extra traffic. The 5 Mbps offer leaves the throughput
+ceiling unknown. The profiles differ in recovery as well as transport.
+These measurements cannot attribute the variation to QoS or GFW
+filtering, rank uploads, or predict performance on the HK route.
+Keep defaults unchanged pending higher offers on the same path.
+
+**Verification.** The controller's preflight, binary hashes, service
+identities, worker and observer hashes, schedule, per-leg results and
+terminal record agreed. Both hosts matched the initial baseline after
+each leg. The local post-rotation snapshot matched the original
+routes, rules, links, qdiscs and empty namespace inventory. The Hub
+reporter rejected the interrupted QUIC attempt and reproduced the
+earlier HK rotation and MTU reports byte for byte.
+
+From the repository root, with the saved local receipts available,
+run the following in Bash. The independent checks also need the
+original diagnostic binaries and host load samples.
+
+```bash
+c=work/common-hub-migration-20261214/wan-owned-rotation
+sha256sum --quiet -c "$c/evidence.sha256"
+python3 -B tools/hub_wan_report.py "$c"/leg-{1..9}/results.json --rotation \
+  --ready "$c/ready.json" --client ubuntu-dev --peer JP2 \
+  --carriers tcp quic https --rates 5 --seconds 12 --directions download
+python3 -B "$c/analyze.py"
+python3 -B "$c/stability.py"
+```
+
+All 34 report tests passed. `python3 tools/check.py` passed locally
+with 3,329 Rust tests passed and six ignored, 770 Python checks
+including five skips, and 1,895 simulator tests plus two subtests
+passed. The UDP echo test emitted socket resource warnings.
+See `wan-owned-tun/owned-check.log` and `wan-owned-rotation/tests.log`.
+Only the offline reporter, tests and documentation changed in the
+workspace. The isolated adapter remains a private test build.
