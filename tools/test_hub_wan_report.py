@@ -133,20 +133,77 @@ def isolated_download(rate=1, count=None):
     return doc, args
 
 
-def stepped_downloads(first_count=None):
+def isolated_series(schedule, first_count=None):
     docs = []
-    for i, (carrier, rate) in enumerate([("tcp", 1), ("https", 1), ("https", 2), ("tcp", 2)]):
+    for i, (carrier, rate) in enumerate(schedule):
         doc, args = isolated_download(rate, first_count if i == 0 else None)
         run, = doc["runs"]
         ep = run["endpoints"]
         ep["a"]["info"]["carrier"] = carrier
-        ep["a"]["info"]["negotiated"]["mode"] = "Direct"
-        run["summary"]["advance_eligible"] = i > 0 or first_count is None or first_count >= 93_750
-        run["summary"].update(active_carrier=carrier, requested_client_mss=1400, drain_seconds=0.25)
+        if carrier == "quic":
+            observed = observed_download()
+            run["quic_samples"] = observed["quic_samples"]
+            ep["b"]["meter"]["samples"] = observed["endpoints"]["b"]["meter"]["samples"]
+            for sample in run["quic_samples"] + ep["b"]["meter"]["samples"]:
+                sample["monotonic"] += i * 2 - 2
+        else:
+            ep["a"]["info"]["negotiated"]["mode"] = "Direct"
+        run["summary"].update(active_carrier=carrier, requested_client_mss=None if carrier == "quic" else 1400,
+                              drain_seconds=0.25)
         ep["b"]["meter"].update(start_monotonic=i * 2, drain_seconds=0.25)
         ep["a"]["meter"].update(start_monotonic=10, first_byte_monotonic=10.25, eof_monotonic=11.25)
         docs.append(doc)
+    return docs, args
+
+
+def stepped_downloads(first_count=None):
+    docs, args = isolated_series([("tcp", 1), ("https", 1), ("https", 2), ("tcp", 2)], first_count)
+    for i, doc in enumerate(docs):
+        doc["summary"][0]["advance_eligible"] = i > 0 or first_count is None or first_count >= 93_750
     return docs, dict(args, carriers=["tcp", "https"], rates=[1, 2])
+
+
+class HubWanReverseTests(unittest.TestCase):
+    def test_reverse_pair_preserves_positions_and_partial_delivery(self):
+        names = ["tcp", "https", "quic"]
+        order = names + names[::-1]
+        docs, args = isolated_series([(name, 1) for name in order], first_count=50_000)
+        args.update(carriers=names, reverse_pairs=True)
+        result = wan.rotation(iter(docs), READY, **args)
+        self.assertEqual([r["transfers"] for r in result["comparisons"]], [2, 2, 2])
+        self.assertEqual([r["full"] for r in result["comparisons"]], [1, 2, 2])
+        self.assertEqual([r["carrier"] for r in result["transfers"]], order)
+        self.assertEqual([r["position"] for r in result["transfers"]], [1, 2, 3, 1, 2, 3])
+        self.assertAlmostEqual(result["transfers"][0]["middle_window"]["mbps"], 0.4)
+        for bad in (docs[:-1], docs + docs[-1:], docs[:3] + docs[:3]):
+            with self.assertRaises(ValueError):
+                wan.rotation(iter(bad), READY, **args)
+        tx = docs[3]["runs"][0]["endpoints"]["b"]["meter"]
+        tx["start_monotonic"] += 0.25
+        with self.assertRaisesRegex(ValueError, "outside sender window"):
+            wan.rotation(iter(docs), READY, **args)
+        del docs[3]["runs"][0]["quic_samples"]
+        with self.assertRaisesRegex(ValueError, "QUIC observations"):
+            wan.rotation(iter(docs), READY, **args)
+
+    def test_same_seconds_exclude_initial_burst_and_drain(self):
+        rx = dict(receiver_bins_bytes=[250_000] * 6 + [62_500] * 18 + [0] * 9)
+        row = dict(full_receiver_seconds=33, offered_mbps=1)
+        window = wan.middle_window(rx, row, 30)
+        self.assertEqual((window["first_second"], window["last_second"]), (7, 24))
+        self.assertAlmostEqual(window["mbps"], 0.5)
+        self.assertEqual(window["seconds_below_half_rate"], 0)
+
+    def test_early_eof_is_distinct_from_idle_complete_seconds(self):
+        rx = dict(receiver_bins_bytes=[125_000] * 12)
+        row = dict(full_receiver_seconds=24, offered_mbps=1)
+        window = wan.middle_window(rx, row, 30)
+        self.assertAlmostEqual(window["mbps"], 1 / 3)
+        self.assertEqual(window["seconds_below_half_rate"], 12)
+        row["full_receiver_seconds"] = 23
+        early = wan.middle_window(rx, row, 30)
+        self.assertIsNone(early["mbps"])
+        self.assertIsNone(early["seconds_below_half_rate"])
 
 
 class HubWanStepTests(unittest.TestCase):

@@ -630,6 +630,33 @@ establishes session order. On the receiver's own clock,
 startup, compare `after_first_below_half_rate` to `after_first_seconds`.
 Both exclude the first second and any partial final second.
 
+### Repeating downloads in reverse order
+
+Use `--reverse-pairs` with one offered rate, `--directions download`
+and a receipt for each fresh session. Run the carriers in the listed
+order once, then in reverse order. For example, `--carriers tcp https
+quic` requires TCP/TLS, HTTPS, QUIC, QUIC, HTTPS, TCP/TLS. Keep both
+middle sessions distinct. The sender clock must show no overlap.
+The same pacing profile and host baseline must hold across both
+rounds. Each carrier must repeat its negotiated settings and MSS
+request. Keep distinct routes in separate reports.
+
+The report retains the full receiver rate and the meter rate including
+the initial wait. It also reports `middle_window` for each transfer.
+Starting with the scheduled sender duration in seconds, omit one fifth
+of that duration, rounded down, from each end. Count complete seconds
+starting at first payload on the receiver. For a 30-second offer,
+this selects seconds 7–24 inclusive in both rounds. The window stays
+fixed even when delivery takes longer. If EOF arrives before the last
+selected second is complete, both window measurements are null.
+Omitted idle seconds before EOF count as zero. The window may still
+include catch-up bursts and does not measure maximum capacity.
+
+Both `--reverse-pairs` and `--rate-steps` require pacing evidence and,
+for QUIC, transport observations covering the sender's active interval.
+The measurements cannot establish that the two endpoint sockets
+share a single transport connection through an intermediary.
+
 ### Reading an isolated TUN result
 
 The [Linux build-host experiment](../common-hub-migration-evidence.md#linux-build-host-and-jp2-route-2026-12-14)

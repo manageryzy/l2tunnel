@@ -438,6 +438,36 @@ def receiver_timing(rx, row):
                 after_first_seconds=eligible, after_first_below_half_rate=dips)
 
 
+def timed_download(row, doc, client):
+    audit.require("pacing" in row and (row["carrier"] != "quic" or "server_download" in row),
+                  "missing pacing or QUIC observations")
+    endpoints = doc["runs"][0]["endpoints"]
+    if row["carrier"] == "quic":
+        # download_cost checks coverage of the sampled interval. Bind it to this sender window.
+        tx = endpoints[doc["peer"]]["meter"]
+        samples = tx["samples"]
+        start = tx["start_monotonic"]
+        audit.require(samples[0]["monotonic"] <= start
+                      and samples[-1]["monotonic"] >= start + tx["sender_seconds"],
+                      "QUIC observations outside sender window")
+    rx = endpoints[client]["meter"]
+    return rx, receiver_timing(rx, row)
+
+
+def middle_window(rx, row, seconds):
+    """Use the same receiver seconds for both orders, without moving the end into drain."""
+    trim = seconds // 5
+    stop = seconds - trim
+    size = stop - trim
+    result = dict(first_second=trim + 1, last_second=stop, mbps=None, seconds_below_half_rate=None)
+    if row["full_receiver_seconds"] >= stop:
+        bins = rx["receiver_bins_bytes"][trim:stop]
+        # Omitted trailing complete seconds are idle. An early EOF is not an idle tail.
+        good = sum(n * 16 >= row["offered_mbps"] * 1_000_000 for n in bins)
+        result.update(mbps=sum(bins) * 8e-6 / size, seconds_below_half_rate=size - good)
+    return result
+
+
 def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, directions):
     """Check serial download steps. Stop a carrier below 75% byte completion."""
     audit.require(len(carriers) >= 2 and len(set(carriers)) == len(carriers)
@@ -452,27 +482,32 @@ def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, dire
                              seconds=seconds, directions=directions, stepped=True)
     for row, doc, timing in fixed_profiles(series):
         carrier = row["carrier"]
-        audit.require("pacing" in row and (carrier != "quic" or "server_download" in row),
-                      "missing pacing or QUIC observations")
-        rx = doc["runs"][0]["endpoints"][client]["meter"]
-        rows.append(dict(row, **timing, **receiver_timing(rx, row)))
+        _, receiver = timed_download(row, doc, client)
+        rows.append(dict(row, **timing, **receiver))
         if not row["advance_eligible"]:
             stopped[carrier] = row["offered_mbps"]
     return dict(client=client, peer=peer, rates=rates, planned_sender_seconds=seconds,
                 stopped_at_mbps=stopped, transfers=rows)
 
 
-def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
-    """Check one cyclic rotation on a single route using the sender's clock."""
+def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions, reverse_pairs=False):
+    """Check cyclic rounds or a forward and reverse pair on one route."""
     n = len(carriers)
-    audit.require(n >= 2 and n * n <= audit.MAX_CASES and len(set(carriers)) == n
+    rounds = 2 if reverse_pairs else n
+    audit.require(n >= 2 and n * rounds <= audit.MAX_CASES and len(set(carriers)) == n
                   and len(rates) == 1 and list(directions) == ["download"],
                   "rotation requires distinct carriers, one rate and download only")
     rows = []
-    schedule = cyclic_downloads(carriers, [rates[0]] * n, set())
+    if reverse_pairs:
+        schedule = ((c, rates[0]) for c in [*carriers, *reversed(carriers)])
+    else:
+        schedule = cyclic_downloads(carriers, [rates[0]] * n, set())
     series = download_series(documents, ready, schedule, client=client, peer=peer,
                              seconds=seconds, directions=directions)
-    for index, (row, _, timing) in enumerate(fixed_profiles(series)):
+    for index, (row, doc, timing) in enumerate(fixed_profiles(series)):
+        if reverse_pairs:
+            rx, receiver = timed_download(row, doc, client)
+            timing.update(receiver, middle_window=middle_window(rx, row, seconds))
         i, j = divmod(index, n)
         rows.append(dict(row, round=i + 1, position=j + 1, **timing))
 
@@ -481,7 +516,7 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
         legs = [r for r in rows if r["carrier"] == carrier]
         speeds = [r["receiver_mbps"] for r in legs]
         comparisons.append(dict(
-            carrier=carrier, mode=legs[0]["mode"], transfers=n, full=sum(r["full"] for r in legs),
+            carrier=carrier, mode=legs[0]["mode"], transfers=len(legs), full=sum(r["full"] for r in legs),
             minimum_mbps=min(speeds), median_mbps=median(speeds), maximum_mbps=max(speeds),
             seconds_below_half_rate=sum(r["seconds_below_half_rate"] for r in legs),
             full_receiver_seconds=sum(r["full_receiver_seconds"] for r in legs)))
@@ -564,6 +599,8 @@ def main(argv=None):
                       help="Direct downloads at each MTU per carrier, then repeat in reverse order")
     mode.add_argument("--rotation", action="store_true",
                       help="One download receipt per leg in order, rotating the first carrier each round")
+    mode.add_argument("--reverse-pairs", action="store_true",
+                      help="Paced downloads in carrier order, then reverse order, with a fixed middle window")
     mode.add_argument("--rate-steps", action="store_true",
                       help="Rotate carriers at each download rate, stopping each below 75%% of target bytes")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
@@ -581,16 +618,18 @@ def main(argv=None):
         ready = inputs.json(args.pop("ready"))
         mtus = args.pop("mtu_pairs")
         rotate = args.pop("rotation")
+        reverse = args.pop("reverse_pairs")
         if args.pop("rate_steps"):
             rows = rate_steps((inputs.json(path) for path in paths), ready, **args)
         elif mtus:
             audit.require(len(paths) == 4 * len(args["carriers"]), "expected two MTU pairs per carrier")
             rows = mtu_pairs((inputs.json(path) for path in paths), ready, mtus=mtus, **args)
-        elif rotate:
-            audit.require(len(paths) == len(args["carriers"]) ** 2, "expected one complete rotation")
-            rows = rotation((inputs.json(path) for path in paths), ready, **args)
+        elif rotate or reverse:
+            n = len(args["carriers"])
+            audit.require(len(paths) == n * (2 if reverse else n), "expected one complete rotation")
+            rows = rotation((inputs.json(path) for path in paths), ready, reverse_pairs=reverse, **args)
         else:
-            audit.require(len(paths) == 1, "multiple receipts require --rotation, --rate-steps or --mtu-pairs")
+            audit.require(len(paths) == 1, "multiple receipts require a comparison mode")
             rows = report(inputs.json(paths[0]), ready, **args)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         parser.error(f"invalid WAN evidence: {exc}")

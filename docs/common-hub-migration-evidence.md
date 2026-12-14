@@ -7194,3 +7194,191 @@ python3 -B "$c/analyze.py"
 python3 -B "$c/startup.py"
 python3 -B "$c/table.py"
 ```
+
+#### Longer JP2 Hub downloads in both orders, 2026-12-14
+
+**FIX-07, measurement design.** Extended the [matched 15 Mbps
+downloads](#matched-jp2-build-host-downloads-at-15-mbps-2026-12-14)
+from 12 to 30 seconds. Each fresh session used one paced inner TCP
+download, a 56,250,000-byte target and up to 16 seconds to drain.
+The plan called for TCP/TLS, HTTPS and QUIC on the Linux build
+host, then the reverse order. On HK the plan used TCP/TLS and HTTPS,
+then HTTPS and TCP/TLS. The [HK route MTU of 1200](#linux-hub-quic-route-limits-2026-12-14)
+excluded the native QUIC profile. Sessions ran serially. Forward
+and reverse order place every carrier at the same average position
+within its route. Two observations cannot control for longer trends.
+
+The [paired report](modules/multi-client-hub.md#repeating-downloads-in-reverse-order)
+retains the rate from first payload to EOF and the meter rate that
+includes the initial wait after authentication. The first three
+seconds measure delivery starting at the first payload. Selected
+receiver seconds 7–24 before examining results, leaving six seconds
+at either end of the nominal interval. This gives a common 18-second
+window independent of the drain duration. Dips count full seconds
+in this window under 7.5 Mbps. The window may include buffered bytes.
+
+**JP2 to the Linux build host.** All 337,500,000 application bytes
+arrived. The controller confirmed the same diagnostic daemon,
+unprivileged observer, isolated TUN handoff and service route through
+Mihomo at MTU 1500 as in the 12-second comparison. The original
+negotiated profiles were unchanged, including the 1400 device and
+path MTUs, one channel each way, no compression, Direct with a client
+MSS request of 1400 for TCP/TLS and HTTPS, and Swift FEC 1/4 for QUIC.
+
+| Leg | Carrier | Meter Mbps | Receiver Mbps | First 3 s Mbps | Seconds 7–24 Mbps | Dips / 18 | Drain ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 14.74 | 15.02 | 2.89 | 14.87 | 0/18 | 550 |
+| 2 | HTTPS | 14.79 | 14.94 | 3.82 | 14.88 | 2/18 | 435 |
+| 3 | QUIC | 14.83 | 15.00 | 15.03 | 15.00 | 0/18 | 287 |
+| 4 | QUIC | 14.47 | 14.77 | 16.76 | 15.00 | 0/18 | 1,105 |
+| 5 | HTTPS | 14.77 | 14.95 | 2.55 | 14.95 | 0/18 | 442 |
+| 6 | TCP/TLS | 14.72 | 14.87 | 3.68 | 14.98 | 0/18 | 571 |
+
+TCP/TLS and HTTPS averaged 3.28 and 3.18 Mbps in the opening three
+seconds, then 26.78 and 26.61 Mbps over seconds 4–6. Their respective
+middle averages were 14.93 and 14.92 Mbps. The earlier 6.37 Mbps
+HTTPS session did not recur in either longer run. Neither JP2 TCP
+socket reported retransmissions. The client reported one in leg 2.
+Observed outer MSS values remained 1448 on JP2 and 1388 locally.
+
+QUIC averaged 15.89 Mbps in the first three seconds, but both first
+seconds fell below 1.1 Mbps before catch-up bursts. The 374 observer
+samples had no errors. Quinn reported 2,617/92,046 and 1,644/87,950
+packets lost, respectively. JP2 sent 1.52 and 1.43 UDP payload bytes
+per application byte. Swift sent 161 and 125 retransmits and 17,457
+and 13,969 repairs. The second session took longer to drain despite
+fewer reported losses. One inner TCP retransmission appeared in leg 3.
+Neither QUIC run recorded a kernel socket or peer transmit drop.
+
+Aggregate host CPU busy time ranged from 11% to 52%. Workspace
+checks ran at reduced priority on four CPUs during this comparison.
+The Linux client's largest measured main-thread runnable wait was
+18.90 ms total in leg 2. The scheduler counters cover only the main
+thread. They cannot exclude a stall on a worker or on another hop.
+Both hosts matched their preflight baseline after each leg. The
+build-host routes, rules, links, qdiscs and empty namespace list also
+matched the independent snapshot before HK testing.
+
+**JP2 to HK.** All 225,000,000 bytes arrived. The controller
+retained the [earlier HK daemon and Direct 1400
+settings](#paired-direct-mtu-downloads-2026-12-14), without an
+explicit client MSS. The device and path MTUs were 1400. The
+unchanged route MTUs were 1500 on JP2 and 1200 on HK. Both endpoint
+sockets reported TCP MSS 1148 throughout.
+
+| Leg | Carrier | Meter Mbps | Receiver Mbps | First 3 s Mbps | Seconds 7–24 Mbps | Dips / 18 | Drain ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 14.97 | 15.00 | 15.02 | 15.00 | 0/18 | 58 |
+| 2 | HTTPS | 14.97 | 15.00 | 15.03 | 15.00 | 0/18 | 58 |
+| 3 | HTTPS | 14.97 | 15.00 | 15.04 | 15.00 | 0/18 | 59 |
+| 4 | TCP/TLS | 14.97 | 15.00 | 15.02 | 15.00 | 0/18 | 60 |
+
+First-payload waits were 62–64 ms, compared with 310–637 ms on
+the build host. No HK session showed inner or outer TCP retries,
+TUN drops or a Hub deadline event. No complete receiver second
+after the first fell below 7.5 Mbps. All four host cleanup records
+matched. The first three appear under `previous_trials` in the
+controller's terminal record. The fourth appears under `completed`.
+The last JP2 to build-host sender interval, including drain, ended
+before the first JP2 to HK meter began on the JP2 monotonic clock.
+
+**Inner TCP startup.** Examined the JP2 sender's inner TCP samples
+from all 19 authenticated 15 Mbps downloads, including the preceding
+nine 12-second sessions. The Linux sender reported an MSS of 1,348
+bytes and a congestion window of 12 segments at authentication in
+every session. At each sample, compared `snd_cwnd × snd_mss` with
+`1,875,000 × RTT in seconds`, the application bytes offered in one
+observed round trip. The table gives the first sample at or above
+that amount, timed from the start of the JP2 meter. The delivery
+column uses the receiver's first three complete seconds from first
+payload. The two clocks are independent.
+
+| Destination and profile | Runs | First qualifying sample, median (range) | Median opening Mbps |
+| --- | ---: | ---: | ---: |
+| HK Direct TCP/TLS and HTTPS | 4 | 0.25 s (first sample in all four) | 15.02 |
+| Build host Direct TCP/TLS and HTTPS | 10 | 3.72 s (3.07–4.38) | 2.45 |
+| Build host QUIC with Swift FEC | 5 | 2.10 s (1.93–2.75) | 15.05 |
+
+On the build-host route, every session had unsent bytes at JP2
+while at least 90% of its inner congestion window was unacknowledged
+at one or more earlier samples. This occurred in 70 of 120 such
+pre-threshold samples on Direct and 20 of 36 on QUIC, excluding
+authentication. HK had no intervening sample. Gaps between samples
+reached 349 ms. These observations are consistent with a startup
+constraint on the test TCP connection. They cannot give an exact
+crossing time or identify a sole bottleneck. The inner window belongs
+to the sender's TCP stack. It is separate from outer carrier congestion
+control, Swift recovery, and the tunnel's channel budget.
+
+On the build-host route the largest repeated difference at this
+offer was early delivery. Mean rates in the middle window differed
+by less than 0.09 Mbps between carriers. The two routes used distinct
+adapters, client MSS settings and network paths. HK's quick start
+cannot isolate QoS or GFW behavior on the existing Mihomo path. The
+offer caps these observations, and all sessions were downloads.
+No runtime or production defaults were changed.
+
+**Reproduction.** With the original diagnostics and local receipts,
+run in Bash from the repository root. The verifier also matches the
+meter and worker revision chain, the observer identity, the baseline
+of each route, per-session queue and clock samples, the order across
+both campaigns and each controller's terminal summaries and totals.
+
+```bash
+b=work/common-hub-migration-20261214
+c="$b/wan-owned-30s"
+h="$b/wan-hk-30s"
+sha256sum --quiet -c "$c/evidence.sha256"
+python3 -B tools/hub_wan_report.py "$c"/leg-{1..6}/results.json \
+  --reverse-pairs --ready "$c/ready.json" --client ubuntu-dev --peer JP2 \
+  --carriers tcp https quic --rates 15 --seconds 30 --directions download
+python3 -B tools/hub_wan_report.py "$h"/leg-{1..4}/results.json \
+  --reverse-pairs --ready "$h/ready.json" --client HK --peer JP2 \
+  --carriers tcp https --rates 15 --seconds 30 --directions download
+for client in ubuntu-dev HK
+do
+  python3 -B "$c/verify.py" "$client"
+  python3 -B "$c/table.py" "$client" counters
+  python3 -B "$c/negative.py" "$client"
+done
+python3 -B "$c/windows.py"
+```
+
+All 42 report tests passed. The paired reader rejected 12 altered
+build-host series and 10 altered HK series. These included a repeated
+middle session, mismatched receiver clocks, changed pacing evidence
+and a changed baseline. Both the earlier 15 Mbps rotation and the
+rate steps, and the 80 Mbps and 95 Mbps HK reports, reproduced
+byte for byte. The HK historical manifest pins the reader and its
+tests to `b10b0db`. Verify those entries against the Git objects at
+that revision and the remaining files against the saved artifacts.
+
+**Separate Common regression observation.** The first local
+`python3 tools/check.py` invocation ran under `nice -n 15 taskset -c
+8-11` to reduce contention during the downloads. The
+[SOCKS5 lifecycle test](../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs#L588)
+reported `whole-message control error: Expired` and then an early
+EOF. The test uses a separate Common proxy connection on loopback.
+The error alone cannot distinguish the [submission deadline,
+held message and reassembly expiry cases](../crates/l2tunnel-management/src/messages.rs#L975).
+
+The same compiled test passed five isolated repeats with normal
+scheduling. With `L2TUNNEL_TRACE_FAILURE=1` it passed 30 more at
+normal priority and 30 under the original CPU and priority settings.
+Five further runs of the test and the four tests immediately before
+it also passed in the original sequence. No controlled repeat
+reproduced the expiry. Keep the cause open. On recurrence, retain
+the [driver's bounded failure snapshot](../crates/l2tunnel-runtime/src/secure_udp/transport/driver.rs#L672)
+and the sender's outstanding deadlines. No timeout, assertion or
+runtime behavior was changed. The original failure and repeat logs
+are in `wan-owned-30s/check.log`, `proxy-repeat.log`,
+`proxy-normal.log`, `proxy-pinned.log` and `group.log`.
+
+The complete `python3 tools/check.py` rerun under normal scheduling
+passed locally. It recorded 3,329 Rust tests passed and six ignored,
+778 Python tests including five skips, and 1,895 simulator tests plus
+two subtests passed. The UDP echo test emitted socket resource
+warnings. See `wan-owned-30s/normal-check.log`. These offline reader
+and documentation changes did not alter the shipping protocol or
+runtime. The public observations are separate from CI and release
+qualification.
