@@ -74,33 +74,11 @@ pub(crate) async fn quiesce_and_drain(
 }
 
 static PLANS: OnceLock<Mutex<BTreeMap<SocketAddr, Plan>>> = OnceLock::new();
-static DROPPED: OnceLock<Mutex<BTreeMap<SocketAddr, usize>>> = OnceLock::new();
-pub(crate) fn dropped(address: SocketAddr) -> io::Result<usize> {
-    Ok(DROPPED
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
-        .lock()
-        .map_err(|_| io::Error::other("test drop registry"))?
-        .remove(&address)
-        .unwrap_or(0))
-}
-pub(crate) fn install(address: SocketAddr, mode: Mode) -> io::Result<()> {
-    install_observed(address, mode).map(|_| ())
-}
-pub(crate) fn install_observed(address: SocketAddr, mode: Mode) -> io::Result<Observer> {
+pub(crate) fn install(address: SocketAddr, mode: Mode) -> io::Result<Observer> {
     let mut plans = PLANS
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .map_err(|_| io::Error::other("test registry poisoned"))?;
-    if matches!(mode, Mode::DropCloseAcks(_)) {
-        let mut counts = DROPPED
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .map_err(|_| io::Error::other("test drop registry"))?;
-        if counts.len() >= 32 {
-            return Err(io::Error::other("test drop count bound"));
-        }
-        counts.insert(address, 0);
-    }
     if plans.len() >= 32 || plans.contains_key(&address) {
         return Err(io::Error::other("test plan bound/conflict"));
     }
@@ -138,7 +116,6 @@ pub(crate) struct Path {
     count: usize,
     held: Option<(Duration, Vec<u8>)>,
     old_tls: Option<Vec<u8>>,
-    final_acks: usize,
 }
 impl Path {
     pub fn take(address: SocketAddr) -> io::Result<Self> {
@@ -153,7 +130,6 @@ impl Path {
             count: 0,
             held: None,
             old_tls: None,
-            final_acks: 0,
         })
     }
     pub fn flush(
@@ -219,17 +195,9 @@ impl Path {
         if let Some(Mode::DropCloseAcks(limit)) = self.mode
             && closing
             && bytes.first() == Some(&40)
-            && self.final_acks < limit
+            && self.observer.dropped() < limit
         {
-            self.final_acks += 1;
-            if let Some(count) = DROPPED
-                .get_or_init(|| Mutex::new(BTreeMap::new()))
-                .lock()
-                .map_err(|_| io::Error::other("test drop registry"))?
-                .get_mut(&socket.local_addr()?)
-            {
-                *count += 1;
-            }
+            self.observer.0.dropped.fetch_add(1, Ordering::Release);
             return Ok(0);
         }
         self.count += 1;
@@ -284,10 +252,30 @@ impl Path {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn close_ack_counts_follow_the_installed_path_across_address_reuse() -> io::Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = socket.local_addr()?;
+        let first = install(address, Mode::DropCloseAcks(1))?;
+        let mut path = Path::take(address)?;
+        assert_eq!(path.send(&socket, &[40], address, Duration::ZERO, true)?, 0);
+        drop(path);
+
+        // The previous observer must still describe the original path, even if
+        // its address is assigned a new plan before the test reads the count.
+        let next = install(address, Mode::DropCloseAcks(2))?;
+        let mut path = Path::take(address)?;
+        for _ in 0..2 {
+            assert_eq!(path.send(&socket, &[40], address, Duration::ZERO, true)?, 0);
+        }
+        assert_eq!((first.dropped(), next.dropped()), (1, 2));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn close_ack_loss_starts_before_tls_completion() -> io::Result<()> {
         let a = UdpSocket::bind("127.0.0.1:0").await?;
         let b = UdpSocket::bind("127.0.0.1:0").await?;
-        install(a.local_addr()?, Mode::DropCloseAcks(usize::MAX))?;
+        let observer = install(a.local_addr()?, Mode::DropCloseAcks(usize::MAX))?;
         let mut path = Path::take(a.local_addr()?)?;
         // The fixture starts at close initiation. TLS may still be consuming its
         // last decrypted message while the carrier emits its recovery ACK.
@@ -295,7 +283,7 @@ mod tests {
             path.send(&a, &[40], b.local_addr()?, Duration::ZERO, true)?,
             0
         );
-        assert_eq!(dropped(a.local_addr()?)?, 1);
+        assert_eq!(observer.dropped(), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(20), b.recv_from(&mut [0; 1]))
                 .await
@@ -316,7 +304,7 @@ mod quiescence_tests {
         tokio::time::timeout(Duration::from_secs(1), a.writable())
             .await
             .map_err(io::Error::other)??;
-        let observer = install_observed(a.local_addr()?, Mode::Impaired)?;
+        let observer = install(a.local_addr()?, Mode::Impaired)?;
         let mut path = Path::take(a.local_addr()?)?;
         for ordinal in 1..=9 {
             let sent = path.send(&a, &[0x48], b.local_addr()?, Duration::ZERO, false)?;

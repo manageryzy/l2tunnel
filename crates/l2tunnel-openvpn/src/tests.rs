@@ -275,7 +275,7 @@ async fn actual_runtime_recovers_independent_packets_under_bounded_path_impairme
     let mut paths = Vec::new();
     let (a, b, cfg) = pair(Protection::ChaCha20Poly1305, |cfg| {
         for addr in [cfg.bootstrap.path.client, cfg.bootstrap.path.server] {
-            paths.push(crate::test_wire::install_observed(
+            paths.push(crate::test_wire::install(
                 addr,
                 crate::test_wire::Mode::Impaired,
             ));
@@ -530,21 +530,30 @@ async fn key_exhaustion_revokes_packet_handles_without_implicit_rekey() -> TestR
     Ok(())
 }
 
+async fn pair_with_close_ack_loss(
+    losses: usize,
+    configure: impl FnOnce(&mut Config),
+) -> Result<(Carrier, Carrier, Config, test_wire::Observer), TestError> {
+    let mut observer = None;
+    let (a, b, cfg) = pair(Protection::ChaCha20Poly1305, |cfg| {
+        configure(cfg);
+        observer = Some(test_wire::install(
+            cfg.bootstrap.path.server,
+            test_wire::Mode::DropCloseAcks(losses),
+        ));
+    })
+    .await?;
+    Ok((a, b, cfg, observer.ok_or("missing ACK loss fixture")??))
+}
+
 #[tokio::test]
 async fn asymmetric_final_ack_loss_and_repeated_final_retries_keep_original_control_alive()
 -> TestResult {
     for losses in [1, 3] {
-        let (a, b, cfg) = pair(Protection::ChaCha20Poly1305, |cfg| {
+        let (a, b, _, observer) = pair_with_close_ack_loss(losses, |cfg| {
             cfg.bootstrap.arq.initial_rto = Duration::from_millis(20);
             cfg.bootstrap.arq.maximum_rto = Duration::from_millis(80);
             cfg.bootstrap.arq.ack_delay = Duration::from_millis(8);
-            assert!(
-                test_wire::install(
-                    cfg.bootstrap.path.server,
-                    test_wire::Mode::DropCloseAcks(losses)
-                )
-                .is_ok()
-            );
         })
         .await?;
         let (ac, at, _ar) = a.split();
@@ -554,7 +563,7 @@ async fn asymmetric_final_ack_loss_and_repeated_final_retries_keep_original_cont
         let (a, b) = tokio::try_join!(ac.close(), bc.close())?;
         assert_eq!(a.status.terminal, Some(Terminal::Clean));
         assert_eq!(b.status.terminal, Some(Terminal::Clean));
-        assert_eq!(test_wire::dropped(cfg.bootstrap.path.server)?, losses);
+        assert_eq!(observer.dropped(), losses);
     }
     Ok(())
 }
@@ -562,7 +571,7 @@ async fn asymmetric_final_ack_loss_and_repeated_final_retries_keep_original_cont
 #[tokio::test]
 async fn endless_final_ack_loss_cannot_extend_absolute_close_deadline() -> TestResult {
     for default_profile in [false, true] {
-        let (a, b, cfg) = pair(Protection::ChaCha20Poly1305, |cfg| {
+        let (a, b, cfg, observer) = pair_with_close_ack_loss(usize::MAX, |cfg| {
             if !default_profile {
                 cfg.bootstrap.arq.initial_rto = Duration::from_millis(10);
                 cfg.bootstrap.arq.maximum_rto = Duration::from_millis(30);
@@ -570,24 +579,29 @@ async fn endless_final_ack_loss_cannot_extend_absolute_close_deadline() -> TestR
                 cfg.bootstrap.arq.max_retries = 100;
                 cfg.close_timeout = Duration::from_millis(160);
             }
-            assert!(
-                test_wire::install(
-                    cfg.bootstrap.path.server,
-                    test_wire::Mode::DropCloseAcks(usize::MAX)
-                )
-                .is_ok()
-            );
         })
         .await?;
         let (ac, _at, _ar) = a.split();
         let (bc, _bt, _br) = b.split();
+        // Keep real UDP and TLS setup. Once connected, advance the driver's
+        // Tokio timers independently of wall-clock stalls on the test host.
+        tokio::time::pause();
         let started = tokio::time::Instant::now();
-        let (a, b) = tokio::join!(ac.close(), bc.close());
-        assert!(matches!(a, Err(Error::IncompleteClose)));
-        assert!(matches!(b, Err(Error::IncompleteClose)));
-        assert!(started.elapsed() >= cfg.close_timeout);
-        assert!(started.elapsed() < Duration::from_secs(if default_profile { 6 } else { 1 }));
-        assert!(test_wire::dropped(cfg.bootstrap.path.server)? > 1);
+        let close = async |control: runtime::Control| {
+            let result = control.close().await;
+            (result, started.elapsed())
+        };
+        let bound = cfg.close_timeout + cfg.poll_interval;
+        let (client, server) = timeout(bound, async { tokio::join!(close(ac), close(bc)) }).await?;
+        tokio::time::resume();
+        for (result, elapsed) in [client, server] {
+            assert!(matches!(result, Err(Error::IncompleteClose)));
+            assert!(
+                elapsed >= cfg.close_timeout && elapsed <= bound,
+                "{elapsed:?}"
+            );
+        }
+        assert!(observer.dropped() > 1);
     }
     Ok(())
 }

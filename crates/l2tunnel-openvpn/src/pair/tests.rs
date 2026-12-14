@@ -103,7 +103,7 @@ async fn actual_paired_udp_ipv4_loss_and_ipv6_integrity_transfer_both_bulk_direc
         let mut paths = Vec::new();
         if impaired {
             for socket in [&ca, &cb, &sa, &sb] {
-                paths.push(crate::test_wire::install_observed(
+                paths.push(crate::test_wire::install(
                     socket.local_addr()?,
                     crate::test_wire::Mode::Impaired,
                 )?);

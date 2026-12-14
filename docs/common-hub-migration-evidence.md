@@ -3233,3 +3233,91 @@ holds the source, tool and binary hashes, `inject.py`, `trace-summary.txt`,
 `gfw-summary.txt`, `post.txt`, individual receipts and check logs.
 OpenGFW receipts are under `work/lm14y0` through `work/lm14y5`.
 No device or release qualification was attempted.
+
+#### OpenVPN close deadlines and loss observation, 2026-12-14
+
+**FIX-07, MOD-OVPNRT-09 and MOD-OVPNRT-09A.** The [test wire](../crates/l2tunnel-openvpn/src/test_wire.rs)
+tracked dropped close ACKs in both the path and a second global map
+keyed by socket address. Two successive plans at the same address left
+their observers reporting 0 and 0 despite dropping one and two ACKs.
+The regression now reads 1 and 2. A single installation function returns
+the existing path observer to the single-lane and paired tests. The
+bounded pending-plan registry remains. The separate drop registry and
+redundant per-path counter are gone.
+
+The [persistent loss regression](../crates/l2tunnel-openvpn/src/tests.rs)
+keeps real UDP and TLS setup. After setup, the test runtime advances
+Tokio time while idle and records each endpoint's completion separately.
+Both endpoints must return `IncompleteClose` at the original deadline
+or within the following 2 ms driver poll interval. The fixture still
+requires multiple server ACK drops. One and three losses still require
+clean close in real time.
+
+Temporary archives of `0b5601b` ran the following probes with the
+original and updated tests. These injections stayed outside the worktree.
+
+| Probe | Original | Updated |
+| --- | --- | --- |
+| Block the executor for 1.2 s after 80 ms of close | Failed the wall-time limit at 1.284 s | Passed at 160 ms and 5.001 s of Tokio time |
+| Halve just the client owner's timeout | Failed on the peer's error | Rejected the early client at 81 ms |
+| Delay returning close by 20 ms | Passed both profiles | Rejected late completion |
+
+The stall reproduces the earlier assertion failure. The historical runs
+lack the scheduling trace needed to establish their cause. This test
+checks timer behavior and cannot guarantee host scheduling latency.
+
+**Verification.** On Linux the two focused regressions passed together
+in 100/100 runs with two test threads. An archive of `0b5601b` with
+only the three test files changed passed 66/66 under
+`cargo test --offline --locked -p l2tunnel-openvpn --lib`. With the seven
+existing workspace edits retained, `python3 tools/check.py` passed
+3,304 Rust tests (six ignored), 689 Python unit tests (five skipped)
+and 1,895 simulator tests plus two subtests. No production source,
+wire behavior or timeout setting changed.
+
+**Separate Common timing experiment.** To investigate the two
+[overlapping failures](#swift-feedback-assembly-and-receiver-stalls-2026-12-14),
+the local Linux harness reused the previous release binaries and meter
+without modification. It ran `mtu_1500_over_1280` and `raw_packet_arq`
+serially on CPUs 144–155 with 3.5 seconds of TUN traffic, then the
+three-second download. At about 1.9 seconds into the download command
+the harness paused verified child processes inside the private lab.
+Each case passed two controls and joint pauses of 1,200, 2,877 (twice)
+and 4,500 ms. In the longest pauses the tests reported 6,618 and
+6,780 ms elapsed, respectively. Both downloads completed.
+
+A 2,877 ms pause on one endpoint passed all four combinations of
+carrier and side. At 4,500 ms, raw packet exhausted whole-message
+retries for source 28 on the opposite endpoint in both trials.
+Both 1500-over-1280 downloads finished. One case failed its separate
+three-second capture shutdown limit.
+
+Keeping the original CPU sets and TUN durations (15 seconds on CPUs
+216–227 and 3.5 seconds on CPUs 60–71), all four one-sided 4,500 ms
+pauses exhausted control retries. Pausing the 1500-over-1280 client
+reproduced the server's source 76 error and the failed eight-second
+download. The raw-packet client pause produced a server source 28
+failure and a [Ping/Pong ticket expiry](../crates/l2tunnel-runtime/src/secure_udp/control.rs).
+That differs from the earlier [session challenge expiry](../crates/l2tunnel-runtime/src/secure_udp/transport/session_control.rs).
+
+The [benchmark plan](../clients/android/app/src/main/res/raw/default_common_plan.json)
+uses a one-second ping interval and a five-second Pong deadline.
+In four final raw-packet trials, the server paused for 6.6 seconds
+about 250 ms into the download command. Suspending both endpoints
+together twice led to two failed eight-second downloads without a
+recorded terminal daemon error. Pausing the client 1.4 seconds later
+left it running long enough to issue a challenge, then suspended it
+for about 5.21 seconds. Both staggered trials reproduced the exact
+client error `authenticated liveness challenge expired`.
+
+These deliberate interruptions reproduce both original failure signatures.
+The historical receipts cannot establish that either daemon was
+descheduled then. Keep the protocol deadlines intact. Capture per-endpoint
+scheduling gaps and outstanding deadlines on any unforced recurrence.
+All namespace inventories were empty after the runs.
+
+Local evidence under `work/common-hub-migration-20261214/openvpn-close/`
+includes `red.log`, `repeat.log`, `clean.log`, the old and new probe logs,
+`check.log`, hashes, the four lab scripts, receipts and verified reports
+for `stalls`, `single`, `matched` and `offset`. No platform or release
+qualification is implied.

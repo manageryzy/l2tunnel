@@ -278,27 +278,24 @@ join is a project protocol over actual TLS, not an OpenVPN interoperability clai
 
 ## Focused verification and remaining limits
 
-The current local Linux checkpoint ran `cargo test --offline -p l2tunnel-openvpn`
-(29 passing cases), targeted `cargo fmt`, `cargo clippy --offline -p
-l2tunnel-openvpn --all-targets -- -D warnings`, and strict no-dependency rustdoc.
-The first 24-case runtime checkpoint was included in the stable
-[wave 6 aggregate](../../work/implementation-wave6/validation.json): 492 Rust cases
-including doctests, 36 Python cases, full `tools/check.py`, matching source hashes.
-That receipt predates the narrow close-join ownership/deadline fix and its three
-new regression cases; those subsequently passed the complete 27-case crate suite,
-strict Clippy and rustdoc. The stable [wave-7 aggregate](../../work/implementation-wave7/validation.json)
-now includes the complete subsequent source: 549 Rust cases including doctests,
-39 Python cases and matching source hashes. Auth
-and pure control earlier passed 14 and 10 cases.
+The [current close regressions](../common-hub-migration-evidence.md#openvpn-close-deadlines-and-loss-observation-2026-12-14)
+use the [path observer](../../crates/l2tunnel-openvpn/src/test_wire.rs) for
+both simulated packet loss and final ACK counts. Installing a new path at
+the same socket address leaves the previous observer intact. The
+[persistent loss test](../../crates/l2tunnel-openvpn/src/tests.rs) establishes
+real UDP and TLS connections, then pauses Tokio time for close. Each endpoint
+must report `IncompleteClose` between the configured deadline and one poll
+interval later. Both the 160 ms and five-second profiles must drop multiple
+ACKs. The one- and three-loss tests still require real-time clean completion.
 
-The subsequent MTU helper and close-ACK fixture regression bring the current
-crate suite to 29 cases. A parallel 28-case run first failed the persistent
-ACK-loss assertion; an isolated diagnostic rerun passed with unchanged criteria.
-Static review identified a test-only trigger gap: an ACK could leave after close
-initiation but before `tls_finished` activated loss. The fixture now drops ACKs
-from close initiation, with a direct regression for that interval. Production
-close deadlines and clean-drain criteria were not relaxed. The original failure
-is retained as an observation, not claimed to be conclusively attributed.
+Earlier local checkpoints grew from 24 to 27 cases after the join and
+cancellation regressions, then to 29 with the MTU helper and close-ACK
+fixture. See [wave 6](../../work/implementation-wave6/validation.json) and
+[wave 7](../../work/implementation-wave7/validation.json). A parallel
+28-case run failed the persistent-loss assertion and an isolated rerun
+passed. Review found that an ACK could escape between close initiation
+and TLS completion. The fixture now starts dropping at close initiation.
+The historical failure remains unattributed.
 
 Actual paired tests use four UDP sockets and independent payloads, with IPv4 AEAD
 under deterministic loss/reordering/duplicates and IPv6 integrity-only packet
@@ -310,8 +307,7 @@ socket owners, stale outer traffic with fresh data, absolute lease/key exhaustio
 invalid/swapped identities/config/roles, forward-exporter transplantation, wrong
 reverse proof, phase replay and join timeout. Small-buffer and stalled-consumer
 cases retain exact packet bytes/permits. One and three lost final ACKs still
-complete cleanly; persistent final ACK loss returns incomplete within the original
-deadline. The latter behavior corrects the initially observed paired close race.
+complete cleanly. Persistent final ACK loss is covered separately above.
 
 The runtime fixes one peer tuple per physical lane. It has no wildcard listener,
 NAT rebinding, reconnect or in-place rekey. The separate [device adapter](openvpn-device.md)
@@ -344,7 +340,7 @@ The later [snapshot27d finite failure](../../work/implementation-wave27d/local-c
 again reported `IncompleteClose` with drained ownership, while the whole quiet
 interval had not completed. Its trace does not identify a specific lost final ACK;
 driver-origin quiet times and close-relative ages must not be subtracted directly.
-The [current scoped follow-up](../../work/openvpn-close28/RECEIPT.md) preserves that
+The [snapshot28 follow-up](../../work/openvpn-close28/RECEIPT.md) preserves that
 failure and qualifies the positive paired test as impaired exact transfer followed
 by witnessed recovery/held-path drain and no-new-loss close. Only those four test
 paths are quiesced, within the original transfer budget; the five-second production
