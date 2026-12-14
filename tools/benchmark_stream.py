@@ -1,6 +1,7 @@
-"""Single TCP stream measurement for the isolated Hub and Common Linux labs."""
+"""TCP stream measurements for the isolated Hub and Common Linux labs."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
@@ -12,6 +13,7 @@ import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -57,7 +59,8 @@ class Pair:
 
     @contextmanager
     def network(self, *, layer: str, mtu: int, loss_pct: float, one_way_delay_ms: float,
-                rates: tuple[float, float] | None = None, seed: int | None = None):
+                rates: tuple[float, float] | None = None, seed: int | None = None,
+                inner_prefix: int = 24, tun_queue: int | None = None):
         """Create both veth ends inside owned namespaces. Never pre-delete a name."""
         if seed is not None:
             netem.directional_seeds(seed)
@@ -71,6 +74,8 @@ class Pair:
                 stack.callback(_remove_owned, name, owned[name])
             _run("ip", "-n", self.server, "link", "add", "hveth-s", "type", "veth",
                  "peer", "name", "hveth-c", "netns", self.client)
+            if rates and tun_queue is None:
+                tun_queue = 4000
             for index, (ns, dev, outer, inner) in enumerate((
                 (self.server, "hveth-s", self.server_outer, self.server_inner),
                 (self.client, "hveth-c", self.client_outer, self.client_inner),
@@ -88,9 +93,9 @@ class Pair:
                 _run(*ip, "link", "set", dev, "mtu", "1500",
                      *(["txqueuelen", "10000"] if rates else []), "up")
                 _run(*ip, "tuntap", "add", "dev", "tun0", "mode", layer)
-                _run(*ip, "addr", "add", f"{inner}/24", "dev", "tun0")
+                _run(*ip, "addr", "add", f"{inner}/{inner_prefix}", "dev", "tun0")
                 _run(*ip, "link", "set", "tun0", "mtu", str(mtu),
-                     *(["txqueuelen", "4000"] if rates else []), "up")
+                     *(["txqueuelen", str(tun_queue)] if tun_queue is not None else []), "up")
                 if rates or loss_pct or one_way_delay_ms:
                     options = []
                     if one_way_delay_ms:
@@ -120,12 +125,11 @@ class Pair:
         match = re.search(r"min/avg/max/mdev = [\d.]+/([\d.]+)/", result.stdout)
         return float(match.group(1)) if match else None
 
-    def measure(self, direction: str, port: int, duration: float) -> dict:
-        """One listener and one connector. Both must finish the same byte stream."""
-        if direction not in ("upload", "download") or not math.isfinite(duration) or duration <= 0:
-            raise ValueError("invalid direction or duration")
+    def measure(self, direction: str, port: int, duration: float, *, streams: int = 1) -> dict:
+        """Wait for a ready listener, then verify every flow at both endpoints."""
+        _validate(direction, duration, streams)
         worker = (sys.executable, str(Path(__file__).resolve()), direction, self.server_inner,
-                  str(port), str(duration))
+                  str(port), str(duration), str(streams))
         with ExitStack() as stack:
             server = stack.enter_context(subprocess.Popen(
                 ns_cmd(self.server, *worker, "server"), stdout=subprocess.PIPE,
@@ -133,15 +137,17 @@ class Pair:
             stack.callback(stop, server)
             if not select.select([server.stdout], [], [], 5)[0] or server.stdout.readline() != "ready\n":
                 raise RuntimeError("TCP meter failed to listen")
+            # Bound setup, traffic and drain together for both children.
+            deadline = time.monotonic() + duration + 32
             client = subprocess.run(ns_cmd(self.client, *worker, "client"),
-                                    capture_output=True, text=True, timeout=duration + 25)
+                                    capture_output=True, text=True, timeout=_remaining(deadline))
             if client.returncode:
                 raise RuntimeError(f"client TCP meter exited {client.returncode}: {client.stderr[-240:]}")
-            output, error = server.communicate(timeout=15)
+            output, error = server.communicate(timeout=_remaining(deadline))
             if server.returncode:
                 raise RuntimeError(f"server TCP meter exited {server.returncode}: {error[-240:]}")
             tx, rx = (client.stdout, output) if direction == "upload" else (output, client.stdout)
-            return verify_transfer(json.loads(tx), json.loads(rx))
+            return verify_streams(json.loads(tx), json.loads(rx), streams)
 
 
 class Trial:
@@ -152,9 +158,9 @@ class Trial:
         self.seed, self.loss_pct, self.delay_ms = seed, loss_pct, delay_ms
         self.children = []
 
-    def start(self, namespace: str, args: list[str], log: Path) -> None:
+    def start(self, namespace: str, args: list[str], log: Path, *, env=None) -> None:
         with log.open("w") as output:
-            process = subprocess.Popen(ns_cmd(namespace, *args), stdout=output, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(ns_cmd(namespace, *args), stdout=output, stderr=subprocess.STDOUT, env=env)
         self.stack.callback(stop, process)
         self.children.append((namespace, process))
 
@@ -234,34 +240,126 @@ def verify_transfer(sent: int, received: dict) -> dict:
     return {"bytes": count, "elapsed_ns": elapsed, "mbps": round(count * 8000 / elapsed, 2)}
 
 
-def _worker(direction: str, host: str, port: int, duration: float, server: bool):
+def _validate(direction, duration, streams):
+    if direction not in ("upload", "download") or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("invalid direction or duration")
+    if type(streams) is not int or not 1 <= streams <= 4:
+        raise ValueError("expected one to four TCP streams")
+
+
+class TransferError(ValueError):
+    """Preserve endpoint observations without publishing a rate for a failed run."""
+
+    def __init__(self, message, sent, received):
+        super().__init__(message)
+        self.observations = {"sender": sent, "receiver": received}
+
+
+def verify_streams(sent: list, received: list, streams: int) -> dict:
+    """Match each flow by client TCP port, independent of accept order."""
+    try:
+        tx = {r["port"]: r for r in sent}
+        rx = {r["port"]: r for r in received}
+        if not (len(tx) == len(rx) == len(sent) == len(received) == streams and tx.keys() == rx.keys()):
+            raise ValueError("missing, repeated or unmatched TCP streams")
+        for port, source in tx.items():
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("invalid TCP client port")
+            sink = rx[port]
+            for role, row in (("sender", source), ("receiver", sink)):
+                if row.get("error"):
+                    raise ValueError(f"TCP {role} port {port} failed: {row['error']}")
+                if type(row["start_ns"]) is not int or type(row["end_ns"]) is not int or row["start_ns"] <= 0:
+                    raise ValueError("invalid TCP stream timestamp")
+                if row["end_ns"] <= row["start_ns"]:
+                    raise ValueError("invalid TCP stream interval")
+            verify_transfer(source["bytes"], {"bytes": sink["bytes"],
+                                             "elapsed_ns": sink["end_ns"] - sink["start_ns"]})
+        # All receiver timestamps come from one process. Include the slowest drain.
+        elapsed = max(r["end_ns"] for r in received) - min(r["start_ns"] for r in received)
+        result = verify_transfer(sum(r["bytes"] for r in sent),
+                                 {"bytes": sum(r["bytes"] for r in received), "elapsed_ns": elapsed})
+        if streams > 1:
+            result["observations"] = {"sender": sent, "receiver": received}
+        return result
+    except (KeyError, TypeError, ValueError) as error:
+        raise TransferError(str(error), sent, received) from error
+
+
+def _transfer(stream, direction, server, duration, deadline, barrier, row):
+    if server == (direction == "download"):
+        payload = (b"B" if server else b"A") * (131072 if barrier else 65536)
+        if barrier:
+            stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            barrier.wait(timeout=_remaining(deadline))
+        row["start_ns"] = time.monotonic_ns()
+        end = time.monotonic() + duration
+        while time.monotonic() < end:
+            stream.settimeout(_remaining(deadline))
+            size = stream.send(payload)
+            if not size:
+                raise ConnectionError("TCP sender made no progress")
+            row["bytes"] += size
+        stream.shutdown(socket.SHUT_WR)
+    else:
+        buf = bytearray(262144 if barrier else 65536)
+        while True:
+            stream.settimeout(_remaining(deadline))
+            size = stream.recv_into(buf)
+            if not size:
+                break
+            if not row["bytes"]:
+                row["start_ns"] = time.monotonic_ns()
+            row["bytes"] += size
+    row["end_ns"] = time.monotonic_ns()
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("TCP transfer deadline expired")
+    return left
+
+
+def _worker(direction, host, port, duration, server, streams):
+    _validate(direction, duration, streams)
     with ExitStack() as stack:
         if server:
-            listener = stack.enter_context(socket.create_server((host, port), backlog=1))
-            listener.settimeout(15)
+            listener = stack.enter_context(socket.create_server((host, port), backlog=streams))
             print("ready", flush=True)
-            connection, _ = listener.accept()
-        else:
-            connection = socket.create_connection((host, port), timeout=15)
-        stream = stack.enter_context(connection)
-        stream.settimeout(duration + 15)
-        total = 0
-        if server == (direction == "download"):
-            payload = (b"B" if server else b"A") * 65536
-            deadline = time.monotonic() + duration
-            while time.monotonic() < deadline:
-                stream.sendall(payload)
-                total += len(payload)
-            stream.shutdown(socket.SHUT_WR)
-            return total
-        start_ns = None
-        while data := stream.recv(65536):
-            if start_ns is None:
-                start_ns = time.monotonic_ns()
-            total += len(data)
-        return {"bytes": total, "elapsed_ns": time.monotonic_ns() - start_ns if start_ns else 0}
+        setup = time.monotonic() + 15
+        sockets = []
+        for _ in range(streams):
+            if server:
+                listener.settimeout(_remaining(setup))
+                connection, _ = listener.accept()
+            else:
+                connection = socket.create_connection((host, port), timeout=_remaining(setup))
+            sockets.append(stack.enter_context(connection))
+
+        # Every connection exists before any sender starts. A blocked stream
+        # cannot extend another stream's deadline.
+        deadline = time.monotonic() + duration + 15
+        barrier = threading.Barrier(streams) if streams > 1 else None
+
+        def transfer(stream):
+            peer = stream.getpeername() if server else stream.getsockname()
+            row = {"port": peer[1], "bytes": 0}
+            try:
+                _transfer(stream, direction, server, duration, deadline, barrier, row)
+            except (OSError, threading.BrokenBarrierError) as error:
+                if barrier:
+                    barrier.abort()
+                row["end_ns"] = time.monotonic_ns()
+                row["error"] = f"{type(error).__name__}: {error}"
+            return row
+
+        if streams == 1:
+            return [transfer(sockets[0])]
+        with ThreadPoolExecutor(max_workers=streams) as pool:
+            return list(pool.map(transfer, sockets))
 
 
 if __name__ == "__main__":
-    _, direction, host, port, duration, role = sys.argv
-    print(json.dumps(_worker(direction, host, int(port), float(duration), role == "server")))
+    _, direction, host, port, duration, streams, role = sys.argv
+    print(json.dumps(_worker(direction, host, int(port), float(duration), role == "server", int(streams))))

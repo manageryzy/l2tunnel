@@ -3,7 +3,7 @@
 runnable Common protocols/carriers AND Internal-MTU > Capsule-MTU profiles.
 
 Runs inside an isolated `unshare --net --mount --fork --propagation private`
-namespace pair (`ns-srv` <-> `ns-cli` over a veth pair) so host routes, bridges,
+namespace pair (`bm-srv` <-> `bm-cli` over a veth pair) so host routes, bridges,
 qdiscs, and firewalls are NEVER modified.
 
 Protocols covered:
@@ -26,17 +26,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+
+if __package__:
+    from . import benchmark_stream as stream
+else:
+    import benchmark_stream as stream
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON = ROOT / "target/release/l2tunneld"
@@ -47,6 +51,7 @@ SRV_OUTER = "198.18.10.1"
 CLI_OUTER = "198.18.10.2"
 SRV_TUN = "10.241.0.1"
 CLI_TUN = "10.241.0.2"
+PAIR = stream.Pair("bm-srv", "bm-cli", SRV_OUTER, CLI_OUTER, SRV_TUN, CLI_TUN)
 
 
 def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
@@ -54,10 +59,6 @@ def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.Comp
     if check and res.returncode != 0:
         raise RuntimeError(f"cmd failed ({res.returncode}): {' '.join(args)}\nstderr={res.stderr}\nstdout={res.stdout}")
     return res
-
-
-def ns_cmd(ns: str, *args: str) -> list[str]:
-    return ["ip", "netns", "exec", ns, *args]
 
 
 def ctl(sock: Path, *args: str) -> dict:
@@ -116,37 +117,8 @@ def build_openvpn_plan(base_plan_path: Path, out_path: Path, path_mtu: int) -> N
     out_path.write_text(json.dumps(doc, indent=2) + "\n")
 
 
-def setup_namespaces(loss_pct: float = 0.0, delay_ms: float = 0.0) -> None:
-    for ns in ("bm-srv", "bm-cli"):
-        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
-    sh("ip", "netns", "add", "bm-srv")
-    sh("ip", "netns", "add", "bm-cli")
-    sh("ip", "link", "add", "veth-srv", "type", "veth", "peer", "name", "veth-cli")
-    sh("ip", "link", "set", "veth-srv", "netns", "bm-srv")
-    sh("ip", "link", "set", "veth-cli", "netns", "bm-cli")
-    for ns, dev, ip in [("bm-srv", "veth-srv", f"{SRV_OUTER}/24"), ("bm-cli", "veth-cli", f"{CLI_OUTER}/24")]:
-        sh(*ns_cmd(ns, "ip", "link", "set", "lo", "up"))
-        sh(*ns_cmd(ns, "ip", "addr", "add", ip, "dev", dev))
-        sh(*ns_cmd(ns, "ip", "link", "set", dev, "mtu", "1500", "up"))
-        if loss_pct > 0.0 or delay_ms > 0.0:
-            qargs = ["tc", "qdisc", "replace", "dev", dev, "root", "netem"]
-            if delay_ms > 0.0:
-                qargs += ["delay", f"{delay_ms}ms"]
-            if loss_pct > 0.0:
-                qargs += ["loss", f"{loss_pct}%"]
-            sh(*ns_cmd(ns, *qargs))
-
-
-def setup_tuns(dev_mtu: int) -> None:
-    for ns, dev, ip in [("bm-srv", "tun-srv", f"{SRV_TUN}/30"), ("bm-cli", "tun-cli", f"{CLI_TUN}/30")]:
-        subprocess.run(ns_cmd(ns, "ip", "link", "del", dev), capture_output=True)
-        sh(*ns_cmd(ns, "ip", "tuntap", "add", "dev", dev, "mode", "tun"))
-        sh(*ns_cmd(ns, "ip", "addr", "add", ip, "dev", dev))
-        sh(*ns_cmd(ns, "ip", "link", "set", dev, "mtu", str(dev_mtu), "txqueuelen", "1000", "up"))
-
-
 def measure_ping(ns: str, target: str, count: int = 10, payload_size: int = 56, df: bool = False) -> dict:
-    args = ns_cmd(ns, "ping", "-c", str(count), "-i", "0.05", "-W", "2", "-s", str(payload_size))
+    args = stream.ns_cmd(ns, "ping", "-c", str(count), "-i", "0.05", "-W", "2", "-s", str(payload_size))
     if df:
         args += ["-M", "do"]
     args.append(target)
@@ -165,94 +137,41 @@ def measure_ping(ns: str, target: str, count: int = 10, payload_size: int = 56, 
     }
 
 
-def measure_tcp_throughput(duration_s: float = 4.0, streams: int = 4, port: int = 19100) -> dict:
-    """Real kernel-stack multi-stream TCP throughput across bm-cli -> bm-srv TUN."""
-    srv_code = f"""
-import socket, threading, time
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('{SRV_TUN}', {port}))
-s.listen(32)
-s.settimeout({duration_s + 6.0})
-total = [0]
-lock = threading.Lock()
-def handle(c):
-    buf = bytearray(262144)
-    n_local = 0
-    while True:
-        try:
-            n = c.recv_into(buf)
-        except Exception:
-            break
-        if not n:
-            break
-        n_local += n
-    c.close()
-    with lock:
-        total[0] += n_local
-threads = []
-deadline = time.monotonic() + {duration_s + 4.0}
-while len(threads) < {streams} and time.monotonic() < deadline:
+def measure_tcp_throughput(duration_s: float, port: int) -> dict:
+    result = {"streams": 4, "ok": False}
     try:
-        c, _ = s.accept()
-    except socket.timeout:
-        break
-    t = threading.Thread(target=handle, args=(c,), daemon=True)
-    t.start()
-    threads.append(t)
-for t in threads:
-    t.join(timeout={duration_s + 5.0})
-s.close()
-print(total[0], flush=True)
-"""
-    cli_code = f"""
-import socket, threading, time
-payload = b'A' * 131072
-sent = [0]
-lock = threading.Lock()
-barrier = threading.Barrier({streams})
-def worker():
-    c = socket.create_connection(('{SRV_TUN}', {port}), timeout=5.0)
-    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    barrier.wait()
-    end = time.monotonic() + {duration_s}
-    n_local = 0
-    while time.monotonic() < end:
-        try:
-            c.sendall(payload)
-            n_local += len(payload)
-        except Exception:
-            break
-    try:
-        c.shutdown(socket.SHUT_WR)
-    except Exception:
-        pass
-    c.close()
-    with lock:
-        sent[0] += n_local
-ts = [threading.Thread(target=worker) for _ in range({streams})]
-t0 = time.monotonic()
-for t in ts: t.start()
-for t in ts: t.join()
-dt = time.monotonic() - t0
-print(f"{{sent[0]}} {{dt:.4f}}", flush=True)
-"""
-    srv_p = subprocess.Popen(ns_cmd("bm-srv", sys.executable, "-c", srv_code), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    time.sleep(0.25)
-    cli_res = subprocess.run(ns_cmd("bm-cli", sys.executable, "-c", cli_code), capture_output=True, text=True, timeout=duration_s + 15.0)
-    srv_out, srv_err = srv_p.communicate(timeout=10.0)
-    recv_bytes = int(srv_out.strip() or "0")
-    parts = cli_res.stdout.strip().split()
-    elapsed = float(parts[1]) if len(parts) >= 2 else duration_s
-    mbps = (recv_bytes * 8.0) / (max(elapsed, 0.1) * 1_000_000.0)
-    return {
-        "streams": streams,
-        "duration_s": round(elapsed, 3),
-        "received_bytes": recv_bytes,
-        "throughput_mbps": round(mbps, 2),
-        "ok": recv_bytes > 0,
-        "err": (srv_err + cli_res.stderr).strip()[:200] if recv_bytes == 0 else "",
-    }
+        sample = PAIR.measure("upload", port, duration_s, streams=4)
+    except stream.TransferError as error:
+        result.update(err=str(error), observations=error.observations)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result["err"] = str(error)
+    else:
+        result.update(ok=True, err="", duration_s=round(sample["elapsed_ns"] / 1e9, 3),
+                      elapsed_ns=sample["elapsed_ns"], received_bytes=sample["bytes"],
+                      throughput_mbps=sample["mbps"], observations=sample["observations"])
+    return result
+
+
+def cell_passed(row: dict) -> bool:
+    return bool(not row.get("error") and not row.get("terminal_failures") and row.get("connected") and row.get("tcp_tun", {}).get("ok")
+                and (row.get("tunnel_test_dl_mbps") or 0) > 0
+                and row.get("ping_64b", {}).get("ok")
+                and (not row["internal_gt_capsule"] or
+                     (row.get("ping_large_df", {}).get("ok") and row.get("outer_wire_within_capsule_mtu"))))
+
+
+def terminal_failures(directory: Path) -> dict:
+    """Keep only bounded terminal diagnostics, never entire daemon logs."""
+    failures = {}
+    for side in ("srv", "cli"):
+        path = directory / (side + ".log")
+        if path.exists():
+            with path.open("rb") as log:
+                log.seek(max(0, path.stat().st_size - 65536))
+                for line in log.read(65536).splitlines():
+                    if line.startswith(b"Common runtime failure: "):
+                        failures[side] = line[:512].decode(errors="replace")
+    return failures
 
 
 def wait_connected(sock: Path, timeout_s: float = 12.0) -> tuple[bool, dict]:
@@ -272,6 +191,7 @@ def wait_connected(sock: Path, timeout_s: float = 12.0) -> tuple[bool, dict]:
 
 
 def run_cell(
+    trial: stream.Trial,
     case_id: str,
     carrier: str,
     device_mtu: int,
@@ -283,7 +203,6 @@ def run_cell(
     duration_s: float,
     verify_outer_cap: bool = False,
 ) -> dict:
-    setup_tuns(device_mtu)
     cdir = work / case_id
     cdir.mkdir(parents=True, exist_ok=True)
     os.chmod(cdir, 0o700)
@@ -317,9 +236,6 @@ def run_cell(
 
     srv_sock = cdir / "srv.sock"
     cli_sock = cdir / "cli.sock"
-    srv_log = open(cdir / "srv.log", "w")
-    cli_log = open(cdir / "cli.log", "w")
-
     common_args = [
         "--record-profile", "common",
         "--common-transaction-plan", str(plan_path),
@@ -334,7 +250,7 @@ def run_cell(
     srv_args = [
         str(DAEMON), "serve", *common_args,
         "--carrier", carrier,
-        "--device", "tun-srv",
+        "--device", "tun0",
         "--control-socket", str(srv_sock),
         "--noise-private-key-file", str(sec / "noise-srv.key"),
         "--noise-peer-key-file", str(sec / "noise-cli.pub"),
@@ -344,7 +260,7 @@ def run_cell(
     cli_args = [
         str(DAEMON), "connect", *common_args,
         "--carrier", carrier,
-        "--device", "tun-cli",
+        "--device", "tun0",
         "--control-socket", str(cli_sock),
         "--noise-private-key-file", str(sec / "noise-cli.key"),
         "--noise-peer-key-file", str(sec / "noise-srv.pub"),
@@ -426,9 +342,8 @@ def run_cell(
             ("bm-srv", SRV_OUTER, port, CLI_OUTER, port + 1),
             ("bm-cli", CLI_OUTER, port + 1, SRV_OUTER, port),
         ]:
-            sh(*ns_cmd(ns, "iptables", "-F", "OUTPUT"))
             sh(
-                *ns_cmd(
+                *stream.ns_cmd(
                     ns, "iptables", "-I", "OUTPUT", "1",
                     "-p", "tcp", "-s", lip, "--sport", str(lport),
                     "-d", pip, "--dport", str(pport),
@@ -483,14 +398,16 @@ def run_cell(
     pcap_path = cdir / "outer.pcap"
     if verify_outer_cap:
         tcpdump_proc = subprocess.Popen(
-            ns_cmd("bm-cli", "tcpdump", "-i", "veth-cli", "-s", "64", "-w", str(pcap_path), "ip"),
+            stream.ns_cmd("bm-cli", "tcpdump", "-i", "hveth-c", "-s", "64", "-w", str(pcap_path), "ip"),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        trial.stack.callback(stream.stop, tcpdump_proc)
         time.sleep(0.2)
 
-    srv_p = subprocess.Popen(ns_cmd("bm-srv", *srv_args), stdout=srv_log, stderr=subprocess.STDOUT)
+    env = dict(os.environ, L2TUNNEL_TRACE_FAILURE="1")
+    trial.start(PAIR.server, srv_args, cdir / "srv.log", env=env)
     time.sleep(0.35)
-    cli_p = subprocess.Popen(ns_cmd("bm-cli", *cli_args), stdout=cli_log, stderr=subprocess.STDOUT)
+    trial.start(PAIR.client, cli_args, cdir / "cli.log", env=env)
 
     result = {
         "case_id": case_id,
@@ -505,10 +422,6 @@ def run_cell(
         result["connected"] = ok
         if not ok:
             result["status"] = st
-            srv_log.flush()
-            cli_log.flush()
-            result["srv_log"] = (cdir / "srv.log").read_text()[:1200]
-            result["cli_log"] = (cdir / "cli.log").read_text()[:1200]
             return result
 
         # Raise live speed budget to 1 Gbit/s so we measure true protocol/CPU speed.
@@ -524,7 +437,7 @@ def run_cell(
             result["ping_large_df"] = measure_ping("bm-cli", SRV_TUN, count=6, payload_size=large_payload, df=True)
 
         # Multi-stream real kernel TUN TCP throughput
-        result["tcp_tun"] = measure_tcp_throughput(duration_s=duration_s, streams=4, port=19100 + (port % 100))
+        result["tcp_tun"] = measure_tcp_throughput(duration_s=duration_s, port=19100 + (port % 100))
 
         # In-process TunnelTestV1 download throughput
         tt = ctl(cli_sock, "test", "speed", "--download", "--streams", "4", "--seconds", "3")
@@ -533,44 +446,52 @@ def run_cell(
             result["tunnel_test_dl_mbps"] = round(tinfo.get("bits_per_second", 0) / 1_000_000.0, 2)
         else:
             result["tunnel_test_dl_mbps"] = None
-    finally:
-        for p in (cli_p, srv_p):
-            try:
-                p.send_signal(signal.SIGTERM)
-                p.wait(timeout=3.0)
-            except Exception:
-                p.kill()
-        srv_log.close()
-        cli_log.close()
-        if tcpdump_proc is not None:
-            tcpdump_proc.send_signal(signal.SIGINT)
-            try:
-                tcpdump_proc.wait(timeout=3.0)
-            except Exception:
-                tcpdump_proc.kill()
-            # Parse maximum IPv4 wire packet length from pcap
-            if pcap_path.is_file():
-                td = subprocess.run(
-                    ["tcpdump", "-nn", "-v", "-r", str(pcap_path)],
-                    capture_output=True, text=True, timeout=10.0,
-                )
-                lens = [int(m) for m in re.findall(r"length (\d+)\)", td.stdout)]
-                max_len = max(lens) if lens else 0
-                result["outer_wire_packets_captured"] = len(lens)
-                result["outer_wire_max_ip_bytes"] = max_len
-                result["outer_wire_within_capsule_mtu"] = (len(lens) > 0 and max_len <= path_mtu)
-        if carrier == "raw-packet":
-            for ns in ("bm-srv", "bm-cli"):
-                subprocess.run(ns_cmd(ns, "iptables", "-F", "OUTPUT"), capture_output=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result["error"] = str(error)
+    if tcpdump_proc is not None:
+        tcpdump_proc.send_signal(signal.SIGINT)
+        try:
+            status = tcpdump_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            stream.stop(tcpdump_proc)
+            status = -1
+        if status == 0 and pcap_path.is_file():
+            td = subprocess.run(["tcpdump", "-nn", "-v", "-r", str(pcap_path)],
+                                capture_output=True, text=True, timeout=10)
+            lengths = [int(m) for m in re.findall(r"length (\d+)\)", td.stdout)]
+            result["outer_wire_packets_captured"] = len(lengths)
+            result["outer_wire_max_ip_bytes"] = max(lengths, default=0)
+            result["outer_wire_within_capsule_mtu"] = (
+                td.returncode == 0 and bool(lengths) and max(lengths) <= path_mtu
+            )
     return result
 
 
-def run_all(output_dir: Path, duration_s: float) -> int:
+MATRIX = [
+    # All 7 runnable Common carriers/protocols at baseline 1500/1500
+    ("udp_quic_like_arq", "quic-like", 1500, 1500, "off", False),
+    ("udp_quic_like_fec_1_8", "quic-like", 1500, 1500, "1/8", False),
+    ("udp_media_like_arq", "media-like", 1500, 1500, "off", False),
+    ("udp_tls_like_arq", "tls-like", 1500, 1500, "off", False),
+    ("udp_openvpn_like_arq", "openvpn-like", 1500, 1500, "off", False),
+    ("raw_packet_arq", "raw-packet", 1500, 1500, "off", False),
+    ("tcp_tls13_sni_arq", "tcp", 1500, 1500, "off", False),
+    ("quic_quinn_arq", "quic", 1500, 1500, "off", False),
+    # Internal MTU > Capsule MTU matrix (verified with outer wire tcpdump!)
+    ("mtu_1500_over_1300", "quic-like", 1500, 1300, "off", True),
+    ("mtu_1500_over_1280", "quic-like", 1500, 1280, "off", True),
+    ("mtu_4096_over_1400", "quic-like", 4096, 1400, "off", True),
+    ("mtu_4096_over_1300_fec", "quic-like", 4096, 1300, "1/8", True),
+    ("mtu_9000_over_1400", "quic-like", 9000, 1400, "off", True),
+]
+
+
+def run_all(output_dir: Path, duration_s: float, case: str | None = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="l2t-proto-matrix-"))
-    sec = work / "sec"
-    sec.mkdir(mode=0o700)
-    try:
+    with tempfile.TemporaryDirectory(prefix="l2t-proto-matrix-") as directory:
+        work = Path(directory)
+        sec = work / "sec"
+        sec.mkdir(mode=0o700)
         sh(str(CTL), "key", "generate", "--private", str(sec / "member.pk8"), "--public", str(sec / "member.pub"))
         sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-cli.key"), "--public", str(sec / "noise-cli.pub"))
         sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-srv.key"), "--public", str(sec / "noise-srv.pub"))
@@ -578,44 +499,38 @@ def run_all(output_dir: Path, duration_s: float) -> int:
         sh(str(CTL), "key", "generate-secret", "--output", str(sec / "cookie.key"))
         gen_tls_certs(sec)
 
-        setup_namespaces(loss_pct=0.0, delay_ms=0.0)
-
-        matrix = [
-            # All 7 runnable Common carriers/protocols at baseline 1500/1500
-            ("udp_quic_like_arq", "quic-like", 1500, 1500, "off", False),
-            ("udp_quic_like_fec_1_8", "quic-like", 1500, 1500, "1/8", False),
-            ("udp_media_like_arq", "media-like", 1500, 1500, "off", False),
-            ("udp_tls_like_arq", "tls-like", 1500, 1500, "off", False),
-            ("udp_openvpn_like_arq", "openvpn-like", 1500, 1500, "off", False),
-            ("raw_packet_arq", "raw-packet", 1500, 1500, "off", False),
-            ("tcp_tls13_sni_arq", "tcp", 1500, 1500, "off", False),
-            ("quic_quinn_arq", "quic", 1500, 1500, "off", False),
-            # Internal MTU > Capsule MTU matrix (verified with outer wire tcpdump!)
-            ("mtu_1500_over_1300", "quic-like", 1500, 1300, "off", True),
-            ("mtu_1500_over_1280", "quic-like", 1500, 1280, "off", True),
-            ("mtu_4096_over_1400", "quic-like", 4096, 1400, "off", True),
-            ("mtu_4096_over_1300_fec", "quic-like", 4096, 1300, "1/8", True),
-            ("mtu_9000_over_1400", "quic-like", 9000, 1400, "off", True),
-        ]
-
         results = []
         base_port = 26400
-        for idx, (cid, carrier, dev_mtu, p_mtu, rep, cap) in enumerate(matrix):
-            print(f"==> [{idx + 1}/{len(matrix)}] {cid}: carrier={carrier} internal={dev_mtu} capsule={p_mtu} repair={rep}", flush=True)
-            row = run_cell(cid, carrier, dev_mtu, p_mtu, rep, sec, work, base_port + idx * 10, duration_s, verify_outer_cap=cap)
+        for idx, (cid, carrier, dev_mtu, p_mtu, rep, cap) in enumerate(MATRIX):
+            if case is not None and case != cid:
+                continue
+            print(f"==> [{idx + 1}/{len(MATRIX)}] {cid}: carrier={carrier} internal={dev_mtu} capsule={p_mtu} repair={rep}", flush=True)
+            with PAIR.network(layer="tun", mtu=dev_mtu, loss_pct=0, one_way_delay_ms=0,
+                              inner_prefix=30, tun_queue=1000) as trial:
+                row = run_cell(trial, cid, carrier, dev_mtu, p_mtu, rep, sec, work,
+                               base_port + idx * 10, duration_s, verify_outer_cap=cap)
+                # Read before the context stops the client. Its intentional
+                # shutdown can make a healthy TLS server observe EOF.
+                row["terminal_failures"] = terminal_failures(work / cid)
+            row["ok"] = cell_passed(row)
             results.append(row)
             tcp_m = (row.get("tcp_tun") or {}).get("throughput_mbps")
             rtt = (row.get("ping_64b") or {}).get("avg_ms")
             tt_m = row.get("tunnel_test_dl_mbps")
             outer_max = row.get("outer_wire_max_ip_bytes")
-            print(f"    connected={row.get('connected')} tcp_tun={tcp_m} Mbps tunnel_test={tt_m} Mbps rtt={rtt} ms outer_max={outer_max}", flush=True)
-            if not row.get("connected"):
-                print(f"    [ERR] srv={row.get('srv_log', '').strip()} | cli={row.get('cli_log', '').strip()}", flush=True)
+            print(f"    ok={row['ok']} connected={row.get('connected')} tcp_tun={tcp_m} Mbps tunnel_test={tt_m} Mbps rtt={rtt} ms outer_max={outer_max}", flush=True)
+            if not row["ok"]:
+                print(f"    [ERR] {row.get('error') or row.get('tcp_tun', {}).get('err') or 'check speed, ping and capture'}")
+                for reason in row["terminal_failures"].values():
+                    print(f"    {reason}", flush=True)
 
         receipt = {
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "environment": "Linux isolated unshare netns veth (0% loss, 0ms added delay, 4 TCP streams)",
             "binary": str(DAEMON),
+            "tcp_interval": "receiver first byte to last EOF across four concurrent streams",
+            "duration_s": duration_s,
+            "failed": sum(not r["ok"] for r in results),
             "results": results,
         }
         (output_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -626,7 +541,7 @@ def run_all(output_dir: Path, duration_s: float) -> int:
             f"- Generated: `{receipt['generated_at_utc']}`",
             f"- Environment: {receipt['environment']}",
             "",
-            "| Case | Carrier | Internal MTU | Capsule MTU | Repair | Connected | Real TUN TCP (Mbit/s) | In-Process DL (Mbit/s) | Ping Avg RTT (ms) | Large DF Ping | Outer Wire Max IP (B) |",
+            "| Case | Carrier | Internal MTU | Capsule MTU | Repair | Result | Real TUN TCP (Mbit/s) | In-Process DL (Mbit/s) | Ping Avg RTT (ms) | Large DF Ping | Outer Wire Max IP (B) |",
             "| --- | --- | ---: | ---: | --- | :---: | ---: | ---: | ---: | --- | ---: |",
         ]
         for r in results:
@@ -640,23 +555,22 @@ def run_all(output_dir: Path, duration_s: float) -> int:
             omax_s = f"{omax} (<= {r['capsule_mtu']} {'OK' if r.get('outer_wire_within_capsule_mtu') else 'FAIL'})" if omax else "—"
             lines.append(
                 f"| `{r['case_id']}` | `{r['carrier']}` | {r['internal_mtu']} | {r['capsule_mtu']} | `{r['repair']}` | "
-                f"{'PASS' if r.get('connected') else 'FAIL'} | {tcp_m} | {tt_s} | {rtt} | {df_s} | {omax_s} |"
+                f"{'PASS' if r['ok'] else 'FAIL'} | {tcp_m} | {tt_s} | {rtt} | {df_s} | {omax_s} |"
             )
         (output_dir / "RESULTS.md").write_text("\n".join(lines) + "\n")
         print(f"Wrote {output_dir / 'RESULTS.md'} and {output_dir / 'receipt.json'}", flush=True)
-        return 0 if all(r.get("connected") for r in results) else 1
-    finally:
-        for ns in ("bm-srv", "bm-cli"):
-            subprocess.run(["ip", "netns", "del", ns], capture_output=True)
-        shutil.rmtree(work, ignore_errors=True)
+        return 0 if results and receipt["failed"] == 0 else 1
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--duration", type=float, default=3.5)
+    ap.add_argument("--case", choices=[row[0] for row in MATRIX], help="Run one exact case using its original port")
     ap.add_argument("--inside-unshare", action="store_true")
     args = ap.parse_args()
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        ap.error("--duration must be finite and positive")
 
     if not args.inside_unshare:
         cmd = [
@@ -664,16 +578,15 @@ def main() -> int:
             sys.executable, str(Path(__file__).resolve()),
             "--inside-unshare", "--output", str(args.output.resolve()), "--duration", str(args.duration),
         ]
-        res = subprocess.run(cmd)
-        # Ensure invoking user owns output files cleanly
-        subprocess.run(["sudo", "-n", "chmod", "-R", "a+rX", str(args.output.resolve())], capture_output=True)
-        return res.returncode
+        if args.case:
+            cmd.extend(["--case", args.case])
+        return subprocess.run(cmd).returncode
 
     os.umask(0o022)
     sh("mount", "--make-rprivate", "/")
     sh("mount", "-t", "tmpfs", "-o", "size=64m,mode=755", "tmpfs", "/run")
     Path("/run/netns").mkdir(exist_ok=True)
-    return run_all(args.output, args.duration)
+    return run_all(args.output, args.duration, args.case)
 
 
 if __name__ == "__main__":

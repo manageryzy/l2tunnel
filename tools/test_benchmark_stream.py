@@ -1,5 +1,5 @@
-"""Unprivileged checks for the shared Hub and Common single-stream benchmark."""
-from contextlib import redirect_stderr, redirect_stdout
+"""Unprivileged checks for the shared Hub and Common TCP benchmarks."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -7,11 +7,13 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
 from tools import benchmark_100_10_single_stream as limited
 from tools import benchmark_hub_speed as hub
+from tools import benchmark_protocol_matrix as matrix
 from tools import benchmark_stream as meter
 from tools import common_native_netem_seed as netem
 
@@ -87,6 +89,105 @@ class StreamTest(unittest.TestCase):
                 self.assertGreater(sample["mbps"], 0)
                 self.assertGreaterEqual(sample["bytes"], 65536)
 
+    def test_four_stream_loopback_records_each_connection_in_both_directions(self):
+        with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
+            for direction in ("upload", "download"):
+                with socket.create_server(("127.0.0.1", 0)) as sock:
+                    port = sock.getsockname()[1]
+                sample = PAIR.measure(direction, port, 0.1, streams=4)
+                sent, received = (sample["observations"][k] for k in ("sender", "receiver"))
+                self.assertEqual(len({r["port"] for r in sent}), 4)
+                self.assertEqual({r["port"]: r["bytes"] for r in sent},
+                                 {r["port"]: r["bytes"] for r in received})
+                self.assertTrue(all(r["bytes"] > 0 for r in sent))
+                self.assertEqual(sample["bytes"], sum(r["bytes"] for r in received))
+                self.assertEqual(sample["elapsed_ns"],
+                                 max(r["end_ns"] for r in received) - min(r["start_ns"] for r in received))
+
+    def test_reordered_connections_match_individually_and_partial_evidence_survives(self):
+        sent = [{"port": 19000+i, "bytes": 100+i, "start_ns": 42, "end_ns": 101} for i in range(4)]
+        received = list(reversed(sent))
+        self.assertEqual(meter.verify_streams(sent, received, 4)["bytes"], 406)
+        for bad in (sent[:-1], sent[:-1] + [sent[0]], sent[1:] + [sent[0] | {"port": 99}],
+                    [sent[0] | {"bytes": 101}, sent[1] | {"bytes": 100}, *sent[2:]],
+                    [sent[0] | {"end_ns": 42}, *sent[1:]],
+                    [sent[0] | {"error": "TimeoutError"}, *sent[1:]]):
+            with self.subTest(bad=bad), self.assertRaises(meter.TransferError) as caught:
+                meter.verify_streams(sent, bad, 4)
+            with patch.object(meter.Pair, "measure", side_effect=caught.exception):
+                sample = matrix.measure_tcp_throughput(1, 19000)
+            self.assertFalse(sample["ok"])
+            self.assertEqual(sample["observations"]["receiver"], bad)
+            self.assertNotIn("throughput_mbps", sample)
+
+    def test_matrix_rejects_connect_only_and_missing_capture(self):
+        row = dict(connected=True, tcp_tun={"ok": True}, internal_gt_capsule=True,
+                   ping_64b={"ok": True}, ping_large_df={"ok": True},
+                   outer_wire_within_capsule_mtu=True, tunnel_test_dl_mbps=12)
+        self.assertTrue(matrix.cell_passed(row))
+        for key in ("connected", "tcp_tun", "ping_64b", "ping_large_df",
+                    "outer_wire_within_capsule_mtu", "tunnel_test_dl_mbps"):
+            with self.subTest(key=key):
+                self.assertFalse(matrix.cell_passed({k: v for k, v in row.items() if k != key}))
+
+    def test_failed_transfer_keeps_original_port_and_fails_report_and_exit(self):
+        with TemporaryDirectory() as d, patch.object(matrix, "sh"), patch.object(matrix, "gen_tls_certs"), \
+                patch.object(meter.Pair, "network"), patch.object(matrix, "run_cell") as cell, \
+                redirect_stdout(StringIO()):
+            cell.return_value = dict(case_id="mtu_1500_over_1280", carrier="quic-like", internal_mtu=1500,
+                                     capsule_mtu=1280, repair="off", internal_gt_capsule=True, connected=True,
+                                     tcp_tun={"ok": False, "err": "deadline"})
+            self.assertEqual(matrix.run_all(Path(d), 4, "mtu_1500_over_1280"), 1)
+            self.assertEqual(cell.call_count, 1)
+            self.assertEqual(cell.call_args.args[-2], 26490)
+            receipt = json.loads((Path(d) / "receipt.json").read_text())
+            self.assertEqual(receipt["failed"], 1)
+            self.assertEqual(receipt["results"][0]["tcp_tun"]["err"], "deadline")
+            self.assertIn("| FAIL |", (Path(d) / "RESULTS.md").read_text())
+
+    def test_matrix_separates_terminal_during_measurement_from_teardown(self):
+        @contextmanager
+        def network(_pair, **kwargs):
+            yield None
+            (directory / "srv.log").write_text("Common runtime failure: closed during cleanup")
+
+        def run(_trial, case, carrier, mtu, path, repair, _sec, work, *args, **kwargs):
+            nonlocal directory
+            directory = work / case
+            directory.mkdir()
+            if failed:
+                (directory / "cli.log").write_text("unrelated log\nCommon runtime failure: " + "x"*600)
+            return dict(case_id=case, carrier=carrier, internal_mtu=mtu, capsule_mtu=path,
+                        repair=repair, internal_gt_capsule=False, connected=True, tcp_tun={"ok": True},
+                        ping_64b={"ok": True}, tunnel_test_dl_mbps=1)
+
+        directory = None
+        for failed in (False, True):
+            with TemporaryDirectory() as d, patch.object(matrix, "sh"), patch.object(matrix, "gen_tls_certs"), \
+                    patch.object(meter.Pair, "network", network), patch.object(matrix, "run_cell", run), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(matrix.run_all(Path(d), 4, "tcp_tls13_sni_arq"), int(failed))
+                row, = json.loads((Path(d) / "receipt.json").read_text())["results"]
+                self.assertEqual(set(row["terminal_failures"]), {"cli"} if failed else set())
+                if failed:
+                    self.assertEqual(len(row["terminal_failures"]["cli"]), 512)
+
+    def test_receiver_deadline_is_shared_across_reads(self):
+        stream = MagicMock()
+        stream.recv_into.return_value = 13
+        row = {"bytes": 0}
+        with patch.object(meter.time, "monotonic", side_effect=[10, 12, 15]), self.assertRaises(TimeoutError):
+            meter._transfer(stream, "upload", True, 1, 15, None, row)
+        self.assertEqual([call.args[0] for call in stream.settimeout.call_args_list], [5, 3])
+        self.assertEqual(row["bytes"], 26)
+
+    def test_invalid_counts_fail_before_spawning(self):
+        with patch.object(subprocess, "Popen") as launch:
+            for count in (0, -1, 5, True, 1.5):
+                with self.assertRaises(ValueError):
+                    PAIR.measure("upload", 29101, 1, streams=count)
+            launch.assert_not_called()
+
     def test_partial_download_cannot_hide_sender_failure(self):
         def commands(ns, *args):
             output = ("print('ready', flush=True); print(100); raise SystemExit(9)"
@@ -103,10 +204,13 @@ class StreamTest(unittest.TestCase):
             conn = MagicMock()
             listener.accept.return_value = (conn, None)
             stream = conn.__enter__.return_value
-            stream.sendall.side_effect = [None, ConnectionResetError()]
-            with self.assertRaises(ConnectionResetError):
-                meter._worker("download", "127.0.0.1", 0, 10, True)
-            self.assertEqual(stream.sendall.call_count, 2)
+            stream.send.side_effect = [32767, ConnectionResetError()]
+            stream.getpeername.return_value = ("127.0.0.1", 50101)
+            sent = meter._worker("download", "127.0.0.1", 0, 10, True, 1)
+            self.assertEqual(sent[0]["bytes"], 32767)
+            with self.assertRaisesRegex(meter.TransferError, "ConnectionResetError"):
+                meter.verify_streams(sent, [dict(port=50101, bytes=32767, start_ns=1, end_ns=2)], 1)
+            self.assertEqual(stream.send.call_count, 2)
 
     def test_deadline_reaps_listener(self):
         children = []

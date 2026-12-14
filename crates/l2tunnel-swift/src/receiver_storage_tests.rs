@@ -445,7 +445,7 @@ fn reserved_partial_prefix_and_payload_have_no_drain_or_buffer_loss() -> TestRes
 }
 
 #[test]
-fn full_contiguous_stream_append_is_preflighted_before_any_advance_mutation() -> TestResult {
+fn full_stream_holds_sources_and_refreshes_feedback_after_local_drain() -> TestResult {
     let mut config = config();
     config.window = 2;
     config.flow_sources = 4;
@@ -475,12 +475,38 @@ fn full_contiguous_stream_append_is_preflighted_before_any_advance_mutation() ->
     );
     assert!(sender.push_packet(8000, &[7])?);
     assert!(sender.poll(8000, 7, &mut body)?);
-    assert_eq!(receiver.on_datagram(7, &body), Err(Error::Malformed));
+    receiver.on_datagram(7, &body)?;
+    receiver.on_datagram(7, &body)?;
+    assert_eq!(receiver.stats().duplicates, 1);
     assert_eq!((receiver.base, receiver.floor), (before.0, before.1));
     assert_eq!(
         receiver.stream.iter().copied().collect::<Vec<_>>(),
         before.2
     );
+    assert_eq!(receiver.pending(), 1);
+    assert!(receiver.preview_feedback(9000, &mut feedback));
+    assert_eq!(read_u32(&feedback[1..]), Some(7));
+    assert_eq!(read_u32(&feedback[5..]), Some(8));
+    assert_eq!(feedback[11], 0);
+    receiver.prepare_feedback();
+    sender.on_feedback(9000, &feedback)?;
+    assert_eq!(sender.unconfirmed(), 1);
+
+    let mut output = Vec::with_capacity(config.max_packet);
+    for length in [128, 128, 92] {
+        assert!(receiver.pop_packet(&mut output)?);
+        assert_eq!(output, vec![3; length]);
+    }
+    assert!(receiver.pop_packet(&mut output)?);
+    assert_eq!(output, [7]);
+    assert!(receiver.drained());
+    // Confirming the older frozen report cannot clear the new cumulative ACK.
+    receiver.confirm_feedback(9000);
+    assert!(receiver.dirty);
+    assert!(receiver.feedback(10000, &mut feedback));
+    assert_eq!(read_u32(&feedback[1..]), Some(8));
+    sender.on_feedback(10000, &feedback)?;
+    assert_eq!(sender.unconfirmed(), 0);
     assert_eq!(pools(&receiver), snapshot);
     Ok(())
 }
@@ -521,14 +547,68 @@ fn reordered_sources_preflight_the_entire_new_contiguous_run_atomically() -> Tes
         receiver.stream.iter().copied().collect::<Vec<_>>(),
     );
     // The first three bytes alone fit. A per-source precheck would mutate base
-    // and stream before rejecting the following 56-byte now-contiguous source.
-    assert_eq!(receiver.on_datagram(6, &missing), Err(Error::Malformed));
+    // and stream before deferring the following 56-byte now-contiguous source.
+    receiver.on_datagram(6, &missing)?;
     assert_eq!((receiver.base, receiver.floor), (before.0, before.1));
     assert_eq!(
         receiver.stream.iter().copied().collect::<Vec<_>>(),
         before.2
     );
+    assert_eq!(receiver.pending(), 2);
+    let mut output = Vec::with_capacity(config.max_packet);
+    for (length, byte) in [(128, 3), (128, 3), (36, 3), (1, 7), (54, 9)] {
+        assert!(receiver.pop_packet(&mut output)?);
+        assert_eq!(output, vec![byte; length]);
+    }
+    assert!(receiver.drained());
+    assert!(receiver.feedback(9000, &mut feedback));
+    sender.on_feedback(9000, &feedback)?;
+    assert_eq!(sender.unconfirmed(), 0);
     assert_eq!(pools(&receiver), snapshot);
+    Ok(())
+}
+
+#[test]
+fn paused_stream_retains_one_source_window_and_resumes_across_a_partial_packet() -> TestResult {
+    let mut config = config();
+    config.window = 1;
+    config.flow_sources = 2;
+    let packets = [vec![1; 128], vec![2; 128], vec![3; 74]];
+    let mut bytes = Vec::new();
+    for packet in &packets {
+        bytes.extend_from_slice(&[0, packet.len() as u8]);
+        bytes.extend_from_slice(packet);
+    }
+    assert_eq!(bytes.len(), 6 * config.symbol_bytes());
+    for mut receiver in [Receiver::new(config)?, reserved(config)?] {
+        let snapshot = pools(&receiver);
+        for (sequence, payload) in bytes.chunks_exact(config.symbol_bytes()).enumerate() {
+            receiver.on_datagram(sequence as u64, &source(sequence as u32, payload))?;
+        }
+        assert_eq!(receiver.stream.len(), 224);
+        assert_eq!(receiver.pending(), 2);
+        assert_eq!((receiver.base, receiver.end), (4, 6));
+        let mut output = Vec::with_capacity(config.max_packet);
+        for packet in &packets {
+            assert!(receiver.pop_packet(&mut output)?);
+            assert_eq!(&output, packet);
+            assert_eq!(receiver.base, 6);
+        }
+        assert!(receiver.drained());
+        if receiver.reserved {
+            assert_eq!(pools(&receiver), snapshot);
+        }
+    }
+    // The same stall never grants a third unconfirmed position.
+    let mut receiver = reserved(config)?;
+    for (sequence, payload) in bytes.chunks_exact(config.symbol_bytes()).enumerate() {
+        receiver.on_datagram(sequence as u64, &source(sequence as u32, payload))?;
+    }
+    assert_eq!(
+        receiver.on_datagram(6, &source(6, &[0, 1, 9])),
+        Err(Error::Malformed)
+    );
+    assert_eq!((receiver.base, receiver.end), (4, 6));
     Ok(())
 }
 

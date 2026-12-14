@@ -89,7 +89,7 @@ is part of the authenticated policy. The 64-bit packet number does not wrap.
 
 Sequences are 64-bit in the engines; the wire carries their low 32 bits, which
 each side expands relative to its own confirmed position. Every sequence a
-peer may name lies within one flow window (4096) of that position, so the
+peer may name lies within one flow window of that position, so the
 expansion is unambiguous and a session continues across the 32-bit boundary.
 
 The plaintext body starts with one byte holding the kind in bits 0–1 and the channel
@@ -194,11 +194,26 @@ SW-15 and SW-16; a successful local `set-swift` is not evidence for those gates.
 
 ## Bounds and failure behavior
 
-Per channel: at most 4096 unconfirmed sources, at most `2 * window` pending
-equations, one unfinished packet of receive stream beyond the flow bound, eight
-header contexts. Across channels: one shared packing-queue budget of about 20 ms
-of the send budget. A packet that does not fit is refused before compression so
+Each channel limits unconfirmed sources to its negotiated `flow_sources`
+and pending equations to `2 * window`. The codec accepts a flow bound
+from `window` through 65,535. [Hub](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+uses 4,096. Each header codec keeps eight contexts. The ordered byte stream has room for
+`flow_sources * symbol_bytes + max_packet + FRAME_PREFIX` bytes. A sender
+refuses a packet that cannot fit its packing queue before compression so
 the two header contexts cannot diverge.
+
+When a contiguous run would overflow the ordered byte stream, the
+[receiver](../../crates/l2tunnel-swift/src/receiver.rs) keeps that entire
+run in its existing source slots. The cumulative acknowledgement stays
+at the first held source. The receiver can still fill gaps within the
+advertised window. Sources beyond the window remain a protocol error.
+
+Once delivery leaves at most `max_packet + FRAME_PREFIX` bytes in the
+stream, even a full source window fits. The receiver resumes unpacking
+on that local read and schedules fresh feedback. An older feedback block
+already pending transmission retains its original bytes. Confirming it
+cannot clear the new acknowledgement. This is per-channel Swift flow
+control and does not change endpoint TCP windows or the wire format.
 
 Unauthenticated, replayed or mis-sized datagrams are counted and ignored.
 Authenticated data that is structurally inconsistent ends the session with an

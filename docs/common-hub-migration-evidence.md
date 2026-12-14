@@ -2843,3 +2843,156 @@ See `work/common-hub-migration-20261214/fixed-load/` for `report.txt`,
 `focus-summary.txt`, `common-paired-summary.txt`,
 `common-focus-complete.txt`, `common-light-summary.txt`, the individual
 attempt logs, hashes, `check.log` and `clean-tests.log`.
+
+#### Swift receive pressure and four-stream measurements, 2026-12-14
+
+**FIX-07 phases 1 and 4.** The earlier TCP receiver timeouts included
+real session failures. Two of six seven-second media-like trials on the
+previous Linux release ended with both processes alive and both services
+reporting `invalid_data`. The server stopped about 4.6 seconds before the
+client. The existing `L2TUNNEL_TRACE_FAILURE=1` diagnostic identified
+`Swift(Codec(Malformed))` on the server, followed by control retry
+exhaustion on the client. Eight ten-second trials passed and one of
+twelve fifteen-second trials failed with this sequence.
+
+A disposable archive of `dd56fd7` with the seven local edits added only
+file and line information to Swift's internal malformed errors. In two
+of twelve fifteen-second trials the server identified the same
+stream bound check at
+`dd56fd7:crates/l2tunnel-swift/src/receiver.rs:763`. The newly contiguous
+run would have exceeded the ordered stream bound. This build used
+16 codegen units without LTO. The timing is diagnostic only.
+
+**Correction.** A valid sender could spend credit already granted while
+the local application stopped reading. The receiver now holds the
+entire run in existing source slots. It leaves the stream, history floor
+and ACK base unchanged. Local delivery restarts unpacking once there is
+room for a full source window. A frozen feedback block can complete
+without clearing the fresh ACK. The [bounds](modules/swift.md#bounds-and-failure-behavior)
+and wire format are unchanged. This applies to the Swift engine shared
+by Common and Hub. It does not implement new TCP or session credit.
+
+Two [reserved receiver tests](../crates/l2tunnel-swift/src/receiver_storage_tests.rs)
+that previously expected terminal rejection now require exact recovery.
+Both failed with `Malformed` before the fix. The tests still require
+atomic admission and identical allocation pools. They also check delayed
+feedback completion, a duplicate, a gap filled out of order and delivery
+without further network input. A third test covers a partial packet,
+an entire held source window on both receiver types and rejection of
+one source beyond that window.
+
+**Measurement.** The [Common matrix](../tools/benchmark_protocol_matrix.py)
+now uses [the same TCP workers and namespace owner](../tools/benchmark_stream.py)
+as the Hub and asymmetric labs. The single-stream default remains.
+The matrix opens four TCP connections before starting the senders.
+Each endpoint has one drain deadline across its streams. Successful
+results require positive matching counts per client TCP port. Throughput
+uses the first received bytes through the final EOF. Previously the
+denominator came from the sender, so compare both binaries with the new
+meter. The tool preserves partial counts and errors, continues after a
+transfer failure and returns failure for an incomplete case. Readiness,
+ping, the in-process download and the five applicable DF and capture
+checks also matter. `--case` retains the original case's port.
+
+The first full run of the new meter sampled failures after stopping
+the client. A TLS server reported EOF during cleanup. The corrected
+meter samples terminal errors before teardown. Both behaviors are
+covered by a regression test. The controls below use the corrected
+meter and original plan. Diagnostic attempts and earlier results stay
+separate.
+
+**Local Linux comparisons.** Both builds included the same seven existing
+edits. The daemon and CLI SHA-256 prefixes on `dd56fd7` were
+`e9f453494cf8` and `9845153c6fbe`. Rebuilding with
+`cargo build --offline --locked --release -j 8 -p l2tunneld -p l2tunnelctl`
+produced `d6d9fa3f54a7` and `d3a8a8278991`. Each lab ran under
+`sudo -n unshare --net --mount --fork --propagation private` with private
+`/run`. Commands below omit that wrapper where the tool requires one.
+
+- `python3 tools/benchmark_protocol_matrix.py --output <fresh-directory>`
+  passed 11/13 before and 13/13 after. Both earlier failures reported
+  Swift malformed data, on UDP QUIC-like and media-like. All five
+  oversized cases on the rebuild passed DF and outer-IP size checks.
+- With `--duration 15 --case <case>`, twelve media-like, six QUIC-like
+  and six 1500-over-1280 runs passed 21/24 before and 24/24 after. The
+  controls lost two media-like sessions to Swift malformed data and one
+  QUIC-like trial to TCP listener readiness. In the sequential batches,
+  median TUN and in-process changes were −20.20% and −16.55% across
+  eleven matched standard cases, and −25.17% and −36.20% across 21
+  matched pressure runs. Other builds and labs were active.
+- Six orders of three releases at `--duration 6` on each of media-like,
+  TCP/TLS and OpenVPN-like gave 16/18 on the earlier `fe6b987e1819`,
+  16/18 on `dd56fd7` and 18/18 after. The earliest build lost two
+  TCP/TLS sessions. The immediate control lost one media-like session
+  to control retry exhaustion and one OpenVPN-like session to a lifetime
+  cap. Only matched successes contribute to the medians below.
+- For longer alternating runs the first attempt stopped two series
+  on a 30-second veth creation timeout and a ten-second capture read
+  timeout. The 17 completed receipts include three Swift malformed
+  failures and one liveness failure on the control. Retain these
+  separately. A fresh series repeated all three profiles with six
+  before/after pairs per profile, reversing order on alternate pairs.
+  The control passed 14/18 with four Swift malformed failures. The
+  rebuild passed 18/18. Across the four complete series that gives
+  62/73 before (eight Swift malformed failures) and 73/73 after.
+  These are repeated local trials. The interrupted series is excluded.
+
+Median percentage changes from `dd56fd7` using the same meter, CPU
+assignments within a pair and unchanged deadlines follow.
+
+| Common profile | Seconds | Matched pairs | TUN TCP | In-process download |
+| --- | ---: | ---: | ---: | ---: |
+| TCP/TLS | 6 | 6 | +3.33% | −2.13% |
+| UDP media-like | 6 | 5 | −0.95% | −10.46% |
+| UDP OpenVPN-like | 6 | 5 | +9.15% | −2.19% |
+| UDP media-like | 15 | 6 | +4.21% | +4.07% |
+| UDP QUIC-like | 15 | 4 | +13.37% | +13.98% |
+| 1500 over 1280 | 15 | 4 | +2.92% | −13.91% |
+
+The in-process download slowed in all four matched 1500-over-1280
+runs, by 8.86% to 18.84%. The short TCP/TLS TUN comparisons range from −75.55% to
++11.86%.
+The data support recovery from a specific valid receiver stall. They
+leave throughput, other timeout causes and the effects of host load
+open. Repeat the affected pairs with a quiet host before attributing
+changes to either the receiver or the listener.
+
+**Hub and classification.**
+
+- `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output <receipt>`
+  passed 16/16 before. On the rebuild, 15 passed and the legacy L3
+  QUIC 70 ms case timed out during kernel seed setup before measurement.
+  The full repeat passed 16/16. Recomputed rates gave median upload
+  and download changes of +0.68% and +4.24%. Individual results varied,
+  including −50.91% download on L3 QUIC-like at 70 ms and 10% loss.
+- `python3 tools/hub_netns_lab.py --apply --scenario all --lab-id lm14w`
+  passed all four Linux attachments. In a separate 30-second four-peer
+  TUN trial the saturated peer logged 106,890 TX drops. All three
+  others delivered and echoed 3,000 packets each without duplicates
+  or peer drops. All 150 pings returned. Across 32 observations the
+  UDP worker queue reported zero full drops.
+- `python3 tools/opengfw_lab.py --run-matrix --carriers <group> --lab-prefix <id> --output-dir work/<id>`
+  ran six groups of 48 cells in `work/lm14w0` through `work/lm14w5`.
+  All commands exited zero, yet seven cells had ping timeouts and
+  one of those reported FAILED. We repeated all eight rulesets for
+  each of the six affected carriers in `work/lm14x0` through
+  `work/lm14x2`. The 240 unaffected cells plus 48 repeats matched
+  all prior verdicts, with 229 SURVIVED, 59 expected BLOCKED, zero
+  FAILED and zero cell errors. All 36 observation cases passed.
+  All 120 Hub snapshots were complete. The host namespace inventory
+  was empty before and after the labs.
+
+**Checks.** `python3 tools/check.py` passed with serial Rust tests,
+3,302 Rust passes and six ignored, 678 Python unit passes and five
+skips, and 1,895 simulator passes plus two subtests. After adding two
+more meter tests, `python3 -m unittest tools.test_benchmark_stream tools.test_path_bundle_netns_observe -v`
+passed 25/25. A clean archive of `dd56fd7` with only the receiver and
+its tests changed passed 142/142 in
+`cargo test --offline --locked -p l2tunnel-swift --lib`. No native
+device qualification or release matrix was performed.
+
+Local receipts under `work/common-hub-migration-20261214/four-stream/`
+include `red.log`, `probe1/`, `summary.txt`, `paired-summary.txt`,
+`alt-repeat-summary.txt`, `hub-repeat-summary.txt`, `hub-attachments.json`,
+`pressure-summary.txt`, `gfw-initial.txt`, `gfw-selected.txt`,
+`check.log`, `focused.log`, `swift-clean.log`, hashes and attempt logs.

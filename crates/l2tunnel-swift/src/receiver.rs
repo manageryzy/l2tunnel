@@ -187,6 +187,8 @@ pub struct Receiver {
     reserved: bool,
     /// Ordered recovered bytes not yet cut into native packets.
     stream: VecDeque<u8>,
+    /// A contiguous run is waiting in the bounded source slots for local delivery.
+    stream_blocked: bool,
     dirty: bool,
     prepared_feedback: Option<PreparedFeedback>,
     /// Highest sequence known when feedback was last produced.
@@ -226,6 +228,7 @@ impl Receiver {
             repivot: Vec::new(),
             reserved: false,
             stream: VecDeque::new(),
+            stream_blocked: false,
             dirty: false,
             prepared_feedback: None,
             reported_end: 0,
@@ -292,6 +295,7 @@ impl Receiver {
             repivot: allocation.vec(shape.rows)?,
             reserved: true,
             stream: allocation.deque(shape.stream)?,
+            stream_blocked: false,
             dirty: false,
             prepared_feedback: None,
             reported_end: 0,
@@ -437,13 +441,16 @@ impl Receiver {
         }
         Ok(())
     }
-    /// Accept one authenticated datagram body of kind source or repair. `seed`
-    /// is the same per-datagram number the sender used.
-    pub fn on_datagram(&mut self, seed: u64, body: &[u8]) -> Result<(), Error> {
+    fn mark_feedback_dirty(&mut self) {
         self.dirty = true;
         if let Some(prepared) = &mut self.prepared_feedback {
             prepared.changed = true;
         }
+    }
+    /// Accept one authenticated datagram body of kind source or repair. `seed`
+    /// is the same per-datagram number the sender used.
+    pub fn on_datagram(&mut self, seed: u64, body: &[u8]) -> Result<(), Error> {
+        self.mark_feedback_dirty();
         match body.first() {
             Some(&KIND_SOURCE) => {
                 let wire =
@@ -738,6 +745,9 @@ impl Receiver {
     }
     /// Move in-order sources into the byte stream and trim history.
     fn advance(&mut self) -> Result<(), Error> {
+        if self.stream_blocked {
+            return Ok(());
+        }
         let mut next = self.base;
         let mut bytes = 0usize;
         while next < self.end {
@@ -760,7 +770,11 @@ impl Receiver {
             .and_then(|count| count.checked_add(FRAME_PREFIX))
             .ok_or(Error::Storage)?;
         if needed > bound {
-            return Err(Error::Malformed);
+            // The peer can use the full credit issued before the application
+            // stalled. Keep the entire run in its slots and hold the ACK base.
+            // observe_end still rejects anything beyond that source window.
+            self.stream_blocked = true;
+            return Ok(());
         }
         if self.reserved && needed > self.stream.capacity() {
             return Err(Error::Storage);
@@ -805,6 +819,13 @@ impl Receiver {
         self.stream.drain(..FRAME_PREFIX);
         crate::byte_queue::append_prefix(&mut self.stream, length, output)?;
         self.stats.packets += 1;
+        if self.stream_blocked && self.stream.len() <= self.config.max_packet + FRAME_PREFIX {
+            // A whole source window now fits, even if the next packet is partial.
+            // Resume without another datagram or a scan after every small pop.
+            self.stream_blocked = false;
+            self.advance()?;
+            self.mark_feedback_dirty();
+        }
         Ok(true)
     }
     /// Earliest time feedback becomes due, if any is owed.
