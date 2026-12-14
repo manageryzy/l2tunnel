@@ -635,6 +635,35 @@ pub(crate) async fn read_framed<R: AsyncReadExt + Unpin>(
     Ok(buf)
 }
 
+/// Optional maximum segment size requested before connecting a Linux Hub TCP socket.
+/// This is a local socket policy and does not change negotiated packet geometry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HubTcpMss(u16);
+
+impl HubTcpMss {
+    /// Accept a conservative range for standard links. The kernel may use a smaller MSS.
+    pub fn new(bytes: u16) -> io::Result<Self> {
+        if !(536..=1460).contains(&bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tcp_mss must be 536..=1460 bytes",
+            ));
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tcp_mss requires Linux",
+            ));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Requested upper bound on the outer socket, in bytes.
+    pub const fn bytes(self) -> u16 {
+        self.0
+    }
+}
+
 /// Client carrier transport selection when connecting to a multi-client [`HubServer`].
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
@@ -650,6 +679,8 @@ pub enum HubClientCarrier {
     TcpTls {
         /// Server TCP address.
         remote: SocketAddr,
+        /// Optional outer TCP segment limit applied before connecting.
+        tcp_mss: Option<HubTcpMss>,
         /// Verified TLS client policy (CA + optional `--sni` + optional `--server-pin`).
         tls: ClientTls,
         /// Certificate verification hostname.
@@ -680,6 +711,8 @@ pub enum HubClientCarrier {
     HttpsH2 {
         /// Server HTTPS TCP address.
         remote: SocketAddr,
+        /// Optional outer TCP segment limit applied before connecting.
+        tcp_mss: Option<HubTcpMss>,
         /// Verified HTTPS TLS client policy (CA + optional `--sni` + `--server-pin` + `--tls-fragment-hello`).
         tls: l2tunnel_https::ClientTls,
         /// Certificate verification hostname.

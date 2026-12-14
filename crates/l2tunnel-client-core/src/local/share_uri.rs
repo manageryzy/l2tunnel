@@ -1455,6 +1455,8 @@ impl HubShareProfile {
         // exports even for provisioning links, before reading credentials.
         let unsupported = if cfg.is_paired() {
             Some("paired downlink")
+        } else if cfg.tcp_mss.is_some() {
+            Some("TCP segment size")
         } else if cfg.tx_mux_channels != 1
             || cfg.rx_mux_channels != 1
             || crate::hub_config::parse_hub_mux_mapping(&cfg.mux_mapping)
@@ -1720,6 +1722,7 @@ impl HubShareProfile {
                 .clone()
                 .unwrap_or_else(|| "standard".to_owned()),
             quic_prefer_low_sport: self.quic_prefer_low_sport.unwrap_or(false),
+            tcp_mss: None,
             tcp_raw_capsule: self
                 .tcp_raw_capsule
                 .clone()
@@ -2586,6 +2589,11 @@ mod tests {
             assert!(!format!("{private:?}").contains("171, 171"));
         }
         for mutate in [
+            #[cfg(target_os = "linux")]
+            |c: &mut HubClientFileConfig| {
+                c.tcp_raw_capsule = "off".into();
+                c.tcp_mss = Some(1100);
+            },
             |c: &mut HubClientFileConfig| c.tx_mux_channels = 2,
             |c: &mut HubClientFileConfig| c.rx_mux_channels = 4,
             |c: &mut HubClientFileConfig| c.mux_mapping = "rr".into(),

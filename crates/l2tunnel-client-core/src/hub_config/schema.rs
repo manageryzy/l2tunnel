@@ -529,6 +529,9 @@ pub struct HubClientFileConfig {
     /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
     #[serde(default = "default_tcp_raw_capsule")]
     pub tcp_raw_capsule: String,
+    /// Linux outer TCP MSS request for native TCP/TLS and HTTPS lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_mss: Option<u16>,
     /// Client->hub logical MUX channel count (`1..=16`, distinct from outer connections, default `1`).
     #[serde(default = "default_mux_channels")]
     pub tx_mux_channels: u8,

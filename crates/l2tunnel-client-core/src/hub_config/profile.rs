@@ -32,6 +32,7 @@ const HUB_CONNECT_PROFILE_OPTIONS: &[&str] = &[
     "--quic-wire-defense",
     "--quic-prefer-low-sport",
     "--tcp-raw-capsule",
+    "--tcp-mss",
     "--tx-mux-channels",
     "--rx-mux-channels",
     "--mux-mapping",
@@ -180,6 +181,9 @@ pub fn prepare_hub_profile_with_attachment(
             )?;
             if let Some(cap) = options.get("--tcp-raw-capsule") {
                 cfg.tcp_raw_capsule = cap.clone();
+            }
+            if let Some(mss) = options.get("--tcp-mss") {
+                cfg.tcp_mss = Some(mss.parse().map_err(|_| invalid("invalid --tcp-mss"))?);
             }
             if let Some(tx) = options.get("--tx-mux-channels") {
                 cfg.tx_mux_channels = tx

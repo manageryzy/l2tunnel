@@ -277,6 +277,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
     let mut bob = HubClient::connect(HubClientConfig {
         layer: PacketLayer::Ethernet,
         carrier: HubClientCarrier::TcpTls {
+            tcp_mss: None,
             remote: tcp_addr,
             tls: client_tls_google,
             server_name: "hub.l2tunnel.internal".to_owned(),
@@ -2333,6 +2334,7 @@ async fn hub_https_h2_forwards_packets_fragments_client_hello_and_serves_decoy()
     let mut alice = HubClient::connect(HubClientConfig {
         layer: PacketLayer::Ip,
         carrier: HubClientCarrier::HttpsH2 {
+            tcp_mss: None,
             remote: https_addr,
             tls: https_client_tls.clone(),
             server_name: "hub.l2tunnel.internal".to_owned(),
@@ -2351,6 +2353,7 @@ async fn hub_https_h2_forwards_packets_fragments_client_hello_and_serves_decoy()
     let mut bob = HubClient::connect(HubClientConfig {
         layer: PacketLayer::Ip,
         carrier: HubClientCarrier::HttpsH2 {
+            tcp_mss: None,
             remote: https_addr,
             tls: https_client_tls,
             server_name: "hub.l2tunnel.internal".to_owned(),
@@ -2734,6 +2737,7 @@ impl ParityFixture {
         HubClientConfig {
             layer: PacketLayer::Ip,
             carrier: HubClientCarrier::TcpTls {
+                tcp_mss: None,
                 remote,
                 tls: self.client_tls.clone(),
                 server_name: "hub.l2tunnel.internal".to_owned(),
@@ -2798,6 +2802,34 @@ async fn recv_mock_packet(queue: &SharedPacketQueue, timeout: Duration) -> io::R
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hub_tcp_mss_is_advertised_before_tls_on_each_new_socket() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    for limit in [536, 1100, 1460] {
+        let mut cfg = fx.alice_tcp_cfg(listener.local_addr()?, None);
+        let HubClientCarrier::TcpTls { tcp_mss, .. } = &mut cfg.carrier else {
+            return Err(io::Error::other("expected TLS fixture"));
+        };
+        *tcp_mss = Some(HubTcpMss::new(limit)?);
+        // Read the peer's send MSS immediately after the handshake, then close
+        // without answering TLS. No connection may outlive the test deadline.
+        let observe = async {
+            let (peer, _) = listener.accept().await?;
+            socket2::SockRef::from(&peer).tcp_mss()
+        };
+        let (connection, observed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(HubClient::connect(cfg), observe)
+        })
+        .await?;
+        assert!(connection.is_err());
+        let actual = observed?;
+        assert!((1..=u32::from(limit)).contains(&actual));
+    }
+    Ok(())
 }
 
 #[tokio::test]

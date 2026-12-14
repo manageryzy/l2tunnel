@@ -365,6 +365,44 @@ On connect, `l2tunneld hub-connect` attaches its local TAP/TUN device and prints
 the verified read-only server assignment JSON (including `forced_vni`,
 `domain_id`, `vrf_id`, `assigned_ipv4/v6`, and `isolated`).
 
+### Linux Hub client TCP segment limit
+
+Leave `tcp_mss` unset for the normal kernel behavior. If a specific
+route accepts small writes but repeatedly stalls on larger TCP
+segments, compare the same transfer with and without a limit. These
+fields in an existing Linux `client-<name>.json` request 1,100 bytes
+on the outer TCP connection.
+
+```json
+{
+  "carrier": "tcp",
+  "tcp_raw_capsule": "off",
+  "tcp_mss": 1100
+}
+```
+
+The standalone `l2tunneld hub-connect --config` command reads the file.
+The Linux desktop editor exposes **Outer TCP MSS**. A HubConnect
+service profile can supply the `--tcp-mss` option as a string. The
+accepted range is 536 through 1460 bytes. Start a new connection
+after changing the setting. Remove the option from the file and any
+profile override to restore the default.
+
+The client applies [TCP_MAXSEG](https://man7.org/linux/man-pages/man7/tcp.7.html)
+before connecting each TCP/TLS or HTTPS
+socket, including paired lanes and reconnects. A paired UDP lane is
+unaffected. At least one TCP/TLS or HTTPS lane is required. Every
+`tcp` lane requires `tcp_raw_capsule` set to `off`. HTTPS already
+uses a native stream. Other platforms reject an explicit limit.
+The setting leaves the TUN MTU, record geometry and carrier selection
+unchanged. Linux can choose smaller segments. Inspect `ss -tin` on
+both endpoints to check the effective MSS and retransmissions.
+
+Hub share URI v1 cannot carry this local setting. File export to v1
+rejects it to avoid losing the value. Apply the setting locally after
+import. For route-specific results, see the
+[matched Linux tests](../common-hub-migration-evidence.md#linux-hub-client-segment-limits-2026-12-14).
+
 ## Verification & Release Throughput
 
 - **Pure protocol & runtime unit/integration tests:**

@@ -44,7 +44,7 @@ l2tunnel-management = { path = "../l2tunnel-management" }
 l2tunnel-meters = { path = "../l2tunnel-meters" }
 l2tunnel-tunnel-test = { path = "../l2tunnel-tunnel-test" }
 ring = "=0.17.14"
-socket2 = "=0.6.5"
+socket2 = { version = "=0.6.5", features = ["all"] }
 zeroize = "=1.9.0"
 tokio = { version = "=1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 

@@ -17,7 +17,7 @@ use l2tunnel_hub::{
 };
 use l2tunnel_quic::ClientConfig as QuicClientConfig;
 use l2tunnel_runtime::hub::{
-    HubClient, HubClientCarrier, HubClientConfig, hub_quic_limits, hub_quic_profile,
+    HubClient, HubClientCarrier, HubClientConfig, HubTcpMss, hub_quic_limits, hub_quic_profile,
     hub_quic_transport_tuning,
 };
 use l2tunnel_vxlan::Vni;
@@ -39,6 +39,7 @@ struct Lane {
     carrier: ActiveCarrier,
     remote: SocketAddr,
     transport_offer: Option<HubClientOffer>,
+    tcp_mss: Option<HubTcpMss>,
 }
 
 struct ClientSelection {
@@ -90,6 +91,17 @@ impl HubClientFileConfig {
             .map(carrier_profile)
             .transpose()?;
         let uses = |kind| carrier.hub == kind || down.is_some_and(|other| other.hub == kind);
+        let tcp_mss = self.tcp_mss.map(HubTcpMss::new).transpose()?;
+        if tcp_mss.is_some() {
+            if !uses(ActiveCarrier::TcpTls) && !uses(ActiveCarrier::HttpsH2) {
+                return Err(invalid("tcp_mss requires a tcp or https lane"));
+            }
+            if uses(ActiveCarrier::TcpTls)
+                && parse_tcp_raw_capsule(&self.tcp_raw_capsule)? != TcpRawCapsuleMode::Off
+            {
+                return Err(invalid("tcp_mss requires tcp_raw_capsule=off on tcp lanes"));
+            }
+        }
         let profile = parse_noise_profile(&self.noise_profile)?;
         let _ = decode_hex_32(&self.client_noise_secret_hex, "client_noise_secret_hex")?;
         let _ = decode_hex_32(&self.server_noise_public_hex, "server_noise_public_hex")?;
@@ -168,6 +180,7 @@ impl HubClientFileConfig {
                 carrier,
                 remote,
                 transport_offer: self.offer_for(carrier, engine)?,
+                tcp_mss,
             })
         };
         Ok(ClientSelection {
@@ -311,6 +324,7 @@ impl HubClientFileConfig {
             carrier,
             remote,
             transport_offer,
+            tcp_mss,
         } = lane;
         let client_noise_secret = Zeroizing::new(decode_hex_32(
             &self.client_noise_secret_hex,
@@ -386,6 +400,7 @@ impl HubClientFileConfig {
                     .with_fragment_hello(self.tls_fragment_hello);
                 HubClientCarrier::TcpTls {
                     remote,
+                    tcp_mss,
                     tls,
                     server_name,
                 }
@@ -407,6 +422,7 @@ impl HubClientFileConfig {
                 let path = self.https_path.clone().unwrap_or_else(default_https_path);
                 HubClientCarrier::HttpsH2 {
                     remote,
+                    tcp_mss,
                     tls,
                     server_name,
                     authority,

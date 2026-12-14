@@ -5009,3 +5009,106 @@ and `mss-diagnostic.patch` in
 Repeat at matching build settings and measure delivery and
 retransmissions across segment sizes before choosing a per-peer
 option. Keep upload stability and sustained speed open.
+
+#### Linux Hub client segment limits, 2026-12-14
+
+**FIX-07 and CH-26, implemented and Linux integration-tested.** The
+[previous segment experiment](#vm3925-tcp-segment-size-diagnostic-2026-12-14)
+used a diagnostic binary. This comparison used the same release
+daemon and CLI across all Hub cases. Linux Hub clients can now set an
+[outer TCP segment limit](modules/multi-client-hub.md#linux-hub-client-tcp-segment-limit).
+The shared socket setup applies it before connect on both TCP/TLS and
+HTTPS. The client file and service profile validate it against the
+selected lanes. The desktop editor accepts the same override. Old
+files omit the setting, and v1 link export rejects an explicit value
+it cannot preserve. Code constructing `HubClientFileConfig` or
+`HubClientCarrier::{TcpTls,HttpsH2}` directly must now supply
+`tcp_mss` (use `None` for the existing behavior).
+
+**VM3925 and JP2.** All eight direct TCP controls and the eight Hub
+runs used fresh connections over the public route. Each sender had
+five seconds, followed by a bounded drain. A full transfer required
+all target bytes and a verified receipt. A partial result means the
+receiver verified a smaller byte count. Rates measure application
+bytes over the interval from first payload to EOF. A failed download
+has no usable rate. Downloads originate on JP2.
+
+Direct TCP tests requested 536, 800 and 1,100 bytes before connect on
+VM3925. All four downloads at a 1 Mbps target completed. The 1,100
+byte setting yielded 0.961 and 1.001 Mbps on the two downloads and
+0.671 and 0.721 Mbps on the two partial uploads. The smaller requests
+gave 0.909 and 0.818 Mbps down and 0.530 and 0.426 Mbps up respectively.
+These results motivated a 1,100 byte request for Hub.
+
+| Hub transfer | Offered Mbps | Requested MSS | Received / target bytes | Receiver Mbps | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Download | 1 | 1100 | 625000 / 625000 | 0.800 | Full |
+| Download | 1 | Default | 0 / 625000 | — | Timeout |
+| Upload | 1 | 1100 | 487424 / 625000 | 0.652 | Partial |
+| Download | 0.5 | 1100 | 312500 / 312500 | 0.505 | Full |
+| Upload | 0.5 | 1100 | 312500 / 312500 | 0.500 | Full |
+| Download | 0.5 | 1100 | 312500 / 312500 | 0.396 | Full |
+| Upload | 0.5 | 1100 | 303104 / 312500 | 0.405 | Partial |
+| Upload | 1 | Default | 625000 / 625000 | 0.870 | Full |
+
+Both endpoints reported 1,088 bytes with the explicit setting. JP2
+reported 1,440 on the controls. No TUN drops were recorded. Even the
+full 1 Mbps download saw 192 outer retransmissions. The default upload
+was faster in this sample. Keep the override opt-in and continue to
+investigate path loss and upload variability. The tests do not
+identify a failing hop or establish sustained capacity.
+
+**Hong Kong and JP2.** With no MSS override and a 100 Mbps sender cap,
+the same release produced 85.86 down / 86.88 up Mbps with upload first,
+then 87.70 down / 87.25 up with download first. Direct TCP uploads
+before and after measured 99.996 and 99.995 Mbps. Each direction had
+a five-second send window. All six authenticated byte counts matched
+(356,653,376 bytes total). Neither Hub session showed a send-buffer
+stall or TUN drops. These two trials did not reproduce the earlier
+11.23 Mbps upload. There was no direct download in this repeat.
+
+Both paths used one Hub member, TUN MTU 1400 and native TCP/TLS with
+raw capsule off. The deployment controller confirmed cleanup, unchanged
+main route digests and unchanged JP2 service process and activation.
+
+**Local checks.** Ran `cargo fmt`, focused `cargo test` with filter
+`hub_tcp_mss`, `python3 tools/check.py`, and
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+3,326 Rust tests passed, six ignored. The Python suite ran 716 tests
+including five skips, with two UDP echo socket warnings. The simulator
+passed 1,895 tests and two subtests. All 1,435 release inputs were
+stable. Daemon and CLI SHA-256 prefixes were `6fd1ece2d329` and
+`7e09c952dd15`. The isolated 70 ms Linux test verified all 24 TCP/TLS
+and HTTPS transfers, both orders, default and reduced segment sizes.
+
+- `sudo python3 tools/opengfw_lab.py --run-matrix` in nine private
+  groups encountered six ping subprocess timeouts. The other 282
+  outcomes matched the preceding run. A complete repeat with staggered
+  starts and unchanged timeouts matched all 288 results with 229
+  survived and 59 blocked, no cell errors and 120 Hub snapshots.
+- `sudo python3 tools/benchmark_lossy_matrix.py --run --runtime hub`
+  filtered to TCP and HTTPS passed 32/32 cases and 3/3 contracts at
+  70 ms RTT and 15% independent loss without retries. Native stream
+  TCP medians remained low at 0.295 and 0.370 Mbps.
+- `python3 tools/benchmark_protocol_matrix.py --output …` passed 13/13.
+  Common four-stream and inner TCP medians fell from 440.58 and 383.47
+  to 370.58 and 321.85 Mbps. `sudo python3 tools/benchmark_hub_speed.py
+  --duration 4 --netem-seed 31248` passed 16/16. Hub download and upload
+  medians fell from 560.63 and 569.61 to 515.45 and 506.11 Mbps.
+- For a contemporaneous comparison, repeated the cases on matching
+  CPU groups with preserved pre-autotuning daemon `357fd7ce5ac4` and
+  the current release. Both passed all Common cells. The median of
+  individual changes was −0.83% four-stream and +2.32% inner TCP.
+  Across the 15 Hub cells with two valid observations per build, the
+  median change of the cell means was +3.61% down and −5.03% up.
+  Clean Hub TCP changed −4.23% down and +5.32% up. One older QUIC-like
+  transfer timed out. Lossy QUIC varied widely, including a 13.26%
+  lower mean upload for v2 at 70 ms. These trials do not establish
+  an isolated cause for the changes or close performance qualification.
+
+The namespace inventories were empty after testing. This was a targeted
+regression with no release publication. Receipts are in
+`work/common-hub-migration-20261214/hub-segments/`. See
+`verified-direct.txt`, `verified-hub.txt`, `verified-hk.txt`,
+`lanes.txt`, `gfw-second-report.txt`, `loss-compare.txt`,
+`matched.txt` and `matched-common.txt`.

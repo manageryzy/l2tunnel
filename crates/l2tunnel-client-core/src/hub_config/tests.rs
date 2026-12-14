@@ -1300,6 +1300,63 @@ fn configured_engines_resolve_to_exact_carrier_offers() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn hub_tcp_mss_validates_lanes_and_preserves_old_profiles() -> io::Result<()> {
+    use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};
+    use l2tunnel_runtime::hub::{HubClientCarrier, HubTcpMss};
+
+    let (dir, alice) = client_fixture_on("tcp-mss", "quic")?;
+    let mut cfg = HubClientFileConfig::load(&alice.client_config)?;
+    assert_eq!(cfg.tcp_mss, None);
+    assert!(serde_json::to_value(&cfg)?.get("tcp_mss").is_none());
+    cfg.tcp_mss = Some(1100);
+    assert!(cfg.validate().is_err());
+    cfg.paired_downlink_carrier = Some("tcp".into());
+    for capsule in ["on", "auto"] {
+        cfg.tcp_raw_capsule = capsule.into();
+        assert!(cfg.validate().is_err());
+    }
+    cfg.tcp_raw_capsule = "off".into();
+    for limit in [0, 535, 1461, u16::MAX] {
+        cfg.tcp_mss = Some(limit);
+        assert!(cfg.validate().is_err());
+    }
+    cfg.tcp_mss = Some(1100);
+    let (primary, secondary) = cfg.build_paired_client_configs(&dir)?;
+    assert!(matches!(primary.carrier, HubClientCarrier::Quic { .. }));
+    let requested = Some(HubTcpMss::new(1100)?);
+    assert!(
+        matches!(secondary.carrier, HubClientCarrier::TcpTls { tcp_mss, .. } if tcp_mss == requested)
+    );
+    cfg.paired_downlink_carrier = None;
+    cfg.carrier = "https".into();
+    let https = cfg.build_client_config(&dir)?;
+    assert!(
+        matches!(https.carrier, HubClientCarrier::HttpsH2 { tcp_mss, .. } if tcp_mss == requested)
+    );
+
+    let mut doc = ProfileDocument {
+        version: PROFILE_VERSION,
+        role: ProfileRole::HubConnect,
+        options: BTreeMap::from([
+            (
+                "--config".into(),
+                alice.client_config.to_string_lossy().into_owned(),
+            ),
+            ("--carrier".into(), "tcp".into()),
+            ("--tcp-raw-capsule".into(), "off".into()),
+            ("--tcp-mss".into(), "800".into()),
+        ]),
+    };
+    prepare_hub_profile(&doc)?;
+    for bad in ["535", "65536", "invalid"] {
+        doc.options.insert("--tcp-mss".into(), bad.into());
+        assert!(prepare_hub_profile(&doc).is_err());
+    }
+    fs::remove_dir_all(dir)
+}
+
 #[test]
 fn paired_profile_validates_both_lanes_before_setup() -> io::Result<()> {
     use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole};

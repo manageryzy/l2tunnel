@@ -3,7 +3,11 @@
 use super::*;
 
 impl ClientSetup {
-    pub(super) async fn tcp(&self, remote: SocketAddr) -> io::Result<TcpStream> {
+    pub(super) async fn tcp(
+        &self,
+        remote: SocketAddr,
+        tcp_mss: Option<HubTcpMss>,
+    ) -> io::Result<TcpStream> {
         let socket = if remote.is_ipv6() {
             tokio::net::TcpSocket::new_v6()?
         } else {
@@ -11,6 +15,16 @@ impl ClientSetup {
         };
         #[cfg(unix)]
         apply_protector(&self.protector, &socket)?;
+        // TCP advertises MSS in the SYN. Applying this after connect is too late.
+        if let Some(mss) = tcp_mss {
+            #[cfg(target_os = "linux")]
+            socket2::SockRef::from(&socket).set_tcp_mss(u32::from(mss.bytes()))?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("tcp_mss={} requires Linux", mss.bytes()),
+            ));
+        }
         self.budget.remaining()?;
         let tcp = socket.connect(remote).await?;
         tune_tcp_stream(&tcp);

@@ -25,10 +25,11 @@ impl ClientSetup {
 pub(super) async fn connect_hub_tcp(
     mut setup: ClientSetup,
     remote: SocketAddr,
+    tcp_mss: Option<HubTcpMss>,
     tls: ClientTls,
     server_name: &str,
 ) -> io::Result<HubClient> {
-    let tcp = setup.tcp(remote).await?;
+    let tcp = setup.tcp(remote, tcp_mss).await?;
     if tls.fragment_hello() {
         setup.disable_capsule();
         let tcp = l2tunnel_auth::fragment::FragmentingIo::new(tcp, true);

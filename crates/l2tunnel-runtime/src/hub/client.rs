@@ -238,9 +238,10 @@ impl HubClient {
             }
             HubClientCarrier::TcpTls {
                 remote,
+                tcp_mss,
                 tls,
                 server_name,
-            } => connect_hub_tcp(setup, remote, tls, &server_name).await,
+            } => connect_hub_tcp(setup, remote, tcp_mss, tls, &server_name).await,
             HubClientCarrier::Quic {
                 remote,
                 config,
@@ -252,11 +253,15 @@ impl HubClient {
             }
             HubClientCarrier::HttpsH2 {
                 remote,
+                tcp_mss,
                 tls,
                 server_name,
                 authority,
                 path,
-            } => connect_hub_https(setup, remote, tls, &server_name, &authority, &path).await,
+            } => {
+                connect_hub_https(setup, remote, tcp_mss, tls, &server_name, &authority, &path)
+                    .await
+            }
             HubClientCarrier::RawPacket {
                 remote,
                 tls,

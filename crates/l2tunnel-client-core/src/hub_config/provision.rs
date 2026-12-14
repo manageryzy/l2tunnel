@@ -343,6 +343,7 @@ pub(crate) fn prepare_hub_peer<T>(
         },
         quic_prefer_low_sport: false,
         tcp_raw_capsule: server_cfg.tcp_raw_capsule.clone(),
+        tcp_mss: None,
         tx_mux_channels: 1,
         rx_mux_channels: 1,
         mux_mapping: default_mux_mapping(),

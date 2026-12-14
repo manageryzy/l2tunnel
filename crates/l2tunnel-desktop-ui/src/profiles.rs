@@ -637,6 +637,12 @@ const HUB_FIELDS: &[(&str, &str, &str)] = &[
         "true | false",
     ),
     ("--tcp-raw-capsule", "TCP raw capsule", "auto | on | off"),
+    #[cfg(target_os = "linux")]
+    (
+        "--tcp-mss",
+        "Outer TCP MSS",
+        "536..1460 bytes, native TCP or HTTPS",
+    ),
     ("--https-authority", "HTTPS :authority", "allowed.example"),
     ("--https-path", "HTTPS :path", "/api/v1/stream"),
     (

@@ -5,6 +5,7 @@ use super::*;
 pub(super) async fn connect_hub_https(
     mut setup: ClientSetup,
     remote: SocketAddr,
+    tcp_mss: Option<HubTcpMss>,
     tls: l2tunnel_https::ClientTls,
     server_name: &str,
     authority: &str,
@@ -12,7 +13,7 @@ pub(super) async fn connect_hub_https(
 ) -> io::Result<HubClient> {
     setup.disable_capsule();
     let layer = setup.layer;
-    let tcp = setup.tcp(remote).await?;
+    let tcp = setup.tcp(remote, tcp_mss).await?;
     let _ = l2tunnel_auth::configure_tcp_stream_notsent_lowat(&tcp, HUB_TCP_NOTSENT_LOWAT);
 
     let member = setup.member()?;
