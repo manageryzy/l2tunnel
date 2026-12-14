@@ -23,7 +23,9 @@ PAIR = meter.Pair("server", "client", "198.18.0.1", "198.18.0.2", "127.0.0.1", "
 
 
 def snapshot(n):
-    return dict(clock_ticks_per_second=100, monotonic_ns=n, processes=[
+    queue = dict(limit_packets=1000, bytes=100*n, packets=2*n, drops=n,
+                 overlimits=0, requeues=0, backlog=40-10*n, qlen=4-n)
+    return dict(egress={"server": queue}, clock_ticks_per_second=100, monotonic_ns=n, processes=[
         dict(label="server", pid=1, start_ticks=1, user_ticks=50*n, kernel_ticks=25*n),
         dict(label="client", pid=2, start_ticks=3, user_ticks=30*n, kernel_ticks=10*n)])
 
@@ -103,14 +105,54 @@ class StreamTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "identity or seed"):
                     trial.reset_loss()
 
+    def test_netem_samples_reject_missing_or_invalid_counters_and_queues(self):
+        row = dict(kind="netem", handle="10:", root=True, options={"limit": 1000}, bytes=1,
+                   packets=1, drops=0, overlimits=0, requeues=0, backlog=0, qlen=0)
+        self.assertEqual(meter.netem_sample(json.dumps([row]))["limit_packets"], 1000)
+        for change in (dict(handle="11:"), dict(kind="noqueue"), dict(root=1), dict(options={}),
+                       dict(options={"limit": 0}), dict(bytes=-1), dict(qlen=False), dict(drops=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                meter.netem_sample(json.dumps([row | change]))
+        for rows in ([], [row, row], [{}], [None], {}):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                meter.netem_sample(json.dumps(rows))
+
+    def test_unseeded_stream_reports_actual_netem_drops_on_configured_interfaces_only(self):
+        link = {"server": dict(interface="hveth-s", loss_percent=0)}
+        trial = meter.Trial(PAIR, None, {}, None, 0, 35, egress=link)
+        with patch.object(trial, "reset_loss") as reset, \
+                patch.object(trial, "snapshot", side_effect=[snapshot(1), snapshot(2)]) as read, \
+                patch.object(meter.Pair, "measure", return_value={"bytes": 1000}):
+            sample = trial.measure("download", 1, 1)
+        reset.assert_not_called()
+        self.assertNotIn("netem_seeds", sample)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(sample["netem_egress"], {"server": dict(interface="hveth-s", configured_loss_pct=0,
+                         limit_packets=1000, bytes=100, packets=2, drops=1, overlimits=0, requeues=0)})
+        self.assertGreater(sample["before"]["egress"]["server"]["qlen"],
+                           sample["after"]["egress"]["server"]["qlen"])
+
+    def test_netem_deltas_fail_on_reset_limit_change_or_missing_direction(self):
+        start = snapshot(1)["egress"]
+        link = {"server": dict(interface="hveth-s", loss_percent=2)}
+        for change in (dict(limit_packets=40000), dict(bytes=99), dict(drops=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                meter.netem_deltas(link, start, {"server": start["server"] | change})
+        with self.assertRaises(ValueError):
+            meter.netem_deltas(link, start, {})
+
     def test_seeded_measurements_reset_each_stream_and_record_both_boundaries(self):
         trial = meter.Trial(PAIR, None, {}, 7, 10, 0)
-        with patch.object(trial, "reset_loss", return_value={"client": 7}) as reset, \
+        seeds = {"server": dict(interface="hveth-s", loss_percent=10, seed=7)}
+        with patch.object(trial, "reset_loss", return_value=seeds) as reset, \
                 patch.object(trial, "snapshot", side_effect=[snapshot(n) for n in range(1, 5)]), \
                 patch.object(meter.Pair, "measure", side_effect=[{"bytes": 500_000_000}, {"bytes": 1_000_000_000}]):
             up = trial.measure("upload", 1, 1)
             down = trial.measure("download", 2, 1)
         self.assertEqual(reset.call_count, 2)
+        self.assertEqual(up["netem_seeds"], seeds)
+        self.assertEqual(down["netem_egress"]["server"]["configured_loss_pct"], 10)
+        self.assertEqual(down["netem_egress"]["server"]["drops"], 1)
         self.assertEqual([s[k]["monotonic_ns"] for s in (up, down) for k in ("before", "after")], [1, 2, 3, 4])
         self.assertEqual(up["cpu_seconds_per_gb"]["server"], {"user": 1, "kernel": 0.5})
         self.assertEqual(down["cpu_seconds_per_gb"]["client"], {"user": 0.3, "kernel": 0.1})

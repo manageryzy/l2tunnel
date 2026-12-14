@@ -52,6 +52,50 @@ def meter(endpoint, summary, role, target):
     return data
 
 
+def download_cost(run, peer, received):
+    """Use the server clock only. UDP payload includes control traffic and repairs."""
+    samples = run["quic_samples"]
+    tcp = run["endpoints"][peer]["meter"]["samples"]
+    audit.require(isinstance(samples, list) and isinstance(tcp, list)
+                  and len(samples) >= 2 and len(tcp) >= 2, "missing download observations")
+    start = audit.number(tcp[0]["monotonic"], "TCP start")
+    end = audit.number(tcp[-1]["monotonic"], "TCP end")
+    audit.require(start < end, "invalid TCP interval")
+    # Match the controller's 200 ms observation margin at each end.
+    first = last = previous = identity = None
+    for sample in samples:
+        when = audit.number(sample["monotonic"], "observation time")
+        transport = sample["quic_transport"]
+        metrics = sample["peer_metrics"]
+        key = (audit.integer(sample["generation"], "generation"), audit.integer(sample["lane_id"], "lane"),
+               audit.integer(metrics["record_epoch"], "epoch"))
+        audit.require(identity is None or identity == key, "download lane or record epoch changed")
+        identity = key
+        counters = {name: audit.integer(transport[name], name, 2**64 - 1) for name in
+                    ("sampled_us", "udp_tx_payload_bytes", "sent_quic_packets", "lost_quic_packets")}
+        for name in ("swift_sources", "swift_repairs", "swift_retransmits"):
+            counters[name] = audit.integer(metrics[name], name, 2**64 - 1)
+        if previous is not None:
+            stamp, prior = previous
+            audit.require(when > stamp and all(counters[k] >= prior[k] for k in counters),
+                          "download clock or counter regressed")
+            audit.require(counters["sampled_us"] != prior["sampled_us"] or counters == prior,
+                          "inconsistent repeated sample")
+        previous = (when, counters)
+        if start - 0.2 <= when <= end + 0.2:
+            if first is None:
+                first = previous
+            last = previous
+    audit.require(first and first[0] <= start and last[0] >= end
+                  and first[1]["sampled_us"] < last[1]["sampled_us"],
+                  "incomplete download counter window")
+    delta = {k: last[1][k] - first[1][k] for k in first[1] if k != "sampled_us"}
+    audit.require(received > 0 and delta["udp_tx_payload_bytes"] and delta["sent_quic_packets"],
+                  "missing download traffic")
+    return dict(delta, observation_seconds=last[0] - first[0],
+                udp_payload_per_application_byte=delta["udp_tx_payload_bytes"] / received)
+
+
 def transfer(run, summary, client, peer, seconds):
     direction = run["direction"]
     audit.require(direction in DIRECTIONS and direction == summary["direction"]
@@ -97,17 +141,19 @@ def transfer(run, summary, client, peer, seconds):
                 met_rate=met)
 
 
-def report(doc, ready, *, client, peer, carriers, rates, seconds):
+def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIRECTIONS):
     """Require each requested direction through the first missed rate or the final step."""
     check_deployment(doc, ready, client, peer)
     audit.require(0 < audit.integer(seconds, "seconds", 3600) and carriers and rates
                   and len(carriers) == len(set(carriers)) and list(rates) == sorted(set(rates))
                   and all(0 < audit.integer(rate, "Mbps", 100_000) for rate in rates),
                   "invalid carrier or rate schedule")
+    audit.require(directions and len(set(directions)) == len(directions)
+                  and set(directions).issubset(DIRECTIONS), "invalid direction schedule")
     runs = doc["runs"]
     audit.require(isinstance(runs, list) and 0 < len(runs) <= 128
                   and len(runs) == len(doc["summary"]), "missing or excessive runs")
-    pending = {(c, direction): 0 for c in carriers for direction in DIRECTIONS}
+    pending = {(c, direction): 0 for c in carriers for direction in directions}
     rows = []
     seen = set()
     for run, summary in zip(runs, doc["summary"], strict=True):
@@ -115,6 +161,9 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds):
         audit.require(isinstance(case, str) and case and case not in seen, "duplicate or empty case")
         seen.add(case)
         row = transfer(run, summary, client, peer, seconds)
+        if row["direction"] == "download" and "quic_samples" in run:
+            audit.require(row["carrier"] == "quic", "unexpected QUIC observations")
+            row["server_download"] = download_cost(run, peer, row["received_bytes"])
         key = row["carrier"], row["direction"]
         index = pending.pop(key, None)
         audit.require(index is not None and rates[index] == row["offered_mbps"],
@@ -142,6 +191,8 @@ def main(argv=None):
     parser.add_argument("--carriers", nargs="+", required=True)
     parser.add_argument("--rates", nargs="+", type=int, required=True, help="Increasing integer Mbps steps")
     parser.add_argument("--seconds", type=int, required=True, help="Sender window per transfer")
+    parser.add_argument("--directions", nargs="+", choices=DIRECTIONS, default=DIRECTIONS,
+                        help="Require only the listed directions (default both)")
     args = vars(parser.parse_args(argv))
     inputs = audit.Inputs()
     try:

@@ -86,6 +86,7 @@ class Pair:
                 stack.callback(_remove_owned, name, owned[name])
             _run("ip", "-n", self.server, "link", "add", "hveth-s", "type", "veth",
                  "peer", "name", "hveth-c", "netns", self.client)
+            egress = {}
             if rates and tun_queue is None:
                 tun_queue = 4000
             for index, (ns, dev, outer, inner) in enumerate((
@@ -118,7 +119,8 @@ class Pair:
                     if loss:
                         options.extend(["loss", f"{loss:.2f}%"])
                     _run(*ns_cmd(ns, "tc", "qdisc", "add", "dev", dev, "root", "handle", "10:", "netem", *options))
-            trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms)
+                    egress[ns] = {"interface": dev, "loss_percent": loss}
+            trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms, egress=egress)
             if seed is not None:
                 trial.reset_loss()
             yield trial
@@ -169,12 +171,13 @@ class Pair:
 
 
 class Trial:
-    """Own the two daemons and record seeded phase boundaries on the same pair."""
+    """Own the two daemons and record netem phase boundaries on the same pair."""
 
-    def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms):
+    def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms, *, egress=None):
         self.pair, self.stack, self.owned = pair, stack, owned
         self.seed, self.delay_ms = seed, delay_ms
         self.download_loss, self.upload_loss = loss_pair(loss_pct, delay_ms, seed)
+        self.egress = egress or {}
         self.children = []
 
     def start(self, namespace: str, args: list[str], log: Path, *, env=None) -> None:
@@ -207,19 +210,16 @@ class Trial:
             seeds[ns] = record
         return seeds
 
-    def snapshot(self, seeds: dict) -> dict:
+    def snapshot(self, egress: dict) -> dict:
         if __package__:
             from .common_native_observe import cpu_snapshot
         else:
             from common_native_observe import cpu_snapshot
 
         queues = {}
-        for ns, record in seeds.items():
+        for ns, record in egress.items():
             raw = _run(*ns_cmd(ns, "tc", "-s", "-j", "qdisc", "show", "dev", record["interface"]))
-            row, = json.loads(raw)
-            if (row.get("kind"), row.get("handle"), row.get("root")) != ("netem", "10:", True):
-                raise ValueError("unexpected stream qdisc")
-            queues[ns] = {k: row[k] for k in ("bytes", "packets", "drops", "overlimits", "requeues", "backlog", "qlen")}
+            queues[ns] = netem_sample(raw)
         cpu = cpu_snapshot(self.children)
         if len(cpu["processes"]) != 2:
             raise RuntimeError("missing benchmark daemon")
@@ -227,15 +227,52 @@ class Trial:
                 "monotonic_ns": cpu["end_ns"], "egress": queues}
 
     def measure(self, direction, port, duration):
-        if self.seed is None:
+        if self.seed is None and not self.egress:
             return self.pair.measure(direction, port, duration)
-        seeds = self.reset_loss()
-        before = self.snapshot(seeds)
+        seeds = self.reset_loss() if self.seed is not None else {}
+        egress = seeds or self.egress
+        before = self.snapshot(egress)
         sample = self.pair.measure(direction, port, duration)
-        after = self.snapshot(seeds)
-        sample.update(netem_seeds=seeds, before=before, after=after,
-                      cpu_seconds_per_gb=cpu_cost(before, after, sample["bytes"]))
+        after = self.snapshot(egress)
+        sample.update(before=before, after=after, cpu_seconds_per_gb=cpu_cost(before, after, sample["bytes"]),
+                      netem_egress=netem_deltas(egress, before["egress"], after["egress"]))
+        if seeds:
+            sample["netem_seeds"] = seeds
         return sample
+
+
+NETEM_COUNTERS = ("bytes", "packets", "drops", "overlimits", "requeues")
+
+
+def netem_sample(raw: str) -> dict:
+    """Read the one root we installed. Queue length and backlog are gauges."""
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError("expected one stream qdisc")
+    row = rows[0]
+    if row.get("kind") != "netem" or row.get("handle") != "10:" or row.get("root") is not True:
+        raise ValueError("unexpected stream qdisc")
+    options = row.get("options")
+    limit = options.get("limit") if isinstance(options, dict) else None
+    result = {k: row.get(k) for k in (*NETEM_COUNTERS, "backlog", "qlen")}
+    if type(limit) is not int or limit <= 0 or any(type(n) is not int or n < 0 for n in result.values()):
+        raise ValueError("invalid stream qdisc limit or counters")
+    return dict(result, limit_packets=limit)
+
+
+def netem_deltas(egress: dict, before: dict, after: dict) -> dict:
+    """netem combines random loss and queue drops. Never subtract an expected percentage."""
+    if before.keys() != egress.keys() or after.keys() != egress.keys():
+        raise ValueError("stream qdisc coverage changed")
+    results = {}
+    for ns, record in egress.items():
+        start, end = before[ns], after[ns]
+        delta = {k: end[k] - start[k] for k in NETEM_COUNTERS}
+        if start["limit_packets"] != end["limit_packets"] or min(delta.values()) < 0:
+            raise ValueError("stream qdisc limit changed or counter regressed")
+        results[ns] = dict(delta, interface=record["interface"], limit_packets=end["limit_packets"],
+                           configured_loss_pct=record["loss_percent"])
+    return results
 
 
 def cpu_cost(before: dict, after: dict, count: int) -> dict:

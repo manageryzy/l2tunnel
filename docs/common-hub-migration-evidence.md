@@ -5827,3 +5827,169 @@ from `tools/hub_wan_report.py`, `verify_transport.py`, `transport.txt`,
 `control-summary.txt`, `queue_pairs.jsonl`, `queues.txt`,
 `gfw-report.txt`, `common-compare.txt`, `hub-compare.txt`, hashes
 and `check.log`.
+
+#### Hub recovery cost on JP2 and isolated links, 2026-12-14
+
+**FIX-07, Linux Hub diagnostics and matched download tests.** Kept
+the [previous release](#hub-quic-transport-observations-2026-12-14)
+and defaults unchanged. Tested whether the UDP payload cost observed
+on JP2 was necessary to sustain delivery. In all comparisons, A is
+Swift FEC with a negotiated 1/4 floor, B is Swift ARQ at 0/8 and C
+is Swift FEC with a 1/8 floor. Both FEC modes can add repairs above
+their negotiated floors. All three use native Quinn QUIC DATAGRAM.
+
+**JP2 to VM3925, FEC and ARQ.** Used four consecutive fresh
+sessions, one TCP download apiece at a 10 Mbps target over 12 seconds.
+Same JP2 port, standard framing, no fallback or retries, TUN and path
+MTUs 1400, one channel each way and 100 Mbps peer budget. This tests
+the VM3925 path. The [HK path](#public-hub-rate-steps-2026-12-14)
+had insufficient route MTU for native QUIC in the previous campaign.
+
+| Order | Profile | Received bytes | Mbps | Lowest full second Mbps | UDP payload / delivered byte | Swift repairs | Swift retransmits |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 15,000,000 | 9.89 | 4.497 | 3.24 | 23,293 | 696 |
+| 2 | B | 6,635,520 | 3.84 | 1.359 | 1.46 | 15 | 1,967 |
+| 3 | B | 5,758,976 | 3.45 | 1.413 | 1.44 | 5 | 1,601 |
+| 4 | A | 13,070,336 | 7.12 | 1.057 | 3.40 | 17,403 | 5,328 |
+
+Only the first sender reached the 15 MB target. Every written byte
+arrived and matched its authenticated digest. ARQ used less than
+half the UDP payload per application byte of either FEC run, but its
+best rate was below the slower FEC rate. Disabling proportional repairs
+would sacrifice delivery on this path. Swift ARQ can still emit
+[a single tail probe](../crates/l2tunnel-swift/src/sender.rs#L555)
+when idle so the receiver can discover missing data. The
+[Hub counter](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs#L961)
+includes tail and proportional repairs.
+
+The highest adaptive tier, 3/2, appeared in 56 of 64 and 68 of 76
+distinct observations in the FEC windows. Both ARQ windows stayed at
+0/8. The final FEC run peaked at 2.04 seconds of sampled inner sender
+RTT. Neither host reported kernel socket or TUN drops in these runs.
+A high cost does not identify the loss mechanism or prove filtering.
+
+**Isolated control.** Repeated A B B A and C A A C separately for
+each loss profile. Each leg used its own Linux namespaces, a single
+TCP download paced at 10 Mbps for up to eight seconds, MTU 1400,
+100 Mbps outer shaping in each direction, 35 ms each way and
+40,000-packet netem queues. Compared receiver hashes and byte counts
+against the sender. Recorded JP2-equivalent server counters around
+the transfer, including 320 ms for the last sample after completion.
+This interval differs from the public observer window. For nonzero
+loss, the first pair used seed 31248 and the second 48761, each
+reset after warmup. Matching kernel seeds do not guarantee matching
+packet histories across modes. Each table entry gives both trials
+in that order. Costs are server UDP payload bytes per application
+byte delivered.
+
+| Loss down/up | A Mbps | B Mbps | A cost | B cost |
+| --- | --- | --- | --- | --- |
+| 0/0% | 10.001, 10.001 | 10.001, 10.001 | 1.441, 1.442 | 1.112, 1.112 |
+| 10/10% | 10.002, 9.809 | 9.828, 9.953 | 1.748, 1.687 | 1.203, 1.213 |
+| 26/2% | 10.002, 10.002 | 2.305, 1.982 | 2.417, 2.526 | 1.444, 1.464 |
+
+| Loss down/up | A Mbps | C Mbps | A cost | C cost |
+| --- | --- | --- | --- | --- |
+| 0/0% | 10.000, 10.001 | 10.001, 10.001 | 1.441, 1.441 | 1.276, 1.276 |
+| 10/10% | 10.001, 10.001 | 10.002, 10.001 | 1.750, 1.748 | 1.635, 1.635 |
+| 26/2% | 10.001, 10.002 | 9.999, 10.009 | 2.415, 2.551 | 1.996, 2.501 |
+
+Both FEC floors delivered all 10,000,000 bytes in every trial.
+The lower floor saved about 11% on the clean delayed link. At
+26/2% the savings ranged from 2% to 17% and both floors finished
+at the same 5/4 adaptive tier. Neither the imposed random loss nor
+its direction can be inferred for JP2 from these experiments.
+
+**JP2 to VM3925, confirmed repair floors.** Repeated the public
+download procedure in C A A C order. Checked the client's negotiated
+numerator and denominator on every connection. The last column counts
+distinct server samples at the maximum adaptive tier after eliminating
+repeated timestamps.
+
+| Order | Profile | Received bytes | Mbps | Lowest full second Mbps | UDP payload / delivered byte | 3/2 observations |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | C | 15,000,000 | 9.996 | 5.069 | 3.19 | 52/63 |
+| 2 | A | 10,629,120 | 6.624 | 1.024 | 3.51 | 60/68 |
+| 3 | A | 15,000,000 | 9.857 | 4.454 | 3.21 | 47/64 |
+| 4 | C | 11,902,976 | 6.594 | 1.294 | 3.43 | 67/76 |
+
+Both floors met the target once and missed once. Most observations
+were already well above either floor. There is no consistent speed
+advantage here to justify a default change. These are short, sequential
+transfers at an offered rate, sensitive to changes along the path.
+Across the two public comparisons, all 92,996,928 written bytes
+matched at the receivers. The deployment controller verified the
+binaries on both hosts, cleaned up each temporary session and confirmed
+unchanged route, qdisc, MTU, host digests and JP2 production activation.
+
+**Transient loss control.** Used four further 32-second downloads in
+the shaped lab with 26/2% loss initially. Turned random loss off on
+both owned egress queues about 7.15 seconds after launching the
+receiver. Rechecked delay, shaping rate and queue limits. Timed the
+first observed return to the floor from completion of the two changes
+and readback. Sampled about every 100 ms. Both qdiscs recorded zero
+further drops. All four receivers verified 40,000,000 bytes.
+
+| Floor | Seed | First tier after change | Return to floor, s | Longest observed interval without new sources before return, s | Sources / repairs until return |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 1/8 | 31248 | 3/2 | 24.36 | 5.86 | 28,487 / 19,781 |
+| 1/4 | 31248 | 5/4 | 12.03 | 0 observed | 14,713 / 10,852 |
+| 1/4 | 48761 | 5/4 | 12.82 | 0.83 | 15,556 / 11,081 |
+| 1/8 | 48761 | 5/4 | 15.86 | 0 observed | 19,511 / 11,787 |
+
+Between the first post-change observation and the return to the floor,
+the server recorded zero additional Swift retransmits or Quinn loss
+declarations in every trial. Idle spans use the first and last native
+sample timestamps with the same cumulative source count. Shorter gaps
+can be invisible. The longest interval includes a 5.86-second stretch
+without new sources. Its cause is unresolved. Even the uninterrupted
+1/4 trial sent 10,852 repairs while stepping down over 12 seconds.
+
+The [adaptive controller](../crates/l2tunnel-swift/src/sender/adaptive.rs#L108)
+normally requires eight qualifying clean windows per downward step,
+at least 250 ms apart with nonzero repairs. It accumulates sources
+across short windows and can hold a tier when feedback still reports
+gaps. This fits the two-second steps recorded in the uninterrupted
+1/4 run. A faster decrease needs a repeat-loss control to detect
+extra stalls when loss returns. These isolated changes do not show
+that loss stopped on the public route.
+
+**Measurement changes and validation.** The
+[shared stream meter](../tools/benchmark_stream.py) now samples
+installed netem queues with or without a seed. Each direction records
+the requested random loss separately from the observed root qdisc
+limit and counter changes. Backlog and queue length remain gauges.
+A missing qdisc, a counter reset or a changed limit invalidates an
+observed stream. On a lossy link the kernel's total includes both
+loss injection and queue exhaustion. It cannot apportion those causes.
+
+Ran seven isolated cases through the Hub and 100/10 benchmark
+`run_cell` entry points, three seconds per direction. All 14 streams
+had verified byte counts and both queue boundaries. On the unshaped
+Hub delay-only case, server egress recorded 25,223 drops during
+download at the 1,000-packet limit. Both 100/10 cases without
+random loss, Hub QUIC and Common quic-like, recorded zero drops at
+the 40,000-packet limit. These setups also differ in shaping. Use
+the [paired queue comparison](#hub-quic-transport-observations-2026-12-14)
+to isolate the limit. Also checked unseeded and seeded Hub at 10/10%
+and both shaped modes at 10/2%. The private namespace inventories
+ended empty and the host inventory stayed empty.
+
+The [offline checker](../tools/hub_wan_report.py) accepts an explicit
+[direction schedule](modules/multi-client-hub.md#checking-public-hub-transfer-rates)
+and still requires both directions by default. For downloads with
+server QUIC observations, it recomputes the UDP cost from the server
+clock and cumulative counters. Invalid lane, generation, epoch,
+clock and counter transitions fail validation. Rechecked 18 earlier
+legs across the two routes. Ran
+`python3 -B -m unittest tools.test_benchmark_stream tools.test_hub_wan_report`
+(53 passed) and `python3 tools/check.py` (3,328 Rust tests passed,
+six ignored, 744 Python tests run with five skips, 1,895 simulator
+tests and two subtests passed). Two existing UDP echo socket warnings
+remain. No protocol, release binary, wire or runtime change.
+
+Local evidence under `work/common-hub-migration-20261214/recovery-cost/`
+includes `ready.json`, `leg-*/vm-results.json`, `leg-*/verified.json`,
+`floor-public/`, `boundaries.jsonl`, `pace.jsonl`, `floors.jsonl`,
+`review.py`, `review.txt`, `floor_verify.py`, `transient.jsonl`,
+`transitions.txt` and `check.log`.

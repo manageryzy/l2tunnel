@@ -521,6 +521,28 @@ python3 -B tools/hub_wan_report.py "$b/matched/vm-results.json" --ready "$b/matc
   --peer JP2 --client VM3925 --carriers tcp quic https --rates 5 --seconds 12
 ```
 
+The checker expects both directions by default. For a scheduled
+one-way comparison, specify `--directions download` or
+`--directions upload`. It rejects extra as well as missing transfers.
+For the [JP2 recovery comparison](../common-hub-migration-evidence.md#hub-recovery-cost-on-jp2-and-isolated-links-2026-12-14),
+set `b` to the recovery-cost directory and run
+
+```sh
+python3 -B tools/hub_wan_report.py "$b/leg-1/vm-results.json" --ready "$b/ready.json" \
+  --peer JP2 --client VM3925 --carriers quic --rates 10 --seconds 12 --directions download
+```
+
+When a QUIC download includes server `quic_samples`, the report adds
+`server_download`. The first and last observations must bracket the
+server TCP_INFO samples within a 200 ms margin on the same monotonic
+clock. A change of generation, lane or record epoch, a counter decrease
+or conflicting values at a repeated sample timestamp invalidates the
+comparison. Use a single-lane session. The ratio
+`udp_payload_per_application_byte` includes control, retransmission and
+repair bytes in that window and excludes UDP and IP headers. It can
+include traffic immediately before or after the payload. Uploads omit
+this calculation because the server sees the reverse direction.
+
 Use the flat receipt format with one run per transfer. Each endpoint
 records authenticated application bytes, payload SHA-256, elapsed
 seconds and one-second byte counts. The checker matches these with
@@ -604,9 +626,23 @@ illustrate what independent random loss can miss.
 
 The next two benchmarks report historical observations. Both scripts now
 check matching TCP byte counts at both ends. On lossy cases, pass
-`--netem-seed 31248` to reset the kernel loss generator for each direction
-and record daemon CPU and queue counters. See the [seeded comparisons](../common-hub-migration-evidence.md#seeded-common-and-hub-benchmarks-2026-12-14)
+`--netem-seed 31248` to reset the kernel loss generator for each direction.
+See the [seeded comparisons](../common-hub-migration-evidence.md#seeded-common-and-hub-benchmarks-2026-12-14)
 for repeated measurements and their limits.
+
+For each stream with a netem qdisc, the Hub and 100/10 labs now record
+daemon CPU and queue counters with or without a seed. In each direction,
+`netem_egress` maps namespace names to the configured loss percentage,
+observed packet limit, interface and counter changes. The server egress
+carries download data and the client egress carries upload data. Both
+also carry reverse traffic. Check `before.egress` and `after.egress`
+for instantaneous queue lengths and backlogs. Interfaces without netem
+are omitted. A missing measurement is different from zero drops.
+
+The kernel's `drops` count combines injected loss and queue drops.
+Use a delay-only control to check for queue pressure. Subtracting the
+configured loss percentage cannot identify queue overflows on a lossy
+link. See the [delay-only comparison](../common-hub-migration-evidence.md#hub-quic-transport-observations-2026-12-14).
 
 - **Hub v2 speed and impairment results (`tools/benchmark_hub_speed.py`, `work/hub_v2_speed_benchmark.json`, 4 s per TCP direction, isolated Linux netns `hub-bm-srv <-> hub-bm-cli`, release `l2tunneld`, 16/16 PASS)**
 

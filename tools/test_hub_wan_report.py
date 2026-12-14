@@ -46,7 +46,63 @@ def check(doc, rates=(1,)):
     return wan.report(doc, READY, client="a", peer="b", carriers=["quic"], rates=rates, seconds=1)
 
 
+def observed_download():
+    run = leg("download", 1)
+    run["endpoints"]["b"]["meter"]["samples"] = [{"monotonic": 2}, {"monotonic": 3}]
+    run["quic_samples"] = [
+        dict(monotonic=when, generation=1, lane_id=0,
+             quic_transport=dict(sampled_us=i*1000, udp_tx_payload_bytes=125000*i,
+                                 sent_quic_packets=100*i, lost_quic_packets=5*i),
+             peer_metrics=dict(record_epoch=1, swift_sources=90*i, swift_repairs=6*i, swift_retransmits=i))
+        for i, when in [(0, 1.5), (1, 1.9), (1, 2.1), (2, 2.5), (3, 3.1), (4, 3.5)]
+    ]
+    return run
+
+
 class HubWanReportTests(unittest.TestCase):
+    def test_cost_uses_only_sender_download_window_with_repeated_samples(self):
+        up = leg("upload", 1)
+        up["quic_samples"] = []
+        upload, download = check(receipt(up, observed_download()))
+        self.assertNotIn("server_download", upload)
+        cost = download["server_download"]
+        self.assertEqual(cost["udp_payload_per_application_byte"], 2)
+        self.assertEqual(cost["swift_repairs"], 12)
+        self.assertEqual(cost["lost_quic_packets"], 10)
+        self.assertAlmostEqual(cost["observation_seconds"], 1.2)
+
+    def test_cost_rejects_discontinuous_or_incomplete_observations(self):
+        for field, value in [("generation", 2), ("lane_id", 2), ("monotonic", 1),
+                             ("peer_metrics.record_epoch", 2), ("quic_transport.sampled_us", 500),
+                             ("peer_metrics.swift_sources", 0), ("quic_transport.udp_tx_payload_bytes", -1),
+                             ("quic_transport.sent_quic_packets", 110)]:
+            run = observed_download()
+            node = run["quic_samples"][2]
+            *path, name = field.split(".")
+            for key in path:
+                node = node[key]
+            node[name] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check(receipt(leg("upload", 1), run))
+        for index in (1, 4):
+            run = observed_download()
+            del run["quic_samples"][index]
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                check(receipt(leg("upload", 1), run))
+
+    def test_one_direction_requires_explicit_schedule(self):
+        doc = receipt(leg("download", 1))
+        with self.assertRaisesRegex(ValueError, "missing scheduled"):
+            check(doc)
+        args = dict(client="a", peer="b", carriers=["quic"], rates=[1], seconds=1)
+        row, = wan.report(doc, READY, directions=["download"], **args)
+        self.assertEqual(row["direction"], "download")
+        for directions in ([], ["download", "download"], ["unknown"], ["upload"]):
+            with self.subTest(directions=directions), self.assertRaises(ValueError):
+                wan.report(doc, READY, directions=directions, **args)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            wan.report(receipt(leg("download", 1), leg("upload", 1)), READY, directions=["download"], **args)
+
     def test_independent_steps_and_verified_partial(self):
         doc = receipt(leg("upload", 1), leg("download", 1, 120_000), leg("upload", 2))
         rows = check(doc, (1, 2))
