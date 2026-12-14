@@ -4958,3 +4958,54 @@ in `work/common-hub-migration-20261214/native-tcp/`, including
 `verified-hk.txt`, `summary.txt`, `flight.py`, `match.jsonl`,
 `loss-compare.txt`, `gfw-report.txt`, `common-compare.txt` and
 `hub-compare.txt`. Public reports contain sanitized socket samples.
+
+#### VM3925 TCP segment size diagnostic, 2026-12-14
+
+**FIX-07 follow-up to [the Linux Hub socket change](#linux-hub-tcp-buffers-and-public-paths-2026-12-14).**
+Tested the public JP2 to VM3925 path again after the earlier direct
+and Hub timeouts. Each diagnostic used a fresh connection, a five
+second sender target of 1 Mbps (625,000 bytes) and a bounded drain.
+The smaller variant requested `TCP_MAXSEG=1100` on the VM3925 TCP
+socket before connect. JP2 reported a 1,088 byte send MSS with this
+option and 1,440 bytes with its default. The inner Hub TUN MTU stayed
+at 1400. No host TCP parameters were changed.
+
+For direct TCP the smaller download delivered all 625,000 bytes at
+0.943 Mbps including drain. The sender retransmitted 282,248 TCP
+bytes. The default control handed 163,840 bytes to the socket but
+delivered no application data before timeout. The smaller upload
+verified 376,832 bytes at 0.504 Mbps, short of the target. All three
+results were checked against the endpoint counters and timing.
+These observations support sensitivity to segment size. They do not
+establish the path MTU, identify a failing hop, or demonstrate that a
+lower MSS resolves the high retransmission rate.
+
+For Hub the reduced-MSS client came from a temporary source archive
+of `1bbb34f`. The only code change called
+`socket2::SockRef::from(&socket).set_tcp_mss(1100)?` before connecting.
+Built the diagnostic with `cargo build --offline --locked -p l2tunneld`
+in a separate directory. Its unoptimized binary (`ce3bf85171ce`)
+is for reachability tests only. The normal release server and CLI
+were unchanged. In a private Linux namespace pair the client negotiated
+1,088 bytes in both directions and completed both transfers.
+
+The public Hub diagnostic delivered 372,736 bytes in each direction.
+Both authenticated receipts matched, but neither transfer reached
+625,000 bytes. Download measured 0.297 Mbps over 10.032 receiver
+seconds and upload 0.493 over 6.045 seconds. JP2 retransmitted
+205,076 outer TCP bytes during the smaller download. The release
+control with default MSS timed out after delivering no payload.
+All three Hub tests reported zero TUN drops. The client build profile
+also differed between the Hub cases, so use the direct controls to
+assess segment size. No MSS override shipped.
+
+The controller verified both hosts were clean with unchanged main
+IPv4 routes and production service. Rechecked control and diagnostic
+hashes, six transfers and 2,074,984 bytes accepted by the senders
+across direct and Hub tests. See `mss-results.json`,
+`hub-mss-results.json`, `verified-mss.txt`, `verified-hub-mss.txt`
+and `mss-diagnostic.patch` in
+`work/common-hub-migration-20261214/native-tcp/`.
+Repeat at matching build settings and measure delivery and
+retransmissions across segment sizes before choosing a per-peer
+option. Keep upload stability and sustained speed open.
