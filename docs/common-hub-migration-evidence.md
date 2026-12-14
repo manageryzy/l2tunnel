@@ -4851,9 +4851,9 @@ unchanged. No host settings or installed services were changed.
 both hosts. One TCP stream at a time, ten seconds sending at up to
 100 Mbps, one new inner connection per direction, one outer connection
 per tunnel pair, TUN MTU 1400, native TCP/TLS with raw capsule off.
-Hub used one shared-TUN peer, Swift FEC, one MUX channel per direction
-and a 100 Mbps budget. No injected loss. Both builds used the same Hub
-profile. Downloads run from JP2 to Hong Kong. Rates count application
+Hub used one shared-TUN peer, one MUX channel per direction
+and a 100 Mbps budget. The Swift FEC profile negotiated Direct.
+No injected loss. Both builds used the same Hub profile. Downloads run from JP2 to Hong Kong. Rates count application
 bytes from first payload to EOF on the receiver.
 
 | Run in time order | First direction | Download Mbps | Upload Mbps |
@@ -5173,7 +5173,8 @@ drop. The earlier direct upload sample cannot predict this behavior.
 
 **TCP/TLS and HTTPS Hub.** Tested fresh TCP/TLS and HTTPS HTTP/2
 connections with native sockets, raw capsule off, a single channel
-each way, Swift FEC and 1,400-byte device and path MTUs. Each sender
+each way and 1,400-byte device and path MTUs. The Swift FEC setting
+negotiated Direct on both stream carriers. Each sender
 targeted 625,000 bytes in five seconds, equivalent to 1 Mbps.
 Receiver time ran from first payload to EOF, including drain.
 Authenticated receipts and endpoint byte counts agreed for every
@@ -5286,3 +5287,175 @@ Local receipts are under
 `longer-results.json`, the matching verification scripts,
 `tcp.txt`, `lab.txt`, `cells.txt`, `repeat.txt`, `evidence.sha256`
 and `check.log`.
+
+#### Public carrier comparison and path sizing, 2026-12-14
+
+**FIX-07, one-peer Linux Hub.** Used the same verified release as the
+[previous public measurements](#directional-loss-on-the-jp2-route-2026-12-14).
+The deployment controller ran temporary connections over the public
+Internet with JP2 as server. The client is either VM3925 or the Hong
+Kong host. Each transfer used one TCP application stream and a bounded
+drain. The rate counts bytes from the first received payload to EOF.
+A verified partial means the receiver confirmed every application byte
+the sender wrote but the sender wrote fewer than the offered target.
+A setup or meter failure without a receipt has no usable rate.
+
+**VM3925 at higher rates.** Each sender had 12 seconds. The client
+requested MSS 1400 on both direct and tunneled sockets. All six
+transfers used separate connections. Both ends reported MSS 1388
+on the public TCP sockets. Hub used native HTTP/2 with 1400-byte
+device and path MTUs. The configured Swift FEC setting selected the
+Direct stream preset. No TUN drops were reported.
+
+| Connection | Direction | Offered Mbps | Received / target bytes | Receiver seconds | Mbps |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Direct TCP | Upload | 5 | 4009984 / 7500000 | 13.049 | 2.458 |
+| Direct TCP | Download | 5 | 1708032 / 7500000 | 13.994 | 0.976 |
+| HTTPS Hub | Download | 5 | 2289664 / 7500000 | 24.977 | 0.733 |
+| HTTPS Hub | Upload | 5 | 4579328 / 7500000 | 18.875 | 1.941 |
+| HTTPS Hub | Upload | 2 | 3000000 / 3000000 | 12.935 | 1.855 |
+| HTTPS Hub | Download | 2 | 2162688 / 3000000 | 13.952 | 1.240 |
+
+Only the 2 Mbps HTTPS upload reached its target byte count. In the
+5 Mbps HTTPS download, the sender handed 2,289,664 bytes to TCP
+but the receiver took almost 25 seconds to finish. JP2 recorded
+1,001 outer retransmissions. Receiver timing matters on this path.
+Verified 17,749,696 application bytes against both endpoints and
+per-second receiver totals. These short trials cannot establish
+long-term capacity.
+
+**Matched carrier trials.** On each route, used the same server port
+and tested native TCP/TLS, HTTPS HTTP/2 and standard Quinn QUIC
+sequentially. Each new Hub session carried one upload then one
+download over separate inner TCP connections. Each send window
+lasted five seconds. There was no raw capsule, carrier fallback or
+extra UDP appearance. The two stream carriers requested MSS 1400
+on VM3925 and used the kernel default on HK. Deployment settings
+requested Swift FEC 1/4 with 1,400-byte device and path MTUs.
+[Stream presets](../crates/l2tunnel-client-core/src/hub_config/client.rs)
+negotiated Direct for TCP/TLS and HTTPS. QUIC on VM3925 negotiated
+Swift FEC 1/4. These compare deployed combinations. A change in
+speed cannot be assigned entirely to the transport.
+
+| Client | Carrier | Offered Mbps | Download Mbps | Upload Mbps | Full target directions |
+| --- | --- | ---: | ---: | ---: | --- |
+| VM3925 | TCP/TLS | 2 | 1.047 | 1.980 | Upload |
+| VM3925 | HTTPS | 2 | 1.893 | 1.394 | Download |
+| VM3925 | QUIC | 2 | 1.997 | 2.001 | Both |
+| Hong Kong | TCP/TLS | 100 | 82.18 | 86.44 | Neither |
+| Hong Kong | HTTPS | 100 | 81.23 | 84.79 | Neither |
+| Hong Kong | QUIC | 100 | — | — | Setup timed out |
+
+All ten rates have authenticated receipts. The Hong Kong stream
+results were below the offered 62,500,000 bytes per direction.
+Verified 225,161,216 application bytes on Hong Kong and 6,994,752
+on VM3925 against raw endpoint records, receiver bins and clocks.
+A generic log search returned the word `timeout` even for successful
+connections. A follow-up recorded the actual fields
+`handshake_timeout_secs` and `idle_timeout_secs` in setup events.
+Only the Hong Kong QUIC attempt reported a Hub deadline in the
+comparison and never negotiated a session. It has no rate.
+
+**Higher-rate QUIC on VM3925.** Repeated the 12-second, 5 Mbps
+workload with standard QUIC. The client uploaded 7,500,000 bytes in
+11.989 receiver seconds (5.004 Mbps). Download delivered 7,479,296
+of 7,500,000 bytes in 13.658 receiver seconds (4.381 Mbps). Both
+digests matched. No TUN drops or kernel UDP socket drops were
+observed. The slight excess over 5 Mbps reflects receiver timing.
+QUIC performed best on VM3925 in these samples. The sessions took
+place at different times. These trials establish neither peak
+capacity nor stable carrier rankings.
+
+**Path size and QUIC setup.** The [operator check](modules/multi-client-hub.md#measuring-a-candidate-linux-tcp-segment-limit)
+uses a fresh secret, a pinned peer and a fixed sequence of 56
+authenticated UDP round trips. The first VM3925 run exited with
+an OS error. The original errno was unavailable. A three-namespace
+lab reproduced a receive-side `EMSGSIZE` when the kernel discovered
+a 1,476-byte bottleneck after starting at 1,500. The corrected
+client counted the asynchronous error separately, verified all 40
+echoes through 1,476 bytes and suggested MSS 1436. Five additional
+private link pairs checked symmetric and asymmetric MTUs, local
+rejections and the no-candidate case.
+
+On the corrected public run VM3925 reported route MTU 1492. Its
+socket accepted 48 requests and rejected eight locally. JP2
+recorded no authenticated requests, so there was no candidate and
+the controller skipped the dependent TCP experiment. The successful
+QUIC transfers on the same hosts show the limitation of generalizing
+from one UDP flow. On both HK runs the interface MTU was 1200,
+eight 1,200-byte IP packets completed round trips and all 48 larger
+ones were rejected locally. The candidate MSS was 1160. Existing
+TCP connections already used an effective 1148 with no override.
+
+[QUIC requires a 1,200-byte UDP payload](https://www.rfc-editor.org/rfc/rfc9000.html#section-14).
+On IPv4 with ordinary headers this requires at least 1,228 IP bytes.
+HK's 1,200-byte outer interface permits only 1,172 UDP payload bytes
+without fragmentation. This is a concrete constraint independent of
+any traffic policy. The public logs do not identify every cause of
+the timeout.
+
+In private Linux namespaces without filtering, added loss or rate
+limits, setup failed with client interface MTUs 1200 and 1227.
+It succeeded at 1228, 1280 and 1500 with server MTU 1500. With both
+Hub MTUs 1400, only the 1500 link completed the two-second download.
+An initial path MTU request of 1100 was outside the client file range
+and failed setup. Reducing the Hub path MTU to the supported minimum
+1200 while keeping TUN MTU 1400 restored delivery on the 1280 link.
+The 1228 link still timed out during transfer. A working handshake
+does not guarantee delivery of larger records. Keep automatic sizing
+and full delivery at the lower boundary open.
+
+**Isolated rate controls.** Ran the three carriers in private Linux
+network and mount namespaces at 70 ms RTT with no injected random
+loss. Both directions had the same nominal 20 Mbps limit. One profile
+queued traffic at that rate on egress. The other used a 1 Gbps outer
+link and a 20 Mbps ingress policer with a 125,000-byte burst allowance
+that dropped excess packets. This comparison includes differences in
+queue placement, burst allowance and rate enforcement. It does not
+model a specific provider.
+
+The release used one Hub member, a 100 Mbps peer budget, 1400-byte
+TUN and path MTUs and a single TCP stream per direction. Native
+TCP/TLS and HTTPS requested client MSS 1400 with raw capsule off.
+Each cell ran twice, reversing both cell order and direction order
+in the second batch. Each send window lasted five seconds.
+
+| Carrier | Queued down / up Mbps | Policed down / up Mbps |
+| --- | --- | --- |
+| TCP/TLS | 16.44 / 17.32 and 17.17 / 16.66 | 12.53 / 12.04 and 11.46 / 13.36 |
+| HTTPS | 17.17 / 17.16 and 17.16 / 17.12 | 13.91 / 12.53 and 8.02 / 16.23 |
+| QUIC | 12.81 / 12.82 and 12.83 / 12.82 | 12.25 / 12.76 and 12.12 / 11.66 |
+
+All 24 receiver durations and byte counts matched the recorded rates.
+Read back both queue configurations and verified zero TUN drops.
+The ingress policers reported drops in each policed leg. Kernel
+packet counters may include aggregation, so comparisons of drop
+counts across transports would be misleading. The different rates
+at the same nominal limit show why a public speed table alone cannot
+identify a provider's policy. There was no public-path evidence
+identifying a particular filtering system. The OpenGFW lab is an
+independent controlled test.
+
+**Verification and cleanup.** Ran `python3 tools/check.py` offline.
+Rust passed 3,326 tests with six ignored. Python ran 729 tests with
+five skips and two existing UDP echo socket warnings. The nine
+[diagnostic tests](../tools/test_path_size_probe.py) include the
+delayed error and wrong-source cases. The simulator passed 1,895
+tests and two subtests. Also ran the diagnostic directly on loopback
+and in the private labs above. The initial probe was corrected
+during workspace validation, before the diagnostic unit suite ran.
+Repeated the focused suite against the final bytes.
+
+The controller confirmed removal of the temporary deployments,
+unchanged route digests and unchanged JP2 production process and
+activation. The test hosts retained their original settings. No
+workspace runtime, default profile or wire behavior changed.
+The private namespace inventories ended empty. No remote CI or
+release qualification is claimed.
+
+Local receipts are in
+`work/common-hub-migration-20261214/wan-sustained/`. See
+`rate-results.json`, `quic-rate-results.json`, `compare-results.json`,
+`size-results.json`, `size2-results.json`, both skipped candidate
+receipts, `verify_*.py`, `pmlab3.log`, `router2.log`,
+`quicmtu*.jsonl`, `qos.jsonl`, `repeat-qos.jsonl` and `check.log`.

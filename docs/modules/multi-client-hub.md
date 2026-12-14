@@ -44,8 +44,8 @@ refusal reasons through `carrier_switch_get`.
 
 The [engine list](../../crates/l2tunnel-client-core/src/hub_config/parse.rs)
 contains `swift-fec`, `swift-arq`, `direct`, `aligned`, `packed` and
-`legacy`. The default Swift FEC setting uses the HTTPS carrier's Direct
-preset. A zero FEC override on a Swift FEC offer selects Swift ARQ.
+`legacy`. The default Swift FEC setting uses the Direct preset for
+TCP/TLS and HTTPS. A zero FEC override on a Swift FEC offer selects Swift ARQ.
 Legacy omits the v2 offer and cannot use paired lanes. The service reports
 the negotiated engine and active lane states. A stored selection alone
 does not establish that the peer accepted it.
@@ -403,6 +403,51 @@ rejects it to avoid losing the value. Apply the setting locally after
 import. For route-specific results, see the
 [matched Linux tests](../common-hub-migration-evidence.md#linux-hub-client-segment-limits-2026-12-14).
 
+### Measuring a candidate Linux TCP segment limit
+
+Use [path_size_probe.py](../../tools/path_size_probe.py) on two Linux
+hosts you control. It checks an IPv4 UDP path independently of Hub.
+It sends 56 authenticated datagrams over about three seconds with
+fragmentation disabled. It leaves the profile and routing configuration
+unchanged. Normal kernel path MTU caching can affect subsequent sessions.
+
+Generate a fresh secret for each test, for example with
+`(umask 077 && openssl rand -hex 32 > "$key_file")` using a new private
+file. Transfer it securely to the other host. Keep the key off the
+command line and out of logs. Set the variables below to the local
+unicast addresses, the peer addresses as seen at each endpoint
+(including NAT), the path to each host's key file and an unused UDP
+port above 1023.
+
+```sh
+# On the peer, wait for "ready" on stderr.
+python3 -B tools/path_size_probe.py serve --bind "$server_local" \
+  --peer "$client_public" --port "$port" < "$key_file"
+
+# Immediately start this on the client.
+python3 -B tools/path_size_probe.py measure --bind "$client_local" \
+  --peer "$server_public" --port "$port" < "$key_file"
+```
+
+The server exits within 20 seconds after binding. It pins the first
+authenticated client port and replies at most once per sequence with
+the same number of bytes. Discard both temporary key files afterward.
+Each host writes JSON to stdout. An empty measurement exits with
+status 1. An OS error that prevents the test exits with status 2.
+
+`ip_bytes` includes IPv4 and UDP headers. `sent` counts accepted
+datagrams. `emsgsize` identifies local send rejections.
+`receive_emsgsize` counts asynchronous size errors without assigning
+them to a sequence. `candidate_tcp_mss` uses the largest tested size
+with at least two distinct authenticated round trips, bounded by
+the final route MTU, less 40 bytes for IPv4 and TCP. If no size
+qualifies it is null. Compare that candidate against the default on a
+fresh TCP connection. UDP and TCP may follow different paths and
+filtering policies. The probe cannot identify a bottleneck hop or
+prove the largest usable TCP segment. See the
+[public carrier results](../common-hub-migration-evidence.md#public-carrier-comparison-and-path-sizing-2026-12-14)
+for cases where setup and data delivery differed.
+
 ### Comparing different download and upload loss rates
 
 Use the [single-stream lab](../../tools/benchmark_100_10_single_stream.py)
@@ -418,9 +463,9 @@ sudo python3 tools/benchmark_100_10_single_stream.py \
   --output work/directional-26-2-half.json
 ```
 
-Repeat with `--fec 1/4` for the default repair setting. The Hub
-adaptive sender may add more repairs than this floor. Common uses
-the configured ratio. Omit both loss options for the original
+Repeat with `--fec 1/4` for the default repair setting. When Swift FEC is negotiated, the Hub adaptive sender
+may add more repairs than this floor. Common uses the configured
+ratio. Omit both loss options for the original
 symmetric 10% profile or use `--loss-pct` for a different symmetric
 value. Seeded runs require whole percentages, at least one nonzero
 loss and either 0 or 35 ms of one-way delay.
