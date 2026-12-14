@@ -2394,3 +2394,75 @@ speed regression each exited 1. Sudo refused elevation with NoNewPrivs
 set. Zero cells ran and both namespace inventories were empty. See
 `release-standalone.log` and `labs-standalone.log`. Classifier behavior,
 throughput and native device qualification remain open.
+
+#### Linux migration regressions, 2026-12-14
+
+FIX-07, phases 1–6. SSH made sudo available for the previously blocked
+checks. These measurements apply to `85e92d9` with the seven existing
+workspace changes. The source hashes and original patch still match.
+The current daemon SHA-256 starts with `fe6b987e1819` and the CLI with
+`17ca9a3dc1ae`. The archived daemon and CLI hashes start with
+`a0194a4edec2` and `3751552c405a`. They match the preserved December 12
+OpenGFW receipt. The two builds used the same benchmark scripts and
+Common plan. The local receipts below are relative to
+`work/common-hub-migration-20261214/` unless otherwise indicated.
+
+- `python3 tools/check.py` passed again. Rust had 3,301 passes and six
+  ignored. Python had 654 passes and five skips. The simulator passed
+  1,895 tests plus two subtests. See `check-ssh.log`.
+- `sudo -n python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm14s2 --output-dir work/lm14s2`
+  matched all 288 carrier and ruleset verdicts in
+  `work/opengfw-jp2fix-20261212/receipt.json`. The classifier hash and
+  input definitions matched. There were 229 successful transfers, 59
+  policy blocks, zero failed cells and zero cell errors. All 36
+  observation-only cases transferred data. See `work/lm14s2/receipt.json`.
+- `tools/hub_netns_lab.py --apply --scenario all --lab-id lm14h` with
+  the release binaries passed L2 VXLAN, ring and multicast, shared TUN
+  and per-peer TUN. See `hub-netns-ssh.json`. Hub tests ran under
+  `sudo -n unshare --net --mount --fork --propagation private` with a
+  private tmpfs at `/run`. Namespace inventories were empty before and
+  after the tests. OpenGFW left only its lock files, no active journals.
+
+**Throughput comparisons.** Both builds completed all 13 Common and 16
+Hub cases in each of two runs. Run 1 used default scheduling, current
+build first. Run 2 used `taskset -c 72-83`, archived build first. The
+table shows the median across case-by-case percentage changes from
+archived to current. Affinity did not reserve the CPUs. The two runs
+differ in order, load and scheduling.
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Common real TUN TCP | −3.4% | +4.4% |
+| Common in-process download | +0.2% | +4.7% |
+| Hub upload | −2.6% | −3.0% |
+| Hub download | −3.6% | −2.2% |
+
+`python3 tools/benchmark_protocol_matrix.py --output <fresh-directory>`
+used the default 3.5 seconds. All five oversized inner MTU cases passed
+large DF pings without loss and respected the outer size limit in every
+run. See `ssh-common-{baseline,current}-{1,2}/receipt.json`.
+`tools/benchmark_hub_speed.py --duration 4` covered clean links, 10%
+loss, 70 ms RTT with 10% loss, and jumbo MTU. See
+`ssh-hub-{baseline,current}-{1,2}.json`. The Hub matrix includes legacy
+controls. Its aggregate mixes different traffic conditions.
+
+**Loss follow-up.** L3 QUIC-like Swift FEC download at 10% loss was
+16.6% lower in run 1 and 14.2% lower in run 2. We repeated that case
+with each pair on CPUs 72–83, alternating which binary ran first.
+Each figure below is the median of current divided by baseline minus
+one across matched pairs. The netem loss draws were independent.
+
+| Time per direction | Pairs | Upload | Download | Pairs with lower download |
+| --- | ---: | ---: | ---: | ---: |
+| 6 seconds | 4 | −6.1% | +0.7% | 2 |
+| 10 seconds | 6 | +3.6% | −5.9% | 4 |
+
+All repeats completed. See `ssh-hub-repeat/` for the six-second pairs
+and their clean controls and `ssh-hub-long/` for the ten-second pairs.
+The ten-second download changes ranged from −14.7% to +38.6%. Small
+samples, independent loss and changing host load leave the throughput
+gate open. The next performance comparison should replay matching loss
+patterns on both builds, record CPU and queue pressure, and separate the
+seven workspace edits from the committed tree. Keep the live delivery
+adapters separate. These Linux tests do not qualify native Windows or
+Android, sustained multi-peer saturation, or the pre-release 15% matrix.
