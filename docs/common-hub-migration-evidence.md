@@ -5993,3 +5993,173 @@ includes `ready.json`, `leg-*/vm-results.json`, `leg-*/verified.json`,
 `floor-public/`, `boundaries.jsonl`, `pace.jsonl`, `floors.jsonl`,
 `review.py`, `review.txt`, `floor_verify.py`, `transient.jsonl`,
 `transitions.txt` and `check.log`.
+
+#### Swift recovery during recurring loss, 2026-12-14
+
+**FIX-07, sustained public downloads.** JP2 used the unchanged Linux
+release from the [previous comparison](#hub-recovery-cost-on-jp2-and-isolated-links-2026-12-14).
+Each row is one new session. The receiver rate includes the time it
+took to finish delivery. The minimum covers complete receiver seconds.
+
+| JP2 destination | Hub carrier and mode | Target Mbps × sender seconds | Verified bytes | Receiver Mbps | Minimum Mbps | Drain seconds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| VM3925 | Native QUIC DATAGRAM, Swift FEC 1/4 | 10 × 35 | 37,027,840 | 7.18 | 0 | 6.318 |
+| HK | TCP/TLS Direct | 80 × 20 | 199,999,488 | 80.08 | 55.54 | 0.059 |
+| HK | HTTPS/H2 Direct | 80 × 20 | 199,999,488 | 80.07 | 61.26 | 0.059 |
+
+All written bytes arrived with matching digests. All three senders
+fell short of the scheduled volume, by 6,722,160 bytes on VM3925
+and 512 bytes on each HK leg. These paced transfers do not establish
+maximum rates. The HK connections used MSS 1148 with 18 and zero
+inner TCP retransmissions respectively. The previously observed HK
+route MTU of 1200 precluded native QUIC. A cross-route comparison
+cannot isolate the carrier, QoS or filtering.
+
+On VM3925 the 40th receiver second was empty. JP2 sent 122,453,921
+UDP payload bytes (3.31 per delivered application byte). Quinn
+declared 48,762 packets lost while sending 100,949. Those counters
+cannot measure physical packet loss directly. Swift sent 34,224
+sources, 51,592 repairs and 9,912 retransmissions. The adaptive
+ratio was 3/2 in 201 of 209 distinct samples. The peak sampled
+inner TCP RTT was 4.49 seconds and the peak sampled Quinn RTT was
+178 ms. There were zero inner TCP retransmissions and no observed
+socket or TUN drops. Late in the JP2 trace the source count held at
+34,223 for about 4.2 seconds while Swift sent 394 retransmissions
+and 91 repairs. Endpoint clocks are independent. These samples do
+not identify the cause of the gap at the receiver.
+
+**Decision on faster FEC reduction.** Kept the existing controller.
+A local experiment shortened subsequent clean steps above a 1/2
+ratio from eight to four qualifying windows after the first normal
+decrease. It required sustained ACK progress, at least four reports
+per window, no missing sources or retries and no oscillation penalty.
+It never ran on the public endpoints.
+
+For each schedule we paired 32 seeds at both 1/4 and 1/8 floors.
+The first four schedules start with seven seconds of 26% forward
+and 2% reverse loss. The table shows aggregate changes in forward
+Swift bytes and retransmissions. The last column compares median
+per-run maximum ordered delivery gaps ending at or after 13 seconds.
+
+| Loss after initial episode | Swift bytes | Retransmissions | Gap in ms, existing → experiment |
+| --- | ---: | ---: | ---: |
+| None | −4.06% | unchanged | 2 → 2 |
+| Seven seconds starting at 13 s | −0.13% | +6.06% | 23 → 25 |
+| Seven seconds starting at 16 s | −0.92% | +8.43% | 27 → 51 |
+| Three seconds every ten seconds | −0.39% | +4.61% | 21 → 22.5 |
+
+With loss returning at 16 seconds, the gap increased in 53 of 64
+pairs. Continuous 26% and 10% forward loss controls were unchanged.
+A six-window variant saved 2.03% after a single episode but raised
+the worst late gap from 66 to 79 ms when loss returned at 16 seconds.
+
+**Isolated Linux Hub.** Repeated the single and 13-second recurrence
+profiles on native QUIC with 1400-byte TUN, 100 Mbps links, 35 ms
+each way and 40,000-packet queues. Used seeds 31248 and 48761 at
+both floors and alternated build order. All 16 transfers delivered
+43,750,000 verified bytes at a 10 Mbps target over 35 seconds.
+For a single episode the median time from clearing loss to observing
+the floor fell from 14.85 to 10.93 seconds. Median UDP payload per
+application byte fell from 1.793 to 1.781, while median retries
+rose from 137 to 184. With recurrence the respective figures were
+2.355 to 2.325 and 227.5 to 277. Parallel runs used disjoint CPU
+sets but shared a host. One existing-build transfer paused between
+reads for 2.612 seconds. Eight instrumented repeats delivered the
+full volume with maximum intervals of 142–266 ms, zero inner TCP
+retransmissions and no TUN drops. That pause remains unexplained.
+
+**Reproducing clustered loss.** Run the
+[Swift example](../crates/l2tunnel-swift/examples/adaptive_recovery.rs)
+with the following command.
+
+```sh
+cargo run --release --locked --offline -p l2tunnel-swift --example adaptive_recovery -- --all
+```
+
+Each run checks 35,000 ordered 1,250-byte payloads with a virtual
+clock, 35 ms one way, up to one new packet and eight forward slots
+per millisecond. Loss decisions depend on seed, time and slot.
+Swift bytes exclude feedback and outer framing. The tail starts
+when Swift emits the last new source and ends at final delivery.
+All 512 rows matched the corresponding standalone replay metrics.
+
+Both tail schedules use 26% forward loss through 30 seconds, then
+48% nominal loss, with 2% feedback loss throughout. Sharing one
+forward drop decision across a 20 ms interval changes the distribution
+of losses. Realized drop counts can differ between schedules.
+
+| Forward loss after 30 s | Median tail ms | Maximum tail ms | Maximum gap ms | Runs with gap over 1 s |
+| --- | ---: | ---: | ---: | ---: |
+| Independent per slot | 35 | 190 | 400 | 0/64 |
+| Shared across 20 ms | 274.5 | 5,849 | 4,873 | 12/64 |
+
+At seed 24 and floor 1/4, the [sender](../crates/l2tunnel-swift/src/sender.rs#L407)
+sent three copies of source 34,229 at each of 36,196, 37,813 and
+39,813 ms. All nine dropped. The next three passed at 40,813 ms,
+and ordered delivery resumed at 40,848 ms. This replay demonstrates
+a mechanism in Swift. Whether the JP2 route exhibits this loss
+pattern remains unknown.
+
+**Exploratory retry spacing.** In a separate local replay with the
+same library, held extra copies of consecutive same-source sends
+within a poll batch after the final source. Retained the first copy
+and delayed the others by one or two spacing intervals. Each delayed
+copy consumed a forward slot on release, still capped at eight per
+millisecond. The sender had already counted those copies as sent.
+This models an external queue and cannot validate sender timing or
+cancellation. The 128 zero-delay controls matched the original
+tail profiles. All 384 replays delivered the expected payloads.
+
+| Spacing | Clustered runs with tail over 1 s | Maximum tail ms | Tails improved / worse | Largest increase ms | Runs with late gap over 1 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 8/64 | 5,849 | — | — | 12/64 |
+| 5 ms | 6/64 | 3,750 | 7 / 4 | 2 | 12/64 |
+| 20 ms | 5/64 | 3,750 | 9 / 4 | 1,186 | 12/64 |
+
+At seed 24 with floor 1/4 the tail fell to 2,185 and 657 ms
+respectively. The 20 ms setting left four queued copies across
+all clustered runs at final delivery. Under independent loss, 5 ms
+spacing preserved all tail times while raising two late gaps by up
+to 4 ms. At 20 ms, two tails grew by up to 15 ms.
+
+A follow-up varied the interval sharing one forward loss decision
+across 1, 5, 10, 20 and 40 ms. All 640 runs delivered in order.
+The repeated 20 ms controls and 5 ms spacing results matched the
+first experiment. At 1, 5 and 10 ms, spacing copies by 5 ms changed
+neither tail times nor maximum late gaps. At 40 ms it lengthened
+12 of 64 tails by up to 901 ms, improved none and raised the number
+of tails over one second from eight to ten. No delayed copies were
+pending at completion. At seed 15 the tail rose from 261 to
+1,162 ms at both floors. At 1/4 with spacing, source 34,078 finally
+got through at 35,685 ms. Source 34,079 missed at 35,675 and
+35,680 ms and next went out at 36,127 ms. Keep the current policy.
+A fixed spacing interval is unreliable across these schedules. Investigate when
+the oldest missing source becomes eligible for a new attempt,
+including feedback and idle probe timing, before changing the sender.
+
+**Validation.** The experimental build passed `python3 tools/check.py`.
+The isolated OpenGFW matrix reproduced all 288 verdicts (229 survived,
+59 expected blocks, zero errors). All 13 Common and 16 Hub speed
+cases completed. Individual throughputs varied. In three alternating
+repeats per build, delayed native QUIC median download/upload moved
+from 48.53/53.28 to 51.47/46.26 Mbps and QUIC-like from 52.81/41.54
+to 45.16/41.09 Mbps. These data do not rule out regressions.
+Reverted the experiment and rebuilt `l2tunneld` and `l2tunnelctl`
+in release mode. Both SHA-256 digests matched the original binaries.
+The host namespace inventory was empty after cleanup.
+
+Ran `python3 tools/check.py` again on the restored build (3,328 Rust
+tests passed, six ignored, 744 Python tests run with five skips,
+1,895 simulator tests and two subtests passed). The two existing
+UDP echo socket warnings remain. After adding the last two replay
+profiles, independently reran the three example tests in test and
+release profiles, `cargo fmt --all --check`, strict all-target
+workspace Clippy with all features, and `python3 -B tools/check_checklists.py`.
+
+Local evidence under `work/common-hub-migration-20261214/fec-cooldown/`
+includes `sustained/leg-*/results.json`, `verify-public.py`,
+`candidate.patch`, `lab_stats.txt`, `stalls.jsonl`, `extended.csv`,
+`crosscheck.txt`, `replay/summary.txt`, `replay/trace.txt`,
+`replay/spacing-report.txt`, `replay/lengths-report.txt`,
+`replay/trace15.txt`, `gfw-report.txt`, `compare.txt`, `delayed.jsonl`,
+`final.sha256` and `final-check.log`.
