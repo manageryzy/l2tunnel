@@ -1,20 +1,22 @@
 # Fixed-credit native TUN proxy qualification
 
-The fixed and [measured](proxy-measured-native.md) native harnesses still
-generate `--record-profile frame`. The current Linux CLI rejects that entry
-before opening credentials. Dry runs describe the historical fixtures.
-Use a matching historical binary and build receipt to reproduce those runs.
+The [fixed](../../tools/proxy_native_smoke.py) and
+[measured](../../tools/proxy_measured_native_smoke.py) harnesses run
+Common records over retained TLS. Both default to dry run. Reproducing
+the historical frame receipts requires their original binary and helpers.
 
 ## Common migration
 
-Current Common proxy coverage includes [service tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
-and [retained TLS and QUIC tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common_maintained.rs).
-[Local Linux trials](../common-hub-migration-evidence.md#common-proxy-cover-status-2026-12-14)
-verified IPv4 and IPv6 TCP transfers, both FINs and retained closure
-over a private veth pair. The original frame harnesses still need
-Common support and independent qualification. Migrate them in this order.
+The [shared runner](../../tools/proxy_native_smoke.py) owns the copied
+worker, journal, application probes, capture, drain and cleanup. The
+[Common adapter](../../tools/proxy_common_lab.py) checks both roles
+offline before creating namespaces and binds live observations to
+the same plan. See the [Linux results and outstanding pressure issues](../common-hub-migration-evidence.md#common-native-proxy-harnesses-2026-12-14).
 
-1. Build one immutable descriptor matching the connection duplex.
+1. Select the immutable [Aligned descriptor](../../tools/proxy_common_plan.json)
+   matching the connection duplex. These hex strings are canonical Rust
+   `Descriptor` encodings. Regenerate them through the typed codec when
+   changing the profile. Check decoding and byte-exact re-encoding.
    Both directions require split TCP ownership on TUN. The [record
    adapter](../../crates/l2tunnel/src/record_engine/proxy_records.rs)
    requires one Aligned channel, raw IP, no repair symbols, explicit
@@ -35,7 +37,7 @@ Common support and independent qualification. Migrate them in this order.
    is 120 seconds. The [actor](../../crates/l2tunnel-runtime/src/proxy/actor.rs)
    starts that clock at drain. The [driver](../../crates/l2tunnel-runtime/src/secure_udp/transport/common/proxy_records.rs)
    checks the retirement deadline against the original session lease.
-   A 120-second lease cannot cover both startup and a 120-second drain.
+   The fixture uses 300 seconds to cover the complete bounded case.
 3. Check both roles and both duplex modes against the built CLI before
    provisioning a lab. Verify the offline plan digest separately from the
    authenticated configuration and require actual carrier installation
@@ -80,9 +82,10 @@ Each case has a separate journal-owned topology,
 using `NAME-f` or `NAME-h`; validate the suffixed LabSpec before any mutation.
 No existing namespace, route, bridge, interface, socket path or qdisc is adopted.
 
-Helpers stay inside this module: an explicit internal `probe` subcommand runs a
+The internal `probe` subcommand runs a
 finite ordinary kernel TCP endpoint in an owned namespace. Copy the exact harness
-and built CLI binary into the fresh output directory before execution and record
+and built CLI binary, Common adapter, credential generator, plan fixture and
+namespace helper into the fresh output directory before execution. Record
 their SHA-256 digests. Capture workspace and every crate/application manifest,
 source/compile asset, lockfile and vendored dependency source/license/provenance
 hashes, plus the exact saved policy JSON hash. Verify those same source hashes
@@ -120,7 +123,8 @@ unrelated MLD extension traffic from the observation path; native `tun0` IPv6
 remains enabled and fully tested. Extension/fragment audit rules stay strict.
 
 Use normal maintained TIME-WAIT behavior, 16 channels, fixed runtime defaults,
-`--traffic proxy --carrier tcp --layer tun --record-profile frame
+`--traffic proxy --carrier tcp --layer tun --record-profile common
+--noise-profile ik --udp-cover tls-like --proxy-close retained
 --compression off --max-packet 1600`, and private local sockets on both peers.
 The exact strict policy grants only original endpoint A to endpoint B TCP port
 24451, once for each address family. It grants no port 24452 rule. No policy
@@ -172,9 +176,12 @@ tool/qualification failure, never a relaxed acceptance rule.
    private sockets promptly, without waiting for the first terminal result
    before submitting the second. Accepted/already_accepted is submission only.
    Poll real terminal status during the finite local-only grace and retain both
-   exact close reports. Require clean_flows=2, stopped_flows=0, one/two original
-   physical TLS lanes closed for full/half, and cross-peer user-record and
-   transparent/native packet equalities. Both processes must exit successfully.
+   exact close reports. Require two clean flows, zero stopped flows and
+   cross-peer user-record and transparent/native packet equalities. The
+   Common driver owns the outer TLS lanes. Check that its original lane
+   addresses, session IDs, binding and effective configuration survive
+   through release. The frame actor's `tls_lanes_closed` count must stay
+   zero here. Both processes must exit successfully.
    Any timeout/reset/stopped flow is a failed clean gate, even with exact prior
    application bytes. Do not replace a real runtime result with a killed process.
 
@@ -212,8 +219,10 @@ the original setup deadline, restores it even on failure, and uses a separate
 finite cleanup deadline only after stopping retained children. This does not
 extend authentication, transfer or network drain. Partial setup that cannot
 prove cleanup remains failed evidence for inspection.
-Status polling is bounded to one query per peer per 100 ms and retains at most
-2,048 samples per case; diagnostics are never sent on a privileged user path.
+The runner polls each remaining peer every 100 ms during drain with a
+1,280-poll ceiling. It checks every reply and records phase transitions
+and the final peer reports. At most 512 status samples fit the sample
+budget, subject to the independent receipt size limit.
 
 Limit each capture to 8,192 packets and 32 MiB, each decoded IP packet to 65,535
 bytes, each textual log to 4 MiB and each atomic JSON receipt to 4 MiB. Stop capture
@@ -224,7 +233,8 @@ lengths against MTU 1500, checksums, TCP tuples/flags/sequence spaces, initial
 SYN/SYN-ACK and both FIN boundaries. Unknown IP extension/fragment or capture
 format is explicit unsupported evidence; do not infer a split from a truncated
 or unparsable frame. The underlay capture/`ss` must show exactly the authenticated
-one/two TCP carrier tuples between the owned endpoint addresses and no direct
+TCP carrier tuples (40000 to 18443 and, for half duplex, 40001 to 18444)
+between the owned endpoint addresses and no direct
 native tuple on wan0. TLS payloads remain opaque; no keys are logged or exported.
 
 Receipts distinguish `passed`, `failed`, `bound_exhausted`, `unsupported`, and

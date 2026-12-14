@@ -3701,3 +3701,90 @@ The isolated Linux labs left no namespaces behind.
 Local scripts, non-secret fixtures, logs, comparison receipts, hashes
 and patches are under `work/common-hub-migration-20261214/proxy-cover/`.
 No production timeout was relaxed. No release was cut.
+
+#### Common native proxy harnesses, 2026-12-14
+
+**FIX-07 phase 4, MOD-PROXYNATIVE and MOD-PROXY-MEASURED-NATIVE.**
+The [fixed runner](../tools/proxy_native_smoke.py) owns one dry-run and
+copied-worker lifecycle for both profiles. It handles the source-stable
+build receipt, namespace journal, setup, probes, captures, drain and
+cleanup. The [measured module](../tools/proxy_measured_native_smoke.py)
+adds pressure allocation, concurrent probes, controller observations
+and TCP window checks. Other frozen labs can import their old subset
+of helpers without the new Common dependencies.
+
+The [Common adapter](../tools/proxy_common_lab.py) selects a single
+[Aligned descriptor](../tools/proxy_common_plan.json). Both descriptors
+decoded and re-encoded identically with the workspace Rust codec.
+Both labs and the speed tools use the same [temporary credentials](../tools/common_lab_credentials.py).
+The worker inspects both roles with the actual copied CLI before any
+namespace setup. It checks the authenticated carrier, original TLS lane
+tuples, session IDs, proxy digest and configurations on both peers.
+The offline base digest and authenticated effective digest are distinct.
+The Common owner releases the lanes. The old frame actor's TLS counter
+stays zero. Earlier frame receipts remain unchanged.
+
+Startup can return an empty API state before the runtime is published.
+A debug trial included it in the measured feedback history and failed
+validation. The runner now samples after both peers reach Forwarding.
+It validates drain replies until the original observation deadline,
+recording phase changes and terminal reports within the receipt budget.
+It retains both 120-second shutdown and 127-second observation limits.
+
+**Clean routed Linux trials.** Each case ran with `--apply` and
+`--only-case` in private network and mount namespaces. The worker
+created and cleaned its own journaled topology. Rechecking the
+`v3` receipts reproduced all four clean results (fixed and measured,
+full and paired half). Each case had 12 ICMP exchanges, 12 verified
+TCP endpoint observations across six IPv4/IPv6 flows, four captures,
+independent split handshakes, unchanged bypass SYNs, both FINs
+and matching peer reports.
+
+After isolating helper imports for the other frozen labs, `v4` passed
+measured half. Fixed full, fixed half and measured full exhausted
+the two-second status RPC bound during drain. With separate CPU sets,
+`v5` passed both fixed modes and measured half. Measured full
+timed out again. Standalone measured full with diagnostics enabled
+(`v6`) and disabled (`v7`) timed out reading the four-byte reply
+length after about 104 and 21 seconds of total trial time respectively.
+This can precede the retained deadline. The daemon's [status path](../crates/l2tunnel-client-core/src/service.rs)
+reads a snapshot. The traces do not explain why the reply stalled.
+Measured full is **not qualified on the final helper set**. Preserve
+the earlier passes separately. All these trials reported successful
+cleanup, with zero leftover namespaces.
+
+**Pressure remains open.** Several initial runs on retained TLS ended
+during the owned transfer. Both full and half release traces in `v2`
+reported Aligned recovery `Arq(UnsentAcknowledgement)`. A debug full
+case reproduced it. The traces do not distinguish an invalid range,
+an unattempted source or a physical completion ordering problem.
+Do not weaken the ACK validation.
+
+In `v4`, both pressure cases finished the application transfers. The
+overlapping reader pauses lasted 1.84 seconds. Both peers reported
+two demanding flows and fresh pressure during the overlap. Replaying
+the captured window checks found zero-window, reopening and subsequent
+ACK evidence on four native legs in each case. Neither peer's applied
+target exceeded the initial 32,768 bytes. Both cases correctly failed
+the growth gate before drain. These partial captures cannot qualify
+pressure, and the earlier recovery failure remains unresolved.
+
+**Local verification.** `python3 tools/check.py` passed 3,308 Rust
+tests (six ignored), 698 Python unit tests (five skipped) and 1,895
+simulator tests plus two subtests. The UDP echo self-test emitted its
+existing unclosed socket warnings. One early focused assertion still
+expected capture setup to precede inspection. It now checks both stages
+in order. New tests cover early rejection, empty startup replies, exact
+Common lane continuity, profile selection and the separate copied
+helper set used by other labs.
+
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`
+preserved both binary hashes from `4a28ade`'s local verification
+(`bbca11bf584f` and `bc110baf78f8`). The same seven pre-existing Rust
+edits were present and remain unchanged. This checkpoint changes lab
+tools and documentation. `tools/benchmark_protocol_matrix.py` passed
+13/13 and `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+passed 16/16 with the shared setup. The earlier OpenGFW evidence belongs
+to the same binaries. There was no new OpenGFW run, platform build or
+release. Durable local inputs, logs and receipts are in
+`work/common-hub-migration-20261214/proxy-labs/`.

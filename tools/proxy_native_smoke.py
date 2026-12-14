@@ -15,6 +15,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,6 +27,16 @@ try:
     from . import netns_lab
 except ImportError:
     import netns_lab
+
+
+def common_lab():
+    """Keep non-proxy frozen workers independent of the proxy plan and keys."""
+    if __package__:
+        from . import proxy_common_lab
+    else:
+        import proxy_common_lab
+    return proxy_common_lab
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPTURE_LIMIT = 32 * 1024 * 1024
@@ -117,7 +128,9 @@ def file_hash(path: Path) -> str:
 def source_hashes(root: Path = ROOT) -> dict[str, str]:
     """Hash build inputs and vendor provenance, excluding generated caches/targets."""
     sources = {root / 'Cargo.toml', root / 'Cargo.lock', root / 'tools/proxy_native_smoke.py',
-               root / 'tools/test_proxy_native_smoke.py', root / 'tools/netns_lab.py'}
+               root / 'tools/test_proxy_native_smoke.py', root / 'tools/netns_lab.py',
+               root / 'tools/common_lab_credentials.py', root / 'tools/proxy_common_lab.py',
+               root / 'tools/proxy_common_plan.json'}
     for name in ('.cargo/config.toml', 'rust-toolchain.toml'):
         path = root / name
         if path.is_file(): sources.add(path)
@@ -156,7 +169,7 @@ class Receipt:
 
     def update(self, **fields):
         value = {**self.value, **fields}
-        encoded = (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
+        encoded = (json.dumps(value, separators=(',', ':'), sort_keys=True) + '\n').encode()
         if len(encoded) > RECEIPT_LIMIT:
             raise ValueError('receipt exceeds fixed bound')
         with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix='.receipt-', delete=False) as stream:
@@ -203,8 +216,11 @@ def case_plan(lab_id: str, duplex: str) -> dict:
             'clean_override': {'one_way_delay_ms': 0, 'loss_percent': 0, 'mtu': 1500},
             'policy': policy(), 'flows': flows,
             'profile': ['--traffic', 'proxy', '--carrier', 'tcp', '--layer', 'tun', '--device', 'tun0',
-                        '--record-profile', 'frame', '--compression', 'off', '--max-packet', '1600',
+                        '--record-profile', 'common', '--proxy-close', 'retained',
+                        '--udp-cover', 'tls-like', '--noise-profile', 'ik', '--compression', 'off', '--max-packet', '1600',
                         '--duplex', duplex],
+            'qualification': 'clean', 'tls': common_lab().tls_policy(duplex),
+            'capture_packet_limits': validated_capture_limits(),
             'acceptance': 'exact split IPv4/IPv6 TCP, transparent ICMP/denial/reverse, native FIN, peer closure, cleanup'}
 
 
@@ -223,7 +239,7 @@ def validate_proxy_snapshot(response: dict, digest: str | None = None, phase: st
                             allow_starting: bool = False) -> dict:
     if (not isinstance(response, dict) or set(response) != {'version', 'ok', 'code', 'state'}
             or response['version'] != 1 or type(response['version']) is not int
-            or type(response['ok']) is not bool or not isinstance(response['code'], str)
+            or response['ok'] is not True or not isinstance(response['code'], str)
             or len(response['code']) > 64):
         raise ValueError('invalid local response envelope')
     state = response['state']
@@ -231,7 +247,8 @@ def validate_proxy_snapshot(response: dict, digest: str | None = None, phase: st
             or type(state['epoch']) is not int or state['epoch'] != 1 or state['compression'] != 'off'):
         raise ValueError('response is not the exact immutable proxy profile')
     proxy = state['proxy']
-    if (not isinstance(proxy, dict) or set(proxy) != {'digest', 'drain_accepted', 'runtime', 'terminal'}
+    if (not isinstance(proxy, dict) or set(proxy) - {'common'} != {'digest', 'drain_accepted', 'runtime', 'terminal'}
+            or ('common' in proxy and not isinstance(proxy['common'], dict))
             or type(proxy['drain_accepted']) is not bool
             or not isinstance(proxy['digest'], str) or not re.fullmatch('[0-9a-f]{64}', proxy['digest'])
             or digest is not None and proxy['digest'] != digest):
@@ -262,7 +279,8 @@ def validate_proxy_snapshot(response: dict, digest: str | None = None, phase: st
     return proxy
 
 
-def verify_peer_closures(peers: dict[str, dict], lanes: int, expected_owners: int = 2) -> dict:
+def verify_peer_closures(peers: dict[str, dict], lanes: int, expected_owners: int = 2, *,
+                         session=None) -> dict:
     if set(peers) != {'a', 'b'} or lanes not in (1, 2):
         raise ValueError('two exact peer completions required')
     reports = {}
@@ -273,7 +291,17 @@ def verify_peer_closures(peers: dict[str, dict], lanes: int, expected_owners: in
         if observed['terminal'] is None or observed['terminal']['outcome'] != 'closed':
             raise ValueError('acceptance/status is not terminal closure')
         report = observed['terminal']['report']
-        if (report['tls_lanes_closed'] != lanes or report['clean_flows'] != expected_owners
+        # The Common driver owns TLS. Only the old frame actor counted its
+        # TLS lanes in this field. Common lanes are verified on both peers.
+        if session is None:
+            if 'common' in observed:
+                raise ValueError('Common closure needs the original authenticated session')
+        else:
+            plan, offline, identity = session
+            if (lanes != plan['lanes'] or common_lab().authenticated_identity(observed, plan, side, offline) != identity):
+                raise ValueError('Common terminal identity differs from startup')
+        if (report['tls_lanes_closed'] != (0 if session else lanes)
+                or report['clean_flows'] != expected_owners
                 or report['stopped_flows'] != 0 or observed['runtime']['flows'] != expected_owners
                 or observed['runtime']['active'] != 0 or observed['runtime']['stopped'] != 0
                 or observed['runtime']['queued_records'] != 0 or observed['runtime']['queued_bytes'] != 0):
@@ -551,7 +579,7 @@ def audit_native_captures(paths: dict[str, Path], flows: list[dict], lanes: int,
             raise ValueError('native tuple escaped directly to wan0')
         pairs = {(p.source, p.source_port, p.destination, p.destination_port) for p in packets
                  if p.protocol == 6 and p.flags & 0x12 == 2}
-        if len(pairs) != lanes or any(a != '192.0.2.2' or b != '192.0.2.6' or port != 18443 for a, _, b, port in pairs):
+        if lanes not in (1, 2) or pairs != set(common_lab().LANES[:lanes]):
             raise ValueError('underlay does not contain exactly the original authenticated lanes')
         carriers[side] = sorted(pairs)
     if carriers['a'] != carriers['b']:
@@ -691,15 +719,65 @@ def disable_underlay_ipv6(namespaces: dict, deadline: float) -> dict:
     return evidence
 
 
-def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Path, state_dir: Path) -> dict:
+def forwarding_pair(values, validate):
+    """An unpublished control socket is not a runtime sample."""
+    if set(values) != {'a', 'b'}:
+        raise ValueError('two startup replies required')
+    active = {}
+    for side, value in values.items():
+        if value == {'version': 1, 'ok': True, 'code': 'ok', 'state': None}:
+            continue
+        proxy = validate(value, allow_starting=True)
+        if proxy['terminal'] is not None:
+            raise ValueError(f'{side} failed before forwarding')
+        if proxy['runtime'] and proxy['runtime']['phase'] == 'Forwarding':
+            active[side] = proxy
+    return active if len(active) == 2 else None
+
+
+def cleanup_owned_sockets(owners: dict[Path, tuple[int, int]], processes: list) -> list[str]:
+    """Remove only sockets inside unchanged private directories after all children exit."""
+    if any(process.poll() is None for process in processes):
+        raise RuntimeError('cannot remove private sockets while an owned child remains live')
+    removed = []
+    for path, identity in owners.items():
+        # Open the exact retained parent without following a substituted symlink.
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(descriptor)
+            if (parent.st_dev, parent.st_ino) != identity or stat.S_IMODE(parent.st_mode) != 0o700:
+                raise RuntimeError('private socket directory identity changed')
+            try:
+                value = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISSOCK(value.st_mode):
+                raise RuntimeError('owned socket path was replaced with a non-socket')
+            os.unlink(path.name, dir_fd=descriptor)
+            removed.append(str(path))
+        finally:
+            os.close(descriptor)
+    return removed
+
+
+def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Path, state_dir: Path,
+             measured=None) -> dict:
     start = time.monotonic()
     end = start + BOUNDS['case']
+    common = common_lab()
+    validate = measured.validate_proxy_snapshot if measured else validate_proxy_snapshot
+    close = measured.verify_peer_closures if measured else verify_peer_closures
+    pressure = plan['qualification'] == 'pressure'
+    packet_limits = measured.capture_packet_limits(plan['qualification']) if measured else validated_capture_limits()
+    if plan.get('capture_packet_limits') != packet_limits:
+        raise ValueError('capture allocation differs from explicit profile')
     spec = netns_lab.LabSpec(plan['lab_id'])
     ns = spec.namespaces
     case_dir = output / plan['case']
     case_dir.mkdir()
     receipt = Receipt(case_dir / 'receipt.json', {'status': 'running', 'plan': plan, 'stage': 'setup', 'cleanup': 'pending'})
     processes, captures, capture_paths, sockets, samples, events = [], {}, {}, {}, [], []
+    socket_owners = {}
     created = False
     def nsrun(side, *argv): return ['ip', 'netns', 'exec', ns[f'endpoint_{side}'], *argv]
     def stage(name, **fields):
@@ -710,13 +788,32 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
         receipt.update(stage=name, elapsed_seconds=time.monotonic() - start,
                        events=events, status_samples=samples)
     def snapshots(deadline):
-        if len(samples) >= 2048:
-            raise RuntimeError('status sample bound exhausted')
+        if len(samples) >= 512:
+            raise TimeoutError('fixed status sample budget exhausted')
+        before = time.monotonic_ns()
         result = {side: rpc(path, 'status', deadline) for side, path in sockets.items()}
-        samples.append({'elapsed_seconds': time.monotonic() - start, 'peers': result})
+        # The local socket opens before service publication. Only authenticated
+        # forwarding samples belong to the measured feedback interval.
+        if identity is None:
+            return result
+        for side, value in result.items():
+            check_identity(side, validate(value, digest))
+        samples.append({'elapsed_seconds': time.monotonic() - start, 'peers': result,
+                        'poll_begin_monotonic_ns': before, 'poll_end_monotonic_ns': time.monotonic_ns()})
         return result
+    identity = None
+
+    def check_identity(side, proxy):
+        if proxy['runtime']['phase'] == 'Failed':
+            raise ValueError(f"{side} Common proxy failed during {receipt.value['stage']}: {proxy['terminal']}")
+        if common.authenticated_identity(proxy, plan, side, offline) != identity:
+            raise ValueError('original Common authentication or lane identity changed')
+
     failure = None
     try:
+        offline = common.inspect_roles(plan, case_dir, secrets / 'keys', binary,
+                                       lambda args: command(args, end), strict_json)
+        stage('offline', inspection=offline)
         bounded_lab(netns_lab.apply, spec, state_dir, end)
         created = True
         underlay_ipv6 = disable_underlay_ipv6(ns, end)
@@ -737,6 +834,8 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
             private = secrets / f'{plan["duplex"]}-{side}'
             private.mkdir(mode=0o700)
             sockets[side] = private / 'proxy.sock'
+            owner = private.stat()
+            socket_owners[sockets[side]] = (owner.st_dev, owner.st_ino)
         for interface in ('a0', 'b0'):
             features[f'router-{interface}'] = offloads(ns['router'], interface, end)
         stage('capture_start', offloads=features, original_owned_ecn=ecn, underlay_ipv6=underlay_ipv6,
@@ -745,17 +844,15 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
             for label, interface in [('native', 'tun0'), ('wan', 'wan0')]:
                 key = f'{side}_{label}'
                 path, log = case_dir / f'{key}.pcap', case_dir / f'{key}-capture.log'
-                process = start_capture(nsrun(side, 'tcpdump', '-U', '-n', '-i', interface, '-s', '0', '-c', str(PACKET_LIMIT), '-w', str(path)), log, min(end, time.monotonic() + 5))
+                process = start_capture(nsrun(side, 'tcpdump', '-U', '-n', '-i', interface, '-s', '0', '-c', str(packet_limits[key]), '-w', str(path)), log, min(end, time.monotonic() + 5))
                 captures[key], capture_paths[key] = (process, log), path
                 processes.append(process)
         stage('authenticate')
-        common = [*plan['profile'], '--proxy-policy', str(output / 'policy.json')]
         daemons = {}
-        for side, command_name, identity in [
-            ('b', 'serve', ['--listen', '192.0.2.6:18443', '--cert', str(secrets / 'cert.der'), '--key', str(secrets / 'server.der'), '--allow-key', str(secrets / 'member.pub')]),
-            ('a', 'connect', ['--remote', '192.0.2.6:18443', '--ca', str(secrets / 'cert.der'), '--server-name', 'lab.invalid', '--identity', str(secrets / 'member.der')])]:
+        for side in ('b', 'a'):
             log = case_dir / f'{side}-daemon.log'
-            process = launch(nsrun(side, str(binary), command_name, *identity, *common, '--control-socket', str(sockets[side])), log)
+            args = common.arguments(plan, case_dir, secrets / 'keys', side, False)
+            process = launch(nsrun(side, str(binary), *args, '--control-socket', str(sockets[side])), log)
             processes.append(process)
             daemons[side] = (process, log)
             if side == 'b':
@@ -769,17 +866,21 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                 raise RuntimeError('daemon exited during authentication/startup')
             try:
                 values = snapshots(ready_end)
-                current = {side: validate_proxy_snapshot(value, allow_starting=True) for side, value in values.items()}
-                if all(value['runtime'] is not None and value['runtime']['phase'] == 'Forwarding' for value in current.values()):
+                current = forwarding_pair(values, validate)
+                if current:
                     digest = current['a']['digest']
-                    for value in values.values():
-                        state = validate_proxy_snapshot(value, digest, 'Forwarding')
-                        if state['runtime']['flows'] != 0 or state['terminal'] is not None: raise ValueError('startup already owns traffic')
+                    identity = common.authenticated_identity(current['a'], plan, 'a', offline)
+                    for side, value in values.items():
+                        state = validate(value, digest, 'Forwarding')
+                        check_identity(side, state)
+                        if (state['runtime']['flows'] != 0 or state['terminal'] is not None
+                                or (measured and state['measured']['capabilities']['lanes'] != plan['duplex'])):
+                            raise ValueError('startup owns traffic or has wrong physical lane policy')
                     break
             except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
                 pass
             time.sleep(min(0.1, remaining(ready_end, 0.1)))
-        stage('transparent_icmp', digest=digest, startup_status=values,
+        stage('transparent_icmp', digest=digest, authenticated_identity=identity, startup_status=values,
               established={side: command(nsrun(side, 'ss', '-Htn', 'state', 'established'), end) for side in ('a', 'b')})
         pings = []
         for side, peer in [('a', '2'), ('b', '1')]:
@@ -791,72 +892,97 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                     pings.append({'side': side, 'family': family, 'stdout': result})
         baseline = snapshots(end)
         for value in baseline.values():
-            state = validate_proxy_snapshot(value, digest, 'Forwarding')['runtime']
+            state = validate(value, digest, 'Forwarding')['runtime']
             if state['flows'] != 0 or state['transparent_admitted_packets'] < 6 or state['native_confirmed_packets'] < 6: raise ValueError('ICMP bypass accounting')
         stage('tcp_owned', icmp=pings, icmp_status=baseline)
         transfers = []
         for purpose in ('owned', 'denied', 'reverse'):
             stage('tcp_' + purpose)
-            before = {side: validate_proxy_snapshot(value, digest)['runtime'] for side, value in snapshots(end).items()}
+            before = {side: validate(value, digest)['runtime'] for side, value in snapshots(end).items()}
             batch = []
             transfer_end = min(end, time.monotonic() + BOUNDS['transfer'])
+            probe = 'pressure-probe' if pressure and purpose == 'owned' else 'probe'
             for flow in [f for f in plan['flows'] if f['stage'] == purpose]:
                 args = [flow['source'], flow['destination'], str(flow['source_port']), str(flow['destination_port'])]
                 log = case_dir / f'{purpose}-{flow["family"]}-listen.log'
-                server = launch(nsrun(flow['server_side'], sys.executable, str(harness), 'probe', 'listen', *args), log)
+                server = launch(nsrun(flow['server_side'], sys.executable, str(harness), probe, 'listen', *args), log)
                 processes.append(server)
                 wait_log(server, log, 'Listening', transfer_end)
                 client_log = case_dir / f'{purpose}-{flow["family"]}-connect.log'
-                client = launch(nsrun(flow['client_side'], sys.executable, str(harness), 'probe', 'connect', *args), client_log)
+                client = launch(nsrun(flow['client_side'], sys.executable, str(harness), probe, 'connect', *args), client_log)
                 processes.append(client)
                 batch.extend([(server, log, flow, 'listen'), (client, client_log, flow, 'connect')])
+            # Poll while workloads are live; a post-transfer snapshot cannot prove demand.
+            while measured and any(process.poll() is None for process, *_ in batch):
+                values = snapshots(transfer_end)
+                for value in values.values(): validate(value, digest, 'Forwarding')
+                time.sleep(min(measured.POLL_SECONDS, remaining(transfer_end, measured.POLL_SECONDS)))
             for process, log, flow, role in batch:
                 if process.wait(timeout=remaining(transfer_end, BOUNDS['transfer'])):
                     raise RuntimeError(f'kernel TCP probe failed: {log.read_text()}')
                 result = strict_json(read_log(log).splitlines()[-1])
-                verify_probe(result, flow, role)
+                if measured:
+                    measured.verify_probe(result, flow, role, pressure and purpose == 'owned')
+                else:
+                    verify_probe(result, flow, role)
                 transfers.append(result)
             after = snapshots(end)
             for side, value in after.items():
-                state = validate_proxy_snapshot(value, digest, 'Forwarding')['runtime']
+                state = validate(value, digest, 'Forwarding')['runtime']
                 if state['flows'] != 2 or state['stopped'] != 0: raise ValueError('split owners missing or failed')
                 if purpose != 'owned' and state['transparent_admitted_packets'] <= before[side]['transparent_admitted_packets']:
                     raise ValueError('bypass did not advance ordinary transparent counters')
             stage(purpose + '_complete', transfers=transfers, latest_status=after)
+        if measured:
+            feedback = measured.measurement_evidence(samples, pressure, transfers)
+            concurrency = (measured.verify_concurrent_probes(transfers, plan['flows']) if pressure
+                           else {'scope': 'clean exact-byte completion only'})
+            stage('measured_feedback', measurement_evidence=feedback, concurrent_equal_policy=concurrency)
         drain_end = min(end, time.monotonic() + BOUNDS['drain_observation'])
         stage('drain', drain_original_monotonic=time.monotonic())
         accepted = {side: rpc(path, 'drain_proxy', drain_end) for side, path in sockets.items()}
-        for value in accepted.values():
-            validate_proxy_snapshot(value, digest)
+        for side, value in accepted.items():
+            check_identity(side, validate(value, digest))
             if not value['ok'] or value['code'] not in ('accepted', 'already_accepted'): raise ValueError('drain submission refused')
         stage('drain', drain_acceptance=accepted)
-        terminal = {}
+        terminal, phases = {}, {}
+        polls = 0
         while len(terminal) < 2:
-            if len(samples) >= 2048:
-                raise RuntimeError('status sample bound exhausted')
-            observed = {}
+            polls += 1
+            if polls > 1_280:
+                raise TimeoutError('retained drain poll limit exhausted')
             for side, path in sockets.items():
                 if side in terminal: continue
                 value = rpc(path, 'status', drain_end)
-                observed[side] = value
-                state = validate_proxy_snapshot(value, digest)
-                if state['terminal'] is not None: terminal[side] = value
-            samples.append({'elapsed_seconds': time.monotonic() - start, 'peers': observed})
+                state = validate(value, digest)
+                check_identity(side, state)
+                # Validate every response. Retain phase changes and terminal
+                # reports instead of duplicating lane evidence for 120 seconds.
+                phase = state['runtime']['phase']
+                if phases.get(side) != phase:
+                    if len(samples) >= 512:
+                        raise TimeoutError('fixed status sample budget exhausted')
+                    phases[side] = phase
+                    samples.append({'elapsed_seconds': time.monotonic() - start, 'peers': {side: value}})
+                if state['terminal'] is not None:
+                    terminal[side] = value
             time.sleep(min(0.1, remaining(drain_end, 0.1)))
-        reports = verify_peer_closures(terminal, plan['lanes'])
+        reports = close(terminal, plan['lanes'], session=(plan, offline, identity))
         for process, log in daemons.values():
             if process.wait(timeout=remaining(drain_end, BOUNDS['drain_observation'])):
                 raise RuntimeError(f'daemon failed after terminal observation: {log.read_text()}')
-        stage('capture_audit', terminal=terminal, close_reports=reports)
+        stage('capture_audit', terminal=terminal, close_reports=reports, drain_polls=polls)
         counts = {}
         for key, (process, log) in captures.items():
-            counts[key] = finish_capture(process, log)
-        audit = audit_native_captures(capture_paths, plan['flows'], plan['lanes'])
-        stage('completed', capture_counts=counts, capture_audit=audit,
+            counts[key] = finish_capture(process, log, packet_limits[key])
+        audit = audit_native_captures(capture_paths, plan['flows'], plan['lanes'], packet_limits)
+        windows = (measured.audit_windows(capture_paths, [f for f in plan['flows'] if f['split']],
+                                          pressure, transfers, packet_limits) if measured else [])
+        stage('completed', capture_counts=counts, capture_audit=audit, native_windows=windows,
               capture_sha256={name: file_hash(path) for name, path in capture_paths.items()})
     except Exception as error:
         failure = error
-        status = ('bound_exhausted' if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) else
+        status = ('bound_exhausted' if isinstance(error, (TimeoutError, subprocess.TimeoutExpired, CaptureBound)) else
                   'unsupported' if isinstance(error, Unsupported) else 'tool_failure' if isinstance(error, OSError) else 'failed')
         receipt.update(status=status, error=str(error)[:4096])
     finally:
@@ -866,10 +992,10 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                 stop(process)
             except Exception as error:
                 child_errors.append(str(error)[:256])
-        for process, log in captures.values():
+        for key, (process, log) in captures.items():
             if process.stderr is not None and not process.stderr.closed:
                 try:
-                    finish_capture(process, log)
+                    finish_capture(process, log, packet_limits[key])
                 except Exception:
                     pass  # Failed evidence remains in its log; the case cannot pass.
         try:
@@ -879,10 +1005,10 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                 raise RuntimeError(f'owned child cleanup failed: {child_errors}')
             if any((netns_lab.NETNS_DIRECTORY / name).exists() for name in ns.values()):
                 raise RuntimeError('owned namespaces remain after cleanup')
-            for path in sockets.values():
-                if path.exists():
-                    raise RuntimeError('private socket remains after daemon cleanup')
-            receipt.update(cleanup='passed', status='passed' if failure is None else receipt.value['status'], elapsed_seconds=time.monotonic() - start)
+            removed_sockets = cleanup_owned_sockets(socket_owners, processes)
+            receipt.update(cleanup='passed', removed_owned_sockets=removed_sockets,
+                           status='passed' if failure is None else receipt.value['status'],
+                           elapsed_seconds=time.monotonic() - start)
         except Exception as error:
             failure = error
             receipt.update(cleanup='failed', status='failed', cleanup_error=str(error)[:4096])
@@ -891,21 +1017,54 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
     return receipt.value
 
 
-def main(argv: list[str] | None = None) -> int:
+def helper_files(measured=None) -> dict[str, Path]:
+    common = common_lab()
+    files = [Path(__file__), Path(netns_lab.__file__), Path(common.__file__),
+             Path(common.credentials.__file__), common.FIXTURE]
+    if measured:
+        files.append(Path(measured.__file__))
+    return {'tools/' + path.name: path for path in files}
+
+
+def verify_copied_helpers(build: dict, output: Path, loaded: bool = False, measured=None) -> dict[str, str]:
+    """Require copied helpers from the exact binary build, before namespace setup."""
+    names = helper_files(measured)
+    result = {}
+    for name, module_path in names.items():
+        copied = output / Path(name).name
+        expected = build.get('source_sha256_after', {}).get(name)
+        if (copied.is_symlink() or not copied.is_file() or not isinstance(expected, str)
+                or file_hash(copied) != expected
+                or loaded and module_path.resolve() != copied.resolve()):
+            raise ValueError('executed copied helper differs from exact build source: ' + name)
+        result[name] = expected
+    return result
+
+
+
+def main(argv: list[str] | None = None, measured=None) -> int:
+    suite = measured or sys.modules[__name__]
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == 'probe':
         return probe_main(argv[1:])
+    if measured and argv and argv[0] == 'pressure-probe':
+        return measured.pressure_probe_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--lab-id', default='proxy')
+    parser.add_argument('--lab-id', default='pmproxy' if measured else 'proxy')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--binary', type=Path, default=ROOT / 'target/debug/l2tunnel-linux')
+    parser.add_argument('--binary', type=Path, default=ROOT / 'target/release/l2tunneld')
     parser.add_argument('--build-receipt', type=Path, help='required for apply: original source-stable binary build receipt')
     parser.add_argument('--state-dir', type=Path, default=Path('/run/l2tunnel-labs'))
-    parser.add_argument('--only-case', choices=['tun-full-clean', 'tun-half-clean'])
+    profiles = ['clean', 'pressure'] if measured else ['clean']
+    parser.add_argument('--only-case', choices=[f'tun-{d}-{p}' for d in ('full', 'half') for p in profiles])
+    parser.add_argument('--profile', choices=profiles, default='clean')
+    parser.add_argument('--frozen-worker', help=argparse.SUPPRESS)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
-    plans = [case_plan(args.lab_id, mode) for mode in ('full', 'half')
-             if args.only_case is None or args.only_case == f'tun-{mode}-clean']
+    plans = [measured.case_plan(args.lab_id, mode, args.profile) if measured else case_plan(args.lab_id, mode)
+             for mode in ('full', 'half')
+             if args.only_case is None or args.only_case == f'tun-{mode}-{args.profile}']
+    if not plans: raise ValueError('--only-case must agree with --profile')
     if not args.apply:
         print(json.dumps({'status': 'dry_run', 'cases': plans, 'output': str(args.output),
                           'binary': str(args.binary), 'build_receipt': str(args.build_receipt) if args.build_receipt else None,
@@ -918,40 +1077,72 @@ def main(argv: list[str] | None = None) -> int:
     if args.build_receipt is None:
         raise ValueError('--build-receipt is required for apply')
     build = verified_build_receipt(args.build_receipt, args.binary)
-    args.output.mkdir(mode=0o755)
+    if not args.frozen_worker:
+        args.output.mkdir(mode=0o755)
     output = args.output.resolve()
-    binary, harness = output / 'l2tunnel-native', output / 'proxy_native_smoke.py'
-    shutil.copyfile(args.binary, binary)
-    binary.chmod(0o755)
-    shutil.copyfile(Path(__file__), harness)
-    shutil.copyfile(Path(netns_lab.__file__), output / 'netns_lab.py')
-    shutil.copyfile(args.build_receipt, output / 'build-receipt.json')
+    binary, harness = output / 'l2tunnel-native', output / Path(suite.__file__).name
+    if not args.frozen_worker:
+        shutil.copyfile(args.binary, binary)
+        binary.chmod(0o755)
+        for path in helper_files(measured).values():
+            shutil.copyfile(path, output / path.name)
+        shutil.copyfile(args.build_receipt, output / 'build-receipt.json')
+        verify_copied_helpers(build, output, measured=measured)
+        (output / 'launch-sources.json').write_text(json.dumps(suite.source_hashes(), sort_keys=True) + '\n')
+        identity = output.stat()
+        arguments = [sys.executable, str(harness), '--lab-id', args.lab_id, '--output', str(output),
+            '--binary', str(binary), '--build-receipt', str(output / 'build-receipt.json'),
+            '--state-dir', str(args.state_dir.resolve()), '--profile', args.profile,
+            '--frozen-worker', f'{identity.st_dev}:{identity.st_ino}', '--apply']
+        if args.only_case: arguments.extend(['--only-case', args.only_case])
+        # Replace this process before any namespace mutation. All actual lab,
+        # probe and cleanup code then executes from these exact copied helpers.
+        os.execve(sys.executable, arguments, {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        raise RuntimeError('immutable worker exec unexpectedly returned')
+    identity = output.stat()
+    expected_files = {'l2tunnel-native', 'build-receipt.json', 'launch-sources.json'}
+    expected_files.update(path.name for path in helper_files(measured).values())
+    if (args.frozen_worker != f'{identity.st_dev}:{identity.st_ino}' or args.output.is_symlink()
+            or identity.st_uid != os.geteuid() or identity.st_mode & 0o022
+            or args.binary.resolve() != binary or args.build_receipt.resolve() != output / 'build-receipt.json'
+            or {p.name for p in output.iterdir()} != expected_files):
+        raise ValueError('fresh exclusive copied-worker directory identity/layout required')
+    helper_hashes = verify_copied_helpers(build, output, loaded=True, measured=measured)
     if verified_build_receipt(output / 'build-receipt.json', binary) != build:
         raise ValueError('build receipt changed during immutable copy')
-    (output / 'policy.json').write_text(json.dumps(policy(), indent=2) + '\n')
-    receipt = Receipt(output / 'receipt.json', {'status': 'running', 'scope': 'clean native fixed-credit TUN proxy only',
-        'binary_sha256': file_hash(binary), 'harness_sha256': file_hash(harness),
+    if (output / 'launch-sources.json').stat().st_size > RECEIPT_LIMIT:
+        raise ValueError('launch source map exceeds receipt bound')
+    launch_sources = strict_json((output / 'launch-sources.json').read_bytes())
+    if not isinstance(launch_sources, dict) or any(launch_sources.get(k) != v for k, v in helper_hashes.items()):
+        raise ValueError('launch helper source map differs from exact build')
+    (output / 'policy.json').write_text(json.dumps(suite.policy(), indent=2) + '\n')
+    receipt = Receipt(output / 'receipt.json', {'status': 'running', 'scope': f"native Common {plans[0]['profile'][1]} TUN {args.profile} finite acceptance",
+        'binary_sha256': file_hash(binary), 'harness_sha256': file_hash(harness), 'helper_sha256': file_hash(output / 'proxy_native_smoke.py'),
+        'ownership_helper_sha256': file_hash(output / 'netns_lab.py'),
+        'execution': 'copied_helpers_exact_build_sources', 'executed_helper_sha256': helper_hashes,
         'policy_sha256': file_hash(output / 'policy.json'),
         'build_receipt_sha256': file_hash(output / 'build-receipt.json'),
         'binary_build_source_sha256': build['source_sha256_after'],
-        'source_observed_at_launch_sha256': source_hashes(),
+        'source_observed_at_launch_sha256': launch_sources,
         'cases': [], 'cleanup': 'pending'})
     cases = []
     try:
         with tempfile.TemporaryDirectory(prefix='l2t-proxy-secrets-') as directory:
             secrets = Path(directory)
             deadline = time.monotonic() + 30
-            command([str(binary), 'keygen', '--private', str(secrets / 'member.der'), '--public', str(secrets / 'member.pub')], deadline)
-            command(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
-                     '-keyout', str(secrets / 'server.pem'), '-out', str(secrets / 'cert.pem'), '-days', '1',
-                     '-subj', '/CN=lab.invalid', '-addext', 'subjectAltName=DNS:lab.invalid', '-addext', 'basicConstraints=critical,CA:FALSE'], deadline)
-            command(['openssl', 'x509', '-in', str(secrets / 'cert.pem'), '-outform', 'DER', '-out', str(secrets / 'cert.der')], deadline)
-            command(['openssl', 'pkcs8', '-topk8', '-nocrypt', '-in', str(secrets / 'server.pem'), '-outform', 'DER', '-out', str(secrets / 'server.der')], deadline)
+            def generate(*args):
+                # Keep key-generation output out of the receipt even on failure.
+                subprocess.run(args, check=True, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=remaining(deadline, 15))
+            common_lab().credentials.generate(binary, secrets / 'keys', generate)
             for plan in plans:
-                case = run_case(plan, binary, harness, output, secrets, args.state_dir)
+                verify_copied_helpers(build, output, loaded=True, measured=measured)
+                case = run_case(plan, binary, harness, output, secrets, args.state_dir, measured)
+                verify_copied_helpers(build, output, loaded=True, measured=measured)
                 cases.append({'case': plan['case'], 'status': case['status'], 'cleanup': case['cleanup']})
                 receipt.update(cases=cases)
-        receipt.update(status='passed', cleanup='passed')
+        verified_build_receipt(output / 'build-receipt.json', binary)
+        receipt.update(status='passed', cleanup='passed', executed_helpers_unchanged=True)
     except Exception as error:
         receipt.update(status='failed', error=str(error)[:4096], cleanup='inspect_case_receipt')
         raise

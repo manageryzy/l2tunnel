@@ -87,11 +87,104 @@ def fixture_captures(directory, lanes=1):
                     first, second = second, first
                 packets[f'{side}_native'].append(ip_packet(first[0], second[0], first[1], second[1], initial, flags))
     for side in ('a', 'b'):
-        packets[f'{side}_wan'] = [ip_packet('192.0.2.2', '192.0.2.6', 40000 + i, 18443) for i in range(lanes)]
+        packets[f'{side}_wan'] = [ip_packet('192.0.2.2', '192.0.2.6', 40000 + i, 18443 + i) for i in range(lanes)]
     for name, values in packets.items():
         paths[name] = Path(directory) / (name + '.pcap')
         paths[name].write_bytes(pcap(values))
     return paths, packets, flows
+
+
+class CommonProxyTests(unittest.TestCase):
+    def test_other_frozen_workers_can_load_only_the_original_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('netns_lab.py', 'proxy_native_smoke.py', 'proxy_measured_native_smoke.py'):
+                source = Path(h.__file__).with_name(name)
+                (root / name).write_bytes(source.read_bytes())
+            subprocess.run([sys.executable, '-I', '-B', '-c',
+                "import sys; sys.path.insert(0, '.'); import proxy_measured_native_smoke as m; "
+                "m.policy(); m.fixed.validated_capture_limits()"], cwd=root, check=True, timeout=5)
+
+    def test_profiles_share_common_inputs_and_keep_admission_secrets_out_of_inspection(self):
+        from . import proxy_measured_native_smoke as measured
+
+        for duplex in ('full', 'half'):
+            fixed = h.case_plan('test', duplex)
+            for plan in (fixed, measured.case_plan('test', duplex), measured.case_plan('test', duplex, 'pressure')):
+                self.assertEqual(plan['tls'], fixed['tls'])
+                config = h.common_lab().transaction(duplex, plan['bounds_seconds']['case'])
+                self.assertEqual(len(config['catalog']), 1)
+                self.assertGreater(config['runtime']['lifetime']['lease_micros'], 120_000_000)
+                for side in ('a', 'b'):
+                    args = h.common_lab().arguments(plan, Path('case'), Path('private'), side, False)
+                    opts = dict(zip(args[1::2], args[2::2]))
+                    self.assertEqual(opts['--record-profile'], 'common')
+                    self.assertEqual(opts['--proxy-close'], 'retained')
+                    self.assertEqual(opts['--udp-cover'], 'tls-like')
+                    self.assertIn('--session-admission-key-file', opts)
+                    self.assertEqual('--session-cookie-key-file' in opts, side == 'b')
+                    inspect = h.common_lab().arguments(plan, Path('case'), Path('private'), side, True)
+                    self.assertNotIn('--device', inspect)
+                    self.assertNotIn('--session-admission-key-file', inspect)
+                    self.assertNotIn('--session-cookie-key-file', inspect)
+        with self.assertRaises(ValueError):
+            h.common_lab().transaction('full', 301)
+
+    def test_unpublished_reply_is_not_a_measurement_or_an_error_mask(self):
+        empty = {'version': 1, 'ok': True, 'code': 'ok', 'state': None}
+        pair = {'a': empty, 'b': snapshot()}
+        self.assertIsNone(h.forwarding_pair(pair, h.validate_proxy_snapshot))
+        pair['b']['ok'] = False
+        with self.assertRaises(ValueError):
+            h.forwarding_pair(pair, h.validate_proxy_snapshot)
+        pair = {'a': snapshot(), 'b': snapshot()}
+        self.assertEqual(set(h.forwarding_pair(pair, h.validate_proxy_snapshot)), {'a', 'b'})
+
+    def test_offline_rejection_precedes_namespace_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(h.common_lab(), 'inspect_roles', side_effect=ValueError('offline mismatch')), \
+                    patch.object(h, 'bounded_lab') as lab, self.assertRaises(RuntimeError):
+                h.run_case(h.case_plan('test', 'full'), root / 'bin', root / 'script', root, root, root)
+            lab.assert_not_called()
+            receipt = json.loads((root / 'tun-full-clean/receipt.json').read_text())
+            self.assertEqual(receipt['error'], 'offline mismatch')
+
+    def test_common_close_requires_original_lanes_and_matching_session(self):
+        plan = h.case_plan('test', 'half')
+        offline = {'requested_configuration': '01' * 32, 'tls': {'carrier': 'tcp'}}
+        peers = {side: snapshot('Closed', True, 0) for side in ('a', 'b')}
+        for side, reply in peers.items():
+            proxy = reply['state']['proxy']
+            local, peer = ('client', 'server') if side == 'a' else ('server', 'client')
+            slots = [plan['tls'][name] for name in ('first', 'second')]
+            lanes = [dict(local=row[local], peer=row[peer], configuration=[1] * 32, session=[i] * 16)
+                     for i, row in enumerate(slots, 1)]
+            proxy['common'] = dict(
+                installed=True, running=False, released=True, graceful_close=True,
+                requested_cover='tls-like', effective_cover='tls-like',
+                requested_proxy_digest=[171] * 32, effective_proxy_digest=[171] * 32,
+                requested_configuration=[1] * 32, effective_configuration=[2] * 32,
+                requested_carrier=[3] * 32, effective_carrier=[3] * 32,
+                local_addr=slots[0][local], peer_addr=slots[0][peer],
+                compact_wire={'authenticated_proxy_records': True},
+                maintained_carrier=dict(requested=offline['tls'], effective=offline['tls'],
+                    binding=[4] * 32, send_boundary='TlsStreamFlushed', lanes=lanes))
+        identity = h.common_lab().authenticated_identity(peers['a']['state']['proxy'], plan, 'a', offline)
+        session = (plan, offline, identity)
+        self.assertEqual(len(h.verify_peer_closures(peers, 2, session=session)), 2)
+        with self.assertRaises(ValueError):
+            h.verify_peer_closures(peers, 2)
+        for field, value in [('effective_cover', 'stun-like'), ('released', False),
+                             ('effective_configuration', [8] * 32), ('peer_addr', 'unrelated')]:
+            altered = copy.deepcopy(peers)
+            altered['b']['state']['proxy']['common'][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                h.verify_peer_closures(altered, 2, session=session)
+        lanes = peers['a']['state']['proxy']['common']['maintained_carrier']['lanes']
+        lanes[1]['session'] = lanes[0]['session']
+        with self.assertRaises(ValueError):
+            h.verify_peer_closures(peers, 2, session=session)
 
 
 class ProxyHarnessTests(unittest.TestCase):
@@ -317,7 +410,8 @@ class ProxyHarnessTests(unittest.TestCase):
             self.assertEqual(receipt.value['extra'], {'items': []})
 
     def test_source_provenance_includes_manifests_vendor_patch_and_compile_assets(self):
-        names = ['Cargo.toml', 'Cargo.lock', 'tools/proxy_native_smoke.py', 'tools/test_proxy_native_smoke.py',
+        names = ['tools/proxy_common_lab.py', 'tools/proxy_common_plan.json', 'tools/common_lab_credentials.py',
+                 'Cargo.toml', 'Cargo.lock', 'tools/proxy_native_smoke.py', 'tools/test_proxy_native_smoke.py',
                  'tools/netns_lab.py', 'crates/example/Cargo.toml', 'crates/example/src/lib.rs',
                  'crates/example/fixtures/body.bin', 'apps/example/Cargo.toml', 'third_party/source/src/lib.rs',
                  'third_party/source/LICENSE', 'third_party/source/Cargo.toml', 'third_party/source.patch',
@@ -398,7 +492,8 @@ class ProxyHarnessTests(unittest.TestCase):
                 calls.append(operation)
             def stop(process, interrupt=False):
                 if process is children[1]: raise OSError('first retained child failure')
-            with patch.object(h, 'bounded_lab', side_effect=lab), patch.object(h, 'command', return_value=''), \
+            with patch.object(h.common_lab(), 'inspect_roles', return_value={}), \
+                 patch.object(h, 'bounded_lab', side_effect=lab), patch.object(h, 'command', return_value=''), \
                  patch.object(h, 'disable_underlay_ipv6', return_value={}), \
                  patch.object(h, 'offloads', return_value={'after': 'off'}), \
                  patch.object(h, 'start_capture', side_effect=[*children, OSError('capture startup injected')]), \
@@ -414,7 +509,7 @@ class ProxyHarnessTests(unittest.TestCase):
             self.assertEqual(receipt['cleanup'], 'failed')
             self.assertIn('capture startup injected', receipt['error'])
             self.assertIn('first retained child failure', receipt['cleanup_error'])
-            self.assertEqual(receipt['events'][0]['stage'], 'capture_start')
+            self.assertEqual([event['stage'] for event in receipt['events']], ['offline', 'capture_start'])
 
     def test_private_rpc_is_length_bounded_and_rejects_duplicate_json(self):
         for wire in [struct.pack('!I', 8193), struct.pack('!I', 13) + b'{"a":1,"a":2}', struct.pack('!I', 4) + b'{}']:

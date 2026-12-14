@@ -1,9 +1,9 @@
 # Measured native TUN acceptance harness
 
-This harness still generates `--record-profile frame` for measured proxy
-traffic. The current Linux CLI rejects that entry. See the
-[Common migration steps](proxy-native.md#common-migration) before using a
-new binary. The clean results below apply to the historical build only.
+This harness uses the [shared Common runner](proxy-native.md#common-migration)
+with retained TLS, a measured proxy policy and independent pressure checks.
+[Linux evidence](../common-hub-migration-evidence.md#common-native-proxy-harnesses-2026-12-14)
+covers clean transfers. The pressure gate remains open.
 
 ## Historical frame results
 
@@ -39,8 +39,9 @@ and paired-half in separate owned namespaces for the selected profile.
 An actual run additionally requires explicit `--apply`, Linux/root, an exclusive
 new output directory, `--binary PATH`, and `--build-receipt PATH`. The receipt
 must prove the original source-stable build and exact binary hash. Its source
-map must also include the exact executed measured harness, fixed helper and
-`netns_lab.py`. Copy all three beside the binary, verify them against that build,
+map must include the measured harness, fixed runner, Common adapter,
+credential generator, plan fixture and `netns_lab.py`. Copy them beside
+the binary, verify them against that build,
 and replace the launcher process with the copied harness before any namespace
 mutation. The copied worker checks its directory device/inode, exclusive layout,
 loaded module paths and helper hashes, rechecks them around each case and
@@ -49,11 +50,10 @@ The launch-observed source map remains distinct from the original build map.
 Source hashing includes real source directories named `target`; generated root
 build directories are outside the scanned crate/application/vendor roots.
 
-The new harness reuses the fixed harness's identity-checked namespace journal,
-bounded command/process/capture helpers, strict exact-byte probes and existing
-split/bypass/FIN/underlay audits. Historical fixed harness profile defaults and
-saved receipts are unchanged. Only its source-provenance directory filter was
-corrected, with a regression for `src/target/tests.rs`.
+The measured entry point adds the measured policy, controller checks,
+concurrent pressure probes and window analysis to the fixed runner.
+Both use the same authenticated lane and cross-peer closure checks.
+Historical frame receipts retain their original scope.
 
 All TUN, address, qdisc, ECN, offload and IPv6-underlay adjustments occur inside
 new journal-owned namespaces. No host route, qdisc, bridge, sysctl or existing
@@ -70,7 +70,8 @@ and receipts contain hashes and public paths, never private keys.
 ## Actual selected policy and clean gate
 
 The harness uses `--traffic proxy-measured --carrier tcp --layer tun --device tun0
---record-profile frame --compression off --max-packet 1600` and the selected
+--record-profile common --noise-profile ik --udp-cover tls-like
+--proxy-close retained --compression off --max-packet 1600` and the selected
 full/half duplex. `policy()` emits all required `measured-relay-v1` fields:
 16 channels/owners, maintained TIME-WAIT, only A-to-B port 24451 proxy routes for
 IPv4/IPv6, an initial aggregate target of 32768 bytes/32 records, a 2048-byte/
@@ -95,8 +96,9 @@ Each clean case retains the existing native baseline:
    latency and admissions of Demand/EchoRequest/EchoReply. These are actual
    Controller snapshots; echo latency is not native RTT or cwnd.
 5. Submit both drains promptly, observe actual terminal close reports, exact
-   cross-peer user/native fences, two clean/zero stopped flows and closure of
-   every original TLS lane. Require successful child exits and owned cleanup.
+   cross-peer user/native fences, two clean flows and zero stopped flows.
+   Check release of the Common owner with its original TLS identities.
+   Require successful child exits and owned cleanup.
 
 Clean capture evidence records both native legs' original SYN window and
 option bytes, the negotiated scale and observed established windows. The SYN
@@ -184,8 +186,10 @@ No request, later phase or reader release renews them. Each local RPC remains
 at most two seconds/8192 bytes. Retain 8192 packets/32 MiB per capture,
 4-MiB logs/atomic receipts and the separate 30-second namespace-cleanup bound.
 The measured harness retains at most 512 status samples, polling at 20 ms while
-workloads run and 100 ms during terminal observation; sample exhaustion is a
-bounded outcome, not truncation followed by pass.
+workloads run and 100 ms during terminal observation. Unpublished
+startup replies do not count as measurements. During drain every reply
+is checked and only transitions and terminal results are retained.
+Sample exhaustion fails the gate.
 
 Outcomes distinguish passed, failed, bound_exhausted, unsupported and
  tool_failure in the case receipt. Preserve all failures, original timestamps,

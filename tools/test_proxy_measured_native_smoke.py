@@ -102,8 +102,8 @@ def pressure_result(flow, role, start=1000):
     return {'role': role, 'source': [flow['source'], flow['source_port']],
         'destination': [flow['destination'], flow['destination_port']],
         'sent_bytes': h.PRESSURE_BYTES, 'received_bytes': h.PRESSURE_BYTES,
-        'sent_sha256': hashlib.sha256(h.payload(h.PRESSURE_BYTES, 11 if role == 'connect' else 29)).hexdigest(),
-        'received_sha256': hashlib.sha256(h.payload(h.PRESSURE_BYTES, 29 if role == 'connect' else 11)).hexdigest(),
+        'sent_sha256': hashlib.sha256(h.fixed.payload(h.PRESSURE_BYTES, 11 if role == 'connect' else 29)).hexdigest(),
+        'received_sha256': hashlib.sha256(h.fixed.payload(h.PRESSURE_BYTES, 29 if role == 'connect' else 11)).hexdigest(),
         'eof': True, 'effective_receive_buffer': 16384, 'effective_send_buffer': 16384,
         'clock': {'start': anchor(ns), 'release': anchor(ns + 2_000_000_000),
                   'end': anchor(ns + 4_000_001_000), 'began_mono_ns': ns,
@@ -118,7 +118,7 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / 'new'
                 stream = io.StringIO()
-                with contextlib.redirect_stdout(stream), patch.object(h.subprocess, 'run') as run:
+                with contextlib.redirect_stdout(stream), patch.object(h.fixed.subprocess, 'run') as run:
                     self.assertEqual(h.main(['--output', str(output), '--profile', profile]), 0)
                 self.assertFalse(output.exists())
                 run.assert_not_called()
@@ -147,7 +147,7 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
             self.assertEqual(h.fixed.validated_capture_limits(), baseline)
         with self.assertRaises(ValueError): h.capture_packet_limits('unknown')
         # Calling either plan never changes the fixed helper or measured native default.
-        self.assertEqual(h.PACKET_LIMIT, 8192)
+        self.assertEqual(h.fixed.PACKET_LIMIT, 8192)
         self.assertEqual(h.fixed.PACKET_LIMIT, 8192)
 
     def test_timestamp_and_window_audits_use_selected_native_capture_limits(self):
@@ -178,8 +178,8 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
     def test_apply_requires_original_build_before_creating_output_or_lab(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'not-created'
-            with patch.object(h.netns_lab, 'require_root'), patch.object(h.shutil, 'which', return_value='/tool'), \
-                    patch.object(h.netns_lab, 'apply') as apply:
+            with patch.object(h.fixed.netns_lab, 'require_root'), patch.object(h.fixed.shutil, 'which', return_value='/tool'), \
+                    patch.object(h.fixed.netns_lab, 'apply') as apply:
                 with self.assertRaisesRegex(ValueError, 'build-receipt'):
                     h.main(['--output', str(output), '--apply'])
                 apply.assert_not_called()
@@ -199,23 +199,24 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
     def test_copied_helpers_must_match_exact_build_and_actual_loaded_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            names = {'tools/proxy_measured_native_smoke.py': Path(h.__file__),
-                     'tools/proxy_native_smoke.py': Path(h.fixed.__file__),
-                     'tools/netns_lab.py': Path(h.netns_lab.__file__)}
+            names = h.fixed.helper_files(h)
             hashes = {}
             for name, path in names.items():
                 copied = output / path.name; copied.write_bytes(path.read_bytes())
-                hashes[name] = h.file_hash(copied)
+                hashes[name] = h.fixed.file_hash(copied)
             build = {'source_sha256_after': hashes}
-            self.assertEqual(h.verify_copied_helpers(build, output), hashes)
-            with self.assertRaises(ValueError): h.verify_copied_helpers(build, output, loaded=True)
+            self.assertEqual(h.fixed.verify_copied_helpers(build, output, measured=h), hashes)
+            with self.assertRaises(ValueError): h.fixed.verify_copied_helpers(build, output, loaded=True, measured=h)
             with patch.object(h, '__file__', str(output / 'proxy_measured_native_smoke.py')), \
                     patch.object(h.fixed, '__file__', str(output / 'proxy_native_smoke.py')), \
-                    patch.object(h.netns_lab, '__file__', str(output / 'netns_lab.py')):
-                h.verify_copied_helpers(build, output, loaded=True)
+                    patch.object(h.fixed.common_lab(), '__file__', str(output / 'proxy_common_lab.py')), \
+                    patch.object(h.fixed.common_lab(), 'FIXTURE', output / 'proxy_common_plan.json'), \
+                    patch.object(h.fixed.common_lab().credentials, '__file__', str(output / 'common_lab_credentials.py')), \
+                    patch.object(h.fixed.netns_lab, '__file__', str(output / 'netns_lab.py')):
+                h.fixed.verify_copied_helpers(build, output, loaded=True, measured=h)
                 (output / 'netns_lab.py').write_text('later helper substitution')
-                with self.assertRaises(ValueError): h.verify_copied_helpers(build, output, loaded=True)
-            with self.assertRaises(ValueError): h.verify_copied_helpers({'source_sha256_after': {}}, output)
+                with self.assertRaises(ValueError): h.fixed.verify_copied_helpers(build, output, loaded=True, measured=h)
+            with self.assertRaises(ValueError): h.fixed.verify_copied_helpers({'source_sha256_after': {}}, output, measured=h)
 
     def test_launcher_execs_verified_copies_before_any_namespace_mutation(self):
         class ExecObserved(Exception):
@@ -223,18 +224,16 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); output = root / 'new'
             binary = root / 'original'; binary.write_bytes(b'qualified test binary')
-            names = {'tools/proxy_measured_native_smoke.py': Path(h.__file__),
-                     'tools/proxy_native_smoke.py': Path(h.fixed.__file__),
-                     'tools/netns_lab.py': Path(h.netns_lab.__file__)}
-            hashes = {name: h.file_hash(path) for name, path in names.items()}
+            names = h.fixed.helper_files(h)
+            hashes = {name: h.fixed.file_hash(path) for name, path in names.items()}
             build = {'status': 'passed', 'exit_code': 0, 'source_stable_during_build': True,
                 'changed_during_build': [], 'source_sha256_before': hashes, 'source_sha256_after': hashes,
-                'binary_sha256': h.file_hash(binary)}
+                'binary_sha256': h.fixed.file_hash(binary)}
             receipt = root / 'build.json'; receipt.write_text(json.dumps(build))
-            with patch.object(h.netns_lab, 'require_root'), patch.object(h.shutil, 'which', return_value='/tool'), \
+            with patch.object(h.fixed.netns_lab, 'require_root'), patch.object(h.fixed.shutil, 'which', return_value='/tool'), \
                     patch.object(h, 'source_hashes', return_value=hashes), \
-                    patch.object(h.os, 'execve', side_effect=ExecObserved) as execute, \
-                    patch.object(h.netns_lab, 'apply') as apply:
+                    patch.object(h.fixed.os, 'execve', side_effect=ExecObserved) as execute, \
+                    patch.object(h.fixed.netns_lab, 'apply') as apply:
                 with self.assertRaises(ExecObserved):
                     h.main(['--output', str(output), '--binary', str(binary),
                             '--build-receipt', str(receipt), '--apply'])
@@ -245,14 +244,14 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
             self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
             self.assertFalse((output / 'receipt.json').exists())
             self.assertFalse((output / 'policy.json').exists())
-            self.assertEqual(h.verify_copied_helpers(build, output), hashes)
+            self.assertEqual(h.fixed.verify_copied_helpers(build, output, measured=h), hashes)
 
     def test_existing_output_is_never_adopted_or_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'existing'; output.mkdir()
             sentinel = output / 'keep'; sentinel.write_text('owned elsewhere')
-            with patch.object(h.netns_lab, 'require_root'), patch.object(h.shutil, 'which', return_value='/tool'), \
-                    patch.object(h, 'verified_build_receipt', return_value={}), patch.object(h, 'run_case') as run:
+            with patch.object(h.fixed.netns_lab, 'require_root'), patch.object(h.fixed.shutil, 'which', return_value='/tool'), \
+                    patch.object(h.fixed, 'verified_build_receipt', return_value={}), patch.object(h.fixed, 'run_case') as run:
                 with self.assertRaises(FileExistsError):
                     h.main(['--output', str(output), '--apply', '--build-receipt', '/nonexistent/receipt'])
                 run.assert_not_called()
@@ -268,16 +267,17 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
                     process = unittest.mock.Mock(stderr=io.BytesIO())
                     process.poll.return_value = 0
                     return process
-                with patch.object(h, 'bounded_lab'), patch.object(h, 'command', return_value=''), \
-                        patch.object(h, 'offloads', return_value={}), \
-                        patch.object(h, 'disable_underlay_ipv6', return_value={}), \
-                        patch.object(h, 'start_capture', side_effect=child) as start, \
-                        patch.object(h, 'finish_capture', return_value={}) as finish, \
-                        patch.object(h, 'stop'), \
-                        patch.object(h, 'launch', side_effect=h.fixed.CaptureBound('finite capture bound')), \
-                        patch.object(h.netns_lab, 'NETNS_DIRECTORY', root / 'empty-netns'):
+                with patch.object(h.fixed.common_lab(), 'inspect_roles', return_value={}), \
+                        patch.object(h.fixed, 'bounded_lab'), patch.object(h.fixed, 'command', return_value=''), \
+                        patch.object(h.fixed, 'offloads', return_value={}), \
+                        patch.object(h.fixed, 'disable_underlay_ipv6', return_value={}), \
+                        patch.object(h.fixed, 'start_capture', side_effect=child) as start, \
+                        patch.object(h.fixed, 'finish_capture', return_value={}) as finish, \
+                        patch.object(h.fixed, 'stop'), \
+                        patch.object(h.fixed, 'launch', side_effect=h.fixed.CaptureBound('finite capture bound')), \
+                        patch.object(h.fixed.netns_lab, 'NETNS_DIRECTORY', root / 'empty-netns'):
                     with self.assertRaises(RuntimeError):
-                        h.run_case(plan, root / 'binary', root / 'harness', root, secrets, root / 'state')
+                        h.fixed.run_case(plan, root / 'binary', root / 'harness', root, secrets, root / 'state', h)
                 self.assertEqual(len(start.call_args_list), 4)
                 limits = plan['capture_packet_limits']
                 for call in start.call_args_list:
@@ -291,8 +291,8 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
                 self.assertEqual(receipt['cleanup'], 'passed')
                 self.assertEqual(receipt['plan']['capture_packet_limits'], limits)
         plan['capture_packet_limits']['a_native'] = 32768
-        with patch.object(h, 'bounded_lab') as lab, self.assertRaisesRegex(ValueError, 'allocation differs'):
-            h.run_case(plan, root / 'binary', root / 'harness', root, secrets, root / 'state')
+        with patch.object(h.fixed, 'bounded_lab') as lab, self.assertRaisesRegex(ValueError, 'allocation differs'):
+            h.fixed.run_case(plan, root / 'binary', root / 'harness', root, secrets, root / 'state', h)
         lab.assert_not_called()
 
     def test_partial_case_failure_cleans_only_the_same_owned_spec_and_preserves_failure(self):
@@ -302,12 +302,13 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
             operations = []
             def owned(operation, spec, state, deadline):
                 operations.append((operation, spec.lab_id, state, deadline))
-            with patch.object(h, 'bounded_lab', side_effect=owned), \
-                    patch.object(h, 'disable_underlay_ipv6', side_effect=OSError('setup failed')), \
-                    patch.object(h.netns_lab, 'NETNS_DIRECTORY', root / 'empty-netns'):
+            with patch.object(h.fixed.common_lab(), 'inspect_roles', return_value={}), \
+                    patch.object(h.fixed, 'bounded_lab', side_effect=owned), \
+                    patch.object(h.fixed, 'disable_underlay_ipv6', side_effect=OSError('setup failed')), \
+                    patch.object(h.fixed.netns_lab, 'NETNS_DIRECTORY', root / 'empty-netns'):
                 with self.assertRaises(RuntimeError):
-                    h.run_case(plan, root / 'binary', root / 'harness', root, root / 'secrets', root / 'state')
-            self.assertEqual([item[0] for item in operations], [h.netns_lab.apply, h.netns_lab.cleanup])
+                    h.fixed.run_case(plan, root / 'binary', root / 'harness', root, root / 'secrets', root / 'state', h)
+            self.assertEqual([item[0] for item in operations], [h.fixed.netns_lab.apply, h.fixed.netns_lab.cleanup])
             self.assertTrue(all(item[1] == plan['lab_id'] and item[2] == root / 'state' for item in operations))
             receipt = json.loads((root / plan['case'] / 'receipt.json').read_text())
             self.assertEqual(receipt['status'], 'tool_failure')
@@ -325,21 +326,21 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
                 endpoint.bind(str(path))
                 process.poll.return_value = None
                 with self.assertRaisesRegex(RuntimeError, 'remains live'):
-                    h.cleanup_owned_sockets(owners, [process])
+                    h.fixed.cleanup_owned_sockets(owners, [process])
                 self.assertTrue(path.exists())
                 process.poll.return_value = -15
-            self.assertEqual(h.cleanup_owned_sockets(owners, [process]), [str(path)])
+            self.assertEqual(h.fixed.cleanup_owned_sockets(owners, [process]), [str(path)])
             self.assertFalse(path.exists())
-            self.assertEqual(h.cleanup_owned_sockets(owners, [process]), [])
+            self.assertEqual(h.fixed.cleanup_owned_sockets(owners, [process]), [])
             # A path replacement is not a socket we are authorized to unlink.
             path.write_text('preserve')
             with self.assertRaisesRegex(RuntimeError, 'non-socket'):
-                h.cleanup_owned_sockets(owners, [process])
+                h.fixed.cleanup_owned_sockets(owners, [process])
             self.assertEqual(path.read_text(), 'preserve')
             path.unlink()
             path.symlink_to(private / 'unrelated')
             with self.assertRaisesRegex(RuntimeError, 'non-socket'):
-                h.cleanup_owned_sockets(owners, [process])
+                h.fixed.cleanup_owned_sockets(owners, [process])
             self.assertTrue(path.is_symlink())
 
     def test_socket_cleanup_rejects_substituted_private_directory(self):
@@ -354,12 +355,12 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
             with socket.socket(socket.AF_UNIX) as endpoint:
                 endpoint.bind(str(path))
                 with self.assertRaisesRegex(RuntimeError, 'identity'):
-                    h.cleanup_owned_sockets(owners, [])
+                    h.fixed.cleanup_owned_sockets(owners, [])
                 self.assertTrue(path.exists())
             path.unlink()
             private.rmdir()
             private.symlink_to(root / 'old', target_is_directory=True)
-            with self.assertRaises(OSError): h.cleanup_owned_sockets(owners, [])
+            with self.assertRaises(OSError): h.fixed.cleanup_owned_sockets(owners, [])
 
     def test_status_strictness_capabilities_and_actual_observation_are_required(self):
         value = snapshot()
@@ -381,7 +382,7 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError): h.validate_proxy_snapshot(changed)
         for bad in [None, {}, {'state': None}]:
             with self.assertRaises(ValueError): h.validate_proxy_snapshot(bad)
-        with self.assertRaises(ValueError): h.strict_json('{"x":{"a":1,"a":2}}')
+        with self.assertRaises(ValueError): h.fixed.strict_json('{"x":{"a":1,"a":2}}')
 
     def test_starting_does_not_invent_effective_carrier_or_samples(self):
         value = snapshot(phase='Starting')
