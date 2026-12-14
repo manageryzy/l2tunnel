@@ -178,12 +178,39 @@ def track_recovery(begin, longest, sample, *, fixed_ack):
     return begin, span
 
 
-def download_cost(run, peer, received):
-    """Use the server clock only. UDP payload includes control traffic and repairs."""
+def check_owned_observer(run, peer, count):
+    """Bind the observer's identity, coverage and cleanup to the server endpoint."""
+    summary = run["summary"]
+    info = run["endpoints"][peer]["info"]
+    evidence = summary.get("observer_evidence")
+    audit.require(isinstance(evidence, dict)
+                  and all(info.get(k) is True and evidence.get(k) is True for k in
+                          ("observer_same_unprivileged_uid", "counters_ready_before_meter", "observer_reaped"))
+                  and all(audit.integer(v.get("observer_errors"), "observer errors") == 0
+                          and v.get("observer_error_classes") == {}
+                          and audit.integer(v.get("observer_samples"), "observer samples") == count
+                          for v in (info, evidence))
+                  and audit.integer(summary.get("quic_sample_count"), "QUIC sample count") == count
+                  and all(summary.get(k) is True for k in
+                          ("same_generation_and_lane", "quic_observed_before_tcp", "quic_observed_through_tcp")),
+                  "inconsistent QUIC observer evidence")
+
+
+def server_quic_observations(run, peer, received):
+    """Use the server's clock and only the counters for the measured direction."""
+    download = run["direction"] == "download"
+    if download:
+        transport_fields = ("sampled_us", "udp_tx_payload_bytes", "sent_quic_packets", "lost_quic_packets")
+        peer_fields = ("swift_sources", "swift_repairs", "swift_retransmits")
+    else:
+        transport_fields = ("sampled_us", "udp_rx_payload_bytes", "udp_rx_datagrams")
+        peer_fields = ("swift_recovered", "swift_duplicates")
     samples = run["quic_samples"]
     tcp = run["endpoints"][peer]["meter"]["samples"]
     audit.require(isinstance(samples, list) and isinstance(tcp, list)
-                  and len(samples) >= 2 and len(tcp) >= 2, "missing download observations")
+                  and len(samples) >= 2 and len(tcp) >= 2, "missing QUIC observations")
+    if "ownership" in run:
+        check_owned_observer(run, peer, len(samples))
     start = audit.number(tcp[0]["monotonic"], "TCP start")
     end = audit.number(tcp[-1]["monotonic"], "TCP end")
     audit.require(start < end, "invalid TCP interval")
@@ -196,18 +223,17 @@ def download_cost(run, peer, received):
         metrics = sample["peer_metrics"]
         key = (audit.integer(sample["generation"], "generation"), audit.integer(sample["lane_id"], "lane"),
                audit.integer(metrics["record_epoch"], "epoch"))
-        audit.require(identity is None or identity == key, "download lane or record epoch changed")
+        audit.require(identity is None or identity == key, "QUIC lane or record epoch changed")
         identity = key
-        counters = {name: audit.integer(transport[name], name, 2**64 - 1) for name in
-                    ("sampled_us", "udp_tx_payload_bytes", "sent_quic_packets", "lost_quic_packets")}
-        for name in ("swift_sources", "swift_repairs", "swift_retransmits"):
+        counters = {name: audit.integer(transport[name], name, 2**64 - 1) for name in transport_fields}
+        for name in peer_fields:
             counters[name] = audit.integer(metrics[name], name, 2**64 - 1)
-        recovery = recovery_sample(transport, counters)
+        recovery = recovery_sample(transport, counters) if download else None
         if previous is not None:
             stamp, prior, old = previous
             validate_recovery_step(old, recovery, prior, counters)
             audit.require(when > stamp and all(counters[k] >= prior[k] for k in counters),
-                          "download clock or counter regressed")
+                          "QUIC clock or counter regressed")
             audit.require(counters["sampled_us"] != prior["sampled_us"] or (counters == prior and recovery == old),
                           "inconsistent repeated sample")
         previous = (when, counters, recovery)
@@ -215,13 +241,19 @@ def download_cost(run, peer, received):
             if first is None:
                 first = previous
             last = previous
-            retry_start, longest_retry = track_recovery(retry_start, longest_retry, last, fixed_ack=False)
+            if download:
+                retry_start, longest_retry = track_recovery(retry_start, longest_retry, last, fixed_ack=False)
             if recovery is not None:
                 stalled_start, longest_stall = track_recovery(stalled_start, longest_stall, last, fixed_ack=True)
     audit.require(first and first[0] <= start and last[0] >= end
                   and first[1]["sampled_us"] < last[1]["sampled_us"],
-                  "incomplete download counter window")
+                  "incomplete QUIC counter window")
     delta = {k: last[1][k] - first[1][k] for k in first[1] if k != "sampled_us"}
+    if not download:
+        audit.require(received > 0 and delta["udp_rx_payload_bytes"] and delta["udp_rx_datagrams"],
+                      "missing QUIC receive traffic")
+        return dict(delta, observation_seconds=last[0] - first[0],
+                    received_udp_payload_per_application_byte=delta["udp_rx_payload_bytes"] / received)
     audit.require(received > 0 and delta["udp_tx_payload_bytes"] and delta["sent_quic_packets"],
                   "missing download traffic")
     if longest_retry is not None:
@@ -334,9 +366,10 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIR
         audit.require(("ownership" in doc) == ("ownership" in run) == ("isolation_verified" in summary),
                       "inconsistent session ownership")
         row = transfer(run, summary, client, peer, seconds)
-        if row["direction"] == "download" and "quic_samples" in run:
+        if "quic_samples" in run and (row["direction"] == "download" or run["quic_samples"] != []):
             audit.require(row["carrier"] == "quic", "unexpected QUIC observations")
-            row["server_download"] = download_cost(run, peer, row["received_bytes"])
+            field = "server_download" if row["direction"] == "download" else "server_receive"
+            row[field] = server_quic_observations(run, peer, row["received_bytes"])
         key = row["carrier"], row["direction"]
         index = pending.pop(key, None)
         audit.require(index is not None and rates[index] == row["offered_mbps"],
@@ -381,7 +414,7 @@ def verify_meter(doc, rows, seconds):
         data.update(meter_sha256=source["meter_sha256"], worker_sha256=source["worker_sha256"])
 
 
-def download_series(documents, ready, schedule, *, client, peer, seconds, directions, stepped=False):
+def transfer_series(documents, ready, schedule, *, client, peer, seconds, directions, stepped=False):
     """Verify a sequence of fresh sessions on one sender clock and host baseline."""
     meters = set()
     baseline = None
@@ -395,7 +428,7 @@ def download_series(documents, ready, schedule, *, client, peer, seconds, direct
         meters.add(tuple(row.get("pacing", {}).get(k) for k in METER_HASHES))
         audit.require(len(meters) == 1, "sender pacing profile changed")
         summary = doc["summary"][0]
-        tx = doc["runs"][0]["endpoints"][peer]["meter"]
+        tx = doc["runs"][0]["endpoints"][summary["sender"]]["meter"]
         start = audit.number(tx["start_monotonic"], "sender start")
         drain = audit.number(tx["drain_seconds"], "sender drain")
         audit.same_number(summary["drain_seconds"], drain, "sender drain")
@@ -438,20 +471,24 @@ def receiver_timing(rx, row):
                 after_first_seconds=eligible, after_first_below_half_rate=dips)
 
 
-def timed_download(row, doc, client):
-    audit.require("pacing" in row and (row["carrier"] != "quic" or "server_download" in row),
+def timed_transfer(row, doc):
+    download = row["direction"] == "download"
+    field = "server_download" if download else "server_receive"
+    audit.require("pacing" in row and (row["carrier"] != "quic" or field in row),
                   "missing pacing or QUIC observations")
     endpoints = doc["runs"][0]["endpoints"]
+    rx = endpoints[doc["summary"][0]["receiver"]]["meter"]
+    timing = receiver_timing(rx, row)
     if row["carrier"] == "quic":
-        # download_cost checks coverage of the sampled interval. Bind it to this sender window.
-        tx = endpoints[doc["peer"]]["meter"]
-        samples = tx["samples"]
-        start = tx["start_monotonic"]
-        audit.require(samples[0]["monotonic"] <= start
-                      and samples[-1]["monotonic"] >= start + tx["sender_seconds"],
-                      "QUIC observations outside sender window")
-    rx = endpoints[client]["meter"]
-    return rx, receiver_timing(rx, row)
+        # The server observes its own meter. Client and server clocks are independent.
+        server = endpoints[doc["peer"]]["meter"]
+        samples = server["samples"]
+        start = server["start_monotonic"]
+        end = start + server["sender_seconds"] if download else server["eof_monotonic"]
+        role = "sender" if download else "receiver"
+        audit.require(samples[0]["monotonic"] <= start and samples[-1]["monotonic"] >= end,
+                      f"QUIC observations outside {role} window")
+    return rx, timing
 
 
 def middle_window(rx, row, seconds):
@@ -478,11 +515,11 @@ def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, dire
     stopped = {}
     rows = []
     schedule = cyclic_downloads(carriers, rates, stopped)
-    series = download_series(documents, ready, schedule, client=client, peer=peer,
+    series = transfer_series(documents, ready, schedule, client=client, peer=peer,
                              seconds=seconds, directions=directions, stepped=True)
     for row, doc, timing in fixed_profiles(series):
         carrier = row["carrier"]
-        _, receiver = timed_download(row, doc, client)
+        _, receiver = timed_transfer(row, doc)
         rows.append(dict(row, **timing, **receiver))
         if not row["advance_eligible"]:
             stopped[carrier] = row["offered_mbps"]
@@ -495,18 +532,19 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
     n = len(carriers)
     rounds = 2 if reverse_pairs else n
     audit.require(n >= 2 and n * rounds <= audit.MAX_CASES and len(set(carriers)) == n
-                  and len(rates) == 1 and list(directions) == ["download"],
-                  "rotation requires distinct carriers, one rate and download only")
+                  and len(rates) == 1 and (list(directions) == ["download"]
+                                           or reverse_pairs and list(directions) == ["upload"]),
+                  "rotation requires distinct carriers, one rate and downloads or paired uploads")
     rows = []
     if reverse_pairs:
         schedule = ((c, rates[0]) for c in [*carriers, *reversed(carriers)])
     else:
         schedule = cyclic_downloads(carriers, [rates[0]] * n, set())
-    series = download_series(documents, ready, schedule, client=client, peer=peer,
+    series = transfer_series(documents, ready, schedule, client=client, peer=peer,
                              seconds=seconds, directions=directions)
     for index, (row, doc, timing) in enumerate(fixed_profiles(series)):
         if reverse_pairs:
-            rx, receiver = timed_download(row, doc, client)
+            rx, receiver = timed_transfer(row, doc)
             timing.update(receiver, middle_window=middle_window(rx, row, seconds))
         i, j = divmod(index, n)
         rows.append(dict(row, round=i + 1, position=j + 1, **timing))
@@ -566,7 +604,7 @@ def mtu_pairs(documents, ready, *, client, peer, carriers, rates, seconds, direc
                   and mtus[0] < mtus[1], "expected unique carriers, one download rate and two increasing MTUs")
     schedule = [(c, m) for c in carriers for m in mtus]
     schedule += schedule[::-1]
-    series = download_series(documents, ready, ((c, rates[0]) for c, _ in schedule),
+    series = transfer_series(documents, ready, ((c, rates[0]) for c, _ in schedule),
                              client=client, peer=peer, seconds=seconds, directions=directions)
     profiles = {}
     route_mtus = None
@@ -600,7 +638,7 @@ def main(argv=None):
     mode.add_argument("--rotation", action="store_true",
                       help="One download receipt per leg in order, rotating the first carrier each round")
     mode.add_argument("--reverse-pairs", action="store_true",
-                      help="Paced downloads in carrier order, then reverse order, with a fixed middle window")
+                      help="Paced transfers in one direction in carrier order, then reverse order")
     mode.add_argument("--rate-steps", action="store_true",
                       help="Rotate carriers at each download rate, stopping each below 75%% of target bytes")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")

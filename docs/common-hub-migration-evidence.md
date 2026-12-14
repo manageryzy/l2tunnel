@@ -7208,7 +7208,7 @@ excluded the native QUIC profile. Sessions ran serially. Forward
 and reverse order place every carrier at the same average position
 within its route. Two observations cannot control for longer trends.
 
-The [paired report](modules/multi-client-hub.md#repeating-downloads-in-reverse-order)
+The [paired report](modules/multi-client-hub.md#repeating-transfers-in-reverse-order)
 retains the rate from first payload to EOF and the meter rate that
 includes the initial wait after authentication. The first three
 seconds measure delivery starting at the first payload. Selected
@@ -7382,3 +7382,151 @@ warnings. See `wan-owned-30s/normal-check.log`. These offline reader
 and documentation changes did not alter the shipping protocol or
 runtime. The public observations are separate from CI and release
 qualification.
+
+#### Paired Hub uploads to JP2, 2026-12-14
+
+**FIX-07, direction comparison.** Repeated the [30-second
+downloads](#longer-jp2-hub-downloads-in-both-orders-2026-12-14)
+with the clients sending to JP2. Matched each leg by route, position,
+daemon hash, carrier, negotiated profile and pacing schedule. Uploads
+ran later than downloads. Each fresh session offered 15 Mbps for
+30 seconds with up to 16 seconds to drain. Sending all 56,250,000
+application bytes before the cutoff and confirming them at JP2 counts
+as a full transfer. A shortfall measures bytes the sender could not
+write in time. All bytes accepted by the senders arrived with matching
+digests.
+
+Only the download column in the tables comes from the earlier campaign.
+Rates use first payload through EOF on the receiver's clock. MB are
+decimal. The opening three seconds and middle 18 seconds start at
+receiver seconds 1 and 7 respectively. Dips count middle seconds below
+7.5 Mbps. A burst of buffered data can raise an interval above the offer.
+Drain uses the sender's clock. The report also retains the meter rate,
+which includes the wait for the first payload after authentication.
+
+**Linux build host to JP2.** The selected client was `ubuntu-dev`,
+distinct from the historical VM3925 SSH target. The isolated TUN
+diagnostic daemon (`5b3e34920ebc`) used one lane, a 1400-byte device
+and path MTU and the existing Mihomo route at MTU 1500. TCP/TLS and
+HTTPS used Direct with client MSS request 1400. Outer MSS was 1388
+on the client and 1448 on JP2. Native QUIC used Swift FEC 1/4.
+
+| Leg | Carrier | Sent and confirmed MB | Upload Mbps | Download Mbps | First 3 s Mbps | Seconds 7–24 Mbps | Dips / 18 | Drain ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 25.16 | 6.34 | 15.02 | 1.67 | 7.54 | 10/18 | 2,007 |
+| 2 | HTTPS | 45.32 | 11.73 | 14.94 | 1.65 | 14.31 | 2/18 | 1,183 |
+| 3 | QUIC | 56.25 | 15.00 | 15.00 | 6.25 | 16.79 | 0/18 | 287 |
+| 4 | QUIC | 56.25 | 15.00 | 14.77 | 4.99 | 17.27 | 0/18 | 291 |
+| 5 | HTTPS | 49.30 | 12.71 | 14.95 | 1.36 | 16.14 | 3/18 | 1,325 |
+| 6 | TCP/TLS | 47.89 | 12.52 | 14.87 | 1.69 | 14.45 | 3/18 | 879 |
+
+JP2 received 280,176,480 of 337,500,000 offered bytes. Only QUIC
+finished both full uploads. Direct took 11.13–11.98 seconds to first
+observe an inner TCP window large enough for one measured round trip
+at the offer, compared with 3.07–3.73 seconds on the matched downloads.
+QUIC took 5.60 and 6.06 seconds uploading versus 2.10 and 2.75 seconds
+downloading. The inner sender's window at authentication was 10 segments
+on upload and 12 on download, with MSS 1348. The comparison uses the
+first active sample satisfying `snd_cwnd × snd_mss ≥ 1,875,000 × RTT`
+with RTT in seconds. Sampling limits the timing precision.
+
+Direct stayed slow beyond startup. Median smoothed RTT of the inner
+sender socket rose from 303–328 ms in the first six seconds to
+888–2,316 ms in the last six. The corresponding final medians for
+Direct downloads were 295–313 ms. Both QUIC uploads ended at 282–283 ms.
+The client's outer TCP retransmission counters were 119 and 38 for
+TCP/TLS and 0 and 11 for HTTPS, in run order for each carrier. JP2
+reported zero. Even the HTTPS run without outer retransmissions at
+either endpoint missed the target. These measurements cannot locate
+the queue. The inner TCP window, carrier congestion control and tunnel
+admission budget operate independently.
+
+The server observer captured 185 and 183 QUIC samples without errors.
+JP2 received 88,633,235 and 79,204,057 UDP payload bytes, or 1.58
+and 1.41 bytes per verified application byte. Swift reported 68 and
+207 recoveries and 19,974 and 12,929 duplicates. Neither run showed
+kernel socket or peer receive drops. The [report](modules/multi-client-hub.md#repeating-transfers-in-reverse-order)
+uses server receive counters for uploads. They cannot establish
+client transmission cost or the fraction lost before arrival.
+
+Host CPU busy time was 76.5% and 73.4% on the first two legs during
+workspace checks, then 13–15% on the remaining legs. The second pair
+of Direct uploads also fell short under lighter load. The onward path
+from Mihomo is unknown. Load, session timing and intermediary behavior
+remain uncontrolled, so the difference cannot identify QoS or GFW
+treatment. A quiet repeat with queue samples at each endpoint would
+help separate the build host's contribution from the path.
+
+A retrospective split of the client write bins at 12 seconds, near
+the observed Direct window crossings, shows how the deficit grew.
+Direct accepted 5.08–5.79 Mbps in the first 12 seconds. Over the
+remaining 18 seconds, the first TCP/TLS leg averaged 7.78 Mbps.
+The other three Direct legs accepted 16.28–18.53 Mbps while catching
+up. QUIC accepted 13.98 and 15.00 Mbps in the opening 12 seconds.
+These are application writes on the sender, measured independently
+of the receiver bins.
+
+**HK to JP2.** The original HK daemon (`9eae8b6ae647`) used Direct
+with device and path MTU 1400 and no client MSS override. Route MTUs
+were 1200 on HK and 1500 on JP2. The [HK route
+limit](#linux-hub-quic-route-limits-2026-12-14) excluded native QUIC.
+
+| Leg | Carrier | Sent and confirmed MB | Upload Mbps | Download Mbps | First 3 s Mbps | Seconds 7–24 Mbps | Dips / 18 | Drain ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 56.25 | 15.00 | 15.00 | 15.04 | 15.00 | 0/18 | 59 |
+| 2 | HTTPS | 56.25 | 15.00 | 15.00 | 15.02 | 15.00 | 0/18 | 59 |
+| 3 | HTTPS | 56.25 | 15.00 | 15.00 | 15.01 | 15.00 | 0/18 | 59 |
+| 4 | TCP/TLS | 56.25 | 15.00 | 15.00 | 15.03 | 15.00 | 0/18 | 59 |
+
+All 225,000,000 offered bytes arrived. Both endpoints reported MSS
+1148. JP2 reported one outer TCP retransmission in leg 3. HK reported
+none. The inner window first covered a round trip at the offer at
+0.50 seconds uploading and 0.25 seconds downloading. All six-second
+median inner RTTs were 58–59 ms in both directions. There was no
+comparable late increase. The offer bounds this comparison. Earlier
+[JP2 to HK rate steps](#public-hub-pacing-and-direct-frame-sizes-2026-12-14)
+measured higher download rates.
+
+**Cross-checks.** Across both routes the inner sender counters
+`rwnd_limited_us` and `sndbuf_limited_us` showed zero growth between
+authentication and the final active sample in all 20 matched transfers.
+These counters cannot exclude short stalls between observations.
+No upload recorded an inner TCP retransmission, TUN drop or Hub
+deadline event. JP2's receiver samples confirm that the build-host
+series ended before HK began. Both controllers confirmed cleanup
+against each host baseline. An independent build-host comparison
+also matched before and after. No local test namespace remained.
+
+**Verification.** Local receipts and diagnostic scripts are under
+`work/common-hub-migration-20261214`. From the repository root in Bash,
+with the original binaries and download evidence available, replay with
+
+```bash
+u=work/common-hub-migration-20261214/wan-owned-upload
+h=work/common-hub-migration-20261214/wan-hk-upload
+sha256sum --quiet -c "$u/evidence.sha256"
+python3 -B tools/hub_wan_report.py "$u"/leg-{1..6}/results.json --reverse-pairs \
+  --ready "$u/ready.json" --client ubuntu-dev --peer JP2 \
+  --carriers tcp https quic --rates 15 --seconds 30 --directions upload
+python3 -B tools/hub_wan_report.py "$h"/leg-{1..4}/results.json --reverse-pairs \
+  --ready "$h/ready.json" --client HK --peer JP2 \
+  --carriers tcp https --rates 15 --seconds 30 --directions upload
+for client in ubuntu-dev HK
+do
+  python3 -B "$u/verify.py" "$client"
+  python3 -B "$u/compare.py" "$client"
+  python3 -B "$u/negative.py" "$client"
+done
+python3 -B "$u/windows.py"
+```
+
+The reader rejected 18 altered build-host sequences and 12 altered
+HK sequences. Changing the server's outgoing QUIC counters left the
+upload result unchanged. Four previous download reports reproduced
+byte for byte. All existing fields in 14 older mixed-direction
+transfers matched. The 45 focused report tests passed. Local
+`python3 tools/check.py` passed with 3,329 Rust tests passed and six
+ignored, 781 Python tests including five skips, and 1,895 simulator
+tests plus two subtests passed. The UDP echo test emitted socket
+resource warnings. The changes cover offline reporting, tests and
+documentation only. No shipping runtime or carrier defaults changed.

@@ -91,22 +91,22 @@ def compare(docs, **changes):
     return wan.rotation(iter(docs), READY, **(options | changes))
 
 
-def paced_download(rate=1, count=None):
-    run = leg("download", rate, count=count)
-    tx = run["endpoints"]["b"]["meter"]
+def paced_transfer(rate=1, count=None, direction="download"):
+    run = leg(direction, rate, count=count)
+    tx = run["endpoints"][run["summary"]["sender"]]["meter"]
     tx.update(send_calls=(tx["target"] + 4095) // 4096,
               pacing=dict(schedule="remainder_first", helper_sha256=HASH, block_bytes=4096,
                           first_request_bytes=tx["target"] % 4096 or 4096,
                           last_send_start_seconds=1 - 0.03 / rate))
-    args = dict(client="a", peer="b", carriers=["quic"], rates=[rate], seconds=1, directions=["download"])
+    args = dict(client="a", peer="b", carriers=["quic"], rates=[rate], seconds=1, directions=[direction])
     source = dict(helper_embedded_verbatim=True, schedule="remainder_first", block_bytes=4096,
                   window_seconds=1, helper_sha256=HASH, meter_sha256="b" * 64, worker_sha256="c" * 64)
     doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
     return doc, args
 
 
-def isolated_download(rate=1, count=None):
-    doc, args = paced_download(rate, count)
+def isolated_transfer(rate=1, count=None, direction="download"):
+    doc, args = paced_transfer(rate, count, direction)
     run, = doc["runs"]
     baseline = {"a": HASH, "b": HASH}
     cleanup = dict.fromkeys(wan.OWNED_CLEANUP, True)
@@ -129,29 +129,47 @@ def isolated_download(rate=1, count=None):
     doc.update(ownership=owners, cleanup=cleanup)
     run.update(ownership=owners, cleanup_verified=True, routes_before=route)
     run["summary"].update(isolation_verified=True, pacing_verified=True, routes_before=route,
-                          pacing=run["endpoints"]["b"]["meter"]["pacing"])
+                          pacing=run["endpoints"][run["summary"]["sender"]]["meter"]["pacing"])
     return doc, args
 
 
-def isolated_series(schedule, first_count=None):
+def isolated_series(schedule, first_count=None, direction="download"):
     docs = []
     for i, (carrier, rate) in enumerate(schedule):
-        doc, args = isolated_download(rate, first_count if i == 0 else None)
+        doc, args = isolated_transfer(rate, first_count if i == 0 else None, direction)
         run, = doc["runs"]
         ep = run["endpoints"]
         ep["a"]["info"]["carrier"] = carrier
+        tx = ep[run["summary"]["sender"]]["meter"]
+        rx = ep[run["summary"]["receiver"]]["meter"]
+        tx.update(start_monotonic=i * 2, drain_seconds=0.25)
+        start = 10 + i * 2
+        rx.update(start_monotonic=start, first_byte_monotonic=start + 0.25, eof_monotonic=start + 1.25)
         if carrier == "quic":
-            observed = observed_download()
-            run["quic_samples"] = observed["quic_samples"]
-            ep["b"]["meter"]["samples"] = observed["endpoints"]["b"]["meter"]["samples"]
-            for sample in run["quic_samples"] + ep["b"]["meter"]["samples"]:
-                sample["monotonic"] += i * 2 - 2
+            server = ep["b"]["meter"]
+            run["quic_samples"] = observed_download()["quic_samples"]
+            count = len(run["quic_samples"])
+            evidence = dict(observer_same_unprivileged_uid=True, counters_ready_before_meter=True,
+                            observer_reaped=True, observer_errors=0, observer_error_classes={},
+                            observer_samples=count)
+            ep["b"]["info"].update(evidence)
+            run["summary"].update(observer_evidence=evidence, quic_sample_count=count,
+                                  same_generation_and_lane=True, quic_observed_before_tcp=True,
+                                  quic_observed_through_tcp=True)
+            server["samples"] = [dict(monotonic=server["start_monotonic"]),
+                                 dict(monotonic=server["start_monotonic"] + 1)]
+            for sample in run["quic_samples"]:
+                sample["monotonic"] += server["start_monotonic"] - 2
+                step = sample["quic_transport"]["sampled_us"] // 1000
+                sample["quic_transport"].update(udp_rx_payload_bytes=80_000 * step, udp_rx_datagrams=80 * step)
+                sample["peer_metrics"].update(swift_recovered=step, swift_duplicates=3 * step)
+            if direction == "upload":
+                server["samples"][-1]["monotonic"] = rx["eof_monotonic"]
+                run["quic_samples"][-2]["monotonic"] += 0.25
         else:
             ep["a"]["info"]["negotiated"]["mode"] = "Direct"
         run["summary"].update(active_carrier=carrier, requested_client_mss=None if carrier == "quic" else 1400,
                               drain_seconds=0.25)
-        ep["b"]["meter"].update(start_monotonic=i * 2, drain_seconds=0.25)
-        ep["a"]["meter"].update(start_monotonic=10, first_byte_monotonic=10.25, eof_monotonic=11.25)
         docs.append(doc)
     return docs, args
 
@@ -164,6 +182,56 @@ def stepped_downloads(first_count=None):
 
 
 class HubWanReverseTests(unittest.TestCase):
+    def test_server_observer_requires_matching_identity_coverage_and_cleanup(self):
+        for direction in wan.DIRECTIONS:
+            for field, value in (("observer_same_unprivileged_uid", False), ("observer_reaped", False),
+                                 ("observer_samples", 5), ("observer_errors", 1)):
+                docs, args = isolated_series([("tcp", 1), ("quic", 1), ("quic", 1), ("tcp", 1)],
+                                             direction=direction)
+                docs[1]["runs"][0]["endpoints"]["b"]["info"][field] = value
+                args.update(carriers=["tcp", "quic"], reverse_pairs=True)
+                with self.subTest(direction=direction, field=field), self.assertRaisesRegex(ValueError, "observer"):
+                    wan.rotation(iter(docs), READY, **args)
+
+    def test_paired_upload_uses_client_timing_and_server_receive_counters(self):
+        docs, args = isolated_series([("tcp", 1), ("quic", 1), ("quic", 1), ("tcp", 1)],
+                                     direction="upload")
+        args.update(carriers=["tcp", "quic"], reverse_pairs=True)
+        result = wan.rotation(iter(docs), READY, **args)
+        row = result["transfers"][1]
+        self.assertEqual(row["direction"], "upload")
+        self.assertEqual(row["first_payload_ms"], 250)
+        self.assertAlmostEqual(row["meter_mbps"], 0.8)
+        self.assertNotIn("server_download", row)
+        received = row["server_receive"].copy()
+        self.assertAlmostEqual(received.pop("observation_seconds"), 1.45)
+        self.assertEqual(received, dict(
+            udp_rx_payload_bytes=160_000, udp_rx_datagrams=160, swift_recovered=2,
+            swift_duplicates=6, received_udp_payload_per_application_byte=1.28))
+        docs[2]["runs"][0]["endpoints"]["a"]["meter"]["start_monotonic"] = 3
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            wan.rotation(iter(docs), READY, **args)
+
+    def test_upload_requires_receiver_observations_through_eof(self):
+        for problem in ("late", "early", "regression", "missing", "direction"):
+            docs, args = isolated_series([("tcp", 1), ("quic", 1), ("quic", 1), ("tcp", 1)],
+                                         direction="upload")
+            args.update(carriers=["tcp", "quic"], reverse_pairs=True)
+            run = docs[1]["runs"][0]
+            samples = run["endpoints"]["b"]["meter"]["samples"]
+            if problem == "late":
+                samples[0]["monotonic"] += 0.05
+            elif problem == "early":
+                samples[-1]["monotonic"] -= 0.05
+            elif problem == "regression":
+                run["quic_samples"][3]["quic_transport"]["udp_rx_datagrams"] = 0
+            elif problem == "missing":
+                run["quic_samples"] = []
+            else:
+                args["directions"] = ["download"]
+            with self.subTest(problem=problem), self.assertRaises(ValueError):
+                wan.rotation(iter(docs), READY, **args)
+
     def test_reverse_pair_preserves_positions_and_partial_delivery(self):
         names = ["tcp", "https", "quic"]
         order = names + names[::-1]
@@ -272,18 +340,18 @@ class HubWanStepTests(unittest.TestCase):
 
 class HubWanIsolationTests(unittest.TestCase):
     def test_route_and_preflight_must_agree_with_actual_service_user(self):
-        doc, args = isolated_download()
+        doc, args = isolated_transfer()
         row, = wan.report(doc, READY, **args)
         self.assertEqual(row["client_route"], dict(device="tun0", mtu=1500, egress_unknown=True))
         for field, change in [("dev", "eth0"), ("route_mtu", 1400), ("egress_unknown", False),
                               ("service_identity_checked", False)]:
-            doc, args = isolated_download()
+            doc, args = isolated_transfer()
             doc["runs"][0]["routes_before"]["a"][field] = change
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "service route"):
                 wan.report(doc, READY, **args)
 
     def test_legacy_cleanup_cannot_replace_isolation_evidence(self):
-        doc, args = isolated_download()
+        doc, args = isolated_transfer()
         del doc["ownership"]
         doc["cleanup"] = receipt(*doc["runs"])["cleanup"]
         with self.assertRaisesRegex(ValueError, "session ownership"):
@@ -291,7 +359,7 @@ class HubWanIsolationTests(unittest.TestCase):
 
     def test_refuse_weak_or_mixed_cleanup_and_failed_setup(self):
         for key in (*wan.OWNED_CLEANUP, "legacy", "preflight", "setup", "meter"):
-            doc, args = isolated_download()
+            doc, args = isolated_transfer()
             if key == "preflight":
                 doc["meter_provenance"]["preflight_cleanup"]["units_stopped"] = False
             elif key == "legacy":
@@ -309,7 +377,7 @@ class HubWanIsolationTests(unittest.TestCase):
         for host in ("a", "b"):
             for field in ("descriptors_released", "hub_unprivileged", "meter_unprivileged_in_owned_ns",
                           "nonblocking_checked", "tungetiff_checked", "owned_namespace"):
-                doc, args = isolated_download()
+                doc, args = isolated_transfer()
                 doc["runs"][0]["endpoints"][host]["info"][field] = False
                 with self.subTest(field=field, host=host), self.assertRaisesRegex(ValueError, "device or privilege"):
                     wan.report(doc, READY, **args)
@@ -319,7 +387,7 @@ def paired_downloads():
     docs = []
     for i, carrier in enumerate(("tcp", "tcp", "https", "https", "https", "https", "tcp", "tcp")):
         mtu = (1375, 1400, 1375, 1400, 1400, 1375, 1400, 1375)[i]
-        doc, _ = paced_download()
+        doc, _ = paced_transfer()
         doc["cleanup"]["control_sockets_removed"] = True
         doc["profile"] = dict(device_mtu=mtu, path_mtu=1400, client_tcp_mss=None, peer_limit_bps=10**8)
         run, = doc["runs"]
@@ -437,7 +505,7 @@ class HubWanPacingTests(unittest.TestCase):
                 pacing.write_slice(*args)
 
     def test_pacing_requires_verified_matching_meter_provenance(self):
-        doc, args = paced_download()
+        doc, args = paced_transfer()
         source = doc["meter_provenance"]
         run, = doc["runs"]
         row, = wan.report(doc, READY, **args)
@@ -455,7 +523,7 @@ class HubWanPacingTests(unittest.TestCase):
                             meter_verified_on_both_hosts=True), READY, **args)
 
     def test_first_request_call_count_allowance_and_deadline(self):
-        doc, args = paced_download()
+        doc, args = paced_transfer()
         tx = doc["runs"][0]["endpoints"]["b"]["meter"]
         for key, value in [("last_send_start_seconds", 1), ("last_send_start_seconds", 0.5),
                            ("first_request_bytes", 4096), ("block_bytes", 4095),
@@ -467,7 +535,7 @@ class HubWanPacingTests(unittest.TestCase):
             wan.report(doc, READY, **args)
 
     def test_rotation_rejects_mixed_pacing_evidence(self):
-        doc, _ = paced_download()
+        doc, _ = paced_transfer()
         run, = doc["runs"]
         docs = rotating_legs()
         run["summary"].update(requested_client_mss=None, drain_seconds=0.25)

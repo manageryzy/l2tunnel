@@ -564,8 +564,17 @@ or conflicting values at a repeated sample timestamp invalidates the
 comparison. Use a single-lane session. The ratio
 `udp_payload_per_application_byte` includes control, retransmission and
 repair bytes in that window and excludes UDP and IP headers. It can
-include traffic immediately before or after the payload. Uploads omit
-this calculation because the server sees the reverse direction.
+include traffic immediately before or after the payload.
+
+For uploads with server observations the report instead adds
+`server_receive`. Its counters describe UDP payload bytes and datagrams
+at the server, along with the server's Swift recoveries and duplicates.
+`received_udp_payload_per_application_byte` excludes traffic lost
+before reaching the server. It cannot measure the client's transmission
+cost. Server TX and loss counters describe traffic flowing back to the
+client. Do not use them to estimate upload loss. For isolated Hub
+sessions the report checks the observer's unprivileged UID match,
+readiness, sample count, errors and cleanup against the server record.
 
 For a download, `server_download.longest_retry_span` covers the
 longest observed interval with a constant source count and at least
@@ -630,16 +639,19 @@ establishes session order. On the receiver's own clock,
 startup, compare `after_first_below_half_rate` to `after_first_seconds`.
 Both exclude the first second and any partial final second.
 
-### Repeating downloads in reverse order
+### Repeating transfers in reverse order
 
-Use `--reverse-pairs` with one offered rate, `--directions download`
-and a receipt for each fresh session. Run the carriers in the listed
+Use `--reverse-pairs` with one offered rate, one direction
+(`--directions download` or `--directions upload`) and a receipt for
+each fresh session. Run the carriers in the listed
 order once, then in reverse order. For example, `--carriers tcp https
 quic` requires TCP/TLS, HTTPS, QUIC, QUIC, HTTPS, TCP/TLS. Keep both
 middle sessions distinct. The sender clock must show no overlap.
 The same pacing profile and host baseline must hold across both
 rounds. Each carrier must repeat its negotiated settings and MSS
-request. Keep distinct routes in separate reports.
+request. Keep distinct routes and directions in separate reports.
+Upload pacing and non-overlap use the client's monotonic clock.
+Download pacing and non-overlap use the server's clock.
 
 The report retains the full receiver rate and the meter rate including
 the initial wait. It also reports `middle_window` for each transfer.
@@ -653,7 +665,9 @@ Omitted idle seconds before EOF count as zero. The window may still
 include catch-up bursts and does not measure maximum capacity.
 
 Both `--reverse-pairs` and `--rate-steps` require pacing evidence and,
-for QUIC, transport observations covering the sender's active interval.
+for QUIC, server transport observations. The observations must cover
+the server's sender window on download or its receiver window through
+EOF on upload. Only `--reverse-pairs` accepts a series of upload receipts.
 The measurements cannot establish that the two endpoint sockets
 share a single transport connection through an intermediary.
 
