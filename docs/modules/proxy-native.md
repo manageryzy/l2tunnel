@@ -213,7 +213,24 @@ Freeze these bounds before implementation; retries cannot restart them:
 
 The 127-second harness observation bound includes runtime 120 seconds, local-only
 grace 5 seconds and 2 seconds of polling/process scheduling; it grants no additional
-runtime network time. Local RPCs use the smaller remaining stage/case bound.
+runtime network time.
+
+Both fixed and measured runners give each local RPC one monotonic deadline,
+the earlier of two seconds from setup and the enclosing stage or case
+deadline. Connect, send and each partial read use the remaining time.
+A late connection cannot submit a drain. A reply must finish decoding
+and the socket must close within the same budget. The runner does not
+retry a timed-out drain submission.
+
+When an RPC timeout ends a case, the receipt records `bound_exhausted`
+and one `rpc_timeout` object. It includes the command, side, drain poll
+when applicable, observed client phase, monotonic start and deadline,
+limiting budget, elapsed time, phase time, client thread CPU time and
+reply bytes including the four-byte length prefix. No socket path or
+payload is included in this object. The phase identifies where the
+client observed the timeout. Waiting for a length prefix alone cannot
+distinguish daemon latency from a scheduling pause.
+
 The harness temporarily supplies the unchanged journal's command runner with
 the original setup deadline, restores it even on failure, and uses a separate
 finite cleanup deadline only after stopping retained children. This does not

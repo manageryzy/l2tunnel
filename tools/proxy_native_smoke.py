@@ -314,26 +314,69 @@ def verify_peer_closures(peers: dict[str, dict], lanes: int, expected_owners: in
     return reports
 
 
-def rpc(path: Path, action: str, deadline: float) -> dict:
-    end = min(deadline, time.monotonic() + BOUNDS['rpc'])
-    payload = json.dumps({'version': 1, 'action': {'command': action}}, separators=(',', ':')).encode()
-    def receive(stream, length):
+class RpcTimeout(TimeoutError):
+    """One failed local exchange, without paths or request and reply contents."""
+
+    def __init__(self, details: dict):
+        self.details = details
+        super().__init__(f"local {details['action']} timed out during {details['phase']}")
+
+
+def rpc(path: Path, action: str, deadline: float, *, side=None, poll=None) -> dict:
+    start = time.monotonic()
+    cpu = time.thread_time()
+    end = min(deadline, start + BOUNDS['rpc'])
+    phase, since, received = 'setup', start, 0
+
+    def budget(next_phase: str) -> float:
+        # Charge time to the operation just completed, even if it succeeded
+        # after the deadline. Never submit a drain after an expired connect.
+        nonlocal phase, since
+        now = time.monotonic()
+        if now >= end:
+            raise TimeoutError('local RPC deadline exhausted')
+        if next_phase != phase:
+            phase, since = next_phase, now
+        return end - now
+
+    def receive(stream, name, length):
+        nonlocal received
         result = bytearray()
         while len(result) < length:
-            stream.settimeout(remaining(end, BOUNDS['rpc']))
+            stream.settimeout(budget(name))
             chunk = stream.recv(length - len(result))
+            received += len(chunk)
             if not chunk:
                 raise ValueError('truncated local response')
             result.extend(chunk)
         return bytes(result)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.settimeout(remaining(end, BOUNDS['rpc']))
-        stream.connect(str(path))
-        stream.sendall(struct.pack('!I', len(payload)) + payload)
-        length, = struct.unpack('!I', receive(stream, 4))
-        if not 0 < length <= REPLY_LIMIT:
-            raise ValueError('local reply exceeds fixed bound')
-        return strict_json(receive(stream, length))
+
+    try:
+        payload = json.dumps({'version': 1, 'action': {'command': action}}, separators=(',', ':')).encode()
+        request = struct.pack('!I', len(payload)) + payload
+        budget('socket')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(budget('connect'))
+            stream.connect(str(path))
+            stream.settimeout(budget('send'))
+            stream.sendall(request)
+            length, = struct.unpack('!I', receive(stream, 'reply_length', 4))
+            if not 0 < length <= REPLY_LIMIT:
+                raise ValueError('local reply exceeds fixed bound')
+            body = receive(stream, 'reply_body', length)
+            budget('decode')
+            result = strict_json(body)
+            budget('close')
+        budget('done')
+        return result
+    except TimeoutError as error:
+        now = time.monotonic()
+        raise RpcTimeout(dict(action=action, side=side, drain_poll=poll, phase=phase,
+                              start_monotonic=start, deadline_monotonic=end,
+                              limit='stage_or_case' if end == deadline else 'rpc',
+                              elapsed_seconds=now - start, phase_seconds=now - since,
+                              thread_cpu_seconds=time.thread_time() - cpu,
+                              reply_bytes=received)) from error
 
 
 def payload(length: int, seed: int) -> bytes:
@@ -791,7 +834,7 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
         if len(samples) >= 512:
             raise TimeoutError('fixed status sample budget exhausted')
         before = time.monotonic_ns()
-        result = {side: rpc(path, 'status', deadline) for side, path in sockets.items()}
+        result = {side: rpc(path, 'status', deadline, side=side) for side, path in sockets.items()}
         # The local socket opens before service publication. Only authenticated
         # forwarding samples belong to the measured feedback interval.
         if identity is None:
@@ -940,7 +983,7 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
             stage('measured_feedback', measurement_evidence=feedback, concurrent_equal_policy=concurrency)
         drain_end = min(end, time.monotonic() + BOUNDS['drain_observation'])
         stage('drain', drain_original_monotonic=time.monotonic())
-        accepted = {side: rpc(path, 'drain_proxy', drain_end) for side, path in sockets.items()}
+        accepted = {side: rpc(path, 'drain_proxy', drain_end, side=side) for side, path in sockets.items()}
         for side, value in accepted.items():
             check_identity(side, validate(value, digest))
             if not value['ok'] or value['code'] not in ('accepted', 'already_accepted'): raise ValueError('drain submission refused')
@@ -953,7 +996,7 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                 raise TimeoutError('retained drain poll limit exhausted')
             for side, path in sockets.items():
                 if side in terminal: continue
-                value = rpc(path, 'status', drain_end)
+                value = rpc(path, 'status', drain_end, side=side, poll=polls)
                 state = validate(value, digest)
                 check_identity(side, state)
                 # Validate every response. Retain phase changes and terminal
@@ -984,7 +1027,8 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
         failure = error
         status = ('bound_exhausted' if isinstance(error, (TimeoutError, subprocess.TimeoutExpired, CaptureBound)) else
                   'unsupported' if isinstance(error, Unsupported) else 'tool_failure' if isinstance(error, OSError) else 'failed')
-        receipt.update(status=status, error=str(error)[:4096])
+        extra = {'rpc_timeout': error.details} if isinstance(error, RpcTimeout) else {}
+        receipt.update(status=status, error=str(error)[:4096], **extra)
     finally:
         child_errors = []
         for process in reversed(processes):

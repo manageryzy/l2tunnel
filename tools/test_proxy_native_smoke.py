@@ -511,6 +511,86 @@ class ProxyHarnessTests(unittest.TestCase):
             self.assertIn('first retained child failure', receipt['cleanup_error'])
             self.assertEqual([event['stage'] for event in receipt['events']], ['offline', 'capture_start'])
 
+    def test_rpc_expired_connect_never_submits_drain(self):
+        clock = [10.0]
+        with patch.object(h.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(h.socket, 'socket') as make:
+            stream = make.return_value.__enter__.return_value
+            def connect(path):
+                clock[0] = 10.5
+            stream.connect.side_effect = connect
+            with self.assertRaises(h.RpcTimeout) as error:
+                h.rpc(Path('test.sock'), 'drain_proxy', 10.5)
+            stream.sendall.assert_not_called()
+            self.assertEqual(error.exception.details['phase'], 'connect')
+            self.assertEqual(error.exception.details['limit'], 'stage_or_case')
+
+    def test_rpc_rebudgets_send_and_partial_reads(self):
+        clock = [10.0]
+        with patch.object(h.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(h.socket, 'socket') as make:
+            stream = make.return_value.__enter__.return_value
+            def advance(*args):
+                clock[0] += 0.25
+            chunks = iter([bytes(2), struct.pack('!H', 2), b'{', b'}'])
+            def receive(length):
+                advance()
+                return next(chunks)
+            stream.connect.side_effect = stream.sendall.side_effect = advance
+            stream.recv.side_effect = receive
+            self.assertEqual(h.rpc(Path('test.sock'), 'status', 20), {})
+            self.assertEqual([call.args[0] for call in stream.settimeout.call_args_list],
+                             [2, 1.75, 1.5, 1.25, 1, 0.75])
+
+    def test_rpc_rejects_late_complete_reply(self):
+        clock = [10.0]
+        with patch.object(h.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(h.socket, 'socket') as make:
+            stream = make.return_value.__enter__.return_value
+            def receive(length):
+                if length == 4:
+                    return struct.pack('!I', 2)
+                clock[0] = 12.125
+                return b'{}'
+            stream.recv.side_effect = receive
+            with self.assertRaises(h.RpcTimeout) as error:
+                h.rpc(Path('test.sock'), 'status', 20)
+            details = error.exception.details
+            self.assertEqual(details['phase'], 'reply_body')
+            self.assertEqual(details['reply_bytes'], 6)
+            self.assertEqual(details['elapsed_seconds'], 2.125)
+            self.assertEqual(details['deadline_monotonic'], 12)
+            self.assertEqual(details['limit'], 'rpc')
+
+    def test_rpc_timeout_reports_only_bounded_progress(self):
+        for phase, chunks, count in [('socket', [], 0), ('send', [], 0), ('reply_length', [b'xx'], 2),
+                                     ('reply_body', [struct.pack('!I', 20), b'private'], 11)]:
+            with self.subTest(phase=phase), patch.object(h.socket, 'socket') as make:
+                stream = make.return_value.__enter__.return_value
+                failure = TimeoutError('private error')
+                if phase == 'socket':
+                    make.side_effect = failure
+                elif phase == 'send':
+                    stream.sendall.side_effect = failure
+                else:
+                    stream.recv.side_effect = [*chunks, failure]
+                with self.assertRaises(h.RpcTimeout) as error:
+                    h.rpc(Path('private.sock'), 'status', time.monotonic() + 10, side='b', poll=17)
+                details = error.exception.details
+                self.assertIs(error.exception.__cause__, failure)
+                self.assertEqual((details['action'], details['side'], details['drain_poll']), ('status', 'b', 17))
+                self.assertEqual((details['phase'], details['reply_bytes']), (phase, count))
+                self.assertNotIn('private', json.dumps(details) + str(error.exception))
+                self.assertLessEqual(stream.sendall.call_count, 1)
+
+    def test_rpc_checks_deadline_after_decode(self):
+        with patch.object(h.time, 'monotonic', return_value=10) as clock, patch.object(h.socket, 'socket') as make:
+            stream = make.return_value.__enter__.return_value
+            stream.recv.side_effect = [struct.pack('!I', 2), b'{}']
+            def decode(raw):
+                clock.return_value = 12
+                return {}
+            with patch.object(h, 'strict_json', side_effect=decode), self.assertRaises(h.RpcTimeout) as error:
+                h.rpc(Path('test.sock'), 'status', 20)
+            self.assertEqual(error.exception.details['phase'], 'decode')
+
     def test_private_rpc_is_length_bounded_and_rejects_duplicate_json(self):
         for wire in [struct.pack('!I', 8193), struct.pack('!I', 13) + b'{"a":1,"a":2}', struct.pack('!I', 4) + b'{}']:
             with tempfile.TemporaryDirectory() as directory:

@@ -4137,3 +4137,85 @@ including `raw-summary.txt`, `independent-final.py`, `t7-independent.log`,
 `validate.py`, the replay logs, original receipts and
 `medians-final.txt`. OpenGFW outputs are in `work/lmg140` through
 `work/lmg145`.
+
+#### Local proxy RPC deadlines, 2026-12-14
+
+**FIX-07 phase 4.** Three deterministic tests failed against `92356f2`.
+The [shared runner](../tools/proxy_native_smoke.py) sent a drain after a
+connection consumed the entire remaining stage budget, reused the connect
+timeout for sending, and accepted a complete late reply. Both profiles now
+charge socket setup, connect, send, partial reads, decode and close to the
+[original deadline](modules/proxy-native.md#deadlines-budgets-and-evidence).
+The [tests](../tools/test_proxy_native_smoke.py) cover those cases, expiry
+during decode, partial reply progress and exclusion of payloads and paths
+from the timeout details. The two-second cap, 8,192-byte reply limit,
+127-second observation window, 120-second runtime drain, five-second grace
+and poll counts are unchanged. No drain submission retry was added.
+
+**Linux observations.** Each case used its own private network and mount
+namespaces. The original runner passed three of four baseline cases.
+Half-duplex pressure reached the post-closure child wait and exhausted
+the time left for the server to exit. This is a separate failure.
+
+| New runner | CPU placement | Passed | Failed observations |
+| --- | --- | --- | --- |
+| t1 | Six groups of ten | 0/6 | Two socket creations and four length reads timed out |
+| t2 | Two cases on each of three individual CPUs | 5/6 | Both peers in half-duplex pressure stayed at 32,768 bytes despite two-flow demand |
+| t3 | Six groups of seven or eight | 0/6 | One socket creation and five length reads timed out |
+| t4 | Six groups of three | 1/6 | One socket creation and four length reads timed out |
+
+Each t1–t4 trial included fixed, measured clean and measured pressure with both
+full and half duplex over Common TCP/TLS. All timed-out status requests
+overlapped delays longer than two seconds in independent unprivileged
+probes. Those probes slept for 20 ms, created an unconnected Unix socket
+and closed it. In t1 the entire two-second allowance for each failed
+request fell within the delays of at least four probes. In t4 a probe
+on CPU 250 spent 6.319 seconds creating a socket. Four requests across
+the trials expired before the client could connect. The 13 length-read
+timeouts cannot establish how much time the daemon took. CPU placement
+alone did not eliminate the stalls. Retain the original failures and
+repeat on an independently monitored host before qualifying the runner.
+
+In half-duplex pressure, compare snapshots with positive demand, zero
+unknown flows, a fresh service echo, positive ACK bytes and neither
+receiver nor carrier pressure. In t2 just 1 of 116 such samples on A
+and 0 of 122 on B recorded at least 32 KiB in the ACK bins. In t1, t3
+and t4 there were 64–71 such samples per peer and both candidates
+reached 64 KiB before drain. These snapshots do not expose every
+[decision](../crates/l2tunnel-flow-control/src/target.rs) or the exact
+backlogged bytes retained across decisions. They cannot establish a
+controller error. See `pressure.py` and `pressure.txt` in the local
+evidence directory.
+
+Replayed the passing receipts against the build, copied helpers, session
+identity, exact transfer bytes, terminal reports, packet captures and
+measurement criteria. Independently decoded the passing pressure captures
+to verify window reopening after the reader pause and fresh ACK progress
+in both directions. All cases reported cleanup and no namespaces remained.
+
+**Checks.** The two proxy harness modules passed 54 tests. Rebuilt
+`l2tunneld` and `l2tunnelctl` with Cargo release, locked and offline.
+Both SHA-256 hashes matched the preceding checkpoint (`1b7b85a3ac4c`
+and `388f30b58223`). This change is confined to the Python lab, tests
+and documentation. The [preceding Linux carrier and speed results](#measured-proxy-delivery-between-plans-2026-12-14)
+apply to those same binaries. No new carrier or release qualification
+is claimed.
+
+The first `python3 tools/check.py` run passed the Rust suite and
+stopped in the independent UDP loopback burst test. The second receiver
+exceeded the original child wait. Three standalone repetitions passed.
+The measured Common UDP pressure and retained-close test separately
+passed all 24 repetitions on two CPU groups with its original limits.
+This does not explain the earlier retirement failure.
+
+A complete rerun on CPUs 192–225 with three Rust test threads passed
+3,317 Rust tests (six ignored), 703 Python unit tests (five skipped)
+and 1,895 simulator tests plus two subtests. The UDP echo self-test
+still emitted two unclosed-socket warnings. The first run used CPUs
+0–33 and a single Rust test thread. Both used the offline toolchain
+with test optimization level one, debug assertions and overflow checks.
+
+Local evidence is in `work/common-hub-migration-20261214/status-rpc/`
+including `red.log`, `focused.log`, `summary.txt`, `overlap.txt`, original
+receipts, helper copies, independent capture audits and replay logs.
+The UDP repetitions are in the sibling `udp-retirement/` directory.
