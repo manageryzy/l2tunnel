@@ -348,6 +348,38 @@ def verify_concurrent_probes(transfers: list[dict], flows: list[dict]) -> dict:
             'scope': 'finite equal-policy concurrent progress and exact completion; no fairness ratio'}
 
 
+def _measurement_rows(samples: list[dict], interval: tuple[int, int] | None) -> dict:
+    """Validate the recorded sequence once. Drain transitions are never feedback."""
+    rows = {side: [] for side in ('a', 'b')}
+    previous_end = 0
+    draining = False
+    for sample in samples:
+        peers = sample.get('peers') if isinstance(sample, dict) else None
+        if not isinstance(peers, dict) or not peers or not peers.keys() <= rows.keys():
+            raise ValueError('invalid measured peer sample')
+        if len(peers) == 1:
+            # The shared runner retains single-peer transitions after both drain
+            # submissions. Quiescing can still carry newer admission counters.
+            state = validate_proxy_snapshot(next(iter(peers.values())))
+            if (not state['drain_accepted'] or 'poll_begin_monotonic_ns' in sample
+                    or 'poll_end_monotonic_ns' in sample):
+                raise ValueError('expected an untimed accepted drain transition')
+            draining = True
+            continue
+        begin, end = sample.get('poll_begin_monotonic_ns'), sample.get('poll_end_monotonic_ns')
+        if (draining or type(begin) is not int or type(end) is not int
+                or not previous_end <= begin <= end):
+            raise ValueError('expected ordered paired polls before drain')
+        previous_end = end
+        paused = interval is not None and interval[0] < begin and end < interval[1]
+        for side, value in peers.items():
+            state = validate_proxy_snapshot(value, phase='Forwarding')
+            if state['drain_accepted'] or state['terminal'] is not None:
+                raise ValueError('drain or terminal result in a transfer poll')
+            rows[side].append((state['measured']['aggregate'], paused))
+    return rows
+
+
 def measurement_evidence(samples: list[dict], pressure: bool = False,
                          transfers: list[dict] | None = None) -> dict:
     result = {}
@@ -360,30 +392,27 @@ def measurement_evidence(samples: list[dict], pressure: bool = False,
         interval = (max(r['clock']['began_mono_ns'] for r in probes),
                     min(r['clock']['read_begin_mono_ns'] for r in probes))
         if interval[1] <= interval[0]: raise ValueError('pressure reader pauses do not overlap')
-    for side in ('a', 'b'):
-        rows = [validate_proxy_snapshot(sample['peers'][side])['measured']['aggregate']
-                for sample in samples if side in sample['peers']]
-        rows = [row for row in rows if row is not None]
+    for side, observations in _measurement_rows(samples, interval).items():
+        rows = [row for row, _ in observations]
         qualified = [r for r in rows if r['ack_rate'] is not None and r['ack_rate']['bytes'] > 0
                      and r['ack_rate']['bins'] > 0 and r['service_latency'] is not None
                      and r['service_latency']['fresh'] and r['service_latency']['smoothed_micros'] > 0]
         if not qualified or not all(max(r['admitted_by_kind'][i] for r in rows) > 0 for i in range(3)):
-            raise ValueError('actual ACK bins, authenticated echo and all common-path measurement kinds required')
+            raise ValueError(f'peer {side} requires actual ACK bins, authenticated echo and all measurement kinds')
         growth = [r for r in qualified if r['demanding_flows'] > 0 and r['applied'] is not None
                   and r['applied']['candidate_bytes'] > initial]
-        paused = [validate_proxy_snapshot(s['peers'][side])['measured']['aggregate'] for s in samples
-                  if pressure and side in s['peers']
-                  and interval[0] < s.get('poll_begin_monotonic_ns', 0)
-                  <= s.get('poll_end_monotonic_ns', 0) < interval[1]]
-        paused = [r for r in paused if r is not None]
+        paused = [row for row, in_pause in observations if in_pause]
         context = paused if pressure else rows
         two = [r for r in context if r['demanding_flows'] >= 2]
         # A later authoritative observation than the first in-pause sample
         # excludes a frozen status value carried over from startup.
         observed_pressure = [r for r in context if (r['receiver_pressure'] or r['carrier_pressure'])
                              and (not pressure or r['authoritative_at_micros'] > paused[0]['authoritative_at_micros'])]
-        if pressure and (not growth or not two or not observed_pressure):
-            raise ValueError('few-flow growth, two-flow demand or actual local pressure not observed')
+        if pressure:
+            missing = [name for name, matches in (('few-flow growth', growth), ('two-flow demand', two),
+                                                   ('local pressure', observed_pressure)) if not matches]
+            if missing:
+                raise ValueError(f"peer {side} missing {', '.join(missing)}")
         result[side] = {'qualified_samples': len(qualified), 'growth_samples': len(growth),
             'two_demand_samples': len(two), 'pressure_samples': len(observed_pressure),
             'maximum_candidate_bytes': max((r['applied']['candidate_bytes'] for r in rows if r['applied']), default=0),

@@ -4427,3 +4427,78 @@ paths match `92356f2` and `c8cecf4`. They cover the Common actor and
 bridge, three Rust test files and two native proxy lab files. No Hub
 source or speed runner changed. This does not establish why CPU cost
 differed. Keep the performance question open.
+
+#### Measured proxy replay and status waits, 2026-12-14
+
+**FIX-07 phase 4.** The [shared runner](../tools/proxy_native_smoke.py)
+computes feedback before requesting drain. It later appends single-peer
+status transitions to the same receipt. On a passing half-duplex pressure
+case (`x1`), peer A entered Quiescing with newer counters. The old
+[measured validator](../tools/proxy_measured_native_smoke.py) recomputed
+the per-kind maxima as `[1413, 384, 267]` instead of the recorded
+`[1202, 343, 267]`. The old calculation could even use a shutdown-only
+counter to satisfy a missing transfer requirement.
+
+Live and replay now use one pass over the same paired forwarding polls.
+Both peers must have a valid measured snapshot. Timing must be ordered.
+A subsequent drain transition must show acceptance and cannot carry
+paired timestamps. The [tests](../tools/test_proxy_measured_native_smoke.py)
+also reject growth supplied only by a draining peer, a mixed sequence
+and a malformed late reply. The same validated rows supply overall and
+in-pause counts. Pressure failures name the peer and missing observations.
+No deadline, cadence, byte cap, policy, runtime or API changed.
+
+**Linux evidence.** Retained receipts and monitoring under
+`work/common-hub-migration-20261214/observed-stalls/`. Each group used
+private network and mount namespaces. Cases were fixed clean, measured
+clean and measured pressure, each in full and half duplex on Common TLS.
+Replayed original binary and helper identities, policies, exact transfer
+bytes, closure and capture evidence. Independently decoded pressure
+captures for native window reopening and fresh ACK progress on both legs
+of successful cases. The original x1 and x2 builds used the prior
+helpers. The updated validator reproduced their recorded measurements.
+
+| Group | Placement per case | Passed | Other observations |
+| --- | --- | --- | --- |
+| x1 | Eight CPUs | 6/6 | Independent socket creation took up to 1.46 s |
+| x2 | Three CPUs | 6/6 | No observed RPC failure |
+| x3 | Eight CPUs | 4/6 | Two measured clean status timeouts during drain |
+| x4 | Two cases sharing one CPU per pair | 4/6 | Full pressure failed during TCP transfer. Half pressure completed transfers without growth |
+| x5 | Three CPUs with syscall timing | 6/6 | No observed RPC failure |
+| x6 | Eight CPUs with syscall timing | 6/6 | No observed RPC failure |
+
+In x3 the full-duplex client spent 2.008 s of wall time and 2.008 s
+of thread CPU time in the socket phase before connecting. The other
+client timed out in the length read with 0.3 ms of thread CPU. During
+a 2.54 s interval spanning that request, the corresponding daemon main
+thread accumulated 2.52 s of CPU time. Kernel samples near the end
+showed socket allocation for the first client and `accept4` for the
+other daemon. Sampling gaps prevent assigning the entire interval to
+those functions. Independent probes also showed delayed socket creation
+and delayed wakeups. Keep the [earlier failures](#local-proxy-rpc-deadlines-2026-12-14).
+
+The x4 full pressure case recorded Other on B and ConnectionReset on A
+before transfer completion. On half pressure both peers reached two-flow
+demand and recorded pressure. Both stayed at or below 32,768 bytes.
+Among 131 fresh, demanding snapshots per peer with positive ACK bytes,
+no unknown flows and neither pressure flag, the largest ACK bin totals
+were 31,860 and 28,800 bytes. These snapshots do not expose the exact
+backlogged delivery consumed by every controller decision. Constrained
+growth, the separate transfer failure and independent-host qualification
+remain open.
+
+Groups x5 and x6 traced kernel entry and exit times on the lab process
+trees using `perf record --clockid mono` and the socket and accept4
+syscall tracepoints. The longest of 30,412 runner socket calls took
+0.513 ms. The longest of 60,818 daemon accept4 calls took 0.283 ms.
+These groups did not reproduce the stall. They establish a comparison
+for a future recurrence. All 36 cases reported cleanup and the private
+and host namespace lists ended empty.
+
+**Checks.** The two proxy test modules passed 56 tests. Locked offline
+release builds of both executables matched the preceding binary hashes
+with 1,434 stable inputs. Offline `python3 tools/check.py` passed with
+three Rust test threads, optimization level 1 and debug assertions and
+overflow checks enabled. Rust passed 3,320 with six ignored. Python
+unittest ran 714 with five skipped. Simulator pytest passed 1,895
+and two subtests. Two UDP echo socket resource warnings remain.

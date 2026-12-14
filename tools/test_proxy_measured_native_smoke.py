@@ -394,6 +394,39 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
         measured['capabilities']['effective_carrier'] = 'tcp_tls'
         with self.assertRaises(ValueError): h.validate_proxy_snapshot(value, allow_starting=True)
 
+    def test_replay_keeps_shutdown_counters_out_of_transfer_evidence(self):
+        poll = {'peers': {s: snapshot(s) for s in 'ab'},
+                'poll_begin_monotonic_ns': 50, 'poll_end_monotonic_ns': 60}
+        expected = h.measurement_evidence([poll])
+        closing = snapshot('a', phase='Quiescing')
+        proxy = closing['state']['proxy']
+        proxy['drain_accepted'] = True
+        proxy['measured']['aggregate']['admitted_by_kind'] = [1413, 384, 267]
+        drain = {'peers': {'a': closing}, 'elapsed_seconds': 11.1}
+        self.assertEqual(h.measurement_evidence([poll, drain]), expected)
+        # A control kind absent during the transfer cannot be supplied at drain.
+        poll['peers']['a']['state']['proxy']['measured']['aggregate']['admitted_by_kind'][1] = 0
+        with self.assertRaises(ValueError):
+            h.measurement_evidence([poll, drain])
+
+    def test_feedback_rejects_invalid_or_out_of_order_samples(self):
+        peers = {s: snapshot(s) for s in 'ab'}
+        poll = {'peers': peers, 'poll_begin_monotonic_ns': 50, 'poll_end_monotonic_ns': 60}
+        terminal = {'peers': {'b': snapshot('b', 'Closed', True)}}
+        late = copy.deepcopy(poll)
+        late['peers']['a']['state']['proxy']['drain_accepted'] = True
+        for index, invalid in enumerate(([late],
+                        [{**poll, 'peers': {'a': peers['a']}}, poll],
+                        [poll, {'peers': peers}],
+                        [poll, {**poll, 'poll_begin_monotonic_ns': True}],
+                        [poll, {**poll, 'poll_begin_monotonic_ns': 61}],
+                        [poll, {**poll, 'poll_begin_monotonic_ns': 59, 'poll_end_monotonic_ns': 70}],
+                        [poll, terminal, {**poll, 'poll_begin_monotonic_ns': 70, 'poll_end_monotonic_ns': 80}],
+                        [poll, {'peers': {'a': peers['a']}}],
+                        [poll, {'peers': {'b': {}}}])):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                h.measurement_evidence(invalid)
+
     def test_actual_feedback_growth_pressure_and_two_demand_are_separate(self):
         def sample(at, counter):
             peers = {side: snapshot(side) for side in ('a', 'b')}
@@ -413,8 +446,13 @@ class MeasuredNativeHarnessTests(unittest.TestCase):
         changed = copy.deepcopy(samples)
         for sample_value in changed:
             sample_value['peers']['a']['state']['proxy']['measured']['aggregate']['applied']['candidate_bytes'] = 32768
-        with self.assertRaises(ValueError): h.measurement_evidence(changed, True, probes)
+        with self.assertRaisesRegex(ValueError, "peer a.*growth"):
+            h.measurement_evidence(changed, True, probes)
         h.measurement_evidence(changed, False)
+        draining = snapshot('a', phase='Quiescing')
+        draining['state']['proxy']['drain_accepted'] = True
+        with self.assertRaisesRegex(ValueError, "peer a.*growth"):
+            h.measurement_evidence([*changed, {'peers': {'a': draining}}], True, probes)
         changed = copy.deepcopy(samples)
         for sample_value in changed: sample_value['poll_end_monotonic_ns'] += 5_000_000_000
         with self.assertRaises(ValueError): h.measurement_evidence(changed, True, probes)

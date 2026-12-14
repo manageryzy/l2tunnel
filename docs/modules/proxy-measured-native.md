@@ -199,6 +199,21 @@ startup replies do not count as measurements. During drain every reply
 is checked and only transitions and terminal results are retained.
 Sample exhaustion fails the gate.
 
+Both live measurement and [receipt replay](../common-hub-migration-evidence.md#measured-proxy-replay-and-status-waits-2026-12-14)
+use paired, timed forwarding polls. Each poll must start at or after
+the previous poll ended. Only polls strictly inside both readers'
+pause interval count toward the in-pause checks. The runner checks
+each reply against the authenticated session before saving it.
+
+The saved sequence can end with single-peer transitions after drain
+acceptance. These samples carry elapsed time but no paired poll interval.
+Validate their measured status separately. A quiescing peer can still
+advance admission counters. Those counters cannot establish transfer
+growth or supply a missing measurement kind. A paired poll after a
+drain transition invalidates the sequence. For a pressure failure the
+runner names the first failing peer and the missing growth, two-flow
+demand or local pressure observations.
+
 Outcomes distinguish passed, failed, bound_exhausted, unsupported and
  tool_failure in the case receipt. Preserve all failures, original timestamps,
 helper/policy/binary/source hashes and cleanup status. No privileged run is
