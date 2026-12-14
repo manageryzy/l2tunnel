@@ -9,8 +9,10 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
+    from . import hub_wan_pacing as pacing
     from . import native_throughput_analysis as audit
 else:
+    import hub_wan_pacing as pacing
     import native_throughput_analysis as audit
 
 
@@ -18,6 +20,7 @@ CLEANUP = ("test_units_inactive", "test_listener_absent", "temporary_tun_and_fil
            "main_ipv4_route_digests_unchanged", "link_mtu_and_qdisc_digests_unchanged",
            "production_l2t_jp2_pid_and_activation_unchanged")
 DIRECTIONS = ("upload", "download")
+METER_HASHES = ("helper_sha256", "meter_sha256", "worker_sha256")
 
 
 def check_deployment(doc, ready, client, peer):
@@ -182,6 +185,27 @@ def download_cost(run, peer, received):
                 udp_payload_per_application_byte=delta["udp_tx_payload_bytes"] / received)
 
 
+def sender_pacing(tx, rate, seconds):
+    """Check the reported write boundaries without assuming full socket writes."""
+    data = tx["pacing"]
+    block = pacing.BLOCK_BYTES
+    audit.require(isinstance(data, dict) and data.get("schedule") == "remainder_first"
+                  and audit.integer(data.get("block_bytes"), "block bytes") == block
+                  and isinstance(data.get("helper_sha256"), str) and audit.HEX.fullmatch(data["helper_sha256"]),
+                  "invalid sender pacing profile")
+    first = audit.integer(data.get("first_request_bytes"), "first request", block)
+    initial = pacing.write_slice(tx["target"], block)
+    calls = audit.integer(tx["send_calls"], "send calls", tx["bytes"])
+    audit.require(first == initial.stop - initial.start and calls > 0
+                  and tx["bytes"] <= first + (calls - 1) * block, "inconsistent sender writes")
+    last = audit.number(data.get("last_send_start_seconds"), "last send start")
+    audit.require(last < seconds and last <= tx["sender_seconds"], "send outside sender window")
+    audit.require(tx["bytes"] <= int(last * rate) + block, "sender exceeded pacing allowance")
+    return dict(schedule=data["schedule"], helper_sha256=data["helper_sha256"], block_bytes=block,
+                first_request_bytes=first, send_calls=calls, last_send_start_seconds=last,
+                remaining_window_us=round((seconds - last) * 1_000_000, 3))
+
+
 def transfer(run, summary, client, peer, seconds):
     direction = run["direction"]
     audit.require(direction in DIRECTIONS and direction == summary["direction"]
@@ -220,13 +244,16 @@ def transfer(run, summary, client, peer, seconds):
     whole = math.floor(rx["receiver_seconds"])
     bins = rx["receiver_bins_bytes"][:whole]
     bins.extend([0] * (whole - len(bins)))
-    return dict(case=run["case"], direction=direction, carrier=carrier, mode=negotiated["mode"],
-                offered_mbps=offered, received_bytes=rx["bytes"], target_bytes=target,
-                receiver_seconds=rx["receiver_seconds"], receiver_mbps=rate, full=full,
-                full_receiver_seconds=whole,
-                seconds_below_half_rate=sum(n * 16 < offered * 1_000_000 for n in bins),
-                slowest_full_second_mbps=min(bins) * 8e-6 if whole else None,
-                met_rate=met)
+    row = dict(case=run["case"], direction=direction, carrier=carrier, mode=negotiated["mode"],
+               offered_mbps=offered, received_bytes=rx["bytes"], target_bytes=target,
+               receiver_seconds=rx["receiver_seconds"], receiver_mbps=rate, full=full,
+               full_receiver_seconds=whole,
+               seconds_below_half_rate=sum(n * 16 < offered * 1_000_000 for n in bins),
+               slowest_full_second_mbps=min(bins) * 8e-6 if whole else None,
+               met_rate=met)
+    if "pacing" in tx:
+        row["pacing"] = sender_pacing(tx, offered * 125_000, seconds)
+    return row
 
 
 def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIRECTIONS):
@@ -267,7 +294,26 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIR
     total = sum(row["received_bytes"] for row in rows)
     for field in ("application_bytes_written", "application_bytes_received"):
         audit.require(audit.integer(doc[field], field) == total, "aggregate byte count mismatch")
+    verify_meter(doc, rows, seconds)
     return rows
+
+
+def verify_meter(doc, rows, seconds):
+    """Bind the per-transfer sizing evidence to the controller's staged meter."""
+    if ("meter_provenance" not in doc and "meter_verified_on_both_hosts" not in doc
+            and all("pacing" not in row for row in rows)):
+        return
+    source = doc.get("meter_provenance")
+    audit.require(doc.get("meter_verified_on_both_hosts") is True and isinstance(source, dict)
+                  and source.get("helper_embedded_verbatim") is True
+                  and audit.integer(source.get("window_seconds"), "meter window") == seconds
+                  and all(isinstance(source.get(k), str) and audit.HEX.fullmatch(source[k]) for k in METER_HASHES),
+                  "unverified pacing meter")
+    for row in rows:
+        data = row.get("pacing")
+        audit.require(data and all(data[k] == source.get(k) for k in ("helper_sha256", "schedule", "block_bytes")),
+                      "sender pacing profile changed")
+        data.update(meter_sha256=source["meter_sha256"], worker_sha256=source["worker_sha256"])
 
 
 def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
@@ -277,6 +323,7 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
                   and len(rates) == 1 and list(directions) == ["download"],
                   "rotation requires distinct carriers, one rate and download only")
     profiles = {}
+    meters = set()
     baseline = None
     rows = []
     end = 0
@@ -287,6 +334,8 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
         current = doc["cleanup"]["baseline_sha256"]
         audit.require(baseline is None or current == baseline, "host baseline changed between transfers")
         baseline = current
+        meters.add(tuple(row.get("pacing", {}).get(k) for k in METER_HASHES))
+        audit.require(len(meters) == 1, "sender pacing profile changed")
         summary = doc["summary"][0]
         profile = (summary["negotiated"], summary["requested_client_mss"])
         audit.require(profiles.setdefault(carrier, profile) == profile, "carrier profile changed")

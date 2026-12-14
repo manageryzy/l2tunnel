@@ -6602,3 +6602,141 @@ Local evidence in `work/common-hub-migration-20261214/wan-rotation/`
 includes `preflight.json`, `identity.json`, `ready.json`, `status.json`,
 the individual `results.json` receipts for legs 4, 5, 9 and 10,
 `HK.json`, `HK.txt`, `negative.json`, `check.log` and `evidence.sha256`.
+
+#### Public Hub pacing and Direct frame sizes, 2026-12-14
+
+**FIX-07, sender deadline.** All four [previous 80 Mbps HK
+downloads](#public-hub-carrier-rotation-2026-12-14) stopped at
+24,414 successful sends of 4,096 bytes. The sender sleeps until its
+start time plus accepted bytes divided by offered bytes per second.
+With full writes the final 256 bytes were scheduled for 9.9999744
+seconds. That left 25.6 µs to wake, poll and initiate another write.
+The old receipts do not record the actual final wakeup. A local
+socket pair reproduced the exact 256-byte shortfall. This identifies
+a sender-side explanation without inferring network loss.
+
+The [meter helper](../tools/hub_wan_pacing.py) puts the partial
+block first. For 80 Mbps the final 4,096-byte write now has a
+nominal 409.6 µs window. The original rate allowance, byte target,
+ten-second write deadline, maximum 16-second drain and digest check
+remain. Only accepted bytes advance the cursor. See
+[the report checks](modules/multi-client-hub.md#pacing-the-hub-wan-sender).
+
+With a simulated 60 µs wake delay the staged meter loop delivered
+the full target at 80 and 95 Mbps in both normal and short-write
+tests. A final poll delayed to the deadline correctly left 4,096
+bytes unsent at each rate. Another local replay limited every write
+to 1,807 bytes, leaving 482 unsent at both rates. The helper cannot
+guarantee a timely last send when the socket splits the final block.
+On a local socket pair the revised loop completed both targets.
+The original 95 Mbps run missed 359,216 bytes, more than the final
+remainder. No run was extended or reclassified to pass.
+
+**JP2 to HK.** Kept the earlier public daemon and controller
+binaries, default outer MSS, Direct, one stream, one MUX channel
+each way, logical path MTU 1400 and a 100 Mbps peer budget. Each
+carrier advanced independently after verifying the full 80 Mbps
+target. The receiver rate includes drain from first payload to EOF.
+The second rate column uses complete receiver seconds after
+the first, excluding any final partial second. This secondary
+measurement can include data queued during startup. It does not
+replace end-to-end goodput.
+
+| TUN MTU | Carrier | Offer Mbps | Verified bytes / target | Receiver Mbps | Mean after first full second, Mbps | Drain ms | Unsent inner TCP bytes at drain start |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1400 | TCP/TLS | 80 | 100,000,000 / 100,000,000 | 80.16 | 82.16 | 58.5 | 120 |
+| 1400 | HTTPS | 80 | 100,000,000 / 100,000,000 | 80.11 | 82.16 | 58.5 | 176 |
+| 1400 | HTTPS | 95 | 117,349,168 / 118,750,000 | 86.66 | 91.70 | 909.7 | 5,789,868 |
+| 1400 | TCP/TLS | 95 | 117,533,488 / 118,750,000 | 87.75 | 92.82 | 788.1 | 4,507,564 |
+| 1375 | TCP/TLS | 95 | 118,750,000 / 118,750,000 | 92.07 | 94.87 | 392.1 | 3,407,996 |
+| 1375 | HTTPS | 95 | 118,750,000 / 118,750,000 | 91.62 | 94.39 | 442.8 | 3,906,767 |
+
+The 80 Mbps senders initiated their last successful writes 343.0 and
+343.6 µs before the deadline. At 95 Mbps and MTU 1400 the two senders
+each had one blocked poll and finished with over 4 MB in the inner TCP
+send queue still awaiting transmission. Every written byte was received
+and verified. The missed application target measures a different
+quantity from network packet loss.
+
+**What the Hub charges.** The [profile calculation](../crates/l2tunnel-hub/src/transport_profile.rs#L976)
+reserves 16 bytes for standard TCP/TLS and 24 for HTTPS H2. The
+[Direct path](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs#L1231)
+uses a one-byte tag in the initial epoch and an additional eight
+bytes per fragment. With inner fragmentation enabled, a 1,400-byte
+packet needs two Hub frames under these profiles. The
+[rate pacer](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs#L1413)
+charges each frame separately, including the per-carrier allowance.
+These are budget charges, not captured Internet wire sizes.
+
+Ran the Rust Hub negotiation, enqueue, paced polling and reassembly
+paths with injected microsecond time. Each condition delivered
+11,000 packets byte-for-byte. Measured the last 10,000 to exclude
+the initial burst. Used Direct with no compression, 100 Mbps in
+both directions, logical path MTU 1400, initial epoch, full-sized
+IPv4 packets and 52 bytes of inner IP/TCP headers. The calculated
+sustained application rate is 100 times TCP payload divided by
+charged bytes per packet. Timed rates agreed within 0.001 Mbps.
+
+| Carrier | TUN MTU | Hub frame lengths | Charged bytes | Replay Mbps |
+| --- | ---: | --- | ---: | ---: |
+| TCP/TLS | 1400 | 1384 + 34 | 1450 | 92.966 |
+| TCP/TLS | 1384 | 1384 + 18 | 1434 | 92.887 |
+| TCP/TLS | 1383 | 1384 | 1400 | 95.071 |
+| TCP/TLS | 1375 | 1376 | 1392 | 95.043 |
+| HTTPS | 1400 | 1376 + 42 | 1466 | 91.951 |
+| HTTPS | 1376 | 1376 + 18 | 1442 | 91.817 |
+| HTTPS | 1375 | 1376 | 1400 | 94.500 |
+
+The live captures contain TUN and TCP counters but lack frame-level
+Hub traces. The replay tests a plausible mechanism. It cannot
+establish the exact frame sequence on JP2, link capacity, provider
+QoS or filtering. The threshold also depends on the negotiated
+profile and epoch. For example, an epoch extension consumes four
+more bytes per frame.
+
+**Public check of the single-frame size.** Reversed the order of the
+two 95 Mbps carriers for a second pair of fresh sessions. Changed
+only the disposable TUN MTU in each negotiated profile. The inner
+TCP MSS fell from 1348 to 1323 bytes. JP2 mean outgoing TUN packet
+length fell from about 1400 to 1375 bytes. The observed outer TCP
+MSS stayed at 1148 bytes. Both senders initiated their final
+successful writes before the ten-second deadline and completed
+118,750,000 bytes. Each still had over 3 MB waiting
+for transmission at drain start. Startup and drain affect the
+receiver rate even when the sender meets its target.
+
+TCP/TLS gained 4.31 Mbps and drained 396 ms sooner. HTTPS gained
+4.95 Mbps and drained 467 ms sooner. The averages after the first
+second were within 0.3 Mbps of the four replay estimates at the
+95 Mbps offer. Across all six transfers, the receiver verified
+672,382,656 bytes. No complete second fell below half the offered
+rate. There were no reported TUN drops or Hub deadlines. One sample
+per condition leaves time and route variation unresolved. Repeat
+both sizes in interleaved order before changing defaults. Treat
+1375 as a candidate for this Direct profile only.
+
+**Verification and receipts.** Under
+`work/common-hub-migration-20261214/`, retain `wan-pacing/` for
+the first four legs and `wan-direct-mtu/` for the last two. Each
+has a binary manifest, meter provenance, controller status and raw
+`leg-*/results.json`. The staged meter and helper hashes matched
+across both sets. The second worker checked the smaller MTU and
+has a separate recorded hash. Both controllers finished without
+skips. Each cleanup confirmed the temporary units, listener,
+TUN devices, files and control sockets were gone. Main IPv4 routes,
+host link MTUs, qdiscs and the production JP2 service identity
+matched the baseline. The build host had no network namespaces
+listed after verification.
+
+Ran the local socket pair and meter replay in `wan-pacing/`,
+the Rust replay via `pace.sh` with existing local test libraries,
+`python3 -B wan-pacing/verify.py` and
+`python3 -B wan-direct-mtu/compare.py` (paths relative to the
+evidence directory). The latter writes `verified.json` with all
+six observations. Rechecking the earlier HK rotation produced
+byte-identical JSON. All 25 Hub WAN report tests passed.
+`python3 tools/check.py` passed with 3,329 Rust tests passed and
+six ignored, 761 Python unittest cases run with five skipped, and
+1,895 simulator tests plus two subtests passed. The UDP self-test
+emitted two socket resource warnings. No runtime, carrier default
+or production configuration changed in this measurement work.

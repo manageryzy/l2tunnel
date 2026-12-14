@@ -1,6 +1,6 @@
 import unittest
 
-from tools import hub_wan_report as wan
+from tools import hub_wan_pacing as pacing, hub_wan_report as wan
 
 
 HASH = "a" * 64
@@ -89,6 +89,84 @@ def compare(docs, **changes):
     options = dict(client="a", peer="b", carriers=["tcp", "quic"], rates=[1],
                    seconds=1, directions=["download"])
     return wan.rotation(iter(docs), READY, **(options | changes))
+
+
+class HubWanPacingTests(unittest.TestCase):
+    def test_actual_targets_leave_a_full_last_block(self):
+        for target, first in [(7_500_000, 224), (100_000_000, 256), (118_750_000, 2864),
+                              (200_000_000, 512), (8192, 4096)]:
+            with self.subTest(target=target):
+                self.assertEqual(pacing.write_slice(target, 4096), slice(4096 - first, 4096))
+                self.assertEqual((target - first) % 4096, 0)
+                self.assertEqual(pacing.write_slice(4096, 4096), slice(0, 4096))
+
+    def test_short_writes_and_allowance_preserve_the_unsent_suffix(self):
+        block = bytes(range(256)) * 16
+        expected = block[-37:] + block * 2
+        sent = bytearray()
+        for allowance, accepted in [(0, 0), (20, 0), (20, 13), (5000, 24), (4096, 53), (9, 7),
+                                    (4096, 4036), (4096, 4096)]:
+            payload = block[pacing.write_slice(len(expected) - len(sent), allowance)]
+            self.assertLessEqual(len(payload), min(4096, allowance))
+            self.assertGreaterEqual(len(payload), accepted)
+            sent.extend(payload[:accepted])
+        self.assertEqual(sent, expected)
+        self.assertEqual(block[pacing.write_slice(0, 4096)], b"")
+        for args in ((-1, 1), (1, -1), (1, True), (1.5, 1)):
+            with self.assertRaises(ValueError):
+                pacing.write_slice(*args)
+
+    def paced_download(self):
+        run = leg("download", 1)
+        tx = run["endpoints"]["b"]["meter"]
+        tx.update(send_calls=31, pacing=dict(schedule="remainder_first", helper_sha256=HASH,
+                                            block_bytes=4096, first_request_bytes=2120,
+                                            last_send_start_seconds=0.97))
+        args = dict(client="a", peer="b", carriers=["quic"], rates=[1], seconds=1, directions=["download"])
+        source = dict(helper_embedded_verbatim=True, schedule="remainder_first", block_bytes=4096,
+                      window_seconds=1, helper_sha256=HASH, meter_sha256="b" * 64, worker_sha256="c" * 64)
+        doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
+        return doc, args
+
+    def test_pacing_requires_verified_matching_meter_provenance(self):
+        doc, args = self.paced_download()
+        source = doc["meter_provenance"]
+        run, = doc["runs"]
+        row, = wan.report(doc, READY, **args)
+        self.assertEqual(row["pacing"]["remaining_window_us"], 30_000)
+        self.assertEqual(row["pacing"]["meter_sha256"], source["meter_sha256"])
+        for changes in (dict(meter_verified_on_both_hosts=False), dict(meter_provenance=None),
+                        dict(meter_provenance=source | {"window_seconds": 2}),
+                        dict(meter_provenance=source | {"helper_sha256": "d" * 64})):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                wan.report(doc | changes, READY, **args)
+        with self.assertRaisesRegex(ValueError, "unverified pacing meter"):
+            wan.report(receipt(run), READY, **args)
+        with self.assertRaisesRegex(ValueError, "pacing profile changed"):
+            wan.report(dict(receipt(leg("download", 1)), meter_provenance=source,
+                            meter_verified_on_both_hosts=True), READY, **args)
+
+    def test_first_request_call_count_allowance_and_deadline(self):
+        doc, args = self.paced_download()
+        tx = doc["runs"][0]["endpoints"]["b"]["meter"]
+        for key, value in [("last_send_start_seconds", 1), ("last_send_start_seconds", 0.5),
+                           ("first_request_bytes", 4096), ("block_bytes", 4095),
+                           ("schedule", "other"), ("helper_sha256", "bad")]:
+            with self.subTest(field=key, value=value), self.assertRaises(ValueError):
+                wan.sender_pacing(dict(tx, pacing=tx["pacing"] | {key: value}), 125_000, 1)
+        tx["send_calls"] = 30
+        with self.assertRaisesRegex(ValueError, "inconsistent sender writes"):
+            wan.report(doc, READY, **args)
+
+    def test_rotation_rejects_mixed_pacing_evidence(self):
+        doc, _ = self.paced_download()
+        run, = doc["runs"]
+        docs = rotating_legs()
+        run["summary"].update(requested_client_mss=None, drain_seconds=0.25)
+        run["endpoints"]["b"]["meter"].update(start_monotonic=2, drain_seconds=0.25)
+        docs[1] = doc
+        with self.assertRaisesRegex(ValueError, "pacing profile changed"):
+            compare(docs)
 
 
 class HubWanReportTests(unittest.TestCase):

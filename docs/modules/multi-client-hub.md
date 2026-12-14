@@ -607,6 +607,37 @@ Inspect the individual results to see which targets were met.
 An unverified result, inconsistent total or missing scheduled leg
 causes the command to fail.
 
+### Pacing the Hub WAN sender
+
+The active sender window bounds write initiation. Keep the byte
+target, absolute deadline and one-block pacing allowance fixed. The
+[write sizing helper](../../tools/hub_wan_pacing.py) puts any partial
+block at the start of the transfer. At 80 Mbps over ten seconds,
+100,000,000 bytes require 24,414 full writes and one 256-byte write
+when the socket accepts every request. Scheduling the short write
+last leaves 25.6 µs before the deadline. Scheduling it first gives
+the final full write a nominal 409.6 µs interval.
+
+Use a 4,096-byte buffer. For positive allowance, take
+`block[write_slice(target - accepted, allowance)]`. Check the clock
+again after polling for writability and before sending. Hash and count
+only the prefix actually accepted. Recompute the slice after a short
+write and advance the pacing clock by accepted bytes only. A blocked
+socket or late wakeup may still leave a verified partial transfer.
+Never extend the window to fill the target.
+
+When the sender records `meter.pacing`, the report checks the
+`remainder_first` schedule, block size, first requested length,
+successful call count, last send start and cumulative allowance at that
+instant. `remaining_window_us` measures time from initiation of the
+last successful send to the planned deadline. It excludes drain and
+does not measure delivery latency. A paced receipt also requires
+`meter_verified_on_both_hosts` and a matching `meter_provenance`
+record. Compare the helper, meter and worker hashes with independently
+retained digests. A report or rotation requires the same digests
+throughout or legacy receipts throughout. Older receipts omit this
+section and cannot establish the final send time.
+
 ### Checking a carrier rotation
 
 For a fixed-rate download comparison, collect one fresh session per
