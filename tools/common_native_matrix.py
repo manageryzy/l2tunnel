@@ -407,13 +407,8 @@ def qdisc_fields(pairs, fields):
 def native_tun_snapshot(case, role):
     begin = time.time_ns()
     links = bounded.strict_json(case.command(role, 'ip', '-j', '-s', 'link', 'show', 'dev', 'tun0'))
-    require(isinstance(links, list) and len(links) == 1 and links[0].get('ifname') == 'tun0',
-            'expected the owned tun0 link')
-    link = links[0]
-    tx = link.get('stats64', link.get('stats', {})).get('tx', {})
-    require(type(link.get('txqlen')) is int and link['txqlen'] >= 0
-            and all(type(tx.get(k)) is int and tx[k] >= 0 for k in ('packets', 'bytes', 'dropped', 'errors')),
-            'missing native tun0 queue length or TX counters')
+    link = observe.tun_link(links)
+    tx = observe.device_counters(link, 'tx')
     raw_qdisc = case.command(role, 'tc', '-s', '-d', '-j', 'qdisc', 'show', 'dev', 'tun0')
     # Some iproute2 FQ versions emit two distinct statistics as "throttled".
     # Select the fields used for queue counters and FQ configuration. The raw output stays in the command log.

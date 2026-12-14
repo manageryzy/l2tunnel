@@ -50,6 +50,7 @@ def run_cell(
     duration_secs: float,
     netem_seed: int | None = None,
     queue_limit: int | None = None,
+    tun_queue: int | None = None,
 ) -> dict:
     port = 24600
     row = {
@@ -60,7 +61,7 @@ def run_cell(
     with setup.record_failure(row, "setup or cleanup"), \
             tempfile.TemporaryDirectory(prefix=f"l2t-hub-bm-{name}-") as directory, PAIR.network(
         layer=layer, mtu=device_mtu, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms, seed=netem_seed,
-        queue_limit=queue_limit,
+        queue_limit=queue_limit, tun_queue=tun_queue,
     ) as trial:
         tmp = Path(directory)
         srv_args, cli_args = setup.hub_commands(
@@ -84,6 +85,8 @@ def main() -> int:
     parser.add_argument("--filter", type=str, default="", help="Substring filter for cell names")
     parser.add_argument("--netem-seed", type=stream.netem.parse_seed,
                         help="Reset verified directional kernel seeds before each stream in lossy cases")
+    parser.add_argument("--tun-queue", type=int, choices=(128, 500, 1000, 4000),
+                        help="Set both inner TAP/TUN TX queue lengths in packets (default: kernel setting)")
     parser.add_argument("--queue-limit", type=int, choices=(1000, 40000),
                         help="Packets per netem queue in impaired cases only (default: tc default)")
     parser.add_argument("--output", type=Path, help="Optional JSON receipt output path")
@@ -135,7 +138,7 @@ def main() -> int:
     for spec in cells:
         impaired = spec["loss_pct"] or spec["one_way_delay_ms"]
         res = run_cell(duration_secs=args.duration, netem_seed=args.netem_seed if spec["loss_pct"] else None,
-                       queue_limit=args.queue_limit if impaired else None, **spec)
+                       queue_limit=args.queue_limit if impaired else None, tun_queue=args.tun_queue, **spec)
         results.append(res)
         if res.get("ok"):
             rtt_s = f"{res['avg_ping_ms']:.2f}" if res.get("avg_ping_ms") is not None else "-"

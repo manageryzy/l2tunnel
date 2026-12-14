@@ -869,6 +869,47 @@ alongside the differences. The receiver rate includes startup from
 first payload and drain through EOF. It can improve while a sender
 still falls short of its byte target.
 
+### Inspecting the inner device queues
+
+The Common [four-stream matrix](../../tools/benchmark_protocol_matrix.py),
+Hub [speed matrix](../../tools/benchmark_hub_speed.py) and shared
+[100/10 Mbps lab](../../tools/benchmark_100_10_single_stream.py) use
+the same device reader. Inspect `tcp_tun.observations.devices` for
+Common and `upload.observations.devices` or
+`download.observations.devices` for single-stream cases. The keys
+`client` and `server` identify hosts in both directions. During a
+download the server sends the payload. On each host, device TX goes
+from the local kernel to the tunnel reader and RX goes back to the
+kernel.
+
+Each side records namespace, device name and index, MTU, qdisc,
+requested and effective TX queue lengths, and before, after and delta
+counts for packets, bytes, drops and errors. Snapshots bracket the
+TCP workers including setup and teardown. They cannot time individual
+drops. A positive `delta.tx.dropped` can coexist with a successful
+TCP byte check. Inspect these counters separately from outer netem
+drops and the Hub client's admission counts.
+
+Common requests 1,000 packets per inner device and the shaped 100/10
+lab requests 4,000. The Hub speed matrix retains the kernel default
+unless given `--tun-queue`. This option sets both TAP or TUN queues
+in the owned namespaces. It works on clean and impaired cases. For
+example, to compare a 1,000-packet TUN with a 40,000-packet netem
+queue, use a fresh output path and run
+
+```sh
+sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 \
+  --filter l3-quic-v2-70ms-10pct --tun-queue 1000 --queue-limit 40000 \
+  --output work/hub-inner-1000-outer-40000.json
+```
+
+A changed device configuration, failed readback or counter reset
+invalidates the measurement. If the TCP meter already reported a
+stream verification failure, its original error and raw observations
+remain available even if the final device read fails. See the
+[controlled TCP reader experiment](../common-hub-migration-evidence.md#tcp-reader-pause-and-benchmark-device-counters-2026-12-14)
+for how a queue can fill despite reliable application delivery.
+
 ### Comparing Hub queue limits
 
 Use the same cell and seed for both queue sizes. The following commands

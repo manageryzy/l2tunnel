@@ -142,10 +142,10 @@ def measure_ping(ns: str, target: str, count: int = 10, payload_size: int = 56, 
     }
 
 
-def measure_tcp_throughput(duration_s: float, port: int) -> dict:
+def measure_tcp_throughput(trial: stream.Trial, duration_s: float, port: int) -> dict:
     result = {"streams": 4, "ok": False}
     try:
-        sample = PAIR.measure("upload", port, duration_s, streams=4)
+        sample = trial.measure("upload", port, duration_s, streams=4)
     except stream.TransferError as error:
         result.update(err=str(error), observations=error.observations)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -257,7 +257,7 @@ def run_cell(
             result["ping_large_df"] = measure_ping("bm-cli", SRV_TUN, count=6, payload_size=large_payload, df=True)
 
         # Multi-stream real kernel TUN TCP throughput
-        result["tcp_tun"] = measure_tcp_throughput(duration_s=duration_s, port=19100 + (port % 100))
+        result["tcp_tun"] = measure_tcp_throughput(trial, duration_s=duration_s, port=19100 + (port % 100))
 
         # In-process TunnelTestV1 download throughput
         tt = ctl(cli_sock, "test", "speed", "--download", "--streams", "4", "--seconds", "3")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only bounded capture and CPU observations for the Common native matrix."""
+"""Read-only bounded capture, device and CPU observations for Linux network labs."""
 from __future__ import annotations
 
 from collections import Counter
@@ -29,6 +29,28 @@ CODEC_COVERAGE = ('envelope_only', 'fragmented_units', 'swift_stream', 'fragment
 NATIVE_ENCODING_KINDS = ('aligned_timestamp', 'aligned_raw', 'aligned_lz4', 'aligned_delta',
                          'aligned_elided', 'aligned_predictive', 'aligned_timestamp_pair',
                          'swift_literal', 'swift_literal_context', 'swift_delta', 'unencoded')
+
+
+DEVICE_COUNTERS = ('packets', 'bytes', 'dropped', 'errors')
+
+
+def tun_link(links):
+    """Check the single device selected by ip link show dev tun0 for TAP and TUN labs."""
+    if (not isinstance(links, list) or len(links) != 1 or not isinstance(links[0], dict)
+            or links[0].get('ifname') != 'tun0'):
+        raise ValueError('expected the owned tun0 link')
+    link = links[0]
+    if type(link.get('txqlen')) is not int or link['txqlen'] < 0:
+        raise ValueError('missing native tun0 queue length')
+    return link
+
+
+def device_counters(link, side):
+    stats = link.get('stats64', link.get('stats'))
+    values = stats.get(side) if isinstance(stats, dict) else None
+    if not isinstance(values, dict) or any(type(values.get(k)) is not int or values[k] < 0 for k in DEVICE_COUNTERS):
+        raise ValueError(f'missing native tun0 {side.upper()} counters')
+    return values
 
 
 def validate_native_encoding(value):

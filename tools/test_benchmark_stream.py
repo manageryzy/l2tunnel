@@ -30,7 +30,72 @@ def snapshot(n):
         dict(label="client", pid=2, start_ticks=3, user_ticks=30*n, kernel_ticks=10*n)])
 
 
+def device_link(drops=0):
+    counts = dict(bytes=4096, packets=4, dropped=0, errors=0)
+    return dict(ifname="tun0", ifindex=3, mtu=1400, qdisc="fq_codel", txqlen=500,
+                stats64=dict(tx=counts | {"dropped": drops}, rx=counts))
+
+
+def devices(drops=0):
+    return {ns: meter.device_sample([device_link(drops if ns == "client" else 0)], ns, None)
+            for ns in ("client", "server")}
+
+
 class StreamTest(unittest.TestCase):
+    def test_device_observations_cover_common_streams_and_recovered_drops(self):
+        trial = meter.Trial(PAIR, None, {"client": 1, "server": 2}, None, 0, 0, tun_queue=500)
+        reads = [json.dumps([device_link(i)]) for i in (5, 3, 264, 3)]
+        sample = dict(bytes=125000, elapsed_ns=1000000000, mbps=1, observations=dict(sender=[], receiver=[]))
+        with patch.object(meter, "_check_owned") as owned, patch.object(meter, "_run", side_effect=reads), \
+                patch.object(meter.Pair, "measure", return_value=sample) as measure:
+            result = matrix.measure_tcp_throughput(trial, 1, 19000)
+        measure.assert_called_once_with("upload", 19000, 1, streams=4)
+        self.assertEqual(owned.call_count, 4)
+        report = result["observations"]["devices"]
+        self.assertTrue(result["ok"])
+        self.assertEqual(report["client"]["delta"]["tx"]["dropped"], 259)
+        self.assertEqual(report["client"]["delta"]["rx"]["dropped"], 0)
+        self.assertEqual(report["server"]["delta"]["tx"]["dropped"], 0)
+        self.assertEqual(report["server"]["effective_txqueuelen"], 500)
+
+    def test_device_rejects_incomplete_stats_or_wrong_queue(self):
+        for change in (dict(ifname="eth0"), dict(ifindex=True), dict(mtu=0), dict(qdisc=None),
+                       dict(txqlen=500.0), dict(txqlen=1000), dict(stats64=None), dict(stats64={"tx": {}})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                meter.device_sample([device_link() | change], "client", 500)
+        for value in (-1, True, 0.0):
+            with self.assertRaises(ValueError):
+                meter.device_sample([device_link(value)], "client", None)
+
+    def test_device_changes_fail_measurement_without_losing_stream_counts(self):
+        trial = meter.Trial(PAIR, None, {}, None, 0, 0)
+        for change in (dict(ifindex=4), dict(txqlen=1000), dict(qdisc="fq"), dict(mtu=1500), {}):
+            after = devices()
+            after["server"] = meter.device_sample([device_link() | change], "server", None)
+            before = devices()
+            before["server"] = meter.device_sample([device_link(1 if not change else 0)], "server", None)
+            obs = dict(sender=[{"bytes": 999}], receiver=[{"bytes": 999}])
+            with self.subTest(change=change), patch.object(trial, "device_snapshot", side_effect=[before, after]), \
+                    patch.object(meter.Pair, "measure", return_value={"observations": obs}):
+                with self.assertRaisesRegex(meter.TransferError, "device observation") as caught:
+                    trial.measure("upload", 19000, 1)
+                self.assertEqual(caught.exception.observations["sender"][0]["bytes"], 999)
+
+    def test_transfer_failure_retains_primary_error_and_device_evidence(self):
+        trial = meter.Trial(PAIR, None, {}, None, 0, 0)
+        for final in (devices(4), OSError("link missing")):
+            failure = meter.TransferError("original failure", [{"bytes": 123}], [])
+            with patch.object(trial, "device_snapshot", side_effect=[devices(), final]), \
+                    patch.object(meter.Pair, "measure", side_effect=failure):
+                with self.assertRaisesRegex(meter.TransferError, "original failure") as caught:
+                    trial.measure("download", 19000, 1)
+            obs = caught.exception.observations
+            self.assertEqual(obs["sender"][0]["bytes"], 123)
+            if isinstance(final, OSError):
+                self.assertEqual(obs["device_error"], "link missing")
+            else:
+                self.assertEqual(obs["devices"]["client"]["delta"]["tx"]["dropped"], 4)
+
     def test_queue_limit_validation_precedes_namespace_creation(self):
         with patch.object(meter, "_run") as run:
             for limit, loss, rates in ((999, 10, None), (1000.0, 10, None), (40000, 0, None),
@@ -65,9 +130,11 @@ class StreamTest(unittest.TestCase):
     def test_hub_queue_limit_skips_clean_cases(self):
         with patch.object(os, "geteuid", return_value=0), patch.object(Path, "is_file", return_value=True), \
                 redirect_stdout(StringIO()), patch.object(hub, "run_cell", return_value={"name": "mock", "ok": False}) as run, \
-                patch.object(sys, "argv", ["benchmark", "--queue-limit", "40000", "--filter", "l3-quic-v2-"]):
+                patch.object(sys, "argv", ["benchmark", "--queue-limit", "40000", "--tun-queue", "1000",
+                                            "--filter", "l3-quic-v2-"]):
             self.assertEqual(hub.main(), 1)
             self.assertEqual([c.kwargs["queue_limit"] for c in run.call_args_list], [None, 40000, 40000])
+            self.assertEqual([c.kwargs["tun_queue"] for c in run.call_args_list], [1000, 1000, 1000])
 
     def test_directional_loss_validated_before_creating_namespaces(self):
         self.assertEqual(meter.loss_pair(10, 35, 7), (10, 10))
@@ -160,7 +227,8 @@ class StreamTest(unittest.TestCase):
         trial = meter.Trial(PAIR, None, {}, None, 0, 35, egress=link)
         with patch.object(trial, "reset_loss") as reset, \
                 patch.object(trial, "snapshot", side_effect=[snapshot(1), snapshot(2)]) as read, \
-                patch.object(meter.Pair, "measure", return_value={"bytes": 1000}):
+                patch.object(trial, "device_snapshot", return_value=devices()), \
+                patch.object(meter.Pair, "measure", return_value={"bytes": 1000, "observations": {}}):
             sample = trial.measure("download", 1, 1)
         reset.assert_not_called()
         self.assertNotIn("netem_seeds", sample)
@@ -184,7 +252,9 @@ class StreamTest(unittest.TestCase):
         seeds = {"server": dict(interface="hveth-s", loss_percent=10, seed=7)}
         with patch.object(trial, "reset_loss", return_value=seeds) as reset, \
                 patch.object(trial, "snapshot", side_effect=[snapshot(n) for n in range(1, 5)]), \
-                patch.object(meter.Pair, "measure", side_effect=[{"bytes": 500_000_000}, {"bytes": 1_000_000_000}]):
+                patch.object(trial, "device_snapshot", return_value=devices()), \
+                patch.object(meter.Pair, "measure", side_effect=[
+                    {"bytes": 500_000_000, "observations": {}}, {"bytes": 1_000_000_000, "observations": {}}]):
             up = trial.measure("upload", 1, 1)
             down = trial.measure("download", 2, 1)
         self.assertEqual(reset.call_count, 2)
@@ -312,8 +382,9 @@ class StreamTest(unittest.TestCase):
                     [sent[0] | {"error": "TimeoutError"}, *sent[1:]]):
             with self.subTest(bad=bad), self.assertRaises(meter.TransferError) as caught:
                 meter.verify_streams(sent, bad, 4, 1)
-            with patch.object(meter.Pair, "measure", side_effect=caught.exception):
-                sample = matrix.measure_tcp_throughput(1, 19000)
+            trial = MagicMock()
+            trial.measure.side_effect = caught.exception
+            sample = matrix.measure_tcp_throughput(trial, 1, 19000)
             self.assertFalse(sample["ok"])
             self.assertEqual(sample["observations"]["receiver"], bad)
             self.assertNotIn("throughput_mbps", sample)

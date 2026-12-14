@@ -8007,3 +8007,184 @@ and 1,895 simulator tests plus two subtests. The UDP echo self-test
 emitted two existing unclosed-socket warnings. These changes affect
 offline reporting, tests and documentation only. The private diagnostic
 build is separate from the release binaries.
+
+#### TCP reader pause and benchmark device counters, 2026-12-14
+
+**FIX-07.** Reproduced the [earlier byte-position pattern](#sender-queue-changes-and-hub-reader-timing-2026-12-14)
+using the unmodified Linux release in private namespaces. A paused
+reader with a 500-packet queue produced the same *kind* of gap as the
+JP2 upload. The experiment shows a sufficient condition. The public
+trace still lacks simultaneous reader and device samples, so it does
+not establish the cause of the 259 public drops. The controller's
+public preflight remained terminal with zero attempts. No new WAN rate
+was measured in this checkpoint.
+
+**Local setup.** Used release daemon `08b6fb238e53`, CLI
+`dfc93d873c25`, a fresh Linux TUN at MTU 1400 per endpoint, Hub
+native QUIC with Swift FEC 1/4 and a 100 Mbps client budget. The
+outer veth had 140 ms netem delay per direction and no injected loss.
+Both inner TUNs used `fq_codel`. The server retained queue length
+500. Only the client's TUN length varied. A helper in the private
+outer namespace opened the TCP endpoint sockets in their respective
+owned namespaces. For the pause it stopped the client process before
+sending, waited for the stopped state and resumed it about 125 ms
+after starting the burst. This stops the whole client including its
+transport. The control left the process running. No public endpoint
+or existing host interface was used.
+
+Each measured TCP stream began with a 1,015,744-byte write, the
+number of unique bytes sent in the historical interval. At MSS 1,348
+this fits 753 full segments and a 700-byte tail. A further 107,840
+bytes followed at 150 ms. The receiver returned a SHA-256 digest of
+all 1,123,584 bytes. Collected TCP_INFO and TUN counters at roughly
+10 ms intervals and reconciled each terminal event with the full
+device counters. Timings use the same local monotonic clock from the
+first write through first delivery, completion of the initial burst
+or receipt of EOF. They exclude warmup. The burst timing cannot establish sustained
+throughput.
+
+**Kernel defaults.** Used normal TCP socket buffers and initial
+windows with the [paced write helper](../tools/hub_wan_pacing.py)
+to send 28,125,000 warmup bytes at 15 Mbps. After the receiver
+confirmed all warmup bytes, the application waited 2 ms before
+starting the measured exchange. Reversed the order on the second
+pass. The sender's smoothed RTT was about 282–284 ms at the start.
+In all eight trials the sender had 754 outstanding segments and
+zero unsent bytes at the 125 ms sample. Median times are in ms.
+
+| Reader | Queue | TX drops per run | First delivery | Burst complete | EOF |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Running | 500 | 0, 0 | 144.76 | 256.00 | 429.64 |
+| Running | 1,000 | 0, 0 | 148.84 | 256.99 | 434.79 |
+| Paused | 500 | 263, 261 | 278.84 | 1,199.91 | 1,200.13 |
+| Paused | 1,000 | 0, 0 | 275.35 | 381.34 | 475.81 |
+
+With the larger queue, median burst completion still took 124 ms
+longer during a pause than with a running reader. With the smaller
+queue the extra delay was 944 ms. The larger queue preserved the
+payload during this particular pause. The running-reader trials
+give no reason to expect an across-the-board speed increase.
+
+An additional four trials used the same warmup and a 350 ms wait.
+The sender's congestion window halved between the pre-write and
+125 ms observations. Only 412–528 segments were outstanding. In the
+paused 500-packet case 420 segments were outstanding and 449,584
+bytes remained unsent. None of the four trials recorded a drop.
+An application write alone cannot establish how much reached the
+TUN queue during a stall.
+
+**Controlled windows.** In a separate group, requested an initial
+1,072-segment congestion window on the private client route, an
+initial 1,500-segment receive window on the private server route
+and 2 MiB socket buffer requests. Checked actual TCP_INFO rather
+than assuming those requests guaranteed a full flight. After only
+one byte of warmup the advertised window limited the burst to
+49 outstanding segments. After 129,408 bytes of warmup three trials
+had 245 outstanding. Increasing warmup to 1,348,000 bytes produced
+the intended 754 in two preliminary trials and all twelve repeats.
+
+| Reader | Queue | TX drops per repeat | Median burst completion, ms |
+| --- | ---: | --- | ---: |
+| Running | 500 | 0, 0, 0 | 341.09 |
+| Running | 1,000 | 0, 0, 0 | 341.19 |
+| Paused | 500 | 257, 257, 260 | 1,228.80 |
+| Paused | 1,000 | 0, 0, 0 | 458.05 |
+
+**Accounting.** Across all 30 trials, six had drops, all with the
+reader paused and a 500-packet queue. Every drop had already appeared
+before resume. In each affected stream the TUN drop count, peak
+sampled lost-segment count and final retransmission count agreed.
+The acknowledged and received byte positions both stayed at the
+initial burst length minus the eventual retransmitted bytes for
+over 100 ms, after removing warmup offsets. All payload digests
+matched. No client admission refusals or failed device writes
+occurred. Twenty altered copies failed verification. These results
+keep local TUN loss, Hub refusal and outer network loss separate.
+
+**Shared benchmark evidence.** The [Common matrix](../tools/benchmark_protocol_matrix.py)
+now uses the [same trial and device observations](../tools/benchmark_stream.py)
+as the Hub and 100/10 Mbps single-stream labs. Both use the native
+matrix's [link and counter validation](../tools/common_native_observe.py).
+Snapshots surround the existing TCP workers. The timed send, byte
+validation, receiver clock and rate calculation are unchanged. The
+[Hub option](modules/multi-client-hub.md#inspecting-the-inner-device-queues)
+`--tun-queue` selects the inner device queue independently of the outer
+netem limit. Defaults remain unchanged.
+
+| Isolated lab | Passing cases | Measured transfers | Transfers with device drops | Inner TX drops |
+| --- | ---: | ---: | ---: | ---: |
+| Common four-stream TCP | 13/13 | 13 | 8 | 1,862 |
+| Hub single-stream TCP | 16/16 | 32 | 14 | 3,339 |
+| Hub with explicit inner and outer limits | 1/1 | 2 | 0 | 0 |
+| 100/10 Mbps Common and Hub | 2/2 | 4 | 0 | 0 |
+
+Rechecked 102 endpoint records across 51 measurements against raw
+stream counts, timing and before/after counters. All drops occurred
+on the payload sender's TX path. No RX drops or device errors appeared.
+The Common matrix used 1,000 packets, Hub inherited 500 on TUN and
+1,000 on TAP, and the 100/10 Mbps lab used 4,000. The override case
+verified 1,000 on TUN and 40,000 on each netem queue. The 100/10
+Mbps QUIC-like tests reached 72.42/6.32 Mbps down/up on Hub and
+71.82/7.24 on Common at 70 ms added RTT and 10% loss per direction.
+These are local lab observations. The matrices vary in topology,
+workload and impairment. Their drop counts cannot rank the modes.
+
+**Throughput remains open.** Against the earlier
+[attachment-count run](#standalone-hub-attachment-counts-2026-12-14)
+with the same release binaries, the median per-case changes were
+−29.1% for Common TUN, −31.8% for its in-process test, −9.4% for
+Hub download and −13.1% for Hub upload. Common and Hub ran together
+on separate CPU sets. Workspace checks overlapped part of the
+comparison. Background load was uncontrolled.
+
+Repeated one case per mode serially with tools from `0e549dd` (A)
+and the updated tools (B). Both used the same release executables.
+Ran ABBABAAB for Common then Hub, followed by BAABABBA for Hub then
+Common. Each adjacent pair has one A and one B. The table reports
+the median of `100 × (B/A − 1)` across pairs. Common used
+`mtu_1500_over_1300` with four streams. Hub used
+`l3-quic-v2-10pct-loss` at four seconds per direction with seed
+31248. These are isolated throughput tests without a WAN hop.
+
+| Measurement | First four pairs | Next four pairs | All eight pairs |
+| --- | ---: | ---: | ---: |
+| Common TUN | −15.8% | −3.0% | −6.5% |
+| Common in-process | −22.1% | +14.9% | −1.0% |
+| Hub download | −46.5% | −3.1% | −31.8% |
+| Hub upload | −24.8% | +4.6% | −4.0% |
+
+In both Common TUN and Hub download, seven of eight pairs were
+slower with B. Individual Hub download rates ranged from 162 to
+470 Mbps with A and 143 to 450 Mbps with B. Device reads occur
+outside the measured interval, but they
+change the spacing between setup and traffic. These data cannot
+separate that effect from host contention or scheduling. Retain
+this as a possible benchmark regression. Repeat on an idle host
+with fixed CPU placement and simultaneous scheduling observations
+before using the revised tools for performance thresholds.
+
+**Checks and local evidence.** Ran
+`python3 -B -m unittest tools.test_benchmark_stream tools.test_common_native_matrix`
+(83 passed) and `python3 tools/check.py` (exit 0, 3,332 Rust
+tests passed and six ignored, 793 Python unit tests including five
+skips, 1,895 simulator tests and two subtests passed). The UDP echo
+self-test emitted two unclosed-socket warnings. No namespaces
+remained. No runtime, protocol or shipping default was changed.
+These checks cover local Linux only.
+
+The private evidence directory contains the lab scripts, raw
+observations, per-case receipts, comparisons and test logs. The
+138-file manifest includes the two earlier comparison receipts.
+Its SHA-256 is
+`45d7692c14506da8ec12e8abb05d8998370d9c6aaa905354563456a7e251e69a`. Replay
+the checks from the repository root with
+
+```sh
+b=work/common-hub-migration-20261214/tcp-reader-queue
+sha256sum --quiet -c "$b/evidence.sha256"
+python3 -B "$b/verify.py"
+python3 -B "$b/negative.py"
+python3 -B "$b/matrix.py"
+python3 -B "$b/compare.py" common hub
+python3 -B "$b/orders.py"
+```

@@ -45,10 +45,14 @@ def _run(*args: str) -> str:
     return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE, timeout=30).stdout
 
 
-def _remove_owned(name: str, original: os.stat_result) -> None:
+def _check_owned(name: str, original: os.stat_result) -> None:
     path = Path("/run/netns") / name
     if not os.path.samestat(original, path.stat()):
         raise RuntimeError(f"namespace {name} was replaced during the benchmark")
+
+
+def _remove_owned(name: str, original: os.stat_result) -> None:
+    _check_owned(name, original)
     _run("ip", "netns", "delete", name)
 
 
@@ -129,7 +133,8 @@ class Pair:
                     egress[ns] = {"interface": dev, "loss_percent": loss}
                     if queue_limit is not None:
                         egress[ns]["limit_packets"] = queue_limit
-            trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms, egress=egress)
+            trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms, egress=egress,
+                          tun_queue=tun_queue)
             if seed is not None:
                 trial.reset_loss()
             yield trial
@@ -182,11 +187,12 @@ class Pair:
 class Trial:
     """Own the two daemons and record netem phase boundaries on the same pair."""
 
-    def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms, *, egress=None):
+    def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms, *, egress=None, tun_queue=None):
         self.pair, self.stack, self.owned = pair, stack, owned
         self.seed, self.delay_ms = seed, delay_ms
         self.download_loss, self.upload_loss = loss_pair(loss_pct, delay_ms, seed)
         self.egress = egress or {}
+        self.tun_queue = tun_queue
         self.children = []
 
     def start(self, namespace: str, args: list[str], log: Path, *, env=None) -> None:
@@ -241,19 +247,87 @@ class Trial:
         return {"processes": cpu["processes"], "clock_ticks_per_second": cpu["clock_ticks_per_second"],
                 "monotonic_ns": cpu["end_ns"], "egress": queues}
 
-    def measure(self, direction, port, duration):
-        if self.seed is None and not self.egress:
-            return self.pair.measure(direction, port, duration)
+    def device_snapshot(self):
+        """Read both owned inner devices outside the timed stream and netem observations."""
+        if __package__:
+            from .native_throughput_analysis import strict_json
+        else:
+            from native_throughput_analysis import strict_json
+        result = {}
+        for role, ns in (("client", self.pair.client), ("server", self.pair.server)):
+            _check_owned(ns, self.owned[ns])
+            raw = _run("ip", "-n", ns, "-j", "-s", "link", "show", "dev", "tun0")
+            result[role] = device_sample(strict_json(raw), ns, self.tun_queue)
+        return result
+
+    def finish_devices(self, devices, observations):
+        try:
+            observations["devices"] = device_deltas(devices, self.device_snapshot())
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            observations["device_error"] = str(error)[:512]
+
+    def measure(self, direction, port, duration, streams=1):
+        _validate(direction, duration, streams)
+        devices = self.device_snapshot()
         seeds = self.reset_loss() if self.seed is not None else {}
         egress = seeds or self.egress
-        before = self.snapshot(egress)
-        sample = self.pair.measure(direction, port, duration)
-        after = self.snapshot(egress)
-        sample.update(before=before, after=after, cpu_seconds_per_gb=cpu_cost(before, after, sample["bytes"]),
-                      netem_egress=netem_deltas(egress, before["egress"], after["egress"]))
+        if egress:
+            before = self.snapshot(egress)
+        try:
+            sample = self.pair.measure(direction, port, duration, streams=streams)
+        except TransferError as error:
+            # Preserve the meter failure even when the final link read fails too.
+            self.finish_devices(devices, error.observations)
+            raise
+        if egress:
+            after = self.snapshot(egress)
+            sample.update(before=before, after=after, cpu_seconds_per_gb=cpu_cost(before, after, sample["bytes"]),
+                          netem_egress=netem_deltas(egress, before["egress"], after["egress"]))
         if seeds:
             sample["netem_seeds"] = seeds
+        observations = sample["observations"]
+        self.finish_devices(devices, observations)
+        if "device_error" in observations:
+            raise TransferError("device observation failed: " + observations["device_error"],
+                                observations["sender"], observations["receiver"])
         return sample
+
+
+def device_sample(links, namespace, requested):
+    if __package__:
+        from . import common_native_observe as observe
+    else:
+        import common_native_observe as observe
+    link = observe.tun_link(links)
+    if (any(type(link.get(k)) is not int or link[k] <= 0 for k in ("ifindex", "mtu"))
+            or not isinstance(link.get("qdisc"), str) or not link["qdisc"]):
+        raise ValueError("invalid tun0 identity or configuration")
+    if requested is not None and link["txqlen"] != requested:
+        raise ValueError("unexpected tun0 transmit queue length")
+    config = dict(namespace=namespace, interface="tun0", ifindex=link["ifindex"], mtu=link["mtu"],
+                  qdisc=link["qdisc"], requested_txqueuelen=requested, effective_txqueuelen=link["txqlen"])
+    counters = {}
+    for side in ("tx", "rx"):
+        values = observe.device_counters(link, side)
+        counters[side] = {k: values[k] for k in observe.DEVICE_COUNTERS}
+    return config, counters
+
+
+def device_deltas(before, after):
+    """A TUN/TAP drop may be hidden by a successful inner TCP retransmission."""
+    result = {}
+    for role in ("client", "server"):
+        config, start = before[role]
+        final, end = after[role]
+        if config != final:
+            raise ValueError(f"{role} tun0 identity or configuration changed")
+        delta = {}
+        for side in ("tx", "rx"):
+            delta[side] = {k: end[side][k] - v for k, v in start[side].items()}
+            if min(delta[side].values()) < 0:
+                raise ValueError(f"{role} tun0 counter regressed")
+        result[role] = dict(config, before=start, after=end, delta=delta)
+    return result
 
 
 NETEM_COUNTERS = ("bytes", "packets", "drops", "overlimits", "requeues")
