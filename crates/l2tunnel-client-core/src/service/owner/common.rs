@@ -11,6 +11,38 @@ use l2tunnel::record_configuration::Configuration;
 use l2tunnel_runtime::secure_udp::transport;
 
 #[cfg(any(unix, windows))]
+use crate::secure_udp::live_tuning;
+
+// Finish polling authentication before constructing the runtime. Each carrier
+// hands its original, concrete I/O owner to the device or proxy exactly once.
+#[cfg(any(unix, windows))]
+pub(super) struct Authenticated<Parts> {
+    pub(super) effective: Arc<CommonProfile>,
+    pub(super) parts: Parts,
+    pub(super) contract: transport::CommonTransactionContract,
+}
+
+#[cfg(any(unix, windows))]
+type Authenticating<'a, Parts> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = io::Result<Authenticated<Parts>>> + Send + 'a>,
+>;
+
+// Each completed outer proof changes the Noise prologue. Recheck the
+// original deadline after waiting for the slot, then replace its quarantine
+// only on successful construction. Hold the guard through accept_initial.
+#[cfg(any(unix, windows))]
+fn fresh_admission<T>(
+    mut guard: tokio::sync::MutexGuard<'_, Option<T>>,
+    deadline: Instant,
+    create: impl FnOnce() -> Result<T, authentication::Error>,
+) -> io::Result<tokio::sync::MappedMutexGuard<'_, T>> {
+    check(deadline)?;
+    *guard = Some(create().map_err(authentication_error)?);
+    tokio::sync::MutexGuard::try_map(guard, Option::as_mut)
+        .map_err(|_| io::Error::other("missing outer-bound admission owner"))
+}
+
+#[cfg(any(unix, windows))]
 pub(super) mod carrier;
 #[cfg(any(unix, windows))]
 pub(super) mod maintained;
@@ -283,5 +315,52 @@ pub(super) async fn apply(
     Completed::Common {
         configuration,
         outcome,
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod admission_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_is_rechecked_after_waiting_for_the_proof_slot() {
+        let slot = Mutex::new(Some(1));
+        let held = slot.lock().await;
+        let interval = Duration::from_secs(1);
+        let deadline = Instant::now() + interval;
+        let acquire = async { fresh_admission(slot.lock().await, deadline, || Ok(2)) };
+        let release = async {
+            tokio::time::sleep(interval).await;
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(biased; acquire, release);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(*slot.lock().await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_replacement_owns_the_slot_through_accept() -> io::Result<()> {
+        let slot = Mutex::new(Some(1));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let failed = fresh_admission(slot.lock().await, deadline, || {
+            Err(authentication::Error::Deadline)
+        });
+        assert_eq!(
+            failed.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(*slot.lock().await, Some(1));
+        let mut current = fresh_admission(slot.lock().await, deadline, || Ok(2))?;
+        assert_eq!(*current, 2);
+        assert!(slot.try_lock().is_err());
+        *current = 3;
+        drop(current);
+        assert_eq!(*slot.lock().await, Some(3));
+        Ok(())
     }
 }

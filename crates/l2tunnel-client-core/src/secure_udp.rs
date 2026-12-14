@@ -436,13 +436,7 @@ async fn connect_effective_observed(
     proposal: Option<live_tuning::Proposal>,
     udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
 ) -> io::Result<Session> {
-    let tuning = match &proposal {
-        Some(proposal) => establish::Tuning::Propose {
-            proposal: &proposal.bytes,
-            context: proposal.root,
-        },
-        None => establish::Tuning::Off,
-    };
+    let tuning = live_tuning::client_tuning(proposal.as_ref());
     let established = establish::connect_tuned_with_obfs(
         socket, effective, identity, admission, deadline, entropy, observe, tuning, udp_obfs,
     )
@@ -583,15 +577,6 @@ impl Server {
             observe(observation);
         };
         let mut live_catalog = None;
-        let mut judge = |proposal: &[u8]| {
-            let profile = self
-                .common
-                .as_deref()
-                .ok_or(l2tunnel::live_tuning::Refusal::NotOffered)?;
-            let (catalog, root) = live_tuning::judge(profile, security::Role::Responder, proposal)?;
-            live_catalog = Some(catalog);
-            Ok(root)
-        };
         let established = establish::accept_tuned(
             socket,
             identity,
@@ -599,7 +584,10 @@ impl Server {
             deadline,
             entropy,
             &mut forward,
-            establish::Tuning::Judge(&mut judge),
+            establish::Tuning::Judge(&mut live_tuning::server_judge(
+                self.common.as_deref(),
+                &mut live_catalog,
+            )),
         )
         .await
         .map_err(runtime_error)?;

@@ -13,7 +13,7 @@ pub(in crate::service::owner) async fn common(
     raw: Arc<RawSettings>,
     opener: PacketOpener,
 ) -> io::Result<Active> {
-    let super::super::common::raw::Authenticated {
+    let super::super::common::Authenticated {
         effective,
         parts,
         contract,

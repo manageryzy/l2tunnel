@@ -9,7 +9,7 @@ pub(in crate::service::owner) async fn establish(
     plan: &Prepared,
     accepted: Accepted,
     deadline: Instant,
-    requested: Arc<crate::secure_udp::common_transaction_profile::Profile>,
+    requested: Arc<CommonProfile>,
     raw: Arc<RawSettings>,
     opener: PacketOpener,
 ) -> io::Result<Active> {
@@ -32,24 +32,15 @@ pub(in crate::service::owner) async fn establish(
     ready(shared, accepted, deadline, backend, runtime).await
 }
 
-// Separate authentication polling from runtime construction. Their large owned
-// setup/Engine scratch values must not occupy the same service poll stack.
-pub(in crate::service::owner) struct Authenticated {
-    pub(in crate::service::owner) effective:
-        Arc<crate::secure_udp::common_transaction_profile::Profile>,
-    pub(in crate::service::owner) parts: member::raw_carrier::RawInitialParts<PacketOwner>,
-    pub(in crate::service::owner) contract: transport::CommonTransactionContract,
-}
-
 pub(in crate::service::owner) fn authenticate<'a>(
     shared: &'a Arc<Shared>,
     plan: &'a Prepared,
     accepted: Accepted,
     deadline: Instant,
-    requested: Arc<crate::secure_udp::common_transaction_profile::Profile>,
+    requested: Arc<CommonProfile>,
     raw: Arc<RawSettings>,
     opener: PacketOpener,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Authenticated>> + Send + 'a>> {
+) -> Authenticating<'a, member::raw_carrier::RawInitialParts<PacketOwner>> {
     Box::pin(async move {
         let role = match &plan.data.endpoint {
             Endpoint::CommonRawClient { .. } => Role::Initiator,
@@ -117,68 +108,54 @@ pub(in crate::service::owner) fn authenticate<'a>(
         // remains immutable; all subsequent validation uses the effective profile.
         let effective = Arc::new(requested.bind_raw(outer.authenticated())?);
         let config = effective.establish_config(role)?;
-        // Live tuning (docs/modules/live-tuning.md): a client proposes its
-        // choices in Noise message 1; a server judges them against its limits.
-        let proposal = crate::secure_udp::live_tuning::proposal(&effective)?;
-        let mut live_catalog = proposal.as_ref().map(|proposal| proposal.catalog.clone());
-        let mut judge = |carried: &[u8]| {
-            let (catalog, root) = crate::secure_udp::live_tuning::judge(&effective, role, carried)?;
-            live_catalog = Some(catalog);
-            Ok(root)
-        };
         let mut entropy = authentication::RuntimeEntropy::new();
         let mut observe = |value| setup::runtime(shared, accepted.operation, value);
-        let established = match &plan.data.endpoint {
+        let (established, live_catalog) = match &plan.data.endpoint {
             Endpoint::CommonRawClient { inner, .. } => {
-                outer
+                let proposal = live_tuning::proposal(&effective)?;
+                let established = outer
                     .connect_initial(
                         config,
                         inner.noise().attempt(),
                         inner.admission(),
                         &mut entropy,
                         &mut observe,
-                        match &proposal {
-                            Some(proposal) => authentication::Tuning::Propose {
-                                proposal: &proposal.bytes,
-                                context: proposal.root,
-                            },
-                            None => authentication::Tuning::Off,
-                        },
+                        live_tuning::client_tuning(proposal.as_ref()),
                     )
-                    .await
+                    .await;
+                (established, proposal.map(|offer| offer.catalog))
             }
             Endpoint::CommonRawServer(server) => {
                 setup::stage(shared, accepted.operation, SetupStage::AdmissionOwner);
-                let mut admission = server.admission.lock().await;
-                check(deadline)?;
-                // A new actual TLS proof has a different Noise prologue. Retain its
-                // quarantine through this attempt; never reuse another proof's gate.
-                *admission = Some(
-                    authentication::raw_carrier::RawInitialServerAdmission::new(
-                        &outer,
-                        config,
-                        server.inner.noise().peers(role),
-                        server.inner.admission(),
-                        server.inner.cookie(),
-                        Instant::now(),
-                    )
-                    .map_err(authentication_error)?,
-                );
-                outer
+                let mut admission =
+                    fresh_admission(server.admission.lock().await, deadline, || {
+                        authentication::raw_carrier::RawInitialServerAdmission::new(
+                            &outer,
+                            config,
+                            server.inner.noise().peers(role),
+                            server.inner.admission(),
+                            server.inner.cookie(),
+                            Instant::now(),
+                        )
+                    })?;
+                let mut catalog = None;
+                let established = outer
                     .accept_initial(
                         server.inner.noise().attempt(),
-                        admission.as_mut().ok_or_else(|| {
-                            io::Error::other("missing outer-bound admission owner")
-                        })?,
+                        &mut admission,
                         &mut entropy,
                         &mut observe,
-                        authentication::Tuning::Judge(&mut judge),
+                        authentication::Tuning::Judge(&mut live_tuning::server_judge(
+                            Some(&effective),
+                            &mut catalog,
+                        )),
                     )
-                    .await
+                    .await;
+                (established, catalog)
             }
             _ => return Err(invalid("prepared inner endpoint/backend mismatch")),
-        }
-        .map_err(authentication_error)?;
+        };
+        let established = established.map_err(authentication_error)?;
         let settings = member_settings(
             &effective,
             established.binding(),

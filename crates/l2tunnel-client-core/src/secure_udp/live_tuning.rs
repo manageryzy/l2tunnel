@@ -5,6 +5,7 @@
 use super::common_transaction_profile::Profile;
 use l2tunnel::live_tuning::{self as tuning, Choices, Limits, Refusal, Repair};
 use l2tunnel::record_configuration::Catalog;
+use l2tunnel_runtime::secure_udp::establish::Tuning;
 use l2tunnel_security::Role;
 use std::collections::BTreeMap;
 use std::io;
@@ -200,21 +201,42 @@ pub(crate) fn proposal(profile: &Profile) -> io::Result<Option<Proposal>> {
     }))
 }
 
+/// Borrow the encoded choices only for Noise. The caller can then move
+/// the proposed catalog into the authenticated session.
+pub(crate) fn client_tuning(proposal: Option<&Proposal>) -> Tuning<'_> {
+    match proposal {
+        Some(proposal) => Tuning::Propose {
+            proposal: &proposal.bytes,
+            context: proposal.root,
+        },
+        None => Tuning::Off,
+    }
+}
+
+/// A responder starts without a live catalog. Only a proposal carried by
+/// the peer can populate it, after all policy and runtime checks succeed.
+pub(crate) fn server_judge<'a>(
+    profile: Option<&'a Profile>,
+    accepted: &'a mut Option<Catalog>,
+) -> impl FnMut(&[u8]) -> Result<[u8; 32], Refusal> + 'a {
+    move |bytes| {
+        let (catalog, root) = judge(profile.ok_or(Refusal::NotOffered)?, bytes)?;
+        *accepted = Some(catalog);
+        Ok(root)
+    }
+}
+
 /// The server's judgment of a carried proposal: the generated catalog and
 /// its root, or the exact refusal. The runtime contract is built for the
 /// generated catalog, so every entry is checked as the runtime will use it.
-pub(crate) fn judge(
-    profile: &Profile,
-    role: Role,
-    proposal: &[u8],
-) -> Result<(Catalog, [u8; 32]), Refusal> {
+fn judge(profile: &Profile, proposal: &[u8]) -> Result<(Catalog, [u8; 32]), Refusal> {
     let policy = profile.tuning();
     let choices = Choices::decode(proposal).map_err(|error| Refusal::from(&error))?;
     let catalog = tuning::extend(profile.plan_catalog(), &choices, &policy.limits)
         .map_err(|error| Refusal::from(&error))?;
     let contract = profile
         .with_live_catalog(catalog.clone())
-        .and_then(|tuned| tuned.runtime_contract(role))
+        .and_then(|tuned| tuned.runtime_contract(Role::Responder))
         .map_err(|_| Refusal::Configuration)?;
     let cap = policy
         .memory_cap

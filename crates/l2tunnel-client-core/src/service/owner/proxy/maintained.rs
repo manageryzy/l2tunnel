@@ -9,7 +9,7 @@ pub(in crate::service::owner) async fn common(
     profile: Arc<crate::secure_udp::common_transaction_profile::Profile>,
 ) -> io::Result<Active> {
     let requested = profile.clone();
-    let super::super::common::maintained::Authenticated {
+    let super::super::common::Authenticated {
         effective,
         parts,
         contract,

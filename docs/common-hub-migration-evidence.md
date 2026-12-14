@@ -3422,3 +3422,72 @@ qualification changed. Local evidence in
 `work/common-hub-migration-20261214/stream-intervals/` includes
 `red.log`, `check.log`, `historic.txt`, `verify.py`, `additional.py`,
 `queue-pairs/edits.diff`, input hashes and the individual receipts.
+
+#### Common authentication and admission, 2026-12-14
+
+**FIX-07, phase 4.** Plain UDP and the three outer-bound Common paths
+now use the same [client offer and server judgment](../crates/l2tunnel-client-core/src/secure_udp/live_tuning.rs).
+Only initiators derive a proposal. An outer-bound client moves the catalog
+after Noise instead of cloning it. A responder starts empty and records
+only a peer proposal that passes decoding, limits, runtime and memory
+checks. CLI parsing already excludes client choices on a server. This
+also prevents a locally supplied client policy from seeding an outer-bound
+responder's catalog when its peer sends no offer.
+
+The [Common owner](../crates/l2tunnel-client-core/src/service/owner/common.rs)
+shares one typed result with the device and proxy paths. After the owner
+locks its admission slot, the helper checks the original deadline and
+installs a fresh quarantine only if construction succeeds. The guard
+lives through acceptance. The individual carriers retain socket setup,
+proof binding, connect/accept calls, cancellation and device ordering.
+This removes three local result definitions and the redundant client
+catalog copies.
+A comparison of nonblank, trimmed code lines excluding line comments
+still finds a 33-line matching run across acceptance and member setup
+(previously 31). Keep the transport-specific calls visible. Common proxy
+frame initialization and observation remain separate cleanup candidates.
+
+**Checks.** From `4df7b48`, the original focused client-core selection
+passed 80 tests. The final patch alone in a clean archive passed 82
+(`cargo test --locked --offline --all-features -p l2tunnel-client-core --lib -- live_tuning secure_udp::transaction service::owner::common`).
+Coverage includes paused-time lock expiry, failed and successful
+replacement, guard lifetime, proposal bytes and root, absent policy and
+exact refusal reasons. Windows x64 GNU and Android ARM64 passed
+`cargo check --all-features -p l2tunnel-client-core` for the same
+production sources. No device runs.
+`python3 tools/check.py` passed 3,306 Rust tests
+(six ignored), 693 Python unit tests (five skipped) and 1,895 simulator
+tests plus two subtests.
+
+**Linux labs.** The local release build included the seven pre-existing
+runtime and Swift edits, preserved separately. The post-build source hash
+check flagged two test-only assertion edits for Clippy. The production
+bytes matched before the labs. `cargo build --release --offline --locked
+-p l2tunneld -p l2tunnelctl` produced daemon `387a91370225` and CLI
+`abd8bc8bab3e`. The isolated OpenGFW matrix (`tools/opengfw_lab.py
+--run-matrix`, six groups, `work/lm14z0` through `work/lm14z5`) matched
+all 288 previous outcomes. 229 survived and 59 were blocked, with no
+cell errors. All 36 observation-only cases survived.
+
+* `tools/benchmark_protocol_matrix.py` passed 13/13. Both the four-stream
+  TCP and tunnel-test rates exceeded the prior `stream-intervals` sample
+  in all cases. Shared-host measurements cannot establish a speedup.
+* `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+  passed 16/16. The three 70 ms, 10% loss downloads were lower than
+  the previous sample. Two alternating runs per binary
+  (new, old, old, new) showed overlapping download ranges in all three
+  cases. Legacy QUIC uploads were lower in both new runs (5.81 and
+  5.14 Mbit/s versus 7.05 and 7.20).
+* `tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248`
+  passed 16/17. Hub TAP QUIC upload reached 4.91 Mbit/s against the
+  5 Mbit/s floor. In two matched repeats (old, new, new, old) both
+  new uploads passed at 5.77 and 6.61 Mbit/s. One new download missed
+  at 43.93 Mbit/s and the other reached 64.83. Both previous-binary
+  repeats passed in both directions. The QUIC-like TAP controls passed
+  all four times. This small sample cannot establish the cause.
+
+No leaked namespaces. The first archived comparisons lacked process
+observation imports. The matched trials used verified copies of both
+helpers. Preserve the initial misses and keep performance qualification
+open. Receipts, patches, checksums and independent validation scripts are
+under `work/common-hub-migration-20261214/common-auth/`. No release cut.
