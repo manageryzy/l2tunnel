@@ -509,6 +509,35 @@ impl ClientConfig {
         Ok(self)
     }
 
+    /// Cap one endpoint's transport without mutating the authenticated profile.
+    pub(super) fn limit_udp_payload(&mut self, limit: u16) -> Result<Option<u16>, Error> {
+        let overhead = u16::try_from(self.wire_defense.wire_overhead_bytes())
+            .map_err(|_| Error::Configuration("invalid QUIC wire overhead"))?;
+        let mtu = limit.saturating_sub(overhead);
+        if mtu < 1200 {
+            return Err(Error::Configuration(
+                "route MTU too small for a 1200-byte QUIC payload",
+            ));
+        }
+        if limit >= self.profile.udp_payload_ceiling {
+            return Ok(None);
+        }
+        let mut transport = transport_tuned(
+            self.profile,
+            false,
+            self.tuning,
+            &self.disguise,
+            &self.wire_defense,
+        )?;
+        transport
+            .initial_mtu(mtu)
+            .min_mtu(mtu)
+            .mtu_discovery_config(None);
+        self.transport = Arc::new(transport);
+        self.inner.transport_config(Arc::clone(&self.transport));
+        Ok(Some(mtu))
+    }
+
     pub(super) fn connect_config(
         &self,
         verification_name: &str,

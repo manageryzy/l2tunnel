@@ -802,6 +802,58 @@ async fn cancelled_borrowed_accept_preserves_listener_reuse_and_endpoint_isolati
 }
 
 #[tokio::test]
+async fn hub_client_route_limit_bounds_both_directions_without_profile_change() -> TestResult {
+    let mut prof = profile();
+    prof.udp_payload_ceiling = 1350;
+    let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
+    let chain = [cert.cert.der().to_vec()];
+    let limits = EndpointLimits::default();
+    let tuning = TransportTuning::high_throughput_hub();
+    let ccfg = ClientConfig::from_der_roots(&chain, prof, limits)?.with_transport_tuning(tuning)?;
+    let scfg = ServerConfig::from_der(&chain, &cert.signing_key.serialize_der(), prof, limits)?
+        .with_transport_tuning(tuning)?;
+    let endpoint = |limit| {
+        ClientEndpoint::from_std_socket_with_udp_limit(
+            std::net::UdpSocket::bind("127.0.0.1:0")?,
+            &ccfg,
+            Some(limit),
+        )
+    };
+    assert!(matches!(endpoint(1199), Err(Error::Configuration(_))));
+    let server = ServerEndpoint::bind("127.0.0.1:0".parse()?, &scfg)?;
+    let key = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
+    let members = MemberAllowlist::new(&[key.public_key()])?;
+    let session = base(PacketLayer::Ip);
+    for limit in [1200, 1252, 1472] {
+        let client = endpoint(limit)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (a, b) = tokio::try_join!(
+                client.connect(server.local_addr()?, "quic.test", &key, session),
+                server.accept(&members, session),
+            )?;
+            let (_ac, at, ar) = a.into_parts();
+            let (_bc, bt, br) = b.into_parts();
+            for (tx, rx) in [(&at, &br), (&bt, &ar)] {
+                let max = tx.max_datagram_size().ok_or("missing QUIC datagrams")?;
+                let ceiling = usize::from(limit.min(prof.udp_payload_ceiling));
+                assert!((ceiling - 64..ceiling).contains(&max), "{max} for {limit}");
+                let payload = Bytes::from(vec![0x51; max]);
+                tx.send_raw_wait(payload.clone()).await?;
+                assert_eq!(rx.receive_raw().await?, payload);
+                assert!(
+                    tx.send_raw_wait(Bytes::from(vec![0; max + 1]))
+                        .await
+                        .is_err()
+                );
+            }
+            TestResult::Ok(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hub_high_throughput_tuning_bbr_raw_datagram_and_parallel_accept() -> TestResult {
     let cert = rcgen::generate_simple_self_signed(vec!["quic.test".into()])?;
     let der = cert.cert.der().to_vec();

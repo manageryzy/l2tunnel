@@ -365,6 +365,27 @@ On connect, `l2tunneld hub-connect` attaches its local TAP/TUN device and prints
 the verified read-only server assignment JSON (including `forced_vni`,
 `domain_id`, `vrf_id`, `assigned_ipv4/v6`, and `isolated`).
 
+### Linux Hub client QUIC route MTU
+
+For `quic`, the Linux client checks the IPv4 route MTU before
+connecting. With ordinary IPv4 and UDP headers and no extra framing,
+a 1,228-byte route leaves the [minimum 1,200 bytes for QUIC](https://www.rfc-editor.org/rfc/rfc9000.html#section-14).
+Smaller routes produce a local configuration error. Reducing the TUN
+MTU or the Hub path MTU cannot make an undersized outer route carry
+that packet. Use a suitable route or select a stream carrier such
+as TCP/TLS or HTTPS.
+
+On routes from 1,228 through 1,377 bytes the client limits its QUIC
+packets and advertises the smaller receive limit to the server.
+Extra outer framing consumes part of the UDP payload budget. The
+authenticated Hub profile and the configured device MTU stay unchanged.
+
+The lookup uses a separate socket. It skips protected sockets, native
+IPv6 and unavailable route information. These cases keep the existing
+defaults. The check cannot detect an unknown bottleneck farther along
+the path, a smaller reverse path or a later route change. It does
+not change the `quic-like` UDP carrier or Common mode.
+
 ### Linux Hub client TCP segment limit
 
 Leave `tcp_mss` unset for the normal kernel behavior. If a specific

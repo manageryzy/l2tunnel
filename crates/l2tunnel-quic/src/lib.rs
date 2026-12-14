@@ -141,17 +141,34 @@ impl ClientEndpoint {
         socket: std::net::UdpSocket,
         config: &ClientConfig,
     ) -> Result<Self, Error> {
+        Self::from_std_socket_with_udp_limit(socket, config, None)
+    }
+
+    /// Adopt a client socket with an optional route-specific UDP payload ceiling.
+    /// The limit excludes IP and UDP headers but includes any outer framing.
+    /// A smaller route limits both directions without changing the session digest.
+    pub fn from_std_socket_with_udp_limit(
+        socket: std::net::UdpSocket,
+        config: &ClientConfig,
+        udp_limit: Option<u16>,
+    ) -> Result<Self, Error> {
+        let mut config = config.clone();
+        let receive_limit = match udp_limit {
+            Some(limit) => config.limit_udp_payload(limit)?,
+            None => None,
+        };
         let (mut endpoint, owner) = owned_endpoint::from_std_socket(
             socket,
             None,
             config.limits,
             config.wire_defense.clone(),
+            receive_limit,
         )?;
         endpoint.set_default_client_config(config.inner.clone());
         Ok(Self {
             endpoint,
-            config: config.clone(),
             permits: Arc::new(Semaphore::new(config.limits.max_connections)),
+            config,
             owner,
         })
     }
@@ -377,6 +394,7 @@ impl ServerEndpoint {
             Some(config.inner.clone()),
             config.limits,
             config.wire_defense.clone(),
+            None,
         )?;
         Ok(Self {
             endpoint,

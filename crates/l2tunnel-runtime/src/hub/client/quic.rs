@@ -13,7 +13,16 @@ pub(super) async fn connect_hub_quic(
     tune_udp_socket_buffers(&std_sock, HUB_CLIENT_UDP_RCVBUF, HUB_CLIENT_UDP_SNDBUF);
     #[cfg(unix)]
     apply_protector(&setup.protector, &std_sock)?;
-    let endpoint = QuicClientEndpoint::from_std_socket(std_sock, &qcfg)
+    // The separate IPv4 route lookup cannot represent a protected socket's route.
+    #[cfg(target_os = "linux")]
+    let udp_limit = if setup.protector.is_none() {
+        observed_ipv4_route_mtu(remote).map(|mtu| mtu.saturating_sub(20 + 8))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let udp_limit = None;
+    let endpoint = QuicClientEndpoint::from_std_socket_with_udp_limit(std_sock, &qcfg, udp_limit)
         .map_err(|e| io::Error::other(format!("hub QUIC client bind: {e}")))?;
     let member = setup.member()?;
     let session_cfg = setup.session_config();

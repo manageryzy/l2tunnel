@@ -5459,3 +5459,138 @@ Local receipts are in
 `size-results.json`, `size2-results.json`, both skipped candidate
 receipts, `verify_*.py`, `pmlab3.log`, `router2.log`,
 `quicmtu*.jsonl`, `qos.jsonl`, `repeat-qos.jsonl` and `check.log`.
+
+#### Linux Hub QUIC route limits, 2026-12-14
+
+**FIX-07, Linux IPv4 client.** The [previous trials](#public-carrier-comparison-and-path-sizing-2026-12-14)
+found a QUIC handshake followed by a stalled download at a client IP
+MTU of 1228. Reproduced that timeout with the saved daemon
+`6fd1ece2d329` and CLI `7e09c952dd15`. The same binaries transferred
+data in both directions at 1377 and 1378. These samples do not locate
+an exact cutoff for every workload.
+
+The [Hub client](../crates/l2tunnel-runtime/src/hub/client/quic.rs)
+now reads the Linux IPv4 route MTU at startup using the existing route
+lookup. It deducts 28 bytes for IP and UDP. The
+[endpoint configuration](../crates/l2tunnel-quic/src/config.rs)
+accounts for outer framing, lowers the local Quinn packet size and
+[advertises the receive limit](../crates/l2tunnel-quic/src/owned_endpoint.rs)
+to the server. Hub admission can then use the smaller datagram capacity.
+The negotiated profile digest stays compatible. The local check
+rejects a route below the [QUIC minimum](https://www.rfc-editor.org/rfc/rfc9000.html#section-14).
+See [operator limits](modules/multi-client-hub.md#linux-hub-client-quic-route-mtu)
+for the lookup scope. Common and `quic-like` do not use this path.
+
+**Delivery at small MTUs.** Rebuilt `l2tunneld` (`be6be776bb0c`)
+and `l2tunnelctl` (`633d674eb7d4`) with
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+All 1,435 hashed build inputs were stable. Used temporary Linux network
+and mount namespaces, server link MTU 1500, no added loss or filtering,
+35 ms per direction, TUN and Hub path MTUs 1400, Swift FEC 1/4 and one
+TCP stream per direction for two seconds. The previous server was
+also tested with the new client. Rates below use receiver elapsed time
+and matched application bytes. An empty cell means no trial.
+
+| Client IP MTU | Both new, down / up Mbps | Previous server, down / up Mbps |
+| ---: | ---: | ---: |
+| 1200 | Rejected locally in 26 ms | |
+| 1227 | Rejected locally in 27 ms | |
+| 1228 | 82.24 / 80.66 | 81.76 / 57.29 |
+| 1280 | 77.52 / 76.45 | 59.88 / 76.39 |
+| 1350 | 38.28 / 61.64 | |
+| 1377 | 74.69 / 62.91 | 70.32 / 60.95 |
+| 1378 | 62.03 / 12.17 | |
+| 1500 | 86.59 / 65.01 | |
+
+The two rejections used a 25 ms polling interval. Both outer client
+interfaces transmitted zero packets. All six eligible links completed
+both directions. At 1378 the low upload did not reproduce in three
+alternating pairs. Old and new median uploads were 67.45 and 69.12
+Mbps. At 1350 three repeat downloads ranged from 65.76 to 96.52 Mbps.
+Another run at 1228 delivered 57.54 / 63.72 Mbps. These short samples
+establish delivery in the tested topologies. They cannot establish
+sustained capacity or public throughput at those MTUs.
+
+**Public paths.** The deployment controller verified the new hashes
+on each endpoint. On Hong Kong the route MTU was still 1200 and JP2
+reported 1500. The standard QUIC client returned
+`route MTU too small for a 1200-byte QUIC payload` in 7.52 ms measured
+from process launch. No session opened and no application data was
+sent. There is no Hong Kong QUIC rate. The earlier TCP/TLS and HTTPS
+measurements remain the applicable public results for that path.
+
+On VM3925 and JP2 the reported route MTU was 1500 for both transfers.
+The smaller packet limit did not apply. Repeated the one-stream
+standard Quinn QUIC test at 5 Mbps for 12 seconds per direction,
+Swift FEC 1/4 and both MTUs 1400. Upload delivered all 7,500,000
+bytes in 11.9944 receiver seconds (5.0023 Mbps). Download delivered
+all 7,500,000 bytes in 11.9940 seconds (5.0025 Mbps). Verified both
+authenticated receipts, sender and receiver bytes, receiver bins and
+elapsed rates. Both hosts reported zero TUN drops, sampled kernel
+socket drops and sampled inner TCP retransmissions. The earlier
+4.381 Mbps download and this full transfer illustrate variation
+across runs. The test was rate limited and shared the build host
+with isolated tests. It cannot attribute the difference to this
+change or identify a provider policy or filtering system.
+
+The controller confirmed identical before and after route, MTU and
+queue configuration digests, unchanged JP2 production process and
+activation, and removal of temporary processes, listeners, files and
+devices. Production remains unchanged.
+
+**Local verification.** The [authenticated endpoint test](../crates/l2tunnel-quic/src/tests.rs)
+checks rejection one byte below the minimum, the maximum datagram
+and one byte over in both directions at UDP budgets 1200, 1252 and
+1472. Ran `cargo test --locked --offline -p l2tunnel-quic --lib -- hub_`
+and `python3 tools/check.py`. Rust passed 3,327 tests with six ignored.
+Python ran 729 with five skips and two existing UDP echo socket
+warnings. The simulator passed 1,895 tests and two subtests.
+
+Ran `python3 tools/benchmark_protocol_matrix.py --output ...`
+and `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`.
+Common passed 13/13 and Hub passed 16/16. The standalone matrices
+had lower medians than the previous archived runs. Rechecked both
+releases on the same CPU sets in private namespaces. All 26 Common
+and 64 Hub trials completed. Across Common cases the median paired
+changes were +3.87% for the four-stream download and +1.94% for
+the TCP meter. Hub used two trials per version per case, reversing
+the version order between pairs. Median changes in per-case means
+were −0.13% down and −0.09% up.
+
+The medians hide differences. In twelve further Common trials the
+1500-over-1280 four-stream mean was 306.80 versus 331.78 Mbps
+on the old build. The TCP meter ran faster on the new build.
+The 4096-over-1300 FEC four-stream gap narrowed from 29% to 3%.
+Keep the earlier 1500-over-1280 issue open. Common uses no new
+route lookup.
+
+Repeated six lossy Hub cases with three more paired seeds (31249
+through 31251). All 36 trials completed. At 70 ms RTT and 10% loss,
+the first 25% drop in Swift QUIC upload did not recur across seeds.
+Median upload was 50.94 Mbps on the old version and 54.21 on the new.
+Median download was 41.76 and 45.70 respectively. Legacy QUIC
+download medians were 7.11 and 7.26. The separate QUIC-like UDP
+carrier had a lower download median of 48.43 versus 51.96 Mbps.
+The range within each version leaves individual lossy rates uncertain.
+These comparisons did not establish a consistent throughput regression
+from the new Linux startup check.
+Ran `sudo python3 tools/opengfw_lab.py --run-matrix ...` across
+nine private groups of four carriers and eight rulesets. In the
+first run four Common cases hit subprocess ping timeouts. Preserved
+that run and repeated the entire matrix, spacing group starts
+three seconds apart. All 288 verdicts matched the previous build.
+There were 229 successful transfers, 59 policy blocks and zero
+failed cases. All 36 observation cases passed. All 120 Hub
+snapshots contained the expected counters with zero worker queue
+overflow drops. These are isolated lab observations. No native
+platform qualification, remote CI or release qualification is claimed.
+
+Local receipts are in
+`work/common-hub-migration-20261214/quic-route/`. See
+`release/build.json`, `baseline.jsonl`, `quicmtu.jsonl`, `mixed.jsonl`,
+`repeat.jsonl`, `verify_mtu.py`, `hk-results.json`,
+`quic-rate-results.json`, `verify_public.py`, `check.log`,
+`common/receipt.json`, `hub.json`, `common-pair.txt`, `hub-pair.txt`,
+`recheck/`, `loss-extra/` and `gfw-second-report.txt`.
+OpenGFW receipts use `work/zqc14[0-8]/` and `work/zqd14[0-8]/`.
+The private namespaces and host namespace inventories ended empty.

@@ -244,7 +244,7 @@ pub(super) fn bind(
     wire_defense: QuicWireDefense,
 ) -> Result<(quinn::Endpoint, Owner), Error> {
     let socket = std::net::UdpSocket::bind(local)?;
-    from_std_socket(socket, server, limits, wire_defense)
+    from_std_socket(socket, server, limits, wire_defense, None)
 }
 
 /// Adopt an already-bound `std::net::UdpSocket` (e.g. after `VpnService.protect()`)
@@ -254,6 +254,7 @@ pub(super) fn from_std_socket(
     server: Option<quinn::ServerConfig>,
     limits: EndpointLimits,
     wire_defense: QuicWireDefense,
+    max_udp_payload: Option<u16>,
 ) -> Result<(quinn::Endpoint, Owner), Error> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Error::Configuration("QUIC requires Tokio runtime"))?;
@@ -276,6 +277,12 @@ pub(super) fn from_std_socket(
     };
     socket.set_nonblocking(true)?;
     let mut endpoint_cfg = quinn::EndpointConfig::default();
+    if let Some(limit) = max_udp_payload {
+        // Quinn advertises this bound to the peer before Hub record negotiation.
+        endpoint_cfg
+            .max_udp_payload_size(limit)
+            .map_err(|_| Error::Configuration("invalid QUIC receive ceiling"))?;
+    }
     if wire_defense.requires_fixed_quic_bit() {
         // RFC 9287 Fixed-Bit greasing randomly clears bit 6 (0x40) on 1-RTT Short Header
         // packets. Disable Fixed-Bit greasing whenever RFC 7983 demultiplexing or prelude
