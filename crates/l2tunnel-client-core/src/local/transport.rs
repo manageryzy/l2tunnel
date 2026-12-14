@@ -109,7 +109,7 @@ impl Server {
         F: FnMut(Incoming) -> Fut + Send,
         Fut: Future<Output = Outgoing> + Send + 'f,
     {
-        self.serve_frames(move |bytes| {
+        self.serve_frames(Framing::Local, move |bytes| {
             let incoming = decode_request(bytes)?;
             let limit = match &incoming {
                 Incoming::Legacy(request) => response_limit(request.version),
@@ -155,7 +155,7 @@ impl Server {
             version: u16,
             action: serde_json::Value,
         }
-        self.serve_frames(move |bytes| {
+        self.serve_frames(Framing::Local, move |bytes| {
             let Envelope { version, action } = serde_json::from_slice(bytes).ok()?;
             if version != OPERATIONS_VERSION || !action.is_object() {
                 return None;
@@ -173,7 +173,44 @@ impl Server {
         .await
     }
 
-    async fn serve_frames<'f, F, Fut, T>(&'f self, mut dispatch: F) -> io::Result<()>
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_hub(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            listener: Listener::bind_hub(path)?,
+        })
+    }
+
+    /// Legacy Hub commands share connection admission and deadlines with
+    /// the service, while keeping their own single-line wire format.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn serve_hub_lines<'f, F, Fut>(&'f self, mut handler: F) -> io::Result<()>
+    where
+        F: FnMut(serde_json::Value) -> Fut + Send,
+        Fut: Future<Output = serde_json::Value> + Send + 'f,
+    {
+        self.serve_frames(Framing::HubLine, move |bytes| {
+            let reply = serde_json::from_slice(bytes).map(&mut handler);
+            Some(Dispatch {
+                limit: crate::hub_config::HUB_REPLY_LIMIT,
+                cancel_on_eof: false,
+                reply: async move {
+                    ControlFlow::Continue(match reply {
+                        Ok(future) => future.await,
+                        Err(error) => {
+                            serde_json::json!({"ok":false, "error":format!("bad JSON: {error}")})
+                        }
+                    })
+                },
+            })
+        })
+        .await
+    }
+
+    async fn serve_frames<'f, F, Fut, T>(
+        &'f self,
+        framing: Framing,
+        mut dispatch: F,
+    ) -> io::Result<()>
     where
         F: FnMut(&[u8]) -> Option<Dispatch<Fut>> + Send,
         Fut: Future<Output = ControlFlow<T, T>> + Send + 'f,
@@ -220,13 +257,11 @@ impl Server {
                         continue;
                     }
                     tasks.push(Box::pin(async move {
-                        let frame = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            read_frame(&mut stream, REQUEST_LIMIT),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                        let frame =
+                            tokio::time::timeout(Duration::from_secs(5), framing.read(&mut stream))
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
                         Step::Read {
                             stream,
                             frame,
@@ -280,7 +315,7 @@ impl Server {
                         };
                         let reply = tokio::time::timeout(
                             Duration::from_secs(5),
-                            write_json(&mut stream, &reply, limit),
+                            framing.write(&mut stream, &reply, limit),
                         )
                         .await;
                         Step::Done {
@@ -315,6 +350,61 @@ impl Server {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum Framing {
+    Local,
+    #[cfg(target_os = "linux")]
+    HubLine,
+}
+impl Framing {
+    async fn read(self, stream: &mut ServerStream) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Local => read_frame(stream, REQUEST_LIMIT).await,
+            #[cfg(target_os = "linux")]
+            Self::HubLine => {
+                use crate::hub_config::HUB_REQUEST_LIMIT;
+                use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+                let mut line = Vec::new();
+                let mut reader = BufReader::new(stream.take((HUB_REQUEST_LIMIT + 1) as u64));
+                if reader.read_until(b'\n', &mut line).await? == 0 {
+                    return Err(invalid("empty hub request"));
+                }
+                // Keep accepting a final unterminated line on a half-close.
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                if line.len() > HUB_REQUEST_LIMIT {
+                    return Err(invalid("hub request exceeds bound"));
+                }
+                Ok(line)
+            }
+        }
+    }
+
+    async fn write<T: serde::Serialize>(
+        self,
+        stream: &mut ServerStream,
+        value: &T,
+        limit: usize,
+    ) -> io::Result<()> {
+        match self {
+            Self::Local => write_json(stream, value, limit).await,
+            #[cfg(target_os = "linux")]
+            Self::HubLine => {
+                use tokio::io::AsyncWriteExt;
+                let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+                if bytes.len() > limit {
+                    return Err(invalid("hub reply exceeds bound"));
+                }
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await?;
+                stream.flush().await
+            }
+        }
+    }
+}
+
 /// Connections served at once by one [`Server`].
 pub const CONCURRENT_CONNECTIONS: usize = 8;
 struct Dispatch<Fut> {

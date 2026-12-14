@@ -312,3 +312,83 @@ async fn simultaneous_local_clients_are_all_served_within_concurrency_bound() ->
     drop(run);
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hub_control_owns_only_the_bound_socket() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = Directory::new()?;
+    let path = directory.socket();
+    std::fs::write(&path, b"keep")?;
+    assert!(Server::bind_hub(&path).is_err());
+    assert_eq!(std::fs::read(&path)?, b"keep");
+    std::fs::remove_file(&path)?;
+    // Standalone Hub permits /run-style parents without weakening local v5.
+    std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755))?;
+    assert!(Server::bind(&path).is_err());
+    let first = Server::bind_hub(&path)?;
+    assert_eq!(
+        std::fs::metadata(&path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(Server::bind_hub(&path).is_err());
+    std::fs::remove_file(&path)?;
+    let second = Server::bind_hub(&path)?;
+    drop(first);
+    assert!(path.exists());
+    drop(second);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hub_control_limits_lines_and_cancels_partial_readers() -> io::Result<()> {
+    use crate::hub_config::HUB_REQUEST_LIMIT;
+    let directory = Directory::new()?;
+    let path = directory.socket();
+    let server = Server::bind_hub(&path)?;
+    let mut partial = UnixStream::connect(&path).await?;
+    partial.write_all(b"{").await?;
+    let exchange = |line: Vec<u8>| {
+        let path = &path;
+        async move {
+            let mut client = UnixStream::connect(path).await?;
+            client.write_all(&line).await?;
+            client.shutdown().await?;
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await?;
+            Ok::<_, io::Error>(reply)
+        }
+    };
+    let check = async {
+        assert_eq!(
+            exchange(b"{\"cmd\":\"status\"}\n".to_vec()).await?,
+            b"{\"cmd\":\"status\"}\n"
+        );
+        let bad = exchange(b"bad\n".to_vec()).await?;
+        let error: serde_json::Value = serde_json::from_slice(&bad)?;
+        assert_eq!(error["ok"], false);
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("bad JSON:"))
+        );
+        let mut line = vec![b' '; HUB_REQUEST_LIMIT + 1];
+        line[0] = b'1';
+        // A valid JSON prefix must never dispatch on truncation.
+        assert!(exchange(line.clone()).await?.is_empty());
+        line[HUB_REQUEST_LIMIT] = b'\n';
+        assert_eq!(exchange(line).await?, b"1\n");
+        assert_eq!(exchange(b"true".to_vec()).await?, b"true\n");
+        Ok::<_, io::Error>(())
+    };
+    tokio::select! {
+        result = server.serve_hub_lines(std::future::ready) => return result.and(Err(io::Error::other("listener stopped"))),
+        result = check => result?,
+    }
+    drop(server);
+    assert!(!path.exists());
+    assert_eq!(partial.read(&mut [0; 1]).await?, 0);
+    Ok(())
+}

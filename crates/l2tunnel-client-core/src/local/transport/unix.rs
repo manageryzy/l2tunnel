@@ -50,6 +50,37 @@ impl Listener {
                 "local API parent must be an owned private directory",
             ));
         }
+        Self::bind_path(path, owner_uid, euid)
+    }
+
+    /// Standalone Hub also permits e.g. /run/l2tunnel-hub.sock. Never
+    /// unlink an occupied path or change the parent directory's permissions.
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_hub(path: &Path) -> io::Result<Self> {
+        let euid = rustix::process::geteuid().as_raw();
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        let metadata = std::fs::metadata(parent)?;
+        let mode = metadata.permissions().mode();
+        if (metadata.uid() != euid && metadata.uid() != 0)
+            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "hub control directory requires a trusted owner and protected entries",
+            ));
+        }
+        Self::bind_path(path, euid, euid)
+    }
+
+    fn bind_path(path: &Path, owner_uid: u32, euid: u32) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let metadata = std::fs::symlink_metadata(path)?;
         let server = Self {

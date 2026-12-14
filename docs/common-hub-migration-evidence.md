@@ -2353,3 +2353,44 @@ See `vtep-before.log`, `vtep-after.log`, `attachment-final.log` and
 `standalone-vtep.log` under `work/common-hub-migration-20261214/`.
 The full check, release and isolated lab attempts covered these changes
 together with the standalone Hub control changes.
+
+#### Standalone Hub control, 2026-12-14
+
+Phases 3 and 4, FIX-07. The [Linux standalone runner](../crates/l2tunnel-client-core/src/hub_config/serve.rs)
+now uses the [local transport](../crates/l2tunnel-client-core/src/local/transport.rs)
+for UID checks, connection limits, deadlines and socket ownership. The
+legacy single-line JSON commands keep distinct framing. One dispatch path
+handles snapshots, peer IDs and command errors. SIGINT, SIGTERM, output
+failure and listener errors all reach the server shutdown path. See the
+[upgrade and socket rules](modules/multi-client-hub.md#standalone-linux-hub-control).
+
+Before the change, SIGINT and SIGTERM left socket files. With the release
+build each returned exit code zero with a partial reader connected. The
+socket disappeared and the same UDP port could be rebound. The
+[process test](../tools/test_profile_daemon.py) also passed without a
+control socket. On loopback a second listener failed without displacing the
+first. Startup with an occupied UDP port left no socket. Eight partial
+clients filled the listener, the ninth connection closed immediately and
+all slots became usable after five seconds. Tests cover occupied files,
+replacement sockets, malformed JSON, EOF and both sides of the request
+size limit. The local v5 parent-directory policy remains unchanged.
+
+Local logs under `work/common-hub-migration-20261214/` include
+`standalone-before.log`, `standalone-after.log`, `quota-release.log`,
+`standalone-release-test.log` and `check-standalone.log`. A temporary
+build read different revisions of the new VXLAN helper and its caller
+during editing. The rebuilt pair passed (`standalone-process2.log`).
+
+Offline Windows GNU GUI and Android ARM64 compiler checks passed.
+`python3 tools/check.py` passed formatting, Clippy, documentation,
+the external Common CLI probe, 3,301 Rust tests (six ignored), 654 Python
+tests (five skipped) and 1,895 simulator tests plus two subtests. Rust ran
+serially at opt-level 1 with debug assertions and overflow checks. These
+checks included the seven existing workspace patches.
+
+`cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+and both hash checks passed. The isolated OpenGFW matrix (lm14s1) and
+speed regression each exited 1. Sudo refused elevation with NoNewPrivs
+set. Zero cells ran and both namespace inventories were empty. See
+`release-standalone.log` and `labs-standalone.log`. Classifier behavior,
+throughput and native device qualification remain open.

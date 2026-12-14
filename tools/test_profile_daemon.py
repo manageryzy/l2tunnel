@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import socket
 import subprocess
 import tempfile
@@ -26,6 +28,43 @@ def binaries() -> Path:
         subprocess.run(['cargo', 'build', '--quiet', '--locked', '-p', 'l2tunneld', '-p', 'l2tunnelctl'],
                        cwd=ROOT, check=True)
     return target
+
+
+class StandaloneHubTest(unittest.TestCase):
+    def test_signals_release_listener_and_partial_control_client(self):
+        target = binaries()
+        with tempfile.TemporaryDirectory(prefix='l2thub-', dir='/tmp') as tmp:
+            path = Path(tmp) / 'hub.sock'
+            subprocess.run([target / 'l2tunnelctl', 'hub', 'init', '--mode', 'l3-per-peer-tun',
+                            '--output', tmp, '--udp-bind', '127.0.0.1:0', '--json'],
+                           check=True, capture_output=True, timeout=10)
+            args = [target / 'l2tunneld', 'hub-serve', '--config', Path(tmp) / 'hub-server.json']
+            for sig, control in ((signal.SIGTERM, True), (signal.SIGINT, True), (signal.SIGTERM, False)):
+                with self.subTest(sig=sig, control=control):
+                    options = ['--control-socket', path] if control else []
+                    with subprocess.Popen(args + options, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as server, socket.socket(socket.AF_UNIX) as stalled:
+                        try:
+                            self.assertTrue(select.select([server.stdout], [], [], 10)[0], 'missing hub_ready')
+                            event = json.loads(server.stdout.readline())
+                            self.assertEqual(event['event'], 'hub_ready')
+                            if control:
+                                stalled.settimeout(5)
+                                stalled.connect(str(path))
+                                stalled.sendall(b'{"cmd":')
+                                status = subprocess.run([target / 'l2tunnelctl', 'hub', 'status',
+                                                         *options, '--json'], capture_output=True,
+                                                        check=True, timeout=10)
+                                self.assertTrue(json.loads(status.stdout)['ok'])
+                            server.send_signal(sig)
+                            self.assertEqual(server.wait(timeout=5), 0)
+                            self.assertFalse(path.exists())
+                            host, port = event['udp_addr'].rsplit(':', 1)
+                            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                                probe.bind((host, int(port)))
+                        finally:
+                            if server.poll() is None:
+                                server.kill()
 
 
 class ProfileDaemonTest(unittest.TestCase):

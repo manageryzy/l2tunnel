@@ -50,6 +50,9 @@ tokio-rustls = { version = "=0.26.5", default-features = false, features = ["rin
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 l2tunnel-platform-linux = { path = "../l2tunnel-platform-linux" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "=1.53.1", features = ["signal"] }
+
 [target.'cfg(windows)'.dependencies]
 l2tunnel-platform-windows = { path = "../l2tunnel-platform-windows" }
 # UAC prompt for the elevated service start (local::elevate); the crate owns

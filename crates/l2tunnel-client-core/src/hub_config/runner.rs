@@ -16,26 +16,32 @@ pub fn hub_control_request(
     socket_path: &Path,
     request: &serde_json::Value,
 ) -> io::Result<serde_json::Value> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
 
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
-    line.push('\n');
-    stream.write_all(line.as_bytes())?;
+    let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+    if line.len() > super::HUB_REQUEST_LIMIT {
+        return Err(invalid("hub control request exceeds bound"));
+    }
+    line.push(b'\n');
+    stream.write_all(&line)?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut reply = String::new();
-    let n = reader.read_line(&mut reply)?;
+    let mut reader = BufReader::new(stream.take((super::HUB_REPLY_LIMIT + 1) as u64));
+    let mut reply = Vec::new();
+    let n = reader.read_until(b'\n', &mut reply)?;
+    if reply.strip_suffix(b"\n").unwrap_or(&reply).len() > super::HUB_REPLY_LIMIT {
+        return Err(invalid("hub control reply exceeds bound"));
+    }
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "hub control socket closed without reply",
         ));
     }
-    serde_json::from_str(&reply).map_err(|e| invalid(format!("invalid hub control reply: {e}")))
+    serde_json::from_slice(&reply).map_err(|e| invalid(format!("invalid hub control reply: {e}")))
 }
 
 /// Reap both lanes and preserve the cause observed before requesting shutdown.

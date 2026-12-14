@@ -277,6 +277,25 @@ To attach a new dedicated device, provision it in the server file and
 restart the listener. Live additions that supply `per_peer_device` are
 rejected before membership changes.
 
+### Standalone Linux Hub control
+
+`l2tunneld hub-serve --control-socket PATH` accepts one JSON command per
+connection. It uses newline framing and the server's effective UID. The
+shared local transport permits eight concurrent connections and gives each
+read and write five seconds. The JSON payload limits are 2 MiB per request
+and 32 MiB per reply. An oversized frame closes that connection. The
+daemon's versioned local API retains its own framing and limits.
+
+Use a directory owned by the server UID or root. Group or world writable
+directories must have the sticky bit. New directories use mode `0700`, and
+the socket uses `0600`. Startup refuses an occupied path. If a previous
+version or a forced stop left a socket, verify its owner and that the
+listener has stopped before removing it, or choose a fresh path.
+
+SIGINT and SIGTERM close pending control connections, remove the socket
+if it still belongs to this listener, and shut down the Hub. Both signals
+also stop a Hub started without a control socket.
+
 ### Hub Share URIs (`l2tunnel://v1/hub-connect?...`)
 
 Multi-client hub clients use a dedicated `l2tunnel://v1/hub-connect?...` prefix

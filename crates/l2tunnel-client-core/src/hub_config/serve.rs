@@ -1,194 +1,26 @@
 //! Linux server and local administration socket.
 use super::diagnostics::snapshot_to_json;
+use super::invalid;
 use super::schema::{HubPeerFileConfig, HubServerFileConfig};
+use super::server::PeerPolicy;
+use crate::local::Server;
 use l2tunnel_hub::HubPeerId;
 use l2tunnel_runtime::hub::HubServer;
 use l2tunnel_vxlan::vtep::DomainId;
-use std::fs;
+use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
+use tokio::signal::unix::{SignalKind, signal};
 
 /// Run a live multi-client hub server from `config_path` (Linux), with optional Unix control socket.
 pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
-
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let file_cfg = HubServerFileConfig::read_file(config_path)?;
     let (server_cfg, fabric, policy) = file_cfg.build_with_policy(base_dir)?;
-    let policy = std::sync::Arc::new(policy);
-    let server = std::sync::Arc::new(HubServer::start(server_cfg, fabric).await?);
-
-    let ctrl_task = if let Some(sock_path) = control_socket {
-        if let Some(parent) = sock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let _ = fs::remove_file(sock_path);
-        let listener = UnixListener::bind(sock_path)?;
-        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
-        let srv = std::sync::Arc::clone(&server);
-        Some(tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let srv = std::sync::Arc::clone(&srv);
-                let policy = std::sync::Arc::clone(&policy);
-                tokio::spawn(async move {
-                    let (r, mut w) = tokio::io::split(stream);
-                    let mut reader = BufReader::new(r);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let resp = match serde_json::from_str::<serde_json::Value>(line.trim()) {
-                        Ok(val) => match val.get("cmd").and_then(|c| c.as_str()) {
-                            Some("status") => match srv.snapshot().await {
-                                Ok(snap) => snapshot_to_json(&snap),
-                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                            },
-                            Some("peers") => match srv.snapshot().await {
-                                Ok(snap) => {
-                                    let full = snapshot_to_json(&snap);
-                                    serde_json::json!({
-                                        "ok": true,
-                                        "active_sessions": full["active_sessions"],
-                                        "peer_bindings": full["peer_bindings"],
-                                        "peer_metrics": full["peer_metrics"],
-                                    })
-                                }
-                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                            },
-                            Some("fdb") => match srv.snapshot().await {
-                                Ok(snap) => {
-                                    let full = snapshot_to_json(&snap);
-                                    serde_json::json!({
-                                        "ok": true,
-                                        "fdb": full["fdb"],
-                                    })
-                                }
-                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                            },
-                            Some("kick") => match val
-                                .get("peer_id")
-                                .and_then(|v| v.as_u64())
-                                .and_then(|v| u32::try_from(v).ok())
-                            {
-                                Some(pid) => match srv.kick_peer(HubPeerId(pid)).await {
-                                    Ok(removed) => serde_json::json!({
-                                        "ok": true,
-                                        "peer_id": pid,
-                                        "removed": removed,
-                                    }),
-                                    Err(e) => {
-                                        serde_json::json!({"ok": false, "error": e.to_string()})
-                                    }
-                                },
-                                None => {
-                                    serde_json::json!({"ok": false, "error": "missing peer_id"})
-                                }
-                            },
-                            Some("add_peer") => match val.get("peer").cloned() {
-                                Some(peer_val) => {
-                                    match serde_json::from_value::<HubPeerFileConfig>(peer_val) {
-                                        Ok(peer_cfg) => match policy.prepare_live(&peer_cfg) {
-                                            Ok((rec, psk)) => {
-                                                let pid = rec.id.0;
-                                                match srv.add_peer_live(rec, psk).await {
-                                                    Ok(()) => serde_json::json!({
-                                                        "ok": true,
-                                                        "peer_id": pid,
-                                                        "name": peer_cfg.name,
-                                                    }),
-                                                    Err(e) => serde_json::json!({
-                                                        "ok": false,
-                                                        "error": e.to_string(),
-                                                    }),
-                                                }
-                                            }
-                                            Err(e) => serde_json::json!({
-                                                "ok": false,
-                                                "error": e.to_string(),
-                                            }),
-                                        },
-                                        Err(e) => serde_json::json!({
-                                            "ok": false,
-                                            "error": format!("invalid peer object: {e}"),
-                                        }),
-                                    }
-                                }
-                                None => serde_json::json!({
-                                    "ok": false,
-                                    "error": "add_peer requires peer object",
-                                }),
-                            },
-                            Some("revoke_peer") => match val
-                                .get("peer_id")
-                                .and_then(|v| v.as_u64())
-                                .and_then(|v| u32::try_from(v).ok())
-                            {
-                                Some(pid) => match srv.revoke_peer_live(HubPeerId(pid)).await {
-                                    Ok(removed) => serde_json::json!({
-                                        "ok": true,
-                                        "peer_id": pid,
-                                        "removed": removed,
-                                    }),
-                                    Err(e) => {
-                                        serde_json::json!({"ok": false, "error": e.to_string()})
-                                    }
-                                },
-                                None => {
-                                    serde_json::json!({"ok": false, "error": "missing peer_id"})
-                                }
-                            },
-                            Some("unquarantine") => {
-                                let domain_id = val
-                                    .get("domain_id")
-                                    .and_then(|v| v.as_u64())
-                                    .and_then(|v| u32::try_from(v).ok());
-                                let peer_id = val
-                                    .get("peer_id")
-                                    .and_then(|v| v.as_u64())
-                                    .and_then(|v| u32::try_from(v).ok());
-                                match (domain_id, peer_id) {
-                                    (Some(did), Some(pid)) => {
-                                        match srv
-                                            .unquarantine_port(DomainId(did), HubPeerId(pid))
-                                            .await
-                                        {
-                                            Ok(cleared) => serde_json::json!({
-                                                "ok": true,
-                                                "domain_id": did,
-                                                "peer_id": pid,
-                                                "cleared": cleared,
-                                            }),
-                                            Err(e) => {
-                                                serde_json::json!({"ok": false, "error": e.to_string()})
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        serde_json::json!({"ok": false, "error": "unquarantine requires domain_id and peer_id"})
-                                    }
-                                }
-                            }
-                            _ => serde_json::json!({"ok": false, "error": "unknown hub command"}),
-                        },
-                        Err(e) => {
-                            serde_json::json!({"ok": false, "error": format!("bad JSON: {e}")})
-                        }
-                    };
-                    if let Ok(mut encoded) = serde_json::to_string(&resp) {
-                        encoded.push('\n');
-                        let _ = w.write_all(encoded.as_bytes()).await;
-                        let _ = w.flush().await;
-                    }
-                });
-            }
-        }))
-    } else {
-        None
-    };
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let admin = control_socket.map(Server::bind_hub).transpose()?;
+    let server = HubServer::start(server_cfg, fabric).await?;
 
     let ready = serde_json::json!({
         "event": "hub_ready",
@@ -201,11 +33,90 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
         "control_socket": control_socket.map(|p| p.display().to_string()),
         "configured_peers": file_cfg.peers.len(),
     });
-    println!("{ready}");
-    let _ = io::stdout().flush();
-    std::future::pending::<()>().await;
-    if let Some(t) = ctrl_task {
-        t.abort();
+    let result = async {
+        writeln!(io::stdout(), "{ready}")?;
+        io::stdout().flush()?;
+        let stop = async {
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = terminate.recv() => (),
+            }
+        };
+        if let Some(socket) = &admin {
+            tokio::select! {
+                biased;
+                () = stop => Ok(()),
+                result = socket.serve_hub_lines(|request| async {
+                    dispatch(&server, &policy, request).await.unwrap_or_else(|error|
+                        json!({"ok": false, "error": error.to_string()}))
+                }) => result,
+            }
+        } else {
+            stop.await;
+            Ok(())
+        }
     }
-    Ok(())
+    .await;
+    // Stop accepting and drop all pending requests before joining the Hub.
+    drop(admin);
+    server.shutdown().await;
+    result
+}
+
+async fn dispatch(
+    server: &HubServer,
+    policy: &PeerPolicy,
+    mut request: Value,
+) -> io::Result<Value> {
+    let id = |name: &str| {
+        request
+            .get(name)?
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    match request.get("cmd").and_then(Value::as_str) {
+        Some(cmd @ ("status" | "peers" | "fdb")) => {
+            let mut snapshot = snapshot_to_json(&server.snapshot().await?);
+            Ok(match cmd {
+                "peers" => json!({
+                    "ok": true,
+                    "active_sessions": snapshot["active_sessions"].take(),
+                    "peer_bindings": snapshot["peer_bindings"].take(),
+                    "peer_metrics": snapshot["peer_metrics"].take(),
+                }),
+                "fdb" => json!({"ok":true, "fdb":snapshot["fdb"].take()}),
+                _ => snapshot,
+            })
+        }
+        Some(cmd @ ("kick" | "revoke_peer")) => {
+            let pid = id("peer_id").ok_or_else(|| invalid("missing peer_id"))?;
+            let removed = if cmd == "kick" {
+                server.kick_peer(HubPeerId(pid)).await?
+            } else {
+                server.revoke_peer_live(HubPeerId(pid)).await?
+            };
+            Ok(json!({"ok": true, "peer_id":pid, "removed":removed}))
+        }
+        Some("add_peer") => {
+            let peer = request
+                .get_mut("peer")
+                .ok_or_else(|| invalid("add_peer requires peer object"))?;
+            let peer: HubPeerFileConfig = serde_json::from_value(peer.take())
+                .map_err(|e| invalid(format!("invalid peer object: {e}")))?;
+            let (record, psk) = policy.prepare_live(&peer)?;
+            let pid = record.id.0;
+            server.add_peer_live(record, psk).await?;
+            Ok(json!({"ok":true, "peer_id":pid, "name":peer.name}))
+        }
+        Some("unquarantine") => {
+            let (domain, peer) = id("domain_id")
+                .zip(id("peer_id"))
+                .ok_or_else(|| invalid("unquarantine requires domain_id and peer_id"))?;
+            let cleared = server
+                .unquarantine_port(DomainId(domain), HubPeerId(peer))
+                .await?;
+            Ok(json!({"ok":true, "domain_id": domain, "peer_id": peer, "cleared": cleared}))
+        }
+        _ => Err(invalid("unknown hub command")),
+    }
 }

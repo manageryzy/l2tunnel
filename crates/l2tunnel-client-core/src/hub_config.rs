@@ -7,6 +7,11 @@ use std::io;
 /// Supported schema version for hub server and client JSON configurations.
 pub const HUB_CONFIG_VERSION: u32 = 1;
 const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
+// A live addition fits one config. A snapshot can also include learned FDB rows.
+#[cfg(unix)]
+pub(crate) const HUB_REQUEST_LIMIT: usize = MAX_CONFIG_FILE_BYTES;
+#[cfg(unix)]
+pub(crate) const HUB_REPLY_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_CERT_DER_BYTES: usize = 64 * 1024;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
