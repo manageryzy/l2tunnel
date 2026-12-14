@@ -3112,3 +3112,124 @@ includes `red.log`, `parity.py`, `parity.log`, `capture-valid.txt`,
 `fault/`, `serial-report.txt`, `verify.txt`, `repeat-verify.txt`,
 `isolated-verify.txt`, `check.log`, `clean-tests.log`, hashes and
 individual run logs and receipts.
+
+#### Swift feedback assembly and receiver stalls, 2026-12-14
+
+**Receiver traces.** Six orders of the saved release and a diagnostic
+build of `56ee676` with logging on and off ran
+`--case mtu_1500_over_1280 --duration 15` on CPUs 132–143. Diagnostics
+used no LTO and 16 codegen units. After a reader saw a partial log line,
+we retained the attempt and repeated that order with parsing after shutdown.
+
+Both observed holds occurred in the fastest traced TUN upload
+(366.01 Mbit/s). The server waited 52.91 and 46.52 ms for local reads,
+advanced 379 and 295 sources in 0.27 and 0.17 ms, then took 3.04 and
+1.95 ms to confirm local carrier acceptance. The probe did not time
+peer receipt. No hold occurred during the six traced downloads.
+Median download was 391.23 Mbit/s with logging, 397.74 without and
+402.33 on the saved release. Leave the receive limits unchanged.
+
+**Feedback assembly.** The [receiver](../crates/l2tunnel-swift/src/receiver.rs)
+selects offsets and the next cursor together. The [engine](../crates/l2tunnel-swift/src/records.rs)
+appends an admitted block directly to the body. Direct and buffered
+output share confirmation. The [boundary test](../crates/l2tunnel-swift/src/records/bounded_feedback_tests.rs)
+covers a 139-byte allowance for a 140-byte block, another channel
+that fits, gap arrival during retry, exact bytes and stable allocation.
+
+A local release driver compared 700 turns each of bounded and legacy
+output with 1, 4 and 16 channels. All 4,200 lines of opportunities and
+emissions matched (`cmp`, 2,721,072 bytes). Engine size on x86-64 fell
+from 1,720 to 1,696 bytes and reserved heap capacity fell by 140 bytes per engine.
+Eight alternating pairs on CPU 201 timed 30,000 duplicate-source and
+direct-feedback iterations with a 4,096-source window. Median iteration
+time fell from 435 to 322 ns with only the newest source present and
+from 11,134 to 5,567 ns with all except the oldest present. These are
+synthetic loop timings. End-to-end rates varied across runs.
+
+**Measurement correction.** The [Common meter](../tools/benchmark_protocol_matrix.py)
+accepted all nine [invalid fixtures](../tools/test_benchmark_stream.py),
+including a failed download with positive progress. It now checks tuning
+and test command success, retains the test result and requires a completed
+three-second, four-stream download. The [service](../crates/l2tunnel-tunnel-test/src/lib.rs)
+computes the rate in whole microseconds. The CLI reports elapsed
+milliseconds. Independent enumeration of possible microsecond values
+agreed with the rate check in 10,062 trials. Older receipts lack the
+fields to verify this retrospectively.
+
+**Linux runs.** Both builds included the seven prior edits.
+`cargo build --release --offline --locked -j 16 -p l2tunneld -p l2tunnelctl`
+produced SHA-256 prefixes `57228582313f` and `390f168fd20a`, following
+`d6d9fa3f54a7` and `d3a8a8278991`. The following tools ran under
+`python3` with fresh outputs in isolated network and mount namespaces.
+
+| Tool | Result |
+| --- | --- |
+| `tools/benchmark_protocol_matrix.py` | 13/13. All per-port byte counts and download rates verified. All five oversized cases passed DF and outer-size checks. |
+| `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248` | 16/16 transferred in both directions. |
+| `tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248` | 16/17 at 100/10 Mbit/s, 70 ms RTT and 10% loss each way. Common QUIC downloaded at 41.80 against a 50 Mbit/s floor. Upload passed at 7.26 Mbit/s. |
+| `tools/opengfw_lab.py --run-matrix --carriers <subset>` | Six groups of 48 matched all prior verdicts. 229 survived, 59 blocked by policy, zero failures or cell errors, 36 observation passes and 120 complete Hub snapshots. |
+
+**Common comparisons.** Four baseline controls passed. Four balanced
+orders of all daemon pairings on CPUs 216–227 passed 15/16 on the
+15-second 1500-over-1280 case, including 8/8 mixed-version trials.
+Four alternating pairs each for QUIC, raw packet, TCP/TLS and UDP
+TLS-like at 3.5 seconds passed 31/32. QUIC upload medians were 63.01
+and 60.22 Mbit/s before and after, much closer than the initial
+102.88 and 64.57.
+
+Both failures used two new endpoints. A 1500-over-1280 server exhausted
+control retries for source 76. The CLI exited 1 with partial progress
+of 92,985,763 bit/s after eight seconds. The meter rejected it.
+A raw-packet client on separate CPUs lost its liveness challenge.
+The two download attempts started 230 ms apart. Their overlap does
+not establish a common cause.
+
+All eight serial repeats passed with other namespace labs idle.
+For the two 1500-over-1280 pairs on CPUs 216–227 the new build had
+lower download rates in both runs (median paired change −13.81%).
+Four more pairs on the original CPUs 132–143 all passed. Download
+medians moved from 338.75 to 373.43 Mbit/s, with paired changes
+ranging from −15.16% to +22.95%. Neither the failure nor the slowdown
+reproduced consistently.
+
+**Asymmetric repeats.** All eight Common QUIC repeats passed. The same
+filter selected QUIC-like, which passed 7/8 with one old-build ping
+setup timeout. The two Hub filters `hub-l2-quic` and `hub-l3-quic-like`
+selected three cases including L2 QUIC-like. All 24 trials passed,
+including six mixed-version cases. Across three trials per same-version
+pair, median L2 QUIC downloads moved from 60.64 to 55.12 Mbit/s and
+L3 QUIC-like from 73.29 to 74.41. Repeats do not replace the full run.
+
+**Hub WAN comparison.** The first wrapper stopped after two successful
+cases because it looked for a summary line absent from the Hub tool.
+The complete repeat used the per-case results. At 70 ms RTT and 10%
+loss per direction on CPUs 180–191, four matched Hub v2 QUIC pairs
+showed lower download rates on the new build in every pair. Median
+download changed from 62.47 to 36.88 Mbit/s. Four legacy pairs ran
+alongside on other CPUs and varied widely. With the starting order
+reversed and no concurrent legacy runs, eight more v2 pairs had
+medians of 42.91 and 41.91 Mbit/s. Median paired change moved from
+−34.29% to +8.64%, with the latter pairs spanning −65.58% to +52.63%.
+The shared host and short trials do not establish a stable direction.
+Keep the performance investigation open.
+
+**Checks and scope.** An archive of `56ee676` plus only this source
+and test patch passed 143 Swift library tests and all 38 tests from
+`python3 -m unittest tools.test_benchmark_stream tools.test_common_native_outer_tcp tools.test_path_bundle_netns_observe -v`.
+The working tree passed 145 Swift tests. The first full check started
+before the meter edit. Two later workspace runs failed the elapsed-time
+upper bound in the OpenVPN final-ACK-loss test. The same test binary
+passed three standalone repeats. No deadline or assertion was changed.
+The final `python3 tools/check.py` run passed with serial Rust tests
+(3,303 passed, six ignored), 689 Python unit tests passed and five
+skipped, and 1,895 simulator tests plus two subtests passed. A separate
+50 ms wake-up monitor observed intervals as long as 2,877 ms during
+that passing run. This does not establish what happened on the failed
+runs. Private namespace checks and the final host inventory were empty.
+
+The local directory `work/common-hub-migration-20261214/swift-stalls/`
+holds the source, tool and binary hashes, `inject.py`, `trace-summary.txt`,
+`golden/`, `micro.txt`, `partial-red.log`, `rates.py`, `verify.txt`,
+`gfw-summary.txt`, `post.txt`, individual receipts and check logs.
+OpenGFW receipts are under `work/lm14y0` through `work/lm14y5`.
+No device or release qualification was attempted.

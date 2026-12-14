@@ -9,20 +9,20 @@ use std::collections::VecDeque;
 type Term = (u64, u8);
 
 // Stack-only canonical description shared by preview, sizing and legacy output.
-struct Feedback {
+pub(crate) struct Feedback {
     base: u32,
     end: u32,
     recent: u16,
     offsets: [u16; MAX_REQUESTS],
     requests: usize,
+    next_cursor: u64,
 }
 impl Feedback {
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         FEEDBACK_HEADER + 2 * self.requests
     }
-    fn write(&self, output: &mut Vec<u8>) {
-        output.clear();
-        output.push(KIND_FEEDBACK);
+    fn append(&self, tag: u8, output: &mut Vec<u8>) {
+        output.push(tag);
         output.extend_from_slice(&self.base.to_be_bytes());
         output.extend_from_slice(&self.end.to_be_bytes());
         output.extend_from_slice(&self.recent.to_be_bytes());
@@ -835,7 +835,7 @@ impl Receiver {
                 .saturating_add(self.config.feedback_micros)
         })
     }
-    fn feedback_shape(&self) -> (Feedback, u64) {
+    fn feedback_shape(&self) -> Feedback {
         let coded_from = self
             .end
             .saturating_sub(self.config.window as u64)
@@ -907,38 +907,34 @@ impl Receiver {
         // Keep offsets in strictly increasing order if the scan wrapped around.
         offsets[..requests].sort_unstable();
 
-        (
-            Feedback {
-                base: self.base as u32,
-                end: self.end as u32,
-                recent,
-                offsets,
-                requests,
-            },
+        Feedback {
+            base: self.base as u32,
+            end: self.end as u32,
+            recent,
+            offsets,
+            requests,
             next_cursor,
-        )
+        }
     }
     /// Earliest genuine feedback opportunity and its complete canonical length.
     pub(crate) fn feedback_opportunity(&self) -> Option<(u64, usize)> {
         self.deadline()
-            .map(|at| (at, self.feedback_shape().0.bytes()))
+            .map(|at| (at, self.feedback_shape().bytes()))
     }
-    /// Render without consuming any feedback debt, time or repeat state.
-    pub(crate) fn preview_feedback(&self, now: u64, output: &mut Vec<u8>) -> bool {
-        if self.deadline().is_none_or(|at| now < at) {
-            return false;
-        }
-        self.feedback_shape().0.write(output);
-        true
+    /// Select gaps once without consuming feedback debt, time or repeat state.
+    pub(crate) fn preview_feedback(&self, now: u64) -> Option<Feedback> {
+        self.deadline()
+            .filter(|&at| now >= at)
+            .map(|_| self.feedback_shape())
     }
-    /// Freeze metadata matching bytes already rendered by preview_feedback.
-    pub(crate) fn prepare_feedback(&mut self) {
-        let (_, next_cursor) = self.feedback_shape();
+    /// Append one admitted block and freeze the cursor from the same gap scan.
+    pub(crate) fn prepare_feedback(&mut self, block: Feedback, tag: u8, output: &mut Vec<u8>) {
+        block.append(tag, output);
         self.prepared_feedback = Some(PreparedFeedback {
             end: self.end,
             dirty: self.dirty,
             changed: false,
-            next_cursor,
+            next_cursor: block.next_cursor,
         });
     }
     /// Commit the frozen report, preserving any later authenticated receive event.
@@ -956,26 +952,14 @@ impl Receiver {
             self.stats.feedback += 1;
         }
     }
-    /// Commit only after the sole packer accepted the complete rendered block.
-    pub(crate) fn commit_feedback(&mut self, now: u64) {
-        let (_, next_cursor) = self.feedback_shape();
-        self.reported_end = self.end;
-        self.request_cursor = next_cursor;
-        self.repeats = if self.dirty {
-            FEEDBACK_REPEATS
-        } else {
-            self.repeats.saturating_sub(1)
-        };
-        self.dirty = false;
-        self.last_feedback = now;
-        self.stats.feedback += 1;
-    }
     /// Write a complete canonical feedback block when due, preserving legacy bytes.
     pub fn feedback(&mut self, now: u64, output: &mut Vec<u8>) -> bool {
-        if !self.preview_feedback(now, output) {
+        let Some(block) = self.preview_feedback(now) else {
             return false;
-        }
-        self.commit_feedback(now);
+        };
+        output.clear();
+        self.prepare_feedback(block, KIND_FEEDBACK, output);
+        self.confirm_feedback(now);
         true
     }
 }

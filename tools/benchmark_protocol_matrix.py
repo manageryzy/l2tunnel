@@ -67,9 +67,31 @@ def ctl(sock: Path, *args: str) -> dict:
     if not lines:
         return {"ok": False, "stderr": res.stderr.strip()}
     try:
-        return json.loads(lines[-1])
+        reply = json.loads(lines[-1])
+        if not isinstance(reply, dict):
+            raise ValueError("invalid CLI reply")
+        reply["cli_exit"] = res.returncode
+        return reply
     except ValueError:
         return {"ok": False, "raw": lines[-1]}
+
+
+def download_rate(report: dict) -> float:
+    """Accept only the requested final result, even when failed progress had a rate."""
+    if (report.get("kind") != "speed" or report.get("state") != "completed" or report.get("error")
+            or report.get("direction") != "download" or report.get("streams") != 4
+            or report.get("duration_ms") != 3000):
+        raise ValueError("expected a completed three-second, four-stream download")
+    count, elapsed, bps = (report.get(key) for key in ("bytes", "elapsed_ms", "bits_per_second"))
+    if not all(type(x) is int and x > 0 for x in (count, elapsed, bps)):
+        raise ValueError("invalid download count, time or rate")
+    # Progress::bits_per_second divides by whole microseconds. The CLI exposes
+    # only whole milliseconds. Check that an integer in that interval fits.
+    numerator = count * 8_000_000
+    micros = min(numerator // bps, elapsed * 1000 + 999)
+    if micros < elapsed * 1000 or numerator // micros != bps:
+        raise ValueError("download rate disagrees with count and elapsed time")
+    return round(bps / 1_000_000, 2)
 
 
 def capture_limits(process, path: Path, mtu: int) -> dict:
@@ -223,7 +245,9 @@ def run_cell(
             return result
 
         # Raise live speed budget to 1 Gbit/s so we measure true protocol/CPU speed.
-        ctl(cli_sock, "tune", "budget", "--symmetric", "1000")
+        budget = ctl(cli_sock, "tune", "budget", "--symmetric", "1000")
+        if budget.get("cli_exit") != 0 or budget.get("ok") is not True:
+            raise RuntimeError("could not set the symmetric speed budget")
         time.sleep(0.2)
 
         # Standard 64B ping RTT
@@ -239,11 +263,13 @@ def run_cell(
 
         # In-process TunnelTestV1 download throughput
         tt = ctl(cli_sock, "test", "speed", "--download", "--streams", "4", "--seconds", "3")
-        tinfo = (tt.get("test") or {}).get("test") or {}
-        if tinfo:
-            result["tunnel_test_dl_mbps"] = round(tinfo.get("bits_per_second", 0) / 1_000_000.0, 2)
-        else:
-            result["tunnel_test_dl_mbps"] = None
+        test = tt.get("test")
+        report = test.get("test") if isinstance(test, dict) else None
+        result["tunnel_test_exit"] = tt.get("cli_exit")
+        result["tunnel_test"] = report
+        if tt.get("cli_exit") != 0 or tt.get("ok") is not True or not isinstance(report, dict):
+            raise RuntimeError("download command failed or returned no test report")
+        result["tunnel_test_dl_mbps"] = download_rate(report)
     if tcpdump_proc is not None:
         with setup.record_failure(result, "capture"):
             result.update(capture_limits(tcpdump_proc, pcap_path, path_mtu))

@@ -215,6 +215,20 @@ already pending transmission retains its original bytes. Confirming it
 cannot clear the new acknowledgement. This is per-channel Swift flow
 control and does not change endpoint TCP windows or the wire format.
 
+For each due channel the receiver selects the missing offsets and the
+next scan position together. The record engine checks the complete block
+against the remaining allowance before appending it to the existing body.
+A deferred channel keeps its position and feedback debt. A smaller block
+from another channel can still fit. Once admitted, the block and its scan
+position stay fixed through retries until local carrier acceptance.
+Direct output uses the same confirmation path. A separate scheduling
+query still computes the current length afresh.
+
+This removes one temporary vector per engine and its 140-byte payload
+reservation (a 12-byte header and up to 64 two-byte offsets). See the
+[bounded feedback tests](../../crates/l2tunnel-swift/src/records/bounded_feedback_tests.rs)
+for the one-byte-short case and a gap filled during a retry.
+
 Unauthenticated, replayed or mis-sized datagrams are counted and ignored.
 Authenticated data that is structurally inconsistent ends the session with an
 error. Socket errors that describe the path (full buffer, unbound peer,

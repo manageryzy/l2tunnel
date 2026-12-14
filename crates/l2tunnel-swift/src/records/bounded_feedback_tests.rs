@@ -121,7 +121,7 @@ fn too_small_feedback_credit_preserves_debt_and_exact_retry_bytes() -> TestResul
 #[test]
 fn bounded_feedback_serves_whole_channels_and_never_consumes_underfunded_data() -> TestResult {
     let mut engine = drained(3)?;
-    let before_capacity = (engine.body.capacity(), engine.block.capacity());
+    let before_storage = (engine.body.capacity(), engine.body.as_ptr());
     let first = engine
         .poll_emission_bounded(1000, RecordNumber(5), false, 24)?
         .ok_or("two channel blocks")?;
@@ -135,8 +135,8 @@ fn bounded_feedback_serves_whole_channels_and_never_consumes_underfunded_data() 
     assert_eq!(second.body(), literal(2, &[]));
     assert_eq!(engine.stats().receiver.feedback, 3);
     assert_eq!(
-        (engine.body.capacity(), engine.block.capacity()),
-        before_capacity
+        (engine.body.capacity(), engine.body.as_ptr()),
+        before_storage
     );
     let mut data = Engine::new(config(1))?;
     assert!(matches!(
@@ -201,5 +201,58 @@ fn a_missing_source_feedback_block_is_never_truncated_to_fit() -> TestResult {
         &feedback.body()[crate::FEEDBACK_HEADER..],
         &0u16.to_be_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn deferred_gap_block_keeps_its_cursor_and_bytes_until_acceptance() -> TestResult {
+    let mut cfg = config(2);
+    cfg.codec.flow_sources = 160;
+    let bytes = Engine::reserved_heap_bytes(cfg, cfg)?;
+    let mut allocation = crate::storage::Allocation::new(bytes);
+    let mut engine = Engine::new_reserved(cfg, cfg, &mut allocation)?;
+    let storage = (engine.body.capacity(), engine.body.as_ptr());
+    let mut gap = [tagged(crate::KIND_SOURCE, 0), 0, 0, 0, 129, 0, 1, 9];
+    let mut other = [tagged(crate::KIND_SOURCE, 1), 0, 0, 0, 0, 0, 1, 9];
+    engine.accept(1, RecordNumber(1), &mut gap)?;
+    engine.accept(2, RecordNumber(2), &mut other)?;
+
+    // One byte short for channel zero. Channel one still fits and commits.
+    let small = engine
+        .poll_emission_bounded(100, RecordNumber(3), false, 139)?
+        .ok_or("smaller feedback")?;
+    assert_eq!(small.body(), literal(1, &[]));
+    assert_eq!(engine.feedback_opportunity(), Some((100, 140)));
+
+    let first = engine
+        .prepare_emission_with_limits(100, RecordNumber(4), false, 0, 140)?
+        .ok_or("full request block")?
+        .body()
+        .to_vec();
+    let mut expected = vec![crate::KIND_FEEDBACK, 0, 0, 0, 0, 0, 0, 0, 130, 0, 1, 64];
+    for offset in 0..64u16 {
+        expected.extend_from_slice(&offset.to_be_bytes());
+    }
+    assert_eq!(first, expected);
+    let witness = engine.pending_output().ok_or("frozen feedback")?;
+
+    // A gap fills after rendering. Neither the pending bytes nor the chosen
+    // cursor may change. A new scan at confirmation would skip offset 64.
+    let mut arrival = [tagged(crate::KIND_SOURCE, 0), 0, 0, 0, 1, 0, 1, 7];
+    engine.accept(110, RecordNumber(5), &mut arrival)?;
+    let retry = engine
+        .prepare_emission_with_limits(120, RecordNumber(6), false, 0, 0)?
+        .ok_or("retained feedback")?;
+    assert_eq!(retry.body(), first);
+    engine.confirm_output_at(120, 120, witness)?;
+    let next = engine
+        .poll_emission_bounded(220, RecordNumber(7), false, 140)?
+        .ok_or("next gap block")?;
+    expected.truncate(crate::FEEDBACK_HEADER + 2);
+    for offset in 64..127u16 {
+        expected.extend_from_slice(&offset.to_be_bytes());
+    }
+    assert_eq!(next.body(), expected);
+    assert_eq!((engine.body.capacity(), engine.body.as_ptr()), storage);
     Ok(())
 }

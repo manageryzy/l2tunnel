@@ -38,10 +38,6 @@ fn exact_asymmetric_inventory_is_constructed_and_one_byte_short_fails() -> Resul
     assert_eq!(engine.send_config(), send);
     assert_eq!(engine.receive_config(), receive);
     assert_eq!(engine.body.capacity(), 320);
-    assert_eq!(
-        engine.block.capacity(),
-        crate::FEEDBACK_HEADER + 2 * crate::MAX_REQUESTS
-    );
     assert_eq!(engine.native.capacity(), receive.max_native);
     assert_eq!(engine.record.capacity(), send.codec.max_packet);
     assert_eq!(engine.senders.capacity(), 2);
@@ -90,27 +86,25 @@ fn native(serial: usize, reverse: bool) -> Vec<u8> {
     packet
 }
 
-fn capacities(engine: &Engine) -> [usize; 8] {
+fn capacities(engine: &Engine) -> [usize; 7] {
     [
         engine.senders.capacity(),
         engine.receivers.capacity(),
         engine.compressors.capacity(),
         engine.decompressors.capacity(),
         engine.body.capacity(),
-        engine.block.capacity(),
         engine.native.capacity(),
         engine.record.capacity(),
     ]
 }
 
-fn pointers(engine: &Engine) -> [usize; 8] {
+fn pointers(engine: &Engine) -> [usize; 7] {
     [
         engine.senders.as_ptr() as usize,
         engine.receivers.as_ptr() as usize,
         engine.compressors.as_ptr() as usize,
         engine.decompressors.as_ptr() as usize,
         engine.body.as_ptr() as usize,
-        engine.block.as_ptr() as usize,
         engine.native.as_ptr() as usize,
         engine.record.as_ptr() as usize,
     ]

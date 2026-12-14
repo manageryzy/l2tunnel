@@ -343,7 +343,6 @@ pub struct Engine {
     pending_output: Option<PendingOutput>,
     ready: u64,
     body: Vec<u8>,
-    block: Vec<u8>,
     native: Vec<u8>,
     record: Vec<u8>,
     base: Stats,
@@ -355,7 +354,6 @@ struct InitialStorage {
     compressors: Vec<header::Compressor>,
     decompressors: Vec<header::Decompressor>,
     body: Vec<u8>,
-    block: Vec<u8>,
     native: Vec<u8>,
     record: Vec<u8>,
 }
@@ -388,7 +386,6 @@ impl Engine {
                 compressors,
                 decompressors,
                 body: Vec::with_capacity(config.codec.datagram_bytes),
-                block: Vec::with_capacity(crate::FEEDBACK_HEADER + 2 * crate::MAX_REQUESTS),
                 native: Vec::with_capacity(config.codec.max_packet),
                 record: Vec::with_capacity(config.codec.max_packet),
             },
@@ -425,7 +422,6 @@ impl Engine {
             crate::storage::array_bytes::<u8>(
                 send.codec.datagram_bytes.max(receive.codec.datagram_bytes),
             )?,
-            crate::storage::array_bytes::<u8>(crate::FEEDBACK_HEADER + 2 * crate::MAX_REQUESTS)?,
             crate::storage::array_bytes::<u8>(receive.max_native)?,
             crate::storage::array_bytes::<u8>(send.codec.max_packet.max(receive.codec.max_packet))?,
         ] {
@@ -469,7 +465,6 @@ impl Engine {
                 decompressors,
                 body: allocation
                     .vec(send.codec.datagram_bytes.max(receive.codec.datagram_bytes))?,
-                block: allocation.vec(crate::FEEDBACK_HEADER + 2 * crate::MAX_REQUESTS)?,
                 native: allocation.vec(receive.max_native)?,
                 record: allocation.vec(send.codec.max_packet.max(receive.codec.max_packet))?,
             },
@@ -497,7 +492,6 @@ impl Engine {
             pending_output: None,
             ready: 0,
             body: storage.body,
-            block: storage.block,
             native: storage.native,
             record: storage.record,
             base: Stats::default(),
@@ -708,18 +702,20 @@ impl Engine {
                 }
                 continue;
             }
-            if !self.receivers[channel].preview_feedback(now, &mut self.block) {
+            let Some(block) = self.receivers[channel].preview_feedback(now) else {
                 continue;
-            }
-            if self.body.len() + self.block.len() > limit {
+            };
+            if block.bytes() > limit.saturating_sub(self.body.len()) {
                 if deferred.is_none() {
                     deferred = Some(channel);
                 }
                 continue;
             }
-            self.block[0] = tagged(crate::KIND_FEEDBACK, channel);
-            self.body.extend_from_slice(&self.block);
-            self.receivers[channel].prepare_feedback();
+            self.receivers[channel].prepare_feedback(
+                block,
+                tagged(crate::KIND_FEEDBACK, channel),
+                &mut self.body,
+            );
             channels |= 1 << channel;
         }
         if let Some(channel) = deferred {

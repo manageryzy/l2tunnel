@@ -121,6 +121,41 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(sample["observations"]["receiver"], bad)
             self.assertNotIn("throughput_mbps", sample)
 
+    def test_download_requires_successful_cli_and_final_matching_report(self):
+        speed = dict(kind="speed", state="completed", direction="download", streams=4,
+                     duration_ms=3000, elapsed_ms=3250, bytes=145367094, bits_per_second=357773962)
+        for key, changes, exit_code, ok in (
+            ("success", {}, 0, True),
+            ("failed", {"state": "failed", "error": "the download did not end"}, 1, True),
+            ("stale progress", {"state": "running"}, 0, True),
+            ("cli failure", {}, 1, True),
+            ("refusal", {}, 0, False),
+            ("wrong direction", {"direction": "upload"}, 0, True),
+            ("wrong duration", {"duration_ms": 1000}, 0, True),
+            ("wrong streams", {"streams": 3}, 0, True),
+            ("bad count", {"bytes": 1}, 0, True),
+            ("bad time", {"elapsed_ms": 3000}, 0, True),
+        ):
+            report = speed | changes
+            reply = {"ok": ok, "test": {"test": report}}
+            with self.subTest(key=key), TemporaryDirectory() as root, \
+                    patch.object(matrix, "wait_connected", return_value=(True, {})), \
+                    patch.object(matrix, "measure_ping", return_value={"ok": True}), \
+                    patch.object(matrix, "measure_tcp_throughput", return_value={"ok": True}), \
+                    patch.object(matrix.setup, "common_plan"), patch.object(matrix.time, "sleep"), \
+                    patch.object(subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, '{"ok":true}', ""),
+                        subprocess.CompletedProcess([], exit_code, json.dumps(reply), ""),
+                    ]):
+                row = matrix.run_cell(MagicMock(), "case", "quic-like", 1500, 1500, "off",
+                                      Path(root), Path(root), 26400, 1)
+                row["internal_gt_capsule"] = False
+                self.assertEqual(matrix.cell_passed(row), key == "success")
+                self.assertEqual(row["tunnel_test"], report)
+                self.assertEqual(row["tunnel_test_exit"], exit_code)
+                if key != "success":
+                    self.assertIsNone(row.get("tunnel_test_dl_mbps"))
+
     def test_matrix_rejects_connect_only_and_missing_capture(self):
         row = dict(connected=True, tcp_tun={"ok": True}, internal_gt_capsule=True,
                    ping_64b={"ok": True}, ping_large_df={"ok": True},
@@ -204,10 +239,12 @@ class StreamTest(unittest.TestCase):
             yield MagicMock()
             raise RuntimeError("cleanup failed")
 
+        speed = dict(kind="speed", state="completed", direction="download", streams=4, duration_ms=3000,
+                     elapsed_ms=3000, bytes=4500000, bits_per_second=12000000)
         with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials"), \
                 patch.object(matrix.setup, "common_plan"), patch.object(meter.Pair, "network", network), \
                 patch.object(matrix, "wait_connected", return_value=(True, {})), \
-                patch.object(matrix, "ctl", return_value={"test": {"test": {"bits_per_second": 12000000}}}), \
+                patch.object(matrix, "ctl", return_value={"ok": True, "cli_exit": 0, "test": {"test": speed}}), \
                 patch.object(matrix, "measure_ping", return_value={"ok": True, "payload_bytes": 1472, "loss_pct": 0}), \
                 patch.object(matrix, "measure_tcp_throughput", return_value={"ok": True, "received_bytes": 777}), \
                 patch.object(subprocess, "Popen") as process, patch.object(matrix.time, "sleep"), \

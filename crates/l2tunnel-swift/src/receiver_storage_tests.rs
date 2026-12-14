@@ -484,11 +484,12 @@ fn full_stream_holds_sources_and_refreshes_feedback_after_local_drain() -> TestR
         before.2
     );
     assert_eq!(receiver.pending(), 1);
-    assert!(receiver.preview_feedback(9000, &mut feedback));
+    let block = receiver.preview_feedback(9000).ok_or("held feedback")?;
+    feedback.clear();
+    receiver.prepare_feedback(block, KIND_FEEDBACK, &mut feedback);
     assert_eq!(read_u32(&feedback[1..]), Some(7));
     assert_eq!(read_u32(&feedback[5..]), Some(8));
     assert_eq!(feedback[11], 0);
-    receiver.prepare_feedback();
     sender.on_feedback(9000, &feedback)?;
     assert_eq!(sender.unconfirmed(), 1);
 
