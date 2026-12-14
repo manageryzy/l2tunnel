@@ -469,6 +469,47 @@ prove the largest usable TCP segment. See the
 [public carrier results](../common-hub-migration-evidence.md#public-carrier-comparison-and-path-sizing-2026-12-14)
 for cases where setup and data delivery differed.
 
+### Checking public Hub transfer rates
+
+Use [hub_wan_report.py](../../tools/hub_wan_report.py) on a saved,
+sanitized controller receipt. It reads files offline. Supply the
+independent deployment manifest and the planned rates, client, peer
+and carrier list. For example, with the
+[JP2 rate tests](../common-hub-migration-evidence.md#public-hub-rate-steps-2026-12-14)
+set `b` to the receipt directory and run the following commands.
+
+```sh
+python3 -B tools/hub_wan_report.py "$b/vm-results.json" --ready "$b/ready.json" \
+  --peer JP2 --client VM3925 --carriers quic --rates 10 20 40 --seconds 12
+python3 -B tools/hub_wan_report.py "$b/hk-results.json" --ready "$b/ready.json" \
+  --peer JP2 --client HK --carriers tcp https --rates 80 --seconds 10
+python3 -B tools/hub_wan_report.py "$b/matched/vm-results.json" --ready "$b/matched/ready.json" \
+  --peer JP2 --client VM3925 --carriers tcp quic https --rates 5 --seconds 12
+```
+
+Use the flat receipt format with one run per transfer. Each endpoint
+records authenticated application bytes, payload SHA-256, elapsed
+seconds and one-second byte counts. The checker matches these with
+each summary and checks release hashes, the negotiated mode, cleanup
+flags and host state digests. Older receipts without the endpoint
+digests cannot establish the same checks. This consistency check
+relies on the controller for authentic observations.
+
+`full` means the two endpoints confirmed all target bytes.
+`receiver_mbps` uses the interval from the first received payload
+through EOF, including drain. `slowest_full_second_mbps` is the
+minimum over complete seconds starting at the first payload. It
+includes the first second and counts omitted trailing idle seconds
+as zero. For intervals shorter than one second it is null.
+A verified partial transfer has a measured rate but cannot pass a step.
+`met_rate` requires full delivery
+at 90% or more of the offered rate. Each direction on each carrier
+advances independently until the first miss or the end of the list.
+A successful command means the evidence matches the schedule.
+Inspect the individual results to see which targets were met.
+An unverified result, inconsistent total or missing scheduled leg
+causes the command to fail.
+
 ### Comparing different download and upload loss rates
 
 Use the [single-stream lab](../../tools/benchmark_100_10_single_stream.py)

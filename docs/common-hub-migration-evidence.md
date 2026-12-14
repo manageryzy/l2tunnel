@@ -5594,3 +5594,123 @@ Local receipts are in
 `recheck/`, `loss-extra/` and `gfw-second-report.txt`.
 OpenGFW receipts use `work/zqc14[0-8]/` and `work/zqd14[0-8]/`.
 The private namespaces and host namespace inventories ended empty.
+
+#### Public Hub rate steps, 2026-12-14
+
+**FIX-07, one-peer Linux Hub.** Used the
+[route-aware release](#linux-hub-quic-route-limits-2026-12-14)
+from `ec7554f` for all legs. The controller verified both executable
+hashes on both machines. Each transfer opened a new Hub session
+with JP2 as server, a single TCP application stream, TUN and path
+MTUs 1400, one MUX channel in each direction and a 100 Mbps peer
+budget. No extra framing, fallback, retries or injected loss.
+All directions below are relative to the client.
+
+The [shared checker](../tools/hub_wan_report.py) replaces per-run
+calculations for flat receipts with endpoint digests. It reuses
+the native throughput reader and validates the deployment manifest,
+host state, meter roles, authenticated delivery, both payload hashes,
+bins, elapsed times, case order within each direction and totals.
+It recomputes receiver Mbps over the first payload through EOF.
+The low column is the slowest complete one-second interval, including
+the first. The sender is paced and may stop short of the byte target.
+A verified partial means all written bytes reached the receiver.
+A target shortfall cannot be interpreted as a network packet loss rate.
+See the [commands and format](modules/multi-client-hub.md#checking-public-hub-transfer-rates).
+
+**VM3925 rate steps.** Standard Quinn QUIC negotiated Swift FEC 1/4.
+Both endpoints reported IPv4 route MTU 1500. Offered 10, 20 and
+40 Mbps for 12 seconds with a 16-second drain bound. Each direction
+advanced only after full authenticated delivery at 90% of target rate
+or better. Higher download steps were skipped after the first miss.
+
+| Direction | Offered Mbps | Received / target bytes | Receiver seconds | Mbps | Low Mbps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 10 | 15000000 / 15000000 | 11.988 | 10.01 | 9.32 |
+| Download | 10 | 13414400 / 15000000 | 12.725 | 8.43 | 0.075 |
+| Upload | 20 | 30000000 / 30000000 | 12.012 | 19.98 | 6.41 |
+| Upload | 40 | 45428736 / 60000000 | 12.370 | 29.38 | 4.34 |
+
+Verified 103,843,136 application bytes. The third full second of
+download delivered 9,436 bytes. Around the stall, JP2's inner TCP
+sender recorded 276 unacknowledged segments against a congestion
+window of 276, with 795,088 bytes still unsent. The acknowledgement
+counter was unchanged between 2.44 and 2.74 seconds after the first
+sender sample. The smoothed RTT estimate reached 1,333,663 µs.
+The sender recorded one retransmission and no measured receive-window
+limited time. Both outer UDP sockets reported zero sampled kernel
+drops. None of these observations measures QUIC retransmissions or
+locates the cause of the delay on the public path.
+
+**Hong Kong at 80 Mbps.** The route MTU was still 1200, below the
+IPv4 minimum for standard QUIC. Native TCP/TLS and HTTPS HTTP/2 used
+Direct, default TCP MSS and a 10-second sender window per direction.
+Both endpoints reported effective MSS 1148.
+
+| Carrier | Direction | Receiver seconds | Mbps | Low Mbps |
+| --- | --- | ---: | ---: | ---: |
+| TCP/TLS | Upload | 9.994 | 80.05 | 63.27 |
+| TCP/TLS | Download | 9.988 | 80.10 | 62.95 |
+| HTTPS | Upload | 10.014 | 79.89 | 62.51 |
+| HTTPS | Download | 9.982 | 80.15 | 62.49 |
+
+Each sender wrote exactly 99,999,744 of 100,000,000 target bytes.
+That is 24,414 complete 4096-byte blocks. All four receivers
+confirmed the payload and checksum, 399,998,976 bytes in total.
+The identical 256-byte shortfalls occurred before transmission.
+All four runs remain partial under the exact byte rule. Each low
+occurred in the first second. Subsequent complete seconds delivered
+at least 75.53 Mbps. Neither carrier established an advantage here.
+
+**VM3925 matched carriers.** Used the same JP2 port sequentially,
+one 12-second 5 Mbps send window per leg, 7,500,000 target bytes
+and up to 16 seconds of drain. Both stream carriers requested
+client MSS 1400 with the raw capsule off and negotiated Direct.
+Both ends reported effective MSS 1388. Standard QUIC negotiated
+Swift FEC 1/4. These are comparisons of the deployed combinations.
+The transport and record engine both vary.
+
+| Carrier | Direction | Received bytes | Receiver seconds | Mbps | Low Mbps |
+| --- | --- | ---: | ---: | ---: | ---: |
+| TCP/TLS | Upload | 7500000 | 11.994 | 5.003 | 4.74 |
+| TCP/TLS | Download | 7311360 | 15.450 | 3.786 | 0.35 |
+| QUIC | Upload | 7499776 | 12.002 | 4.999 | 2.25 |
+| QUIC | Download | 7500000 | 12.011 | 4.995 | 3.59 |
+| HTTPS | Upload | 7499776 | 12.074 | 4.969 | 3.98 |
+| HTTPS | Download | 2539520 | 13.384 | 1.518 | 0.83 |
+
+Verified 39,850,432 application bytes. QUIC was the only carrier
+to complete the download target. For TCP/TLS and HTTPS downloads,
+JP2's sampled outer TCP retransmission counts reached 2,536 and
+979 respectively. Sampled retransmitted bytes reached 3,112,774
+and 1,068,933. These are cumulative socket observations. Dividing
+the counts by transferred application bytes would not give a
+packet loss probability. No TUN drops were observed.
+
+**Scope and checks.** Measurements were sequential and shared the
+build machine with local project checks. They show rates during
+short windows. A different time or direction can change the result.
+The data cannot distinguish provider QoS, filtering, competing
+traffic and other path conditions. Keep automatic carrier choice
+and claims about public classification out of these results.
+
+The controller verified all temporary resources removed, matching
+before and after host digests, unchanged routing, MTU, qdiscs and
+JP2 production process and activation. Verified all 543,692,544
+received application bytes across 14 runs. Local namespace inventory
+ended empty. No daemon, client binary, wire or default changes.
+
+Ran `python3 tools/check.py`. Rust passed 3,327 tests with six
+ignored. Python ran 737 tests with five skips and two existing UDP
+echo socket warnings. The simulator passed 1,895 tests and two
+subtests. The fixed-rate case added during that run was picked up
+in the separate rerun of its entire test group, which passed 338
+tests including all nine [report tests](../tools/test_hub_wan_report.py).
+Also checked the preceding 5 Mbps QUIC receipts with the same reader.
+
+Local receipts are under
+`work/common-hub-migration-20261214/wan-rate-steps/`. See
+`ready.json`, `vm-results.json`, `hk-results.json`,
+`matched/vm-results.json`, `check_routes.py`, `metrics-vm.txt`,
+`check.log` and `final-group.log`. The historical public receipts
+remain unchanged.
