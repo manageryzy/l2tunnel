@@ -28,6 +28,7 @@ from threading import Thread
 import time
 
 try:
+    from . import common_native_netem_seed as netem
     from . import netns_lab as lab, proxy_native_smoke as bounded
     from . import secure_udp_native as credentials_helper
     from . import common_native_observe as observe
@@ -37,6 +38,7 @@ try:
     from . import common_native_switch as switch_hook
     from .native_throughput import parse_tc_class, parse_tc_qdisc
 except ImportError:
+    import common_native_netem_seed as netem
     import netns_lab as lab
     import proxy_native_smoke as bounded
     import secure_udp_native as credentials_helper
@@ -882,7 +884,7 @@ def phase(case, name, binary, secrets, daemons):
     try:
         if single_flow or flow_count:
             result['netem_seeds'] = {}
-            for side, seed in (('a', NETEM_SEED), ('b', NETEM_SEED ^ 0x9e3779b97f4a7c15)):
+            for side, seed in netem.directional_seeds(NETEM_SEED).items():
                 role = 'endpoint_' + side
                 result['netem_seeds'][side] = json.loads(case.command(
                     role, sys.executable, ROOT / 'tools/common_native_netem_seed.py', case.spec.namespaces[role], str(seed),
@@ -1204,7 +1206,7 @@ def main(argv=None):
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--no-capture', action='store_true', help='Retain daemon, endpoint TCP and qdisc counters without tcpdump')
     parser.add_argument('--switch-during-phase', action='store_true', help='Request authenticated API4 switch three seconds into the sample')
-    parser.add_argument('--netem-seed', type=int, default=31248,
+    parser.add_argument('--netem-seed', type=netem.parse_seed, default=31248,
                         help='Endpoint A netem seed for paced/flow-count phases; B uses seed XOR 0x9e3779b97f4a7c15')
     parser.add_argument('--loss-percent', type=int, default=15, help='Independent random loss per direction (0..100)')
     parser.add_argument('--raw-rst-observation', action='store_true',
@@ -1230,8 +1232,6 @@ def main(argv=None):
                         help='Reject unbound or non-equivalent Python comparisons before network I/O; current named diagnostic profiles retain explicit differences')
     args = parser.parse_args(argv)
     global NETEM_SEED, LOSS_PERCENT
-    if not 0 < args.netem_seed < 2**64:
-        parser.error('--netem-seed must be within 1..2**64-1')
     if not 0 <= args.loss_percent <= 100:
         parser.error('--loss-percent must be within 0..100')
     if not 1 <= args.sample_seconds <= 600:
@@ -1291,14 +1291,14 @@ def main(argv=None):
         plan.update(flows_per_phase=1, workload='one CUBIC socket, 512-byte timestamped records at 90 Mbit/s',
                     outstanding_application_credit_bytes=args.outstanding_credit_bytes, transfer_cap_bytes=single.TRANSFER_CAP,
                     socket_buffer_before_syn_bytes=single.SOCKET_BUFFER,
-                    netem_seeds={'a': NETEM_SEED, 'b': NETEM_SEED ^ 0x9e3779b97f4a7c15})
+                    netem_seeds=netem.directional_seeds(NETEM_SEED))
     if args.flow_count:
         plan.update(flows_per_phase=args.flow_count, workload='512-byte timestamped records, 90 Mbit/s aggregate, equally divided over CUBIC connections',
                     outstanding_application_credit_bytes=args.outstanding_credit_bytes,
                     per_flow_credit_bytes=args.outstanding_credit_bytes // args.flow_count,
                     switch_during_phase=args.switch_during_phase, transfer_cap_bytes_per_flow=single.TRANSFER_CAP,
                     socket_buffer_before_syn_bytes=single.SOCKET_BUFFER,
-                    netem_seeds={'a': NETEM_SEED, 'b': NETEM_SEED ^ 0x9e3779b97f4a7c15})
+                    netem_seeds=netem.directional_seeds(NETEM_SEED))
     if args.no_capture:
         plan['captures'] = 'disabled; application and endpoint TCP/daemon counters retained, no packet capture'
     if not args.apply:

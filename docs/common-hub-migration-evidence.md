@@ -2500,3 +2500,98 @@ See `meter-hub.json`, `meter-both.json`, `meter-reset.log`,
 The first `python3 tools/check.py` run stopped after a timeout in the
 OpenVPN paired UDP transfer test. The same binary passed five isolated
 reruns without changing its timeout (`check-meter.log`, `meter-openvpn.log`).
+
+#### Seeded Common and Hub benchmarks, 2026-12-14
+
+FIX-07, phases 1, 4 and 5. The [stream meter](../tools/benchmark_stream.py)
+and native Common campaigns share [directional netem seed validation](../tools/common_native_netem_seed.py).
+For each lossy stream, `--netem-seed N` uses N on the client and
+N XOR `0x9e3779b97f4a7c15` on the server. Both must be nonzero unsigned
+64-bit values. The stream helper checks the private namespace inode,
+veth, qdisc, integer loss, queue limit and one-way delay (0 or 35 ms).
+It verifies kernel readback before startup and resets the seeds for
+each transfer. The opt-in setup uses permanent outer neighbors and
+suppresses outer IPv6 address generation. Unseeded trials retain normal
+neighbor discovery.
+
+A probe sent the same 250 numbered datagrams three times. Seed 7318
+delivered the same 220 indices twice. Seed 7319 delivered a different
+set of 224. See `seed-draft/probe3.log`. Equal seeds reproduce the
+random sequence. Different packetization, feedback and scheduling can
+still change which application bytes are lost.
+
+**Asymmetric link.** Inside private network and mount namespaces on
+CPUs 72–83, `python3 tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248 --output <receipt>`
+passed 17/17 on the local build at 100/10 Mbit/s, 70 ms RTT and 10%
+loss per direction. All 34 transfers had matching endpoint counts, both
+daemon identities and the expected kernel seeds. The earlier unseeded
+14/17 result still stands. For the three misses we compared the same
+harness against the archived build at seeds 31248, 48761, 91507 and
+153863. Local passed 12/12 and archived passed 11/12. Archived Hub
+OpenVPN-like achieved 40.66 Mbit/s down at seed 91507, below the
+unchanged 50 Mbit/s target.
+
+| Median paired change from archived to local | Upload | Download |
+| --- | ---: | ---: |
+| Hub L3 QUIC-like | +0.92% | −4.66% |
+| Hub L3 OpenVPN-like | +0.96% | +14.57% |
+| Common L3 OpenVPN-like | −0.92% | −3.39% |
+
+**Unshaped Hub.** We used `python3 tools/benchmark_hub_speed.py --filter l3-quic-like-v2-10pct-loss --duration 6 --netem-seed N --output <receipt>`
+on the same CPUs, adding 41577 and 96621. There was no injected delay
+or rate limit. The initial six alternating pairs completed with median
+upload and download changes of −3.24% and −9.71%. Individual download
+changes ranged from −34.7% to +39.8%.
+
+The next 18 runs used each of the six possible build orders once, one
+order per seed. The archived daemon was `a0194a4edec2`. The clean build
+used `git archive d891655` and a separate release directory
+(`be105f467739`). Local was `fe6b987e1819`, including the seven
+pre-existing Rust edits. All builds used the same benchmark scripts.
+All 36 transfers completed. Combined egress drops per transfer ranged
+from 9.94% to 10.10% of packets sent plus dropped.
+
+| Median paired change | Upload | Download | CPU seconds/GB up | CPU seconds/GB down |
+| --- | ---: | ---: | ---: | ---: |
+| Archived to clean | −3.48% | −3.52% | +4.15% | +2.52% |
+| Clean to local | −0.67% | +2.42% | +0.37% | −2.03% |
+| Archived to local | −3.93% | +0.67% | +3.61% | −1.08% |
+
+Each entry is the median of the six per-seed percentage changes. CPU
+cost sums both daemons' user and kernel time across connection, transfer
+and drain, divided by delivered decimal GB. Queue snapshots capture
+boundaries only and cannot establish peak backlog. Clean used more CPU
+per uploaded GB than archived for all six seeds (+0.3% to +6.4%) and
+uploaded more slowly in five. The large download deficit did not
+consistently recur. CPU affinity did not reserve the cores. Keep the
+adapters separate and profile the upload cost before attributing it to
+a specific change or clearing the throughput gate.
+
+**Sustained two-peer pressure.** A separate 30-second probe used real
+Linux TUN devices, one Hub UDP listener and two QUIC-like Swift FEC
+clients (1/4). It offered 120,000 numbered 1,000-byte UDP payloads
+to a peer capped at 3 Mbit/s and 3,000 to its uncapped neighbor.
+The capped peer's transmit drops increased every second. The final
+snapshot after a short drain reported 106,098 drops on clean and
+106,872 on local. The corresponding server wire rates over the offered
+interval were 3.007 and 2.792 Mbit/s. These are sampled rates, with
+startup and burst effects. Drops are aggregate peer counters. A
+packet still queued at the end is not a counted drop.
+
+On both builds the neighbor received all 3,000 payloads without
+duplicates and all 150 ping replies. It recorded zero transmit drops.
+Host TUN read and write errors and backpressure drops were zero. All
+local status requests completed in under 9 ms. This tests isolation for
+one capped peer and one healthy peer on a clean link. It does not cover
+larger populations, other engines, device outages or sustained loss.
+
+**Verification.** Under `work/common-hub-migration-20261214/` see
+`meter-both-31248.json`, `matched/{limit,both,hub}-report.txt`,
+`three-builds/{input.sha256,order,report.txt}`, the local probe
+`pressure.py` and `pressure-{clean,current}-full.log`. The outer
+runner used `sudo -n unshare --net --mount --fork --propagation private`
+with a private tmpfs on `/run`. No namespaces remained. The focused
+suite passed 54 tests (`seed-focused2.log`). The full rerun of
+`python3 tools/check.py` passed (`check-seed.log`), including the
+previously timed-out paired UDP test. These are local checks. No
+protocol, daemon or runtime source changed in this benchmark work.

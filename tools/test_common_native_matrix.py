@@ -533,7 +533,8 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual(plan['network']['loss_percent_each_direction'], 15)
                 self.assertEqual(plan['netem_seeds']['a'], 31248)
                 self.assertFalse(plan['raw_rst_observation'])
-                for invalid in (['--loss-percent', '101'], ['--loss-percent', '-1'], ['--netem-seed', '0']):
+                for invalid in (['--loss-percent', '101'], ['--loss-percent', '-1'], ['--netem-seed', '0'],
+                                ['--netem-seed', str(0x9e3779b97f4a7c15)]):
                     with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                         matrix.main([*base, *invalid])
             finally:

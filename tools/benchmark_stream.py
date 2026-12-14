@@ -15,6 +15,12 @@ import sys
 import time
 
 
+if __package__:
+    from . import common_native_netem_seed as netem
+else:
+    import common_native_netem_seed as netem
+
+
 def ns_cmd(namespace: str, *args: str) -> list[str]:
     return ["ip", "netns", "exec", namespace, *args]
 
@@ -51,12 +57,18 @@ class Pair:
 
     @contextmanager
     def network(self, *, layer: str, mtu: int, loss_pct: float, one_way_delay_ms: float,
-                rates: tuple[float, float] | None = None):
+                rates: tuple[float, float] | None = None, seed: int | None = None):
         """Create both veth ends inside owned namespaces. Never pre-delete a name."""
+        if seed is not None:
+            netem.directional_seeds(seed)
+            if one_way_delay_ms not in (0, 35) or not 0 < loss_pct <= 100 or int(loss_pct) != loss_pct:
+                raise ValueError("seeded labs require integer loss and zero or 35 ms one-way delay")
         with ExitStack() as stack:
+            owned = {}
             for name in (self.server, self.client):
                 _run("ip", "netns", "add", name)
-                stack.callback(_remove_owned, name, (Path("/run/netns") / name).stat())
+                owned[name] = (Path("/run/netns") / name).stat()
+                stack.callback(_remove_owned, name, owned[name])
             _run("ip", "-n", self.server, "link", "add", "hveth-s", "type", "veth",
                  "peer", "name", "hveth-c", "netns", self.client)
             for index, (ns, dev, outer, inner) in enumerate((
@@ -65,6 +77,13 @@ class Pair:
             )):
                 ip = ("ip", "-n", ns)
                 _run(*ip, "link", "set", "lo", "up")
+                if seed is not None:
+                    # Keep outer IPv6 discovery and ARP out of the seeded stream.
+                    _run(*ip, "link", "set", dev, "addrgenmode", "none")
+                    peer, peer_dev, remote = ((self.client, "hveth-c", self.client_outer)
+                                              if index == 0 else (self.server, "hveth-s", self.server_outer))
+                    link, = json.loads(_run("ip", "-n", peer, "-j", "link", "show", "dev", peer_dev))
+                    _run(*ip, "neigh", "add", remote, "lladdr", link["address"], "dev", dev, "nud", "permanent")
                 _run(*ip, "addr", "add", f"{outer}/24", "dev", dev)
                 _run(*ip, "link", "set", dev, "mtu", "1500",
                      *(["txqueuelen", "10000"] if rates else []), "up")
@@ -80,8 +99,11 @@ class Pair:
                         options.extend(["rate", f"{rates[index]:.1f}mbit", "limit", "40000"])
                     if loss_pct:
                         options.extend(["loss", f"{loss_pct:.2f}%"])
-                    _run(*ns_cmd(ns, "tc", "qdisc", "add", "dev", dev, "root", "netem", *options))
-            yield stack
+                    _run(*ns_cmd(ns, "tc", "qdisc", "add", "dev", dev, "root", "handle", "10:", "netem", *options))
+            trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms)
+            if seed is not None:
+                trial.reset_loss()
+            yield trial
 
     def ping(self, *, wait: float, interval: float) -> float | None:
         cmd = ns_cmd(self.client, "ping", "-n")
@@ -122,11 +144,63 @@ class Pair:
             return verify_transfer(json.loads(tx), json.loads(rx))
 
 
-def start(stack: ExitStack, namespace: str, args: list[str], log: Path) -> subprocess.Popen:
-    with log.open("w") as output:
-        process = subprocess.Popen(ns_cmd(namespace, *args), stdout=output, stderr=subprocess.STDOUT)
-    stack.callback(stop, process)
-    return process
+class Trial:
+    """Own the two daemons and record seeded phase boundaries on the same pair."""
+
+    def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms):
+        self.pair, self.stack, self.owned = pair, stack, owned
+        self.seed, self.loss_pct, self.delay_ms = seed, loss_pct, delay_ms
+        self.children = []
+
+    def start(self, namespace: str, args: list[str], log: Path) -> None:
+        with log.open("w") as output:
+            process = subprocess.Popen(ns_cmd(namespace, *args), stdout=output, stderr=subprocess.STDOUT)
+        self.stack.callback(stop, process)
+        self.children.append((namespace, process))
+
+    def reset_loss(self) -> dict:
+        """Read back the kernel RNG state before each stream, independently of setup traffic."""
+        helper = Path(__file__).resolve().with_name("common_native_netem_seed.py")
+        seeds = {}
+        schedule = netem.directional_seeds(self.seed)
+        for ns, seed in ((self.pair.client, schedule["a"]), (self.pair.server, schedule["b"])):
+            inode = self.owned[ns].st_ino
+            record = json.loads(_run(*ns_cmd(ns, sys.executable, str(helper), ns, str(seed),
+                                            "--stream-inode", str(inode), "--loss-percent", str(int(self.loss_pct)),
+                                            "--delay-ms", str(int(self.delay_ms)))))
+            if (record["namespace"], record["namespace_inode"], record["seed"]) != (ns, inode, seed):
+                raise ValueError("netem identity or seed mismatch")
+            seeds[ns] = record
+        return seeds
+
+    def snapshot(self, seeds: dict) -> dict:
+        if __package__:
+            from .common_native_observe import cpu_snapshot
+        else:
+            from common_native_observe import cpu_snapshot
+
+        queues = {}
+        for ns, record in seeds.items():
+            raw = _run(*ns_cmd(ns, "tc", "-s", "-j", "qdisc", "show", "dev", record["interface"]))
+            row, = json.loads(raw)
+            if (row.get("kind"), row.get("handle"), row.get("root")) != ("netem", "10:", True):
+                raise ValueError("unexpected stream qdisc")
+            queues[ns] = {k: row[k] for k in ("bytes", "packets", "drops", "overlimits", "requeues", "backlog", "qlen")}
+        cpu = cpu_snapshot(self.children)
+        if len(cpu["processes"]) != 2:
+            raise RuntimeError("missing benchmark daemon")
+        return {"processes": cpu["processes"], "clock_ticks_per_second": cpu["clock_ticks_per_second"],
+                "monotonic_ns": cpu["end_ns"], "egress": queues}
+
+    def measure(self, direction, port, duration):
+        if self.seed is None:
+            return self.pair.measure(direction, port, duration)
+        seeds = self.reset_loss()
+        before = self.snapshot(seeds)
+        sample = self.pair.measure(direction, port, duration)
+        after = self.snapshot(seeds)
+        sample.update(netem_seeds=seeds, before=before, after=after)
+        return sample
 
 
 def verify_transfer(sent: int, received: dict) -> dict:

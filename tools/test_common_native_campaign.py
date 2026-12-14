@@ -99,6 +99,9 @@ class CampaignTests(unittest.TestCase):
 
     def test_schedule_validation_refuses_unready_rows_bad_seeds_and_reserved_flags(self):
         for bad in ({"label": "x", "row": "refused-tls"}, {"label": "x", "row": ROW, "seeds": {"a": 1, "b": 2}},
+                    {"label": "x", "row": ROW, "seed": campaign.SEED_XOR},
+                    {"label": "x", "row": ROW, "seeds": {"b": 1234}},
+                    {"label": "x", "row": ROW, "seeds": [1, 2]},
                     {"label": "x", "row": ROW, "extra": ["--apply"]}, {"label": "x", "row": ROW, "flows": 2},
                     {"label": "x", "carrier": "udp", "row": ROW}, {"label": "x-retry1", "row": ROW},
                     {"label": "x", "row": ROW, "flows": 16, "credit_bytes": 4096}):

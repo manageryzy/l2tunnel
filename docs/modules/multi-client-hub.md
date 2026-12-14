@@ -393,7 +393,13 @@ the verified read-only server assignment JSON (including `forced_vni`,
 | L3 shared TUN single TCP | `tcp` (`--sni google.com`) → hub TUN | **516.0 Mbit/s** | 140% |
 | L3 shared TUN 4 concurrent | `quic-like` + `tls-like` + `media-like` + `tcp` → hub | **1,034.1 Mbit/s** | 311% |
 
-- **Hub v2 Speed & Impairment Qualification (`tools/benchmark_hub_speed.py`, `work/hub_v2_speed_benchmark.json`, 4 s per TCP direction, isolated Linux netns `hub-bm-srv <-> hub-bm-cli`, release `l2tunneld`, 16/16 PASS):**
+The next two benchmarks report historical observations. Both scripts now
+check matching TCP byte counts at both ends. On lossy cases, pass
+`--netem-seed 31248` to reset the kernel loss generator for each direction
+and record daemon CPU and queue counters. See the [seeded comparisons](../common-hub-migration-evidence.md#seeded-common-and-hub-benchmarks-2026-12-14)
+for repeated measurements and their limits.
+
+- **Hub v2 speed and impairment results (`tools/benchmark_hub_speed.py`, `work/hub_v2_speed_benchmark.json`, 4 s per TCP direction, isolated Linux netns `hub-bm-srv <-> hub-bm-cli`, release `l2tunneld`, 16/16 PASS)**
 
 | Cell | Layer | Carrier | Engine / FEC | Path Impairment | Avg Ping | Upload | Download |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
@@ -411,7 +417,7 @@ the verified read-only server assignment JSON (including `forced_vni`,
 | `l3-quic-v2-70ms-10pct` | TUN | `quic` | `swift-fec` / 1/4 (DATAGRAM+BBR) | **70 ms RTT + 10% loss** | 134.28 ms | 6.20 Mbps | 19.85 Mbps |
 | `l3-quic-like-70ms-10pct` | TUN | `quic-like` | `swift-fec` / 1/4 | **70 ms RTT + 10% loss** | **70.92 ms** | **36.77 Mbps** | **58.31 Mbps** |
 
-- **Asymmetric `100/10 Mbps, 70 ms RTT, 10% loss/dir` Single-Stream Qualification (`tools/benchmark_100_10_single_stream.py`, `work/bm100_10_optimized.json`, 6 s per TCP direction, 1 TCP stream per direction, release `l2tunneld`):**
+- **Asymmetric `100/10 Mbps, 70 ms RTT, 10% loss/dir` single-stream results (`tools/benchmark_100_10_single_stream.py`, `work/bm100_10_optimized.json`, 6 s per TCP direction, 1 TCP stream per direction, release `l2tunneld`)**
   - **Hub v2 (10/10 cells >= 50% link limit — `56.2–74.4 Mbps` DL, `6.35–7.13 Mbps` UL):**
     - L3 TUN: `quic-like` **56.20 / 7.11 Mbps**, `media-like` **69.06 / 6.96 Mbps**, `tls-like` **69.78 / 7.04 Mbps**, `openvpn-like` **70.50 / 7.13 Mbps**, `raw-packet` **74.40 / 6.35 Mbps**, `quic` (`TunnelBbr` + GSO off + DATAGRAM Swift FEC) **68.86 / 6.82 Mbps**, `tcp` (single-connection raw TCP capsule) **70.29 / 7.13 Mbps**.
     - L2 TAP: `quic-like` **72.97 / 6.97 Mbps**, `quic` **65.61 / 6.87 Mbps**, `tcp` **69.10 / 6.55 Mbps**.

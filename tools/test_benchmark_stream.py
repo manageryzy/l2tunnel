@@ -1,6 +1,7 @@
 """Unprivileged checks for the shared Hub and Common single-stream benchmark."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import socket
@@ -12,12 +13,46 @@ from unittest.mock import MagicMock, patch
 from tools import benchmark_100_10_single_stream as limited
 from tools import benchmark_hub_speed as hub
 from tools import benchmark_stream as meter
+from tools import common_native_netem_seed as netem
 
 
 PAIR = meter.Pair("server", "client", "198.18.0.1", "198.18.0.2", "127.0.0.1", "127.0.0.2")
 
 
 class StreamTest(unittest.TestCase):
+    def test_seed_pair_is_the_common_schedule_and_neither_side_can_be_zero(self):
+        self.assertEqual(netem.directional_seeds(31248), {"a": 31248, "b": 31248 ^ 0x9e3779b97f4a7c15})
+        for value in (0, -1, 2**64, netem.SEED_XOR, True, 1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                netem.directional_seeds(value)
+
+    def test_seed_helper_rejects_wrong_namespace_before_netlink(self):
+        with patch.object(netem.socket, "socket") as sock:
+            for name, inode, delay in (("hub-bm-cli", 0, 0), ("not-a-lab", 1, 0),
+                                       ("hub-bm-srv", 1, 80), ("l2t-test-ea", 1, 35)):
+                with patch.object(os, "stat", return_value=MagicMock(st_ino=1)):
+                    with self.assertRaises(ValueError):
+                        netem.run(name, 1, stream_inode=inode, delay_ms=delay)
+            sock.assert_not_called()
+
+    def test_kernel_seed_must_match_readback(self):
+        trial = meter.Trial(PAIR, None, {"client": MagicMock(st_ino=12)}, 7, 10, 0)
+        for seed, inode in [(7, 13), (8, 12)]:
+            with patch.object(meter, "_run", return_value=json.dumps({
+                    "namespace": "client", "namespace_inode": inode, "seed": seed})):
+                with self.assertRaisesRegex(ValueError, "identity or seed"):
+                    trial.reset_loss()
+
+    def test_seeded_measurements_reset_each_stream_and_record_both_boundaries(self):
+        trial = meter.Trial(PAIR, None, {}, 7, 10, 0)
+        with patch.object(trial, "reset_loss", return_value={"client": 7}) as reset, \
+                patch.object(trial, "snapshot", side_effect=[1, 2, 3, 4]), \
+                patch.object(meter.Pair, "measure", side_effect=[{}, {}]):
+            up = trial.measure("upload", 1, 1)
+            down = trial.measure("download", 2, 1)
+        self.assertEqual(reset.call_count, 2)
+        self.assertEqual((up["before"], up["after"], down["before"], down["after"]), (1, 2, 3, 4))
+
     def test_receipts_require_both_counts_and_valid_timing(self):
         self.assertEqual(meter.verify_transfer(125000, {"bytes": 125000, "elapsed_ns": 1000000})["mbps"], 1000)
         for sent, count, elapsed in ((0, 0, 1), (4, 3, 1), (3, 4, 1), (1, 1, 0), (1, 1, -1)):
@@ -72,10 +107,10 @@ class StreamTest(unittest.TestCase):
         self.assertIsNotNone(children[0].returncode)
 
     def test_failed_client_never_qualifies_the_rate_target(self):
-        with patch.object(meter, "start"), patch.object(meter.Pair, "ping", return_value=8), \
-                patch.object(meter.Pair, "measure", side_effect=[{"mbps": 90}, RuntimeError("failed")]), \
-                patch.object(limited.time, "sleep"):
-            row = limited.measure_cell(None, Path("."), [], [], name="x", topology="hub", layer="tun",
+        trial = MagicMock()
+        trial.measure.side_effect = [{"mbps": 90}, RuntimeError("failed")]
+        with patch.object(meter.Pair, "ping", return_value=8), patch.object(limited.time, "sleep"):
+            row = limited.measure_cell(trial, Path("."), [], [], name="x", topology="hub", layer="tun",
                                        carrier="quic", engine="legacy", fec="off", duration_secs=1,
                                        dl_mbit=100, ul_mbit=10)
         self.assertEqual(row["dl_mbps"], 90)

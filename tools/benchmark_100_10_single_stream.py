@@ -68,12 +68,12 @@ def gen_tls_certs(sec: Path) -> None:
         os.chmod(p, 0o600)
 
 
-def measure_cell(stack, tmp: Path, srv_args: list[str], cli_args: list[str], *,
+def measure_cell(trial, tmp: Path, srv_args: list[str], cli_args: list[str], *,
                  name: str, topology: str, layer: str, carrier: str, engine: str, fec: str,
                  duration_secs: float, dl_mbit: float, ul_mbit: float) -> dict:
-    stream.start(stack, SRV_NS, srv_args, tmp / "srv.log")
+    trial.start(SRV_NS, srv_args, tmp / "srv.log")
     time.sleep(0.35)
-    stream.start(stack, CLI_NS, cli_args, tmp / "cli.log")
+    trial.start(CLI_NS, cli_args, tmp / "cli.log")
     result = {
         "name": name, "topology": topology, "layer": layer, "carrier": carrier,
         "engine": engine, "fec": fec, "duration_secs": duration_secs, "avg_ping_ms": None,
@@ -86,7 +86,7 @@ def measure_cell(stack, tmp: Path, srv_args: list[str], cli_args: list[str], *,
         ):
             if direction == "upload":
                 time.sleep(0.3)
-            sample = PAIR.measure(direction, port, duration_secs)
+            sample = trial.measure(direction, port, duration_secs)
             result[direction] = sample
             result[key + "_mbps"] = sample["mbps"]
             result[key + "_pct"] = round(100.0 * sample["mbps"] / rate, 1)
@@ -112,11 +112,12 @@ def run_hub_cell(
     ul_mbit: float,
     loss_pct: float,
     one_way_delay_ms: float,
+    netem_seed: int | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
         tmp = Path(td)
         with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
-                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit)) as stack:
+                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit), seed=netem_seed) as trial:
             port = 24700
             mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
             init_cmd = [str(CTL), "hub", "init", "--mode", mode, "--output", str(tmp)]
@@ -186,7 +187,7 @@ def run_hub_cell(
             srv_args = [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)]
             cli_args = [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)]
             return measure_cell(
-                stack, tmp, srv_args, cli_args, name=name, topology="hub", layer=layer,
+                trial, tmp, srv_args, cli_args, name=name, topology="hub", layer=layer,
                 carrier=carrier, engine=engine, fec=fec, duration_secs=duration_secs,
                 dl_mbit=dl_mbit, ul_mbit=ul_mbit,
             )
@@ -231,13 +232,14 @@ def run_p2p_cell(
     ul_mbit: float,
     loss_pct: float,
     one_way_delay_ms: float,
+    netem_seed: int | None = None,
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
         tmp = Path(td)
         sec = tmp / "sec"
         sec.mkdir(mode=0o700)
         with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
-                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit)) as stack:
+                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit), seed=netem_seed) as trial:
             # Generate Common credentials.
             sh(str(CTL), "key", "generate", "--private", str(sec / "member.pk8"), "--public", str(sec / "member.pub"))
             sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-srv.key"), "--public", str(sec / "noise-srv.pub"))
@@ -424,7 +426,7 @@ def run_p2p_cell(
                 ]
 
             return measure_cell(
-                stack, tmp, srv_args, cli_args, name=name, topology="p2p", layer=layer,
+                trial, tmp, srv_args, cli_args, name=name, topology="p2p", layer=layer,
                 carrier=carrier, engine="common-swift", fec=fec, duration_secs=duration_secs,
                 dl_mbit=dl_mbit, ul_mbit=ul_mbit,
             )
@@ -438,6 +440,8 @@ def main() -> int:
     parser.add_argument("--ul-mbit", type=float, default=10.0)
     parser.add_argument("--loss-pct", type=float, default=10.0)
     parser.add_argument("--delay-ms", type=float, default=35.0, help="One-way delay ms (35ms = 70ms RTT)")
+    parser.add_argument("--netem-seed", type=stream.netem.parse_seed,
+                        help="Reset verified directional kernel seeds before each stream in lossy cases")
     parser.add_argument("--output", type=Path, help="Optional JSON receipt output path")
     args = parser.parse_args()
     if not math.isfinite(args.duration) or args.duration <= 0:
@@ -447,6 +451,10 @@ def main() -> int:
         parser.error("link rates must be positive and finite")
     if not 0 <= args.loss_pct <= 100 or not math.isfinite(args.delay_ms) or args.delay_ms < 0:
         parser.error("invalid impairment settings")
+    if args.netem_seed is not None and (
+        args.delay_ms not in (0, 35) or not args.loss_pct.is_integer() or not args.loss_pct
+    ):
+        parser.error("--netem-seed requires integer loss and zero or 35 ms one-way delay")
     if not DAEMON.is_file() or not CTL.is_file():
         print("Build release binaries first: cargo build --release --bin l2tunneld --bin l2tunnelctl", file=sys.stderr)
         return 2
@@ -497,7 +505,7 @@ def main() -> int:
             dl_mbit=args.dl_mbit,
             ul_mbit=args.ul_mbit,
             loss_pct=args.loss_pct,
-            one_way_delay_ms=args.delay_ms,
+            one_way_delay_ms=args.delay_ms, netem_seed=args.netem_seed,
         )
         res = run_hub_cell(**kw) if kind == "hub" else run_p2p_cell(**kw)
         results.append(res)

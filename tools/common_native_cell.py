@@ -16,6 +16,11 @@ from pathlib import Path
 import subprocess
 import sys
 
+if __package__:
+    from . import common_native_netem_seed as netem
+else:
+    import common_native_netem_seed as netem
+
 TOOLS = Path(__file__).resolve().parent
 
 
@@ -50,7 +55,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--binary-sha256", help="Refuse to run unless the daemon has this digest")
     p.add_argument("--row", required=True)
     p.add_argument("--flows", type=int, choices=(1, 4, 16), required=True)
-    p.add_argument("--seed", type=int, default=31248)
+    p.add_argument("--seed", type=netem.parse_seed, default=31248)
     p.add_argument("--loss-percent", type=int, default=15)
     p.add_argument("--outstanding-credit-bytes", type=int, default=4 * 1024 * 1024,
                    help="Total unconfirmed application credit divided over the flows (default 4 MiB)")

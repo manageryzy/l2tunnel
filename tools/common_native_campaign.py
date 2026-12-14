@@ -49,9 +49,14 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from . import common_native_netem_seed as netem
+else:
+    import common_native_netem_seed as netem
+
 TOOLS = Path(__file__).resolve().parent
 CELL = TOOLS / "common_native_cell.py"
-SEED_XOR = 0x9e3779b97f4a7c15
+SEED_XOR = netem.SEED_XOR
 DEFAULT_SEED = 31248
 DEFAULT_LOSS = 15
 DEFAULT_CREDIT = 4 * 1024 * 1024
@@ -102,10 +107,14 @@ class Entry:
         if self.flows not in FLOWS:
             fail("flows must be 1, 4 or 16")
         seeds = raw.get("seeds")
+        if seeds is not None and (not isinstance(seeds, dict) or set(seeds) != {"a", "b"}
+                                  or any(type(v) is not int for v in seeds.values())):
+            fail("seeds must specify integer directions a and b")
         self.seed = raw.get("seed", seeds["a"] if seeds else DEFAULT_SEED)
-        if type(self.seed) is not int or not 0 < self.seed < 2**64:
-            fail("seed must be within 1..2**64-1")
-        self.seeds = {"a": self.seed, "b": self.seed ^ SEED_XOR}
+        try:
+            self.seeds = netem.directional_seeds(self.seed)
+        except ValueError as exc:
+            fail(str(exc))
         if seeds is not None and seeds != self.seeds:
             fail("seeds.b must equal seeds.a XOR 0x9e3779b97f4a7c15")
         self.loss = raw.get("loss", DEFAULT_LOSS)

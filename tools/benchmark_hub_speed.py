@@ -59,11 +59,12 @@ def run_cell(
     one_way_delay_ms: float,
     device_mtu: int,
     duration_secs: float,
+    netem_seed: int | None = None,
 ) -> dict:
     port = 24600
     with tempfile.TemporaryDirectory(prefix=f"l2t-hub-bm-{name}-") as directory, PAIR.network(
-        layer=layer, mtu=device_mtu, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms,
-    ) as stack:
+        layer=layer, mtu=device_mtu, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms, seed=netem_seed,
+    ) as trial:
         tmp = Path(directory)
         mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
         init_cmd = [
@@ -116,9 +117,9 @@ def run_cell(
         cli_cfg["path_mtu"] = 1400
         cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2))
 
-        stream.start(stack, SRV_NS, [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)], tmp / "srv.log")
+        trial.start(SRV_NS, [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)], tmp / "srv.log")
         time.sleep(0.3)
-        stream.start(stack, CLI_NS, [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)], tmp / "cli.log")
+        trial.start(CLI_NS, [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)], tmp / "cli.log")
         row = {
             "name": name, "layer": layer, "carrier": carrier, "engine": engine,
             "fec": fec or "auto", "loss_pct": loss_pct, "rtt_injected_ms": one_way_delay_ms * 2,
@@ -127,7 +128,7 @@ def run_cell(
         try:
             row["avg_ping_ms"] = PAIR.ping(wait=12, interval=0.1)
             for direction, meter_port in (("upload", 29001), ("download", 29002)):
-                sample = PAIR.measure(direction, meter_port, duration_secs)
+                sample = trial.measure(direction, meter_port, duration_secs)
                 row[direction] = sample
                 row[direction + "_mbps"] = sample["mbps"]
             row["ok"] = row["upload_mbps"] > 0 and row["download_mbps"] > 0
@@ -142,6 +143,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Isolated netns Hub v2 vs Legacy v0.3.0 speed benchmark")
     parser.add_argument("--duration", type=float, default=5.0, help="Seconds per TCP direction (default 5.0)")
     parser.add_argument("--filter", type=str, default="", help="Substring filter for cell names")
+    parser.add_argument("--netem-seed", type=stream.netem.parse_seed,
+                        help="Reset verified directional kernel seeds before each stream in lossy cases")
     parser.add_argument("--output", type=Path, help="Optional JSON receipt output path")
     args = parser.parse_args()
     if not math.isfinite(args.duration) or args.duration <= 0:
@@ -181,11 +184,13 @@ def main() -> int:
         cells = [c for c in cells if args.filter in c["name"]]
         if not cells:
             parser.error("--filter matched no benchmark cases")
+    if args.netem_seed is not None and not any(cell["loss_pct"] for cell in cells):
+        parser.error("--netem-seed requires at least one lossy case")
     results = []
     print(f"{'Cell':<28} {'Layer':<5} {'Carrier':<13} {'Engine':<10} {'Loss%':<6} {'RTTms':<7} {'UL Mbps':>9} {'DL Mbps':>9} {'OK'}")
     print("-" * 100)
     for spec in cells:
-        res = run_cell(duration_secs=args.duration, **spec)
+        res = run_cell(duration_secs=args.duration, netem_seed=args.netem_seed if spec["loss_pct"] else None, **spec)
         results.append(res)
         if res.get("ok"):
             rtt_s = f"{res['avg_ping_ms']:.2f}" if res.get("avg_ping_ms") is not None else "-"
