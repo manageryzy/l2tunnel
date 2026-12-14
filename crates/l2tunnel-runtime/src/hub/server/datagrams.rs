@@ -66,8 +66,14 @@ impl DatagramRoutes {
         };
         // Do not copy an encrypted datagram destined for a full worker.
         // Failure here is local to this peer and never blocks the listener.
-        if let Ok(slot) = worker.tx.try_reserve() {
-            slot.send((source, payload.to_vec()));
+        match worker.tx.try_reserve() {
+            Ok(slot) => slot.send((source, payload.to_vec())),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                stats.rx_worker_queue_full.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                stats.rx_unknown_session.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -114,6 +120,8 @@ mod tests {
         let mut old = routes.bind([Cid(78), Ssrc(0x2212_3456)], &b, 1);
         routes.forward(Cid(78), addr, b"first", &stats);
         routes.forward(Ssrc(0x2212_3456), addr, b"full", &stats);
+        assert_eq!(stats.snapshot().rx_worker_queue_full, 1);
+        assert_eq!(stats.snapshot().rx_unknown_session, 0);
         routes.forward(OpenVpn(0x12_3456), addr, b"alice", &stats);
         assert_eq!(old.try_recv().ok(), Some((addr, b"first".to_vec())));
         assert_eq!(alice.try_recv().ok(), Some((addr, b"alice".to_vec())));
@@ -129,6 +137,12 @@ mod tests {
         assert_eq!(new.try_recv().ok(), Some((addr, b"successor".to_vec())));
         assert_eq!(alice.try_recv().ok(), Some((addr, b"still here".to_vec())));
         assert_eq!(routes.active.len(), 3);
+        drop(new);
+        routes.forward(Cid(79), addr, b"closed", &stats);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.rx_unknown_session, 3);
+        assert_eq!(snapshot.rx_worker_queue_full, 1);
+        assert_eq!(snapshot.rx_forwarded_to_fabric, 0);
         Ok(())
     }
 

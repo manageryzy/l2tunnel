@@ -2703,3 +2703,143 @@ in separate isolated Python interpreters. The focused suite passed
 passed 3,301 Rust tests (six
 ignored), 673 Python unit tests (five skipped) and 1,895 simulator
 tests plus two subtests. See `focused.log` and `check.log`.
+
+#### UDP listener accounting, 2026-12-14
+
+**FIX-07 phases 1 and 4, MCSR-11.** A full worker queue used to discard
+a datagram without a count. The [dispatcher](../crates/l2tunnel-runtime/src/hub/server/datagrams.rs)
+now counts a full queue before copying any bytes. A missing or closed route
+increments `rx_unknown_session`. Neither event identifies an authenticated
+sender. Both stay separate from peer pipeline and host device drops.
+A one-slot test fills one route, checks exactly one full-queue drop, serves
+a neighbor and checks three stale or closed dispatches.
+
+A [single list](../crates/l2tunnel-runtime/src/hub/udp_stats.rs) defines the
+atomics, public snapshot, relaxed reads and names for standalone `status.udp`
+and the [local listener registers](modules/meter-csr.md#hub-measurements).
+Tests compare the register names with the catalog and check units, real
+zeros and absence on clients, remote reads and servers without UDP.
+The Rust snapshot has an additional public field. External exhaustive
+literals need `rx_worker_queue_full` or a default tail. Peer messages and
+admission policy are unchanged.
+
+**Fixed load before this change.** We repeated the previous cost comparison
+with a fixed `d891655` client and alternated archived and clean servers
+(daemon SHA-256 prefixes `a0194a4edec2` and `be105f467739`). Linux TUN,
+QUIC-like Swift FEC 1/4, 10% independent loss each way, no added delay,
+CPUs 72–83. The six seeds were 31248, 48761, 91507, 153863, 41577 and
+96621. Ten numbered 1,250-byte UDP payloads per millisecond offered
+100 Mbit/s for six seconds per direction. The CPU interval included the
+1.5-second receive grace period. All 24 completed directions delivered
+60,000 payloads once and in order. One readiness ping and one sender
+timed out in separate attempts. Repeats with the same limits succeeded.
+
+The median paired change in server CPU seconds per delivered GB during
+upload was +4.29% (−20.38% to +13.92%, higher in three pairs). The fixed
+client changed by +2.12% and sent 0.02% more packets per GB. On download,
+server cost increased by a median 6.71% and client cost by 1.00%.
+This load does not establish a consistent receiver regression or settle
+the earlier saturation results. Keep the current MUX path.
+
+**Four-peer Linux trial after this change.** The updated daemon served
+four QUIC-like Swift TUN clients for 30 seconds. We sent 120,000 numbered
+1,000-byte packets to a peer capped at 3 Mbit/s. It received 10,668
+before the observation ended and reported 106,888 transmit drops.
+Pending data may remain at the cutoff. Each other peer received all
+3,000 unique packets, returned every payload and reported zero drops.
+All 150 concurrent pings returned. All 32 status samples took under
+11 ms. The listener reported zero worker queue drops. The host device
+reported zero backpressure drops and read or write errors. This
+exercise covered outbound pressure. The deterministic dispatch test
+covers inbound saturation.
+
+**Linux regressions.** Both release builds included the same seven local
+edits. The tracked Rust sources and Cargo inputs match from `85e92d9`
+through `16a4abc`. The reference daemon and CLI hashes start with
+`fe6b987e1819` and `17ca9a3dc1ae`. The working tree rebuild with
+`cargo build --locked --offline --release -j 6 -p l2tunneld -p l2tunnelctl`
+produced `e9f453494cf8` and `9845153c6fbe`. We ran privileged labs under
+private network and mount namespaces with a private `/run`. The host
+namespace inventories were empty before and after the runs.
+
+- `tools/hub_netns_lab.py --apply --scenario all --lab-id lm14u` passed
+  all four L2 and L3 scenarios.
+- `sudo -n unshare --net --mount --fork --propagation private` wrapped
+  `python3 tools/opengfw_lab.py --run-matrix --lab-prefix lm14uN --output-dir work/lm14uN --carriers <group>`.
+  Six disjoint groups of six carriers each ran all eight rulesets.
+  The classifier, definitions and all 288 verdicts matched `work/lm14s2`.
+  There were 229 transfers, 59 policy blocks, zero cell errors and no
+  remaining journals. All 120 Hub snapshots retained the prior 19 fields
+  plus the new counter.
+- `python3 tools/benchmark_protocol_matrix.py --output <directory>`
+  passed 13/13 cases on each build after both initial attempts hit a
+  TCP receiver timeout at 1500/1280. All five large DF probes had zero
+  loss and all outer captures respected their limits on both repeats.
+  `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output <receipt>`
+  passed 16/16 cases on each build.
+
+**Throughput.** The complete runs compared previous then updated on
+CPUs 64–71 for Common and 72–83 for Hub. Other loads varied. We then
+paired each case on the same CPU set in both orders. Common used a local
+case selector retaining the original port and `run_cell`. Hub used
+`--filter` and seeds 31248 and 48761 for lossy cases. All 52 Common
+and 64 Hub individual trials completed. Values are median percentage
+changes from the previous build.
+
+| Measurement | Complete runs | Paired repeats |
+| --- | ---: | ---: |
+| Common TUN TCP | −18.20% | −2.97% |
+| Common in-process download | −10.10% | −11.30% |
+| Hub upload | −10.23% | +5.33% |
+| Hub download | −7.11% | −1.79% |
+
+The two Hub downloads down more than 10% in both orders ran again
+at eight seconds per direction with the six seeds above. Legacy L2
+QUIC at 10% loss changed by +3.02% (−18.71% to +25.99%). L3 QUIC-like
+Swift at 10% loss changed by −1.84% (−14.87% to +18.60%).
+
+Common TUN TCP changed by −13.75% when updated ran first and +2.74%
+when it ran second. Three cases with repeated shortfalls ran on
+three CPU sets each, two orders per set. The media-like receiver
+timed out once per build in separate attempts. We excluded the
+incomplete pair and its retry. Across the 17 completed pairs the
+updated TUN TCP rate was lower 16 times, with a median change of
+−6.07%. The in-process download median changed by −0.84%.
+
+With three concurrent cases instead of nine and six seconds per TCP
+transfer instead of 3.5, the median TUN TCP change was −1.53% across
+11 completed pairs. One reference media-like receiver timed out.
+The table shows the median paired changes in this last series. The
+in-process test still used three seconds.
+
+| Common carrier | Pairs | TUN TCP | In-process download |
+| --- | ---: | ---: | ---: |
+| Media-like | 3 | −5.98% | −3.31% |
+| OpenVPN-like | 4 | +3.25% | +5.71% |
+| TCP/TLS | 4 | −5.61% | −11.57% |
+
+**Open.** Keep the performance comparison open for Common media-like
+and TCP/TLS. These measurements do not isolate a cause. The Common
+[four-stream meter](../tools/benchmark_protocol_matrix.py) can wait
+separately for each receiver while the parent uses one ten-second
+timeout. It also accepts a positive byte count without checking the
+sender total. Share the [stream meter](../tools/benchmark_stream.py)
+readiness, worker cleanup and byte checks while preserving concurrent
+streams. Record partial transfers and compare matched releases again
+before retiring an adapter.
+
+**Checks and receipts.** `python3 tools/check.py` passed in the working
+tree with serial Rust tests. There were 3,301 Rust passes and six
+ignored, 673 Python unit passes and five skips, and 1,895 simulator
+passes plus two subtests. An independent archive of `16a4abc` with
+only this change's Rust files passed all four tests selected by
+`cargo test --workspace --all-features --locked --offline --lib -- hub::server::datagrams:: service::hub_metrics:: catalog::tests::hub_meter_units_and_lane_boundaries`.
+This is local Linux evidence. There was no native Windows, Android device
+or GUI run.
+
+See `work/common-hub-migration-20261214/fixed-load/` for `report.txt`,
+`load.py`, `pressure-four.py`, `pressure-summary.txt`, `hub-attachments.json`,
+`gfw-summary.txt`, `speed-summary.txt`, `paired-summary.txt`,
+`focus-summary.txt`, `common-paired-summary.txt`,
+`common-focus-complete.txt`, `common-light-summary.txt`, the individual
+attempt logs, hashes, `check.log` and `clean-tests.log`.

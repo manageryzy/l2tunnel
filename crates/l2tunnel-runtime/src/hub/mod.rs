@@ -10,10 +10,13 @@ mod membership;
 mod peer_registry;
 mod server;
 mod transcript;
+mod udp_stats;
 pub use client_operations::PartialLaneUpdate;
 use membership::{Membership, PeerLease, SharedRegistry};
 use peer_registry::{LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, register_lane};
 pub use server::HubServer;
+use udp_stats::HubUdpStats;
+pub use udp_stats::HubUdpStatsSnapshot;
 
 /// Pluggable L2/VXLAN/L3 server data-plane fabric.
 pub mod fabric;
@@ -387,103 +390,6 @@ pub fn hub_quic_limits(max_connections: usize, handshake_timeout: Duration) -> Q
         pending_connections: max_connections.clamp(1, 256),
         handshake_timeout: handshake_timeout
             .clamp(Duration::from_secs(1), Duration::from_secs(120)),
-    }
-}
-
-/// Per-stage UDP handshake and data-plane diagnostic counters for [`HubServer`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HubUdpStatsSnapshot {
-    /// Total UDP `M1` handshake initiations received.
-    pub m1_received: u64,
-    /// UDP `M1` initiations rejected (capacity, malformed, or failed auth).
-    pub m1_rejected: u64,
-    /// Duplicate UDP `M1` initiations answered with cached `M2` bytes.
-    pub m1_replayed: u64,
-    /// Total UDP `M2` handshake responses transmitted (initial + replays).
-    pub m2_sent: u64,
-    /// Total UDP `C_CONF` confirmations received.
-    pub c_conf_received: u64,
-    /// UDP `C_CONF` confirmations rejected (unknown/expired or invalid MAC/digest).
-    pub c_conf_rejected: u64,
-    /// Total UDP `S_CONF` confirmations transmitted (initial + replays).
-    pub s_conf_sent: u64,
-    /// Duplicate UDP `C_CONF` confirmations answered with cached `S_CONF` without creating a second session.
-    pub s_conf_replayed: u64,
-    /// Pending UDP handshakes pruned on timeout before receiving `C_CONF`.
-    pub handshakes_expired: u64,
-    /// Total UDP datagrams received on the hub UDP socket.
-    pub rx_datagrams: u64,
-    /// Incoming UDP datagrams rejected by cover header peek.
-    pub rx_peek_rejected: u64,
-    /// Established-phase UDP datagrams referencing an unknown CID/SSRC.
-    pub rx_unknown_session: u64,
-    /// Established-phase UDP datagrams failing cover decode inside a peer worker.
-    pub rx_cover_decode_errors: u64,
-    /// Established-phase UDP datagrams failing AEAD authentication/replay open.
-    pub rx_aead_open_errors: u64,
-    /// Established-phase decrypted packets forwarded into the L2/L3 fabric.
-    pub rx_forwarded_to_fabric: u64,
-    /// Largest UDP datagram received on the hub socket (bytes).
-    pub rx_max_datagram_bytes: u64,
-    /// Established-phase UDP datagrams transmitted to peers.
-    pub tx_datagrams: u64,
-    /// UDP socket `send_to` errors (handshake or established data).
-    pub tx_send_errors: u64,
-    /// Largest UDP datagram transmitted by the hub socket (bytes).
-    pub tx_max_datagram_bytes: u64,
-}
-
-#[derive(Default)]
-struct HubUdpStats {
-    m1_received: AtomicU64,
-    m1_rejected: AtomicU64,
-    m1_replayed: AtomicU64,
-    m2_sent: AtomicU64,
-    c_conf_received: AtomicU64,
-    c_conf_rejected: AtomicU64,
-    s_conf_sent: AtomicU64,
-    s_conf_replayed: AtomicU64,
-    handshakes_expired: AtomicU64,
-    rx_datagrams: AtomicU64,
-    rx_peek_rejected: AtomicU64,
-    rx_unknown_session: AtomicU64,
-    rx_cover_decode_errors: AtomicU64,
-    rx_aead_open_errors: AtomicU64,
-    rx_forwarded_to_fabric: AtomicU64,
-    rx_max_datagram_bytes: AtomicU64,
-    tx_datagrams: AtomicU64,
-    tx_send_errors: AtomicU64,
-    tx_max_datagram_bytes: AtomicU64,
-}
-
-impl HubUdpStats {
-    fn observe_max(slot: &AtomicU64, value: usize) {
-        let val = u64::try_from(value).unwrap_or(u64::MAX);
-        slot.fetch_max(val, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> HubUdpStatsSnapshot {
-        HubUdpStatsSnapshot {
-            m1_received: self.m1_received.load(Ordering::Relaxed),
-            m1_rejected: self.m1_rejected.load(Ordering::Relaxed),
-            m1_replayed: self.m1_replayed.load(Ordering::Relaxed),
-            m2_sent: self.m2_sent.load(Ordering::Relaxed),
-            c_conf_received: self.c_conf_received.load(Ordering::Relaxed),
-            c_conf_rejected: self.c_conf_rejected.load(Ordering::Relaxed),
-            s_conf_sent: self.s_conf_sent.load(Ordering::Relaxed),
-            s_conf_replayed: self.s_conf_replayed.load(Ordering::Relaxed),
-            handshakes_expired: self.handshakes_expired.load(Ordering::Relaxed),
-            rx_datagrams: self.rx_datagrams.load(Ordering::Relaxed),
-            rx_peek_rejected: self.rx_peek_rejected.load(Ordering::Relaxed),
-            rx_unknown_session: self.rx_unknown_session.load(Ordering::Relaxed),
-            rx_cover_decode_errors: self.rx_cover_decode_errors.load(Ordering::Relaxed),
-            rx_aead_open_errors: self.rx_aead_open_errors.load(Ordering::Relaxed),
-            rx_forwarded_to_fabric: self.rx_forwarded_to_fabric.load(Ordering::Relaxed),
-            rx_max_datagram_bytes: self.rx_max_datagram_bytes.load(Ordering::Relaxed),
-            tx_datagrams: self.tx_datagrams.load(Ordering::Relaxed),
-            tx_send_errors: self.tx_send_errors.load(Ordering::Relaxed),
-            tx_max_datagram_bytes: self.tx_max_datagram_bytes.load(Ordering::Relaxed),
-        }
     }
 }
 

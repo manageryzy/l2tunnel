@@ -700,9 +700,14 @@ impl HubServerBackend {
         let agg = Self::aggregate_metrics(&sample.snapshot);
         let elapsed = u64::try_from(at.saturating_duration_since(self.started).as_micros())
             .unwrap_or(u64::MAX);
+        let snapshot = &sample.snapshot;
+        let udp = snapshot
+            .udp_addr
+            .or(snapshot.udp_obfs_addr)
+            .map(|_| &snapshot.udp);
         Some((
             at,
-            super::hub_metrics::listener_table(&agg, elapsed, sample.snapshot.fabric.host_device)?,
+            super::hub_metrics::listener_table(&agg, elapsed, snapshot.fabric.host_device, udp)?,
         ))
     }
 

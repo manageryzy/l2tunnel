@@ -246,6 +246,9 @@ will see gaps. For individual values read the accompanying register page.
 | `runtime.device.backpressure_drops` | Listener TAP/TUN writes dropped on `WouldBlock` |
 | `hub.device.attached`, `hub.device.unattached_drops` | Current TAP/TUN count and deliveries lacking a device at the selected destination |
 | `hub.device.read_errors`, `write_errors` | Listener read errors including invalid lengths, and packets lost to other write errors |
+| `hub.udp.rx_worker_queue_full` | Established datagrams dropped when the selected worker has no free queue slot |
+| `hub.udp.rx_unknown_session` | Established datagrams with no live route, including a worker that closed during dispatch |
+| `hub.udp.rx_max_datagram_bytes`, `tx_max_datagram_bytes` | Largest received and transmitted datagrams in bytes |
 
 A paired client sums both lanes. Neither lane is assigned that sum.
 The server sums the peers in its latest snapshot. The population can
@@ -258,6 +261,15 @@ An idle read contributes no error. Each routed delivery or TAP replica gets
 one nonblocking write attempt when attached. The standalone Hub control
 socket reports these totals in `status.host_device`. Routing decisions can
 exceed successful writes. Queue depth and oversize counts remain unknown.
+
+The local server publishes `hub.udp.*` when it has a plain or obfuscated
+UDP listener. The [listener snapshot](../../crates/l2tunnel-runtime/src/hub/udp_stats.rs)
+supplies the same field names to standalone `status.udp`, which retains
+zero values even without a UDP listener. These counters span peers.
+The listener reserves a queue slot before a worker authenticates the
+datagram. A full queue therefore increments only the listener counter.
+Adding it to a peer's `hub.rx.drops` would attribute unauthenticated
+traffic to that peer. Client and remote pages omit the listener family.
 
 Remote Hub requests query the control lane's peer through
 `MetersRequest` and `MetersResponse`. The client validates the prefix,

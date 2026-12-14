@@ -232,27 +232,11 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
             "link_local_passed": r.routing_link_local_admitted,
         })
     });
-    let udp = serde_json::json!({
-        "m1_received": snap.udp.m1_received,
-        "m1_rejected": snap.udp.m1_rejected,
-        "m1_replayed": snap.udp.m1_replayed,
-        "m2_sent": snap.udp.m2_sent,
-        "c_conf_received": snap.udp.c_conf_received,
-        "c_conf_rejected": snap.udp.c_conf_rejected,
-        "s_conf_sent": snap.udp.s_conf_sent,
-        "s_conf_replayed": snap.udp.s_conf_replayed,
-        "handshakes_expired": snap.udp.handshakes_expired,
-        "rx_datagrams": snap.udp.rx_datagrams,
-        "rx_peek_rejected": snap.udp.rx_peek_rejected,
-        "rx_unknown_session": snap.udp.rx_unknown_session,
-        "rx_cover_decode_errors": snap.udp.rx_cover_decode_errors,
-        "rx_aead_open_errors": snap.udp.rx_aead_open_errors,
-        "rx_forwarded_to_fabric": snap.udp.rx_forwarded_to_fabric,
-        "rx_max_datagram_bytes": snap.udp.rx_max_datagram_bytes,
-        "tx_datagrams": snap.udp.tx_datagrams,
-        "tx_send_errors": snap.udp.tx_send_errors,
-        "tx_max_datagram_bytes": snap.udp.tx_max_datagram_bytes,
-    });
+    let udp: serde_json::Map<_, _> = snap
+        .udp
+        .fields()
+        .map(|(name, value)| (name.to_owned(), value.into()))
+        .collect();
     let peer_metrics: serde_json::Map<String, serde_json::Value> = snap
         .peer_metrics
         .iter()

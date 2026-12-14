@@ -6,12 +6,14 @@ use crate::carriers::Carrier;
 use crate::hub_config::HubPacketCounts;
 use crate::local::{LaneMetrics, METER_PAGE_LIMIT, MeterPage, MeterSide, Metrics, check_request};
 use l2tunnel_meters::{Limits, Table};
-use l2tunnel_runtime::hub::{HubClientControl, HubPeerMetrics, fabric::HostDeviceStats};
+use l2tunnel_runtime::hub::{
+    HubClientControl, HubPeerMetrics, HubUdpStatsSnapshot, fabric::HostDeviceStats,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
-enum Scope {
+enum Scope<'a> {
     Client {
         elapsed_us: u64,
         device: Option<(u64, u64)>,
@@ -19,11 +21,12 @@ enum Scope {
     Server {
         elapsed_us: u64,
         device: HostDeviceStats,
+        udp: Option<&'a HubUdpStatsSnapshot>,
     },
     Remote,
 }
 
-fn registers(m: &HubPeerMetrics, scope: Scope) -> Option<Table> {
+fn registers(m: &HubPeerMetrics, scope: Scope<'_>) -> Option<Table> {
     let mut table = Table::new(Limits::for_entries(48, 48)).ok()?;
     let mut put = |name, value| table.put_str(name, value).ok();
     if let Scope::Client { elapsed_us, .. } | Scope::Server { elapsed_us, .. } = scope {
@@ -84,6 +87,11 @@ fn registers(m: &HubPeerMetrics, scope: Scope) -> Option<Table> {
             if value > 0 {
                 put(name, value)?;
             }
+        }
+    }
+    if let Scope::Server { udp: Some(udp), .. } = scope {
+        for (name, value) in udp.fields() {
+            table.put(format_args!("hub.udp.{name}"), value).ok()?;
         }
     }
     table.seal().ok()?;
@@ -285,8 +293,16 @@ pub(super) fn listener_table(
     m: &HubPeerMetrics,
     elapsed_us: u64,
     device: HostDeviceStats,
+    udp: Option<&HubUdpStatsSnapshot>,
 ) -> Option<Table> {
-    registers(m, Scope::Server { elapsed_us, device })
+    registers(
+        m,
+        Scope::Server {
+            elapsed_us,
+            device,
+            udp,
+        },
+    )
 }
 
 pub(super) fn listener_metrics(
@@ -320,9 +336,15 @@ mod tests {
             ..Default::default()
         };
         let local = build_hub_meter_table(&m, 0, 2, 51);
-        let server = listener_table(&m, 64, HostDeviceStats::default()).ok_or("server")?;
+        let server = listener_table(&m, 64, HostDeviceStats::default(), None).ok_or("server")?;
         assert_eq!(server.get("hub.device.attached"), Some(0));
         assert_eq!(server.get("hub.device.unattached_drops"), Some(0));
+        let udp = HubUdpStatsSnapshot {
+            rx_worker_queue_full: 17,
+            rx_unknown_session: 5,
+            rx_max_datagram_bytes: 1400,
+            ..Default::default()
+        };
         let attached = listener_table(
             &m,
             64,
@@ -335,6 +357,7 @@ mod tests {
                 write_errors: 4,
                 unattached_drops: 9,
             },
+            Some(&udp),
         )
         .ok_or("attached")?;
         assert_eq!(attached.get("runtime.device.read_packets"), Some(14));
@@ -344,6 +367,15 @@ mod tests {
         assert_eq!(attached.get("hub.device.write_errors"), Some(4));
         assert_eq!(attached.get("hub.device.unattached_drops"), Some(9));
         assert_eq!(attached.get("hub.rx.drops"), Some(2));
+        assert_eq!(attached.get("hub.udp.rx_worker_queue_full"), Some(17));
+        assert_eq!(attached.get("hub.udp.rx_unknown_session"), Some(5));
+        assert_eq!(attached.get("hub.udp.rx_aead_open_errors"), Some(0));
+        assert_eq!(attached.get("hub.udp.rx_max_datagram_bytes"), Some(1400));
+        let catalog = l2tunnel_meters::catalog::under("hub.udp");
+        assert_eq!(attached.matching("hub.udp", None).count(), catalog.count());
+        for (path, _) in attached.matching("hub.udp", None) {
+            assert!(l2tunnel_meters::catalog::lookup(path).is_some(), "{path}");
+        }
         let remote = registers(&m, Scope::Remote).ok_or("remote")?;
         assert_eq!(local.get("runtime.device.read_packets"), Some(0));
         assert_eq!(local.get("runtime.device.written_packets"), Some(2));
@@ -357,6 +389,7 @@ mod tests {
             assert!(t.matching("runtime.device", None).next().is_none());
         }
         for t in [&local, &server, &remote] {
+            assert!(t.matching("hub.udp", None).next().is_none());
             for (path, _) in t.matching("", None) {
                 assert!(l2tunnel_meters::catalog::lookup(path).is_some(), "{path}");
             }
