@@ -79,28 +79,13 @@ pub struct HubInitResult {
 
 /// Initialize a new multi-client hub server bundle (`hub-server.json` + TLS DER credentials).
 pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
-    fs::create_dir_all(&req.output_dir)?;
     let secret = random_32()?;
     let pub_key = LocalSecret::new(secret.clone()).public_key();
 
-    let (tls_cert_der, tls_key_der, pin_hex) = if req.tcp_bind.is_some()
+    let tls = req.tcp_bind.is_some()
         || req.https_bind.is_some()
         || req.quic_bind.is_some()
-        || req.raw_bind.is_some()
-    {
-        let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
-            .map_err(|e| io::Error::other(format!("TLS cert generation failed: {e}")))?;
-        let cert_der = cert.cert.der().to_vec();
-        let key_der = cert.signing_key.serialize_der();
-        let pin = encode_hex(digest(&SHA256, &cert_der).as_ref());
-        let cert_name = PathBuf::from("server.cert.der");
-        let key_name = PathBuf::from("server.key.der");
-        fs::write(req.output_dir.join(&cert_name), &cert_der)?;
-        write_secret_file(&req.output_dir.join(&key_name), &key_der)?;
-        (Some(cert_name), Some(key_name), Some(pin))
-    } else {
-        (None, None, None)
-    };
+        || req.raw_bind.is_some();
 
     let udp_obfs_key_hex = if req.udp_obfs_bind.is_some() {
         Some(encode_hex(&*random_32()?))
@@ -134,8 +119,8 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
         tcp_raw_capsule: default_tcp_raw_capsule(),
         udp_replay_window_secs: default_udp_replay_window_secs(),
         require_m1_timestamp: false,
-        tls_cert_der,
-        tls_key_der,
+        tls_cert_der: tls.then(|| PathBuf::from("server.cert.der")),
+        tls_key_der: tls.then(|| PathBuf::from("server.key.der")),
         vxlan_bind: req.vxlan_bind,
         max_sessions: default_max_sessions(),
         handshake_timeout_secs: default_timeout_secs(),
@@ -157,6 +142,19 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
 
     let server_path = req.output_dir.join("hub-server.json");
     let encoded = serde_json::to_vec_pretty(&cfg).map_err(io::Error::other)?;
+    // Reject an invalid bundle before replacing any existing credentials.
+    fs::create_dir_all(&req.output_dir)?;
+    let pin_hex = if let (Some(cert_name), Some(key_name)) = (&cfg.tls_cert_der, &cfg.tls_key_der) {
+        let cert = rcgen::generate_simple_self_signed(vec!["hub.l2tunnel.internal".to_owned()])
+            .map_err(|e| io::Error::other(format!("TLS cert generation failed: {e}")))?;
+        let cert_der = cert.cert.der().as_ref();
+        let key_der = Zeroizing::new(cert.signing_key.serialize_der());
+        fs::write(req.output_dir.join(cert_name), cert_der)?;
+        write_secret_file(&req.output_dir.join(key_name), &key_der)?;
+        Some(encode_hex(digest(&SHA256, cert_der).as_ref()))
+    } else {
+        None
+    };
     write_secret_file(&server_path, &encoded)?;
 
     Ok(HubInitResult {
@@ -215,7 +213,7 @@ pub(crate) fn prepare_hub_peer<T>(
     prepare: impl FnOnce(&HubClientFileConfig) -> io::Result<T>,
 ) -> io::Result<(HubAddPeerResult, T)> {
     let server_path = req.hub_dir.join("hub-server.json");
-    let mut server_cfg = HubServerFileConfig::load(&server_path)?;
+    let mut server_cfg = HubServerFileConfig::read_file(&server_path)?;
     let (mode, profile, _) = server_cfg.validate()?;
 
     let next_id = server_cfg

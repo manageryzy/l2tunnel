@@ -147,6 +147,11 @@ fn parse_domains(raw: Option<&String>) -> Result<Vec<HubDomainConfig>, Usage> {
     let mut out = Vec::new();
     for entry in list.split(',').filter(|s| !s.trim().is_empty()) {
         let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() > 3 {
+            return Err(usage(format!(
+                "invalid --domain '{entry}' (expected ID[:VNI[:TAP]])"
+            )));
+        }
         let domain_id: u32 = parts[0]
             .parse()
             .map_err(|_| usage(format!("invalid domain_id in '{entry}'")))?;
@@ -239,6 +244,9 @@ pub(super) fn parse(
             let vxlan_bind = parse_addr_opt(options, "--vxlan-bind")?;
             let mut domains = parse_domains(options.get("--domain"))?;
             let igmp_snooping = flag("--igmp-snooping");
+            if igmp_snooping && domains.is_empty() {
+                return Err(usage("--igmp-snooping requires --domain"));
+            }
             for d in &mut domains {
                 d.igmp_mld_snooping = igmp_snooping;
             }
@@ -991,6 +999,40 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!("l2t-hub-cli-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn cli_hub_invalid_attachment_preserves_existing_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("attachment");
+        let options = BTreeMap::from([
+            ("--mode".into(), "l2-switch".into()),
+            ("--output".into(), dir.display().to_string()),
+            ("--tcp-bind".into(), "127.0.0.1:4433".into()),
+        ]);
+        assert!(parse("init", &[], &options, |flag| flag == "--igmp-snooping").is_err());
+        assert!(parse_domains(Some(&"1:23:tap0:extra".to_string())).is_err());
+        let HubCommand::Init(mut req) = parse("init", &[], &options, |_| false).map_err(|u| u.0)?
+        else {
+            return Err("expected init".into());
+        };
+        init_hub_bundle(&req)?;
+        let files = ["hub-server.json", "server.cert.der", "server.key.der"];
+        let read = || {
+            files
+                .iter()
+                .map(|name| std::fs::read(dir.join(name)))
+                .collect::<std::io::Result<Vec<_>>>()
+        };
+        let before = read()?;
+        req.host_tuns.push(HubHostTunConfig {
+            vrf_id: 0,
+            device: "tun0".into(),
+        });
+        assert!(init_hub_bundle(&req).is_err());
+        assert!(read()? == before);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

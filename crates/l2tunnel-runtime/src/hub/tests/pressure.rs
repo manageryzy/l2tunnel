@@ -165,3 +165,33 @@ impl PacketDevice for PressuredTun {
         self.host.transmit(packet)
     }
 }
+
+#[test]
+fn invalid_external_port_leaves_both_registries_unchanged() -> io::Result<()> {
+    let mut fabric = HubFabric::new(HubFabricMode::L2Vxlan)?;
+    let bind = "127.0.0.1:0".parse().map_err(io::Error::other)?;
+    let host = MultiVniVtepHost::bind(bind, 1518)?;
+    let own = host.local_addr();
+    fabric.set_vxlan_host(host)?;
+    let mut config = domain_cfg(1, 101);
+    config.stp = SwitchStpPolicy::PseudowireTransparent;
+    fabric.add_l2_domain(config)?;
+    let domain = DomainId(1);
+    let endpoint = |port| SocketAddr::new(own.ip(), port);
+    // An invalid endpoint must leave both pseudowire slots available.
+    assert!(fabric.add_vxlan_peer(domain, VtepPeerId(9), own).is_err());
+    let first = MultiVniVtepHost::bind(bind, 1518)?;
+    let second = MultiVniVtepHost::bind(bind, 1518)?;
+    fabric.add_vxlan_peer(domain, VtepPeerId(1), first.local_addr())?;
+    fabric.add_vxlan_peer(domain, VtepPeerId(2), second.local_addr())?;
+    // A third port fails. Reuse that peer ID with a different address on
+    // another domain to prove the failed attempt did not reserve the ID.
+    assert!(
+        fabric
+            .add_vxlan_peer(domain, VtepPeerId(3), endpoint(1234))
+            .is_err()
+    );
+    fabric.add_l2_domain(domain_cfg(2, 102))?;
+    fabric.add_vxlan_peer(DomainId(2), VtepPeerId(3), endpoint(1235))?;
+    Ok(())
+}

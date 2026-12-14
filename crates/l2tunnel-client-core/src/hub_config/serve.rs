@@ -91,7 +91,7 @@ pub async fn run_hub_serve(config_path: &Path, control_socket: Option<&Path>) ->
                             Some("add_peer") => match val.get("peer").cloned() {
                                 Some(peer_val) => {
                                     match serde_json::from_value::<HubPeerFileConfig>(peer_val) {
-                                        Ok(peer_cfg) => match policy.prepare(&peer_cfg) {
+                                        Ok(peer_cfg) => match policy.prepare_live(&peer_cfg) {
                                             Ok((rec, psk)) => {
                                                 let pid = rec.id.0;
                                                 match srv.add_peer_live(rec, psk).await {

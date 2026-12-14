@@ -40,6 +40,16 @@ pub enum HubFabricMode {
 }
 
 impl HubFabricMode {
+    /// Whether this mode builds bridge domains in the userspace switch.
+    pub const fn uses_l2_switch(self) -> bool {
+        matches!(self, Self::L2Switch | Self::L2Vxlan)
+    }
+
+    /// Whether each peer can own a dedicated host interface.
+    pub const fn uses_per_peer_devices(self) -> bool {
+        matches!(self, Self::L2PerPeerTap | Self::L3PerPeerTun)
+    }
+
     /// Required inner packet layer for this hub fabric mode.
     pub const fn packet_layer(self) -> PacketLayer {
         match self {
@@ -251,11 +261,18 @@ impl HubFabric {
         let sw = self.l2_switch.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "fabric is not in L2 mode")
         })?;
+        let host = self.vxlan_host.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external VTEP requires a VXLAN host",
+            )
+        })?;
+        // Reject malformed or conflicting registrations before changing the
+        // switch. The host stays exclusively borrowed until both steps finish.
+        let commit = host.prepare_peer(domain, peer, addr)?;
         sw.attach_uplink(domain, SwitchPort::RemoteVtep(peer))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
-        if let Some(host) = self.vxlan_host.as_mut() {
-            host.register_peer(domain, peer, addr)?;
-        }
+        commit();
         Ok(())
     }
 
@@ -312,6 +329,12 @@ impl HubFabric {
         peer_id: HubPeerId,
         device: Box<dyn PacketDevice<Error = io::Error> + Send>,
     ) -> io::Result<()> {
+        if !self.mode.uses_per_peer_devices() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dedicated device requires a per-peer fabric mode",
+            ));
+        }
         if device.layer() != self.mode.packet_layer() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

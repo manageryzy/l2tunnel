@@ -159,3 +159,18 @@ fn tap_delivery_counts_each_replica_and_saturates() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn wrong_fabric_refuses_dedicated_devices_even_on_the_same_layer() -> io::Result<()> {
+    for mode in [
+        HubFabricMode::L2Switch,
+        HubFabricMode::L2Vxlan,
+        HubFabricMode::L3SharedTun(ClientToClientMode::Disabled),
+    ] {
+        let mut fabric = HubFabric::new(mode)?;
+        let (device, _) = source(mode.packet_layer(), 2);
+        assert!(fabric.attach_per_peer_device(HubPeerId(2), device).is_err());
+        assert!(!fabric.has_host_uplinks());
+    }
+    Ok(())
+}

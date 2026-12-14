@@ -113,6 +113,19 @@ impl MultiVniVtepHost {
         peer: VtepPeerId,
         addr: SocketAddr,
     ) -> io::Result<()> {
+        let commit = self.prepare_peer(domain, peer, addr)?;
+        commit();
+        Ok(())
+    }
+
+    /// Reserve exclusive access until the caller has attached the switch port.
+    /// Dropping the returned commit leaves every registration unchanged.
+    pub fn prepare_peer(
+        &mut self,
+        domain: DomainId,
+        peer: VtepPeerId,
+        addr: SocketAddr,
+    ) -> io::Result<impl FnOnce() + '_> {
         if !self.domain_to_vni.contains_key(&domain) {
             return Err(invalid("unknown domain for VTEP peer"));
         }
@@ -127,13 +140,14 @@ impl MultiVniVtepHost {
         {
             return Err(invalid("conflicting address for VTEP peer ID"));
         }
-        self.peers_by_id.insert(peer, addr);
-        self.domain_peers.entry(domain).or_default().insert(peer);
-        let list = self.ip_to_peers.entry(addr.ip()).or_default();
-        if !list.contains(&peer) {
-            list.push(peer);
-        }
-        Ok(())
+        Ok(move || {
+            self.peers_by_id.insert(peer, addr);
+            self.domain_peers.entry(domain).or_default().insert(peer);
+            let list = self.ip_to_peers.entry(addr.ip()).or_default();
+            if !list.contains(&peer) {
+                list.push(peer);
+            }
+        })
     }
 
     /// Try to receive and validate one VXLAN datagram without blocking.

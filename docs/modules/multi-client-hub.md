@@ -129,7 +129,8 @@ Cancelling setup after the first lane connects requests its shutdown.
        ping/speed tests, bare-UDP bounded same-flow transient send-error
        recovery, typed exit reasons (`HubSessionExitReason` / single
        `hub_disconnected` JSON event), and live `add_peer` / `revoke_peer`
-       without restarting the hub.
+       without restarting the hub. [Dedicated devices](#server-attachments)
+       are opened at startup.
      - Unified into `l2tunneld daemon` (`ProfileRole::{HubConnect, HubServe}`),
        Local API v5 (`HubStatusSnapshot`, `metrics`, local+remote `meters`,
        `carrier_switch`, `tuning_get/switch`, `rate_budget_set`,
@@ -249,6 +250,29 @@ l2tunnelctl hub add-peer \
 
 l2tunnelctl hub validate --config ./my-hub/hub-server.json
 ```
+
+### Server attachments
+
+Use the fabric mode to select where host packets enter and leave the Hub.
+The server can also run without a local TAP or TUN.
+
+| Mode | Server-side attachment |
+| --- | --- |
+| `l2-switch` | Bridge domains via `--domain ID[:VNI[:TAP]]`. Use `ID::TAP` to omit the VNI. |
+| `l2-vxlan` | Same domains. External peers via `--ext-vtep DOMAIN:PEER:IP:PORT` require both `--vxlan-bind` and a VNI on the selected domain. |
+| `l3-shared-tun` | One `--host-tun VRF:DEVICE` entry per attached VRF. Separate entries with commas. |
+| `l2-per-peer-tap`, `l3-per-peer-tun` | Set `--per-peer-device` on `hub add-peer` for the dedicated server TAP or TUN. The separate `--device` selects the client interface. |
+
+Each server device name must be nonempty and unique in the file.
+`--igmp-snooping` requires at least one bridge domain. Before upgrading,
+remove unused attachments and duplicate VRF mappings from older files.
+`hub init` checks the configuration before writing the server bundle.
+Device availability and socket binding are checked when the server starts.
+
+The Unix socket's live `add_peer` command updates membership only.
+To attach a new dedicated device, provision it in the server file and
+restart the listener. Live additions that supply `per_peer_device` are
+rejected before membership changes.
 
 ### Hub Share URIs (`l2tunnel://v1/hub-connect?...`)
 

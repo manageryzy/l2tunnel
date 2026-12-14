@@ -21,7 +21,7 @@ use l2tunnel_runtime::hub::{
     HubFabric, HubFabricMode, HubServerConfig, hub_quic_limits, hub_quic_profile,
     hub_quic_transport_tuning,
 };
-use l2tunnel_switch::SwitchDomainConfig;
+use l2tunnel_switch::{SwitchDomainConfig, SwitchStpPolicy};
 use l2tunnel_vxlan::Vni;
 use l2tunnel_vxlan::vtep::{
     BumPolicy, DomainId, FdbConfig, PeerId as VtepPeerId, UnknownUnicastPolicy, VlanPolicy,
@@ -38,22 +38,47 @@ pub(super) struct PeerPolicy {
     mode: HubFabricMode,
     mode_name: String,
     profile: NoiseProfile,
-    domain_vnis: BTreeMap<u32, Option<Vni>>,
+    domains: BTreeMap<u32, DomainPolicy>,
+}
+
+struct DomainPolicy {
+    vni: Option<Vni>,
+    stp: SwitchStpPolicy,
 }
 
 struct ValidatedServer {
+    server_noise_secret: Zeroizing<[u8; 32]>,
     policy: PeerPolicy,
     registry: PeerRegistry,
     peer_psks: BTreeMap<HubPeerId, Zeroizing<[u8; 32]>>,
 }
 
 impl PeerPolicy {
-    pub(super) fn prepare(
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepare_live(
+        &self,
+        peer: &HubPeerFileConfig,
+    ) -> io::Result<(PeerRecord, Option<Zeroizing<[u8; 32]>>)> {
+        if peer.per_peer_device.is_some() {
+            return Err(invalid(
+                "per_peer_device requires server startup. Add the peer to the server file and restart",
+            ));
+        }
+        self.prepare(peer)
+    }
+
+    fn prepare(
         &self,
         peer: &HubPeerFileConfig,
     ) -> io::Result<(PeerRecord, Option<Zeroizing<[u8; 32]>>)> {
         let mode = self.mode;
-        let domain_vnis = &self.domain_vnis;
+        if peer.per_peer_device.is_some() && !mode.uses_per_peer_devices() {
+            return Err(invalid(format!(
+                "peer '{}' per_peer_device requires l2-per-peer-tap or l3-per-peer-tun",
+                peer.name
+            )));
+        }
+        let domains = &self.domains;
         let noise_pub = decode_hex_32(&peer.noise_public_hex, "noise_public_hex")?;
         let member_pub = decode_hex_32(&peer.member_public_hex, "member_public_hex")?;
         let psk = match peer.psk_hex.as_deref() {
@@ -70,9 +95,7 @@ impl PeerPolicy {
             Some(cfg) => {
                 let placement = match &cfg.placement {
                     HubPeerPlacementConfig::BridgeDomain { domain_id } => {
-                        if !domain_vnis.contains_key(domain_id)
-                            && matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan)
-                        {
+                        if !domains.contains_key(domain_id) && mode.uses_l2_switch() {
                             return Err(invalid(format!(
                                 "peer '{}' references unknown domain_id {domain_id}",
                                 peer.name
@@ -83,9 +106,9 @@ impl PeerPolicy {
                     HubPeerPlacementConfig::ForcedVni { domain_id, vni } => {
                         let parsed_vni = Vni::new(*vni)
                             .map_err(|e| invalid(format!("invalid forced_vni {vni}: {e:?}")))?;
-                        if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan) {
-                            match domain_vnis.get(domain_id) {
-                                Some(Some(dv)) if *dv == parsed_vni => {}
+                        if mode.uses_l2_switch() {
+                            match domains.get(domain_id).and_then(|d| d.vni) {
+                                Some(dv) if dv == parsed_vni => {}
                                 _ => {
                                     return Err(invalid(format!(
                                         "peer '{}' forced_vni {vni} does not match configured domain_id {domain_id}",
@@ -120,9 +143,9 @@ impl PeerPolicy {
                             let v = Vni::new(raw_vni).map_err(|e| {
                                 invalid(format!("invalid trunk VNI {raw_vni}: {e:?}"))
                             })?;
-                            if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan) {
-                                match domain_vnis.get(&dom_id) {
-                                    Some(Some(dv)) if *dv == v => {}
+                            if mode.uses_l2_switch() {
+                                match domains.get(&dom_id).and_then(|d| d.vni) {
+                                    Some(dv) if dv == v => {}
                                     _ => {
                                         return Err(invalid(format!(
                                             "peer '{}' trunk VLAN {vid} -> (domain {dom_id}, vni {raw_vni}) does not match configured domain",
@@ -315,27 +338,12 @@ impl HubServerFileConfig {
         let c2c = parse_c2c(&self.client_to_client)?;
         let mode = parse_fabric_mode(&self.mode, c2c)?;
         let profile = parse_noise_profile(&self.noise_profile)?;
-        let _server_sec = decode_hex_32(&self.server_noise_secret_hex, "server_noise_secret_hex")?;
+        let server_noise_secret = Zeroizing::new(decode_hex_32(
+            &self.server_noise_secret_hex,
+            "server_noise_secret_hex",
+        )?);
 
-        let mut domain_vnis: BTreeMap<u32, Option<Vni>> = BTreeMap::new();
-        let mut seen_vnis = std::collections::BTreeSet::new();
-        for dom in &self.domains {
-            let _ = parse_stp_policy(&dom.stp)?;
-            let vni = match dom.vni {
-                Some(raw) => {
-                    let v =
-                        Vni::new(raw).map_err(|e| invalid(format!("invalid VNI {raw}: {e:?}")))?;
-                    if !seen_vnis.insert(v.get()) {
-                        return Err(invalid(format!("duplicate VNI {}", v.get())));
-                    }
-                    Some(v)
-                }
-                None => None,
-            };
-            if domain_vnis.insert(dom.domain_id, vni).is_some() {
-                return Err(invalid(format!("duplicate domain_id {}", dom.domain_id)));
-            }
-        }
+        let domains = self.validate_attachments(mode)?;
 
         let mut registry = PeerRegistry::new(self.max_sessions.max(self.peers.len()).max(1))
             .map_err(|e| invalid(format!("peer registry: {e:?}")))?;
@@ -344,7 +352,7 @@ impl HubServerFileConfig {
             mode,
             mode_name: self.mode.clone(),
             profile,
-            domain_vnis,
+            domains,
         };
         let mut peer_psks = BTreeMap::new();
         for peer in &self.peers {
@@ -359,8 +367,80 @@ impl HubServerFileConfig {
         Ok(ValidatedServer {
             policy,
             registry,
+            server_noise_secret,
             peer_psks,
         })
+    }
+
+    fn validate_attachments(&self, mode: HubFabricMode) -> io::Result<BTreeMap<u32, DomainPolicy>> {
+        if self.vxlan_bind.is_some() && mode != HubFabricMode::L2Vxlan {
+            return Err(invalid("vxlan_bind requires l2-vxlan"));
+        }
+        if !self.domains.is_empty() && !mode.uses_l2_switch() {
+            return Err(invalid("domains require l2-switch or l2-vxlan"));
+        }
+        if !self.host_tuns.is_empty() && !matches!(mode, HubFabricMode::L3SharedTun(_)) {
+            return Err(invalid("host_tuns require l3-shared-tun"));
+        }
+        let mut vrfs = BTreeSet::new();
+        for tun in &self.host_tuns {
+            if !vrfs.insert(tun.vrf_id) {
+                return Err(invalid(format!(
+                    "duplicate host_tuns vrf_id {}",
+                    tun.vrf_id
+                )));
+            }
+        }
+        let names = self
+            .host_tuns
+            .iter()
+            .map(|tun| tun.device.as_str())
+            .chain(
+                self.domains
+                    .iter()
+                    .filter_map(|dom| dom.host_tap.as_deref()),
+            )
+            .chain(
+                self.peers
+                    .iter()
+                    .filter_map(|peer| peer.per_peer_device.as_deref()),
+            );
+        let mut devices = BTreeSet::new();
+        for name in names {
+            if name.trim().is_empty() || !devices.insert(name) {
+                return Err(invalid(format!("empty or duplicate host device '{name}'")));
+            }
+        }
+        let mut domains: BTreeMap<u32, DomainPolicy> = BTreeMap::new();
+        let mut seen_vnis = BTreeSet::new();
+        for dom in &self.domains {
+            if !dom.external_vteps.is_empty() && (self.vxlan_bind.is_none() || dom.vni.is_none()) {
+                return Err(invalid(format!(
+                    "domain {} external_vteps require vxlan_bind and a domain VNI",
+                    dom.domain_id
+                )));
+            }
+            let stp = parse_stp_policy(&dom.stp)?;
+            let vni = match dom.vni {
+                Some(raw) => {
+                    let v =
+                        Vni::new(raw).map_err(|e| invalid(format!("invalid VNI {raw}: {e:?}")))?;
+                    if !seen_vnis.insert(v.get()) {
+                        return Err(invalid(format!("duplicate VNI {}", v.get())));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            if domains
+                .insert(dom.domain_id, DomainPolicy { vni, stp })
+                .is_some()
+            {
+                return Err(invalid(format!("duplicate domain_id {}", dom.domain_id)));
+            }
+        }
+
+        Ok(domains)
     }
 
     /// Build a live [`HubServerConfig`] and [`HubFabric`], attaching configured Linux TUN/TAP
@@ -377,14 +457,12 @@ impl HubServerFileConfig {
         let ValidatedServer {
             policy,
             registry,
+            server_noise_secret,
             peer_psks,
         } = self.validated()?;
         let mode = policy.mode;
         let noise_profile = policy.profile;
-        let server_noise_secret = Zeroizing::new(decode_hex_32(
-            &self.server_noise_secret_hex,
-            "server_noise_secret_hex",
-        )?);
+
         let (server_tls, quic_server_config, https_server_tls) = if self.tcp_bind.is_some()
             || self.https_bind.is_some()
             || self.quic_bind.is_some()
@@ -497,15 +575,15 @@ impl HubServerFileConfig {
             fabric.set_vxlan_host(host)?;
         }
 
-        if matches!(mode, HubFabricMode::L2Switch | HubFabricMode::L2Vxlan) {
+        if mode.uses_l2_switch() {
             for dom in &self.domains {
-                let vni = dom
-                    .vni
-                    .map(|raw| Vni::new(raw).map_err(|e| invalid(format!("vni {raw}: {e:?}"))))
-                    .transpose()?;
+                let domain = policy
+                    .domains
+                    .get(&dom.domain_id)
+                    .ok_or_else(|| invalid("missing validated bridge domain"))?;
                 fabric.add_l2_domain(SwitchDomainConfig {
                     domain: DomainId(dom.domain_id),
-                    vni,
+                    vni: domain.vni,
                     vlan: VlanPolicy::PreserveAll,
                     unknown_unicast: UnknownUnicastPolicy::Flood,
                     fdb: FdbConfig {
@@ -523,7 +601,7 @@ impl HubServerFileConfig {
                         per_peer_packets_per_sec: 5_000,
                     },
                     max_frame_bytes: dom.max_frame_bytes,
-                    stp: parse_stp_policy(&dom.stp)?,
+                    stp: domain.stp,
                     reject_recursive_vxlan: dom.reject_recursive_vxlan,
                     igmp_mld_snooping: dom.igmp_mld_snooping,
                 })?;
@@ -546,10 +624,7 @@ impl HubServerFileConfig {
             }
         }
 
-        if matches!(
-            mode,
-            HubFabricMode::L2PerPeerTap | HubFabricMode::L3PerPeerTun
-        ) {
+        if mode.uses_per_peer_devices() {
             for peer in &self.peers {
                 if let Some(dev_name) = &peer.per_peer_device {
                     attach_os_per_peer(
@@ -660,6 +735,70 @@ fn attach_os_per_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_attachment_validation_rejects_unused_or_overwritten_settings() -> io::Result<()> {
+        let mut file: HubServerFileConfig = serde_json::from_value(serde_json::json!({
+            "version": 1, "mode": "l3-shared-tun", "udp_bind": "127.0.0.1:0",
+            "server_noise_secret_hex": "01".repeat(32),
+            "host_tuns": [{"device": "tun0"}, {"device": "tun1"}]
+        }))?;
+        assert!(file.validate().is_err());
+        file.host_tuns[1].vrf_id = 1;
+        file.validate()?;
+        file.host_tuns[1].device = "tun0".into();
+        assert!(file.validate().is_err());
+        file.host_tuns.pop();
+        file.mode = "l2-switch".into();
+        assert!(file.validate().is_err());
+        file.host_tuns.clear();
+        file.domains = serde_json::from_value(serde_json::json!([{
+            "domain_id": 1, "host_tap": "tap0", "vni": 17
+        }]))?;
+        file.validate()?;
+        file.mode = "l2-per-peer-tap".into();
+        assert!(file.validate().is_err());
+        file.mode = "l2-vxlan".into();
+        file.domains[0].external_vteps = serde_json::from_value(serde_json::json!([{
+            "peer_id": 1, "addr": "127.0.0.1:4789"
+        }]))?;
+        assert!(file.validate().is_err());
+        file.vxlan_bind = Some("127.0.0.1:0".parse().map_err(io::Error::other)?);
+        file.validate()?;
+        file.domains[0].vni = None;
+        assert!(file.validate().is_err());
+        file.domains.clear();
+        file.mode = "l2-switch".into();
+        assert!(file.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn per_peer_device_requires_startup_in_a_dedicated_mode() -> io::Result<()> {
+        let mut file: HubServerFileConfig = serde_json::from_value(serde_json::json!({
+            "version": 1, "mode": "l3-per-peer-tun", "udp_bind": "127.0.0.1:0",
+            "server_noise_secret_hex": "01".repeat(32),
+            "peers": [{"id":7, "name":"alice", "per_peer_device": "tun7",
+                "noise_public_hex": "02".repeat(32), "member_public_hex": "03".repeat(32),
+                "l3":{"allowed_ips":["10.0.0.7/32"]}}]
+        }))?;
+        for mode in ["l3-per-peer-tun", "l2-per-peer-tap"] {
+            file.mode = mode.into();
+            let _valid = file.validated()?;
+            #[cfg(target_os = "linux")]
+            {
+                let mut peer = file.peers[0].clone();
+                assert!(_valid.policy.prepare_live(&peer).is_err());
+                peer.per_peer_device = None;
+                _valid.policy.prepare_live(&peer)?;
+            }
+        }
+        file.mode = "l3-shared-tun".into();
+        assert!(file.validate().is_err());
+        file.peers[0].per_peer_device = None;
+        file.validate()?;
+        Ok(())
+    }
 
     #[test]
     fn startup_and_live_add_share_the_running_domain_and_key_policy() -> io::Result<()> {

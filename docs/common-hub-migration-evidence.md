@@ -2300,3 +2300,39 @@ speed regression both exited 1 before any cells ran. The execution process
 had NoNewPrivs set and sudo refused elevation. Namespace inventories were
 empty before and after. See `release-device.log` and `labs-device.log`.
 No classification or throughput result was obtained.
+
+#### Hub server attachments, 2026-12-14
+
+Phases 1, 2 and 4, FIX-07. The [server attachment table](modules/multi-client-hub.md#server-attachments)
+lists the supported combinations. File validation and startup share the
+fabric predicates, parsed VNI, STP policy and decoded server key. Invalid
+attachments fail before bundle writes. A live addition cannot open a
+dedicated device, so a request for one now fails before the registry changes.
+The [VXLAN adapter](../crates/l2tunnel-platform-vxlan/src/multi_vni.rs)
+checks the remote endpoint before switch attachment. It commits the peer
+mapping only when the port was accepted. The [pressure tests](../crates/l2tunnel-runtime/src/hub/tests/pressure.rs)
+exercise failures on each side of this boundary.
+
+The release CLI at `3fa91e6` wrote configuration and TLS files for seven
+invalid cases. The rebuilt CLI rejected all seven without creating files.
+The valid VXLAN case produced all three files in both runs. A separate
+regression checks existing credentials after a rejected reinitialization.
+On Linux loopback the old server accepted a live request for `tun7` without
+opening it and occupied ID 7. The rebuilt server rejected that request and
+accepted a membership-only retry for ID 7. No host device was opened.
+
+Logs in `work/common-hub-migration-20261214/` include `attachment-tests.log`
+(eight focused passes), `attachment-before.log`, `attachment-after.log`,
+`standalone-before.log`, `standalone-attachment.log` and `check-attachment.log`.
+Offline Windows GNU GUI and Android ARM64 compiler checks passed.
+`python3 tools/check.py` passed formatting, Clippy, 3,299 Rust tests (six
+ignored), 653 Python tests (five skipped) and 1,895 simulator tests plus two
+subtests. Rust ran serially at opt-level 1 with debug assertions, overflow
+checks and the seven pre-existing workspace patches.
+
+`cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+and both hash checks passed. OpenGFW (lm14a1) and the speed regression
+exited 1 before any cells ran. Sudo reported NoNewPrivs. Both namespace
+inventories were empty. See `release-attachment.log` and `labs-attachment.log`.
+Endpoint address checks still ran only when attaching the actual VXLAN
+port in this revision.
