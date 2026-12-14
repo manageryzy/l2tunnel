@@ -6163,3 +6163,222 @@ includes `sustained/leg-*/results.json`, `verify-public.py`,
 `replay/spacing-report.txt`, `replay/lengths-report.txt`,
 `replay/trace15.txt`, `gfw-report.txt`, `compare.txt`, `delayed.jsonl`,
 `final.sha256` and `final-check.log`.
+
+#### Swift feedback and idle probes on Hub QUIC, 2026-12-14
+
+**FIX-07, tracing recovery.** Kept the release retry policy, control
+wire and peer meter format unchanged. The
+[Swift sender](../crates/l2tunnel-swift/src/sender.rs) counts accepted
+feedback, reports requesting the cumulative ACK base and reports
+that actually queued that source. Duplicate offsets within one report
+count once. Repeated requests for an already queued source or a retry
+still inside its timeout are visible separately from new retry batches.
+The [QUIC runner](../crates/l2tunnel-runtime/src/hub/session_runner.rs)
+publishes this state on the existing lane sampling turn. See
+[local Swift recovery observations](modules/multi-client-hub.md#local-swift-recovery-observations)
+for the fields and limits.
+
+**Previously recorded public downloads.** Rechecked nine JP2 to
+VM3925 QUIC downloads at a 10 Mbps target with the
+[WAN report](../tools/hub_wan_report.py). The sender clock gives
+the interval between samples with an unchanged source count and a
+rising retransmission count. A dash indicates no qualifying interval.
+The earlier builds lacked ACK base and request counters.
+
+| Sender seconds | Swift mode and floor | Receiver Mbps | Longest observed interval ms | Retries | Repairs |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 12 | FEC 1/4 | 9.89 | — | — | — |
+| 12 | ARQ | 3.84 | 267 | 1 | 2 |
+| 12 | ARQ | 3.45 | 172 | 14 | 1 |
+| 12 | FEC 1/4 | 7.12 | 1,716 | 496 | 82 |
+| 12 | FEC 1/8 | 10.00 | 155 | 19 | 0 |
+| 12 | FEC 1/4 | 6.62 | 229 | 33 | 18 |
+| 12 | FEC 1/4 | 9.86 | 232 | 137 | 32 |
+| 12 | FEC 1/8 | 6.59 | 598 | 6 | 9 |
+| 35 | FEC 1/4 | 7.18 | 4,227 | 394 | 91 |
+
+In the last run JP2 received reverse datagrams during the interval.
+Those datagrams need not contain Swift feedback. The original trace
+cannot distinguish between repeated requests for one source and
+progress across several holes. It also cannot establish physical
+loss, QoS or filtering. The
+[HK Direct sessions](#swift-recovery-during-recurring-loss-2026-12-14)
+do not use Swift. No new public deployment was made in this step.
+
+**Controlled reproduction.** Under the previous 35-second replay
+schedule, the new sender reproduced all 512 CSV rows byte for byte.
+Three traces at the 1/4 floor show distinct failures of ordered
+delivery. Each interval below has an unchanged ACK base.
+
+| Loss grouping and seed | Interval ms | ACK base | Unconfirmed | Feedback blocks | Head requests | Head batches queued | Idle repairs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 ms, 24 | 36,010–40,815 | 34,229 | 225 | 15 | 15 | 4 | 21 |
+| 10 ms, 16 | 35,154–39,327 | 34,453 | 1 | 0 | 0 | 0 | 21 |
+| 40 ms, 32 | 35,253–40,327 | 34,334 | 120 | 0 | 0 | 0 | 21 |
+
+In the first trace the receiver requested source 34,229 at 36,010,
+36,011 and 36,012 ms, before the 115,385 µs retry timeout allowed
+a repeat. The timer guards retries. Its expiry alone does not queue
+a new one. A probe at 36,126 ms elicited another request at 36,196 ms.
+After two more lost probe bursts the next eligible request arrived
+at 37,813 ms. A repair covers at most the newest 64 sources, so it
+cannot directly recover this older hole. In the second trace only
+the final source remained. A probe could recover it directly. In
+the third trace the first head request after the interval arrived
+at 40,328 ms. A retry-only report would miss both quiet intervals.
+
+**Timing experiments.** Ran the baseline and 26 temporary source
+variants outside the workspace build, each across 384 runs with 70 ms
+RTT, seeds 1–32, two FEC floors and six loss patterns. The patterns
+after 30 seconds were independent loss per slot or one shared loss
+decision per 1, 5, 10, 20 or 40 ms. All payloads arrived in order.
+Restarting the probe timer on an eligible head request outside the
+coding window improved seven tails and worsened four, by up to
+516 ms. Two more feedback reports 150 ms apart after the normal
+reports improved 40 tails with none worse in this set.
+
+Checked eight variants and the original separately on 640 cases each,
+seeds 33–64 at 30, 70, 130 and 180 ms RTT, floor 1/4, with the same
+patterns except 1 ms grouping. Each tail runs from last source emission
+to final ordered delivery. All 5,760 transfers completed. The table
+shows selected results relative to the original, including paired
+regressions hidden by aggregate improvements.
+
+| Offline schedule | Tails over 1 s | Maximum ms | Faster / slower | Largest increase ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 99 | 13,646 | — | — |
+| Two more reports 150 ms apart | 76 | 10,156 | 74 / 16 | 4,232 |
+| Four more reports 250 ms apart | 82 | 10,156 | 59 / 16 | 1,970 |
+| Space redundant probes evenly after initial backoff | 84 | 6,850 | 61 / 8 | 1,577 |
+| Space probes starting with the first burst, up to one retry interval apart | 63 | 7,072 | 106 / 30 | 5,024 |
+
+The feedback variants target gaps older than the coding window
+without local stream pressure. The probe variants split redundant
+heavy-FEC probes when the reported recent loss count is zero and
+RTT is known. They use synchronous polling in the replay. They do
+not qualify asynchronous carrier custody, wakeups or production
+performance. The last variant also lengthened one independent-loss
+tail from 476 to 607 ms. None of the variants is enabled.
+
+**Linux Hub QUIC validation.** Rebuilt the release daemon and
+controller. Compared both builds over isolated Linux TUN with a
+1400-byte MTU, native QUIC, Swift FEC 1/4, one channel in each
+direction, 100 Mbps links, 35 ms each way and 40,000-packet queues.
+Paced one TCP download at 10 Mbps for 12 seconds per session. Used
+two independent directional loss settings, with seeds 31248 and
+48761. Reversed build order between seeds. All eight runs delivered
+15,000,000 bytes and matched the sender SHA-256 digest.
+
+| Forward / reverse loss | Seed | Original Mbps | Observed build Mbps | Feedback reports | Head requests | Head retry batches | Idle repairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26% / 2% | 31248 | 10.05 | 10.00 | 7,241 | 42 | 34 | 0 |
+| 26% / 2% | 48761 | 10.01 | 10.00 | 6,230 | 38 | 27 | 6 |
+| 48% / 2% | 31248 | 9.87 | 10.06 | 6,637 | 78 | 56 | 15 |
+| 48% / 2% | 48761 | 10.20 | 10.20 | 7,063 | 72 | 64 | 75 |
+
+Rates use the first received bytes through EOF. The counters use
+the full instrumented server observation including drain. In the
+first 48% run with the new build, the longest interval with a fixed
+source count and ACK base was 209 ms. One source remained unconfirmed
+and the sender emitted six probes. It accepted three feedback reports
+without a head request. The last requested sequence was 14,256,
+already retired relative to ACK base 14,372. This is why the report
+separates head requests from feedback traffic. The 26% runs' longest
+read intervals were 157 and 317 ms with the new build versus 75 and
+94 ms originally. At 48% they were 237 and 313 ms versus 383 and
+253 ms. Two runs per build and condition cannot establish latency
+equivalence. With 48% forward loss the test applied impairment after
+setup. One original-build qdisc change timed out before sending data.
+Reran only that case with the setup allowance raised from 2 to 30 s.
+These independent losses do not reproduce a measured JP2 loss pattern.
+
+**Regression checks.** Ran `cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+The isolated `sudo python3 tools/opengfw_lab.py --run-matrix` cases ran
+in nine private namespace groups. All 288 verdicts matched the prior
+release (229 survived and 59 expected blocks). All 36 observation
+cases passed and all 120 Hub snapshots had zero UDP worker queue drops.
+OpenGFW is a lab control. It cannot identify policies on the JP2 route.
+
+Ran `python3 tools/benchmark_protocol_matrix.py --output …` and
+`python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output …`
+twice. The initial Common run passed 12/13. The 1500-over-1280 case
+lost all small pings despite a successful large DF ping, valid capture
+and working transfers. All 16 Hub cases passed, but the first run
+also had lower rates on legacy and Direct carriers. Lab setup processes
+were observed waiting on the kernel routing lock during concurrent
+tests. The cause of the ping loss remains uncertain.
+
+The complete repeats passed 13/13 Common and 16/16 Hub with zero
+ping loss at both sizes in the previously failing case. Median Mbps
+across cells are shown below. Individual cases vary substantially.
+The table uses the earlier QUIC counter build as the reference.
+
+| Metric | Earlier build | Initial run | Repeat |
+| --- | ---: | ---: | ---: |
+| Common four-stream test | 381.39 | 190.59 | 434.47 |
+| Common TCP over TUN | 339.48 | 188.27 | 353.32 |
+| Hub download | 557.47 | 283.35 | 573.76 |
+| Hub upload | 567.60 | 320.62 | 619.09 |
+
+The repeated native Hub QUIC 70 ms, 10% loss cell was down from
+66.57/50.10 to 47.58/41.27 Mbps download/upload. To compare with
+the immediately preceding binaries under the same conditions,
+alternated the two builds on fixed CPU sets within each pair. Each
+direction used native QUIC, Swift FEC 1/4, TUN MTU 1500 and a
+four-second stream. The impaired pairs used matching netem seeds
+(31248, 48761 and 9237). The 1,000-packet queues count both injected
+loss and queue exhaustion in the same drop total.
+
+| Added RTT and configured loss per direction | Median download Mbps, original → new | Median upload Mbps, original → new | Pairs faster on new build, download / upload |
+| --- | ---: | ---: | ---: |
+| 0 ms, 0% | 464.03 → 460.92 | 457.38 → 460.52 | 4/9 and 6/9 |
+| 0 ms, 10% | 460.34 → 437.93 | 462.34 → 454.68 | 2/9 and 2/9 |
+| 70 ms, 10% | 56.48 → 45.44 | 47.31 → 46.75 | 4/9 and 6/9 |
+
+At 70 ms, the median paired download change was −10.06%.
+Download rates ranged from 42.94 to 68.65 Mbps originally and
+36.44 to 64.79 Mbps with observations. Median server qdisc drops
+as a fraction of packets sent plus dropped were 38.90% and 38.23%.
+The corresponding ratios at zero added delay were 10.00% and 9.99%.
+The lowest 10% loss, zero added delay download was 240.20 Mbps
+on the new build. It remains in the comparison. The median paired
+download change for that condition was −4.75%.
+
+For six additional matched pairs at 70 ms and 10% loss, used
+the lab's 40,000-packet namespace pair without a rate cap. The
+normal Hub seed checker rejected the wider queue before traffic,
+so the larger-queue trials used the existing `bm100` pair with
+the same Hub settings and read back both directional seeds and
+limits. One TCP listener failed to become ready within five seconds.
+Preserved that receipt and repeated the incomplete case. Median
+server drop fractions fell to 10.02% and 9.99%. Median download
+rates were 226.645 and 180.22 Mbps, with the new build faster in
+two of six comparisons. Median paired download change was −20.85%.
+These are separate trial groups on a shared host. The wider queue
+improved observed rates for both builds. It does not explain the
+entire difference between them.
+
+**Open performance finding.** The matrices passed on repeat but
+the paired loss tests leave a possible regression. No public
+endpoint was changed in this step. Before deploying
+the additional observations, isolate the cost of request counting
+from the cost of publishing the larger sample, and repeat matched
+runs on a quiet host. The replay results establish unchanged codec
+output and timing under an injected clock, not equal CPU cost.
+
+Ran `python3 tools/check.py` (3,329 Rust tests passed, six ignored,
+748 Python tests run with five skips, 1,895 simulator tests and two
+subtests passed). The existing UDP echo test emitted two socket
+warnings. The focused sender test covered reserved and ordinary
+storage, duplicate offsets, queued requests, the retry boundary,
+invalid reports and ACK progress. The live Linux Hub QUIC test
+checked an idle sender sample. All 16 WAN report tests passed.
+Private lab cleanup checks passed and the host namespace inventory
+was empty. No remote CI or device qualification.
+
+Local evidence under `work/common-hub-migration-20261214/swift-probe/`
+includes `verified-public.txt`, `retry-history.json`, `proof.txt`,
+`current/trace.txt`, `hold-summary.txt`, `steady_hold.txt`,
+`spread_hold.txt`, `release.sha256`, `lab-verified.json`,
+`gfw-report.txt`, `first-summary.txt`, `repeated-comparison.txt`,
+`paired-rates.txt`, `wide-rates.txt`, `focused.log` and `check.log`.

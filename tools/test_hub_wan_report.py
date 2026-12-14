@@ -59,7 +59,81 @@ def observed_download():
     return run
 
 
+def recovery_download():
+    run = observed_download()
+    for sample in run["quic_samples"]:
+        i = sample["quic_transport"]["sampled_us"] // 1000
+        sample["peer_metrics"]["swift_sources"] = min(i, 1) * 90
+        sample["quic_transport"]["swift_recovery"] = dict(
+            ack_base=i * 3, feedback_reports=i * 4, head_requests=i * 2,
+            head_retry_batches=i, last_requested_head=i * 3 if i else None,
+            tail_repairs=i, rto_us=20000 - i, probe_at_us=None if not i else 40000 - i)
+    return run
+
+
 class HubWanReportTests(unittest.TestCase):
+    def test_flat_source_span_uses_lane_clock_and_separates_ack_progress(self):
+        run = recovery_download()
+        _, row = check(receipt(leg("upload", 1), run))
+        cost = row["server_download"]
+        self.assertEqual(cost["swift_recovery"]["ack_advance"], 6)
+        self.assertNotIn("longest_fixed_ack_span", cost)
+        span = cost["longest_retry_span"]
+        self.assertEqual(span, dict(start_us=1000, end_us=3000, duration_us=2000,
+                                    sources=90, repairs=12, retries=2,
+                                    swift_recovery=dict(start_ack_base=3, end_ack_base=9,
+                                                        feedback_reports=8, head_requests=4,
+                                                        head_retry_batches=2, last_requested_head=9,
+                                                        tail_repairs=2)))
+        for sample in run["quic_samples"]:
+            del sample["quic_transport"]["swift_recovery"]
+        _, old = check(receipt(leg("upload", 1), run))
+        del span["swift_recovery"]
+        self.assertEqual(old["server_download"]["longest_retry_span"], span)
+
+    def test_tail_probes_with_no_new_feedback_are_visible_without_retransmissions(self):
+        run = recovery_download()
+        for sample in run["quic_samples"][1:]:
+            sample["peer_metrics"]["swift_retransmits"] = 1
+            sample["quic_transport"]["swift_recovery"].update(
+                ack_base=4, feedback_reports=4, head_requests=2, head_retry_batches=1, last_requested_head=3)
+        _, row = check(receipt(leg("upload", 1), run))
+        cost = row["server_download"]
+        self.assertNotIn("longest_retry_span", cost)
+        span = cost["longest_fixed_ack_span"]
+        self.assertEqual(span["duration_us"], 2000)
+        self.assertEqual(span["swift_recovery"]["feedback_reports"], 0)
+        self.assertEqual(span["swift_recovery"]["tail_repairs"], 2)
+        self.assertEqual(span["swift_recovery"]["end_ack_base"], 4)
+
+    def test_recovery_rejects_invalid_counter_and_gauge_transitions(self):
+        for index, field, value in [(2, "rto_us", 20000), (3, "ack_base", 2),
+                                    (3, "head_requests", 8), (3, "head_retry_batches", 4),
+                                    (3, "last_requested_head", None), (3, "last_requested_head", 2),
+                                    (3, "tail_repairs", 99), (3, "probe_at_us", True),
+                                    (3, "feedback_reports", -1), (3, "rto_us", 0)]:
+            run = recovery_download()
+            run["quic_samples"][index]["quic_transport"]["swift_recovery"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                check(receipt(leg("upload", 1), run))
+        for field in ("swift_recovery", "head_requests"):
+            run = recovery_download()
+            transport = run["quic_samples"][3]["quic_transport"]
+            node = transport if field == "swift_recovery" else transport["swift_recovery"]
+            del node[field]
+            with self.assertRaises(ValueError):
+                check(receipt(leg("upload", 1), run))
+
+
+    def test_recovery_requires_reports_for_ack_progress_and_counts_only_actual_repairs(self):
+        for change in (dict(feedback_reports=4, head_requests=2, head_retry_batches=1,
+                            last_requested_head=3), dict(tail_repairs=8),
+                       dict(head_requests=2, head_retry_batches=1)):
+            run = recovery_download()
+            run["quic_samples"][3]["quic_transport"]["swift_recovery"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(receipt(leg("upload", 1), run))
+
     def test_cost_uses_only_sender_download_window_with_repeated_samples(self):
         up = leg("upload", 1)
         up["quic_samples"] = []

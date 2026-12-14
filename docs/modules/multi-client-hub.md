@@ -330,6 +330,30 @@ declarations can lag sends and a UDP datagram can contain multiple
 QUIC packets. The observations do not establish wire loss, queue
 occupancy, endpoint TCP congestion state or the cause of a stall.
 
+#### Local Swift recovery observations
+
+When a Swift sender is present, the same sample includes
+`quic_transport.swift_recovery`. Preserve this nested object when
+saving controller observations. The fields describe one local sender
+and reset when that engine is replaced. The remote meter message
+continues to carry its original fixed fields.
+
+| Field | Interpretation |
+| --- | --- |
+| `ack_base` | First source sequence outside the cumulative acknowledgement. If this equals the source count in a fresh single lane, no sent source awaits confirmation. |
+| `feedback_reports` | Count of accepted feedback blocks, including repeated reports. |
+| `head_requests` | Reports explicitly requesting the source at the ACK base. Duplicate offsets count once per report. |
+| `head_retry_batches` | Requests that put that source on the retry queue. Already queued sources and retries still within their timeout do not count. Extra copies do not increase this count. |
+| `last_requested_head` | Last explicitly requested ACK base, initially null. A value below the current base identifies a retired source. |
+| `tail_repairs` | Idle probe symbols included in the existing repair total. |
+| `rto_us`, `probe_at_us` | Current retry timeout and scheduled probe time on the lane clock. The latter can be null. Neither indicates a completed carrier send. |
+
+Count changes between samples. An unchanged ACK base with increasing
+head requests and no new retry batches means the sender heard the
+requests but did not queue another head retry. A rising probe count
+without feedback means the sender lacks a new report. The counters
+alone cannot tell whether a probe or the reply was lost.
+
 ### Hub Share URIs (`l2tunnel://v1/hub-connect?...`)
 
 Multi-client hub clients use a dedicated `l2tunnel://v1/hub-connect?...` prefix
@@ -542,6 +566,18 @@ comparison. Use a single-lane session. The ratio
 repair bytes in that window and excludes UDP and IP headers. It can
 include traffic immediately before or after the payload. Uploads omit
 this calculation because the server sees the reverse direction.
+
+For a download, `server_download.longest_retry_span` covers the
+longest observed interval with a constant source count and at least
+one Swift retransmission. With [Swift sender observations](#local-swift-recovery-observations),
+`longest_fixed_ack_span` also requires a fixed ACK base and counts
+either retries or idle probes. Each field is omitted without a
+qualifying interval. The duration is the difference between the lane
+sample timestamps. It does not measure how long the application
+waited between reads. A flat source count can include time with
+no new traffic offered. The checker accepts older receipts without
+these counters but rejects partial coverage and inconsistent repeated
+samples. Use one peer with one lane per receipt.
 
 Use the flat receipt format with one run per transfer. Each endpoint
 records authenticated application bytes, payload SHA-256, elapsed

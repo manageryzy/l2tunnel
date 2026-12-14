@@ -706,3 +706,53 @@ fn lost_only_source_uses_identical_tail_repair_and_real_receiver_feedback() -> T
     unchanged_inventory(&sender, &original);
     Ok(())
 }
+
+#[test]
+fn observations_separate_head_requests_from_guarded_retry_batches() -> TestResult {
+    for mut sender in [Sender::new(config())?, reserved(config())?] {
+        fill(&mut sender, 6)?;
+        let mut body = Vec::with_capacity(config().datagram_bytes);
+        let report = feedback(0, 6, &[1, 0, 0]);
+        assert_eq!(sender.observation().last_requested_head, None);
+        sender.on_feedback(10_000, &report)?;
+        sender.on_feedback(10_001, &report)?;
+        let queued = sender.observation();
+        assert_eq!(queued.feedback_reports, 2);
+        assert_eq!(queued.head_requests, 2);
+        assert_eq!(queued.head_retry_batches, 1);
+        assert_eq!(queued.last_requested_head, Some(0));
+        assert_eq!(queued.retransmit_pending, 2);
+        assert_eq!(queued.stats.retransmits, 0);
+        assert_eq!(queued.probe_at_micros, sender.deadline());
+        assert_eq!(queued, sender.observation());
+
+        assert!(sender.poll(11_000, 7, &mut body)?);
+        assert!(sender.poll(11_000, 8, &mut body)?);
+        let retry_at = 11_000 + queued.rto_micros;
+        sender.on_feedback(retry_at - 1, &report)?;
+        assert_eq!(sender.observation().head_retry_batches, 1);
+        sender.on_feedback(retry_at, &report)?;
+        let repeated = sender.observation();
+        assert_eq!(repeated.head_retry_batches, 2);
+        assert_eq!(repeated.head_requests, 4);
+        assert_eq!(repeated.stats.retransmits, 2);
+        assert_eq!(repeated.probe_at_micros, queued.probe_at_micros);
+
+        sender.on_feedback(retry_at + 1, &feedback(2, 6, &[1]))?;
+        let advanced = sender.observation();
+        assert_eq!(advanced.feedback_reports, 5);
+        assert_eq!(advanced.ack_base, 2);
+        assert_eq!(advanced.last_requested_head, Some(0));
+        sender.on_feedback(retry_at + 2, &report)?;
+        assert_eq!(
+            sender.on_feedback(retry_at + 3, &feedback(2, 6, &[0, 4])),
+            Err(Error::Malformed)
+        );
+        assert_eq!(advanced, sender.observation());
+        sender.on_feedback(retry_at + 4, &feedback(2, 6, &[0]))?;
+        assert_eq!(sender.observation().last_requested_head, Some(2));
+        sender.on_feedback(retry_at + 5, &feedback(6, 6, &[]))?;
+        assert_eq!(sender.observation().probe_at_micros, None);
+    }
+    Ok(())
+}

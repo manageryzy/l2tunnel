@@ -300,6 +300,8 @@ pub struct QuicLaneSample {
     pub sampled_us: u64,
     /// Connection statistics include the handshake and are never merged across lanes.
     pub transport: l2tunnel_quic::TransportSample,
+    /// Local Swift recovery state from the same lane and sampling turn.
+    pub swift: Option<l2tunnel_swift::SenderObservation>,
 }
 
 /// Shared live per-peer telemetry handle updated periodically by every session runner.
@@ -1345,6 +1347,7 @@ pub async fn run_quic_datagram_session<F>(
                 Some(QuicLaneSample {
                     sampled_us: now,
                     transport,
+                    swift: pipeline.swift_observation(),
                 }),
             );
         }

@@ -63,6 +63,18 @@ pub struct Observation {
     pub retransmit_pending: usize,
     /// Proportional repairs earned but not yet polled.
     pub repairs_due: u32,
+    /// Cumulative ACK base, the first sequence not yet confirmed.
+    pub ack_base: u64,
+    /// Valid non-stale feedback blocks, including repeats.
+    pub feedback_reports: u64,
+    /// Reports requesting the ACK base, counted once per block.
+    pub head_requests: u64,
+    /// Requests that queued the ACK base, irrespective of extra copies.
+    pub head_retry_batches: u64,
+    /// Most recent explicitly requested ACK base, possibly already retired.
+    pub last_requested_head: Option<u64>,
+    /// Scheduled idle probe in the caller's clock, independent of urgent work.
+    pub probe_at_micros: Option<u64>,
 }
 
 /// One direction's sending engine.
@@ -91,6 +103,9 @@ pub struct Sender {
     peer_missing: u32,
     feedback_samples: u64,
     feedback_missing_sum: u64,
+    head_requests: u64,
+    head_retry_batches: u64,
+    last_requested_head: Option<u64>,
     spare: Vec<Vec<u8>>,
     stats: SenderStats,
 }
@@ -174,6 +189,9 @@ impl Sender {
             peer_missing: 0,
             feedback_samples: 0,
             feedback_missing_sum: 0,
+            head_requests: 0,
+            head_retry_batches: 0,
+            last_requested_head: None,
             spare,
             stats: SenderStats::default(),
         }
@@ -265,6 +283,12 @@ impl Sender {
             rto_micros: self.rto(),
             retransmit_pending: self.retransmit.len(),
             repairs_due: self.repairs_due,
+            ack_base: self.acked,
+            feedback_reports: self.feedback_samples,
+            head_requests: self.head_requests,
+            head_retry_batches: self.head_retry_batches,
+            last_requested_head: self.last_requested_head,
+            probe_at_micros: self.probe_at,
         }
     }
     /// Read actual queue/window occupancy without polling or updating any timer.
@@ -682,9 +706,11 @@ impl Sender {
         self.check_storage()?;
         // Validate the complete request list before ACK, RTT or probe changes.
         // At most 64 stack entries are needed; duplicate requests retain order.
+        let mut requested_head = false;
         let mut sequences = [0; MAX_REQUESTS];
         for (index, sequence) in sequences[..requests].iter_mut().enumerate() {
             let offset = read_u16(&body[FEEDBACK_HEADER + 2 * index..]).ok_or(Error::Malformed)?;
+            requested_head |= offset == 0;
             *sequence = base
                 .checked_add(u64::from(offset))
                 .ok_or(Error::Malformed)?;
@@ -785,6 +811,10 @@ impl Sender {
         }
         self.peer_missing = u32::from(missing);
         self.feedback_samples = self.feedback_samples.saturating_add(1);
+        if requested_head {
+            self.head_requests = self.head_requests.saturating_add(1);
+            self.last_requested_head = Some(base);
+        }
         self.feedback_missing_sum = self.feedback_missing_sum.saturating_add(u64::from(missing));
         if self.sources.is_empty() {
             self.probe_at = None;
@@ -802,6 +832,9 @@ impl Sender {
             // pressure or heavy-loss FEC so a dropped retry cannot pin `acked`
             // for multiple RTTs even when inner TCP cwnd keeps `unconfirmed < 256`.
             let offset = sequence.saturating_sub(self.acked);
+            if offset == 0 {
+                self.head_retry_batches = self.head_retry_batches.saturating_add(1);
+            }
             let source = self.source(sequence).ok_or(Error::Storage)?;
             source.extra_copies = if heavy && offset == 0 {
                 if source.retransmitted { 2 } else { 1 }

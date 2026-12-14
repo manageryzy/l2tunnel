@@ -939,6 +939,11 @@ impl HubSessionPipeline {
         self.port_counters = Some(counters);
     }
 
+    /// Local sender state for this lane only. Never aggregate sequence numbers.
+    pub(super) fn swift_observation(&self) -> Option<l2tunnel_swift::SenderObservation> {
+        self.swift_sender.as_ref().map(SwiftSender::observation)
+    }
+
     /// Snapshot of all per-peer runtime metrics (including Swift FEC/ARQ counters).
     pub fn metrics(&self) -> HubPeerMetrics {
         let mut m = self.metrics;

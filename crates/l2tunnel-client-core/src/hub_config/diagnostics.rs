@@ -173,6 +173,21 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                 for (name, value) in sample.transport.fields() {
                     fields.insert(name.into(), value.into());
                 }
+                if let Some(swift) = sample.swift {
+                    fields.insert(
+                        "swift_recovery".into(),
+                        serde_json::json!({
+                            "ack_base": swift.ack_base,
+                            "feedback_reports": swift.feedback_reports,
+                            "head_requests": swift.head_requests,
+                            "head_retry_batches": swift.head_retry_batches,
+                            "last_requested_head": swift.last_requested_head,
+                            "tail_repairs": swift.stats.tail_repairs,
+                            "rto_us": swift.rto_micros,
+                            "probe_at_us": swift.probe_at_micros,
+                        }),
+                    );
+                }
                 session["quic_transport"] = fields.into();
             }
             session

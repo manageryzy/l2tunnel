@@ -1325,6 +1325,12 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     .await
     .map_err(|_| io::Error::other("no idle QUIC observation"))?;
     assert!(first.transport.sent_quic_packets > 0 && first.transport.udp_rx_datagrams > 0);
+    let idle_swift = first
+        .swift
+        .ok_or_else(|| io::Error::other("missing idle Swift sample"))?;
+    assert_eq!(idle_swift.ack_base, 0);
+    assert_eq!(idle_swift.last_requested_head, None);
+    assert_eq!(idle_swift.probe_at_micros, None);
     assert!(control.quic_transport(HubLaneId::SECONDARY).is_none());
     assert!(alice.control().quic_transport(HubLaneId::PRIMARY).is_none());
 

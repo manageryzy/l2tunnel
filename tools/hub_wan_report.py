@@ -52,6 +52,77 @@ def meter(endpoint, summary, role, target):
     return data
 
 
+SWIFT_COUNTERS = ("ack_base", "feedback_reports", "head_requests", "head_retry_batches", "tail_repairs")
+
+
+def recovery_sample(transport, counters):
+    """Separate monotone Swift counters from gauges that may move in either direction."""
+    if "swift_recovery" not in transport:
+        return None
+    recovery = transport["swift_recovery"]
+    gauges = ("rto_us", "probe_at_us", "last_requested_head")
+    audit.require(isinstance(recovery, dict) and all(k in recovery for k in SWIFT_COUNTERS + gauges),
+                  "incomplete Swift observation")
+    values = {k: audit.integer(recovery[k], k, 2**64 - 1) for k in SWIFT_COUNTERS}
+    audit.require(values["head_retry_batches"] <= values["head_requests"] <= values["feedback_reports"]
+                  and values["ack_base"] <= counters["swift_sources"]
+                  and values["tail_repairs"] <= counters["swift_repairs"], "inconsistent Swift counters")
+    audit.require(audit.integer(recovery["rto_us"], "Swift retry timeout", 60_000_000) > 0,
+                  "zero Swift retry timeout")
+    if recovery["probe_at_us"] is not None:
+        audit.integer(recovery["probe_at_us"], "Swift probe", 2**64 - 1)
+    head = recovery["last_requested_head"]
+    audit.require((head is None) == (values["head_requests"] == 0), "missing or unexpected Swift head")
+    if head is not None:
+        audit.require(audit.integer(head, "Swift head", 2**64 - 1) <= values["ack_base"]
+                      and head < counters["swift_sources"], "invalid Swift head")
+    return {**values, **{k: recovery[k] for k in gauges}}
+
+
+def validate_recovery_step(old, new, prior, counters):
+    audit.require((new is None) == (old is None), "Swift observation coverage changed")
+    if new is None:
+        return
+    delta = {k: new[k] - old[k] for k in SWIFT_COUNTERS}
+    audit.require(min(delta.values()) >= 0, "Swift counter regressed")
+    reports = delta["feedback_reports"]
+    requests = delta["head_requests"]
+    audit.require(delta["head_retry_batches"] <= requests <= reports
+                  and (reports or not delta["ack_base"])
+                  and delta["tail_repairs"] <= counters["swift_repairs"] - prior["swift_repairs"],
+                  "invalid Swift counter progression")
+    head = new["last_requested_head"]
+    if requests:
+        audit.require(head >= old["ack_base"], "requested an already retired Swift head")
+    else:
+        audit.require(head == old["last_requested_head"], "Swift head changed without request")
+
+
+def track_recovery(begin, longest, sample, *, fixed_ack):
+    """Track flat source counts. With a fixed ACK include probe-only intervals too."""
+    _, last, new = sample
+    if begin is None:
+        return sample, longest
+    _, first, old = begin
+    if first["swift_sources"] != last["swift_sources"] or (fixed_ack and old["ack_base"] != new["ack_base"]):
+        return sample, longest
+    retry = last["swift_retransmits"] > first["swift_retransmits"]
+    probe = fixed_ack and new["tail_repairs"] > old["tail_repairs"]
+    elapsed = last["sampled_us"] - first["sampled_us"]
+    if not (retry or probe) or (longest and elapsed <= longest["duration_us"]):
+        return begin, longest
+    span = dict(start_us=first["sampled_us"], end_us=last["sampled_us"],
+                duration_us=elapsed,
+                sources=last["swift_sources"], repairs=last["swift_repairs"] - first["swift_repairs"],
+                retries=last["swift_retransmits"] - first["swift_retransmits"])
+    if new is not None:
+        span["swift_recovery"] = dict(
+            **{k: new[k] - old[k] for k in SWIFT_COUNTERS if k != "ack_base"},
+            start_ack_base=old["ack_base"], end_ack_base=new["ack_base"],
+            last_requested_head=new["last_requested_head"])
+    return begin, span
+
+
 def download_cost(run, peer, received):
     """Use the server clock only. UDP payload includes control traffic and repairs."""
     samples = run["quic_samples"]
@@ -63,6 +134,7 @@ def download_cost(run, peer, received):
     audit.require(start < end, "invalid TCP interval")
     # Match the controller's 200 ms observation margin at each end.
     first = last = previous = identity = None
+    retry_start = longest_retry = stalled_start = longest_stall = None
     for sample in samples:
         when = audit.number(sample["monotonic"], "observation time")
         transport = sample["quic_transport"]
@@ -75,23 +147,36 @@ def download_cost(run, peer, received):
                     ("sampled_us", "udp_tx_payload_bytes", "sent_quic_packets", "lost_quic_packets")}
         for name in ("swift_sources", "swift_repairs", "swift_retransmits"):
             counters[name] = audit.integer(metrics[name], name, 2**64 - 1)
+        recovery = recovery_sample(transport, counters)
         if previous is not None:
-            stamp, prior = previous
+            stamp, prior, old = previous
+            validate_recovery_step(old, recovery, prior, counters)
             audit.require(when > stamp and all(counters[k] >= prior[k] for k in counters),
                           "download clock or counter regressed")
-            audit.require(counters["sampled_us"] != prior["sampled_us"] or counters == prior,
+            audit.require(counters["sampled_us"] != prior["sampled_us"] or (counters == prior and recovery == old),
                           "inconsistent repeated sample")
-        previous = (when, counters)
+        previous = (when, counters, recovery)
         if start - 0.2 <= when <= end + 0.2:
             if first is None:
                 first = previous
             last = previous
+            retry_start, longest_retry = track_recovery(retry_start, longest_retry, last, fixed_ack=False)
+            if recovery is not None:
+                stalled_start, longest_stall = track_recovery(stalled_start, longest_stall, last, fixed_ack=True)
     audit.require(first and first[0] <= start and last[0] >= end
                   and first[1]["sampled_us"] < last[1]["sampled_us"],
                   "incomplete download counter window")
     delta = {k: last[1][k] - first[1][k] for k in first[1] if k != "sampled_us"}
     audit.require(received > 0 and delta["udp_tx_payload_bytes"] and delta["sent_quic_packets"],
                   "missing download traffic")
+    if longest_retry is not None:
+        delta["longest_retry_span"] = longest_retry
+    if longest_stall is not None:
+        delta["longest_fixed_ack_span"] = longest_stall
+    if first[2] is not None:
+        delta["swift_recovery"] = {
+            ("ack_advance" if k == "ack_base" else k): last[2][k] - first[2][k] for k in SWIFT_COUNTERS
+        }
     return dict(delta, observation_seconds=last[0] - first[0],
                 udp_payload_per_application_byte=delta["udp_tx_payload_bytes"] / received)
 
