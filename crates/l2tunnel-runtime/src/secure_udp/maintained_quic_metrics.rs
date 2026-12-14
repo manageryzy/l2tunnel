@@ -309,29 +309,10 @@ pub(super) fn pending_provider_sample(
     let buffers = carrier.buffer_snapshot();
     let stats = carrier.transport_statistics();
     let end_us = metrics.now();
-    let micros = stats.path.rtt.as_micros();
-    let rtt_us = micros.min(u128::from(u64::MAX)) as u64;
-    let rtt_conversion_overflow = micros > u128::from(u64::MAX);
-    // Share the existing per-lane cadence so observe_buffers cannot duplicate
-    // this provider query in the same turn. This does not arm a timer or wake.
+    let sample = TransportSample::from(&stats);
+    // Share the existing per-lane cadence. No extra provider query or timer.
     if let Some(cadence_at) = cadence_at {
-        metrics.sample_quic_transport(
-            physical_lane,
-            cadence_at,
-            TransportSample {
-                rtt_us,
-                rtt_conversion_overflow,
-                cwnd_bytes: stats.path.cwnd,
-                congestion_events: stats.path.congestion_events,
-                lost_quic_packets: stats.path.lost_packets,
-                lost_quic_bytes: stats.path.lost_bytes,
-                sent_quic_packets: stats.path.sent_packets,
-                udp_tx_datagrams: stats.udp_tx.datagrams,
-                udp_rx_datagrams: stats.udp_rx.datagrams,
-                udp_tx_payload_bytes: stats.udp_tx.bytes,
-                udp_rx_payload_bytes: stats.udp_rx.bytes,
-            },
-        );
+        metrics.sample_quic_transport(physical_lane, cadence_at, sample);
     }
     if let Some(state) = metrics.quic_tickets() {
         state.pending_lane_sample(
@@ -342,17 +323,17 @@ pub(super) fn pending_provider_sample(
                 required_payload_bytes: None,
                 available_payload_bytes: buffers.available_payload_bytes,
                 configured_send_buffer_bytes: buffers.outgoing_send_buffer_capacity,
-                rtt_us,
-                cwnd_bytes: stats.path.cwnd,
+                rtt_us: sample.rtt_us,
+                cwnd_bytes: sample.cwnd_bytes,
                 current_mtu_bytes: stats.path.current_mtu,
-                congestion_events: stats.path.congestion_events,
-                lost_quic_packets: stats.path.lost_packets,
-                lost_quic_bytes: stats.path.lost_bytes,
-                sent_quic_packets: stats.path.sent_packets,
-                udp_tx_datagrams: stats.udp_tx.datagrams,
-                udp_tx_payload_bytes: stats.udp_tx.bytes,
+                congestion_events: sample.congestion_events,
+                lost_quic_packets: sample.lost_quic_packets,
+                lost_quic_bytes: sample.lost_quic_bytes,
+                sent_quic_packets: sample.sent_quic_packets,
+                udp_tx_datagrams: sample.udp_tx_datagrams,
+                udp_tx_payload_bytes: sample.udp_tx_payload_bytes,
                 datagram_frames_tx: stats.frame_tx.datagram,
-                invalid: rtt_conversion_overflow || buffers.invalid_slot_observation,
+                invalid: sample.rtt_conversion_overflow || buffers.invalid_slot_observation,
             },
         );
     }

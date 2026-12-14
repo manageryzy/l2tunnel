@@ -1311,6 +1311,23 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     assert!(bob_neg.use_quic_datagram);
     assert_eq!(bob_neg.protection, HubProtectionSuite::OuterTransportOnly);
 
+    // Observe an idle, established lane before the first application packet.
+    // A counter tied to every 64 successful writer sends would never arrive here.
+    let control = bob.control();
+    let first = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(sample) = control.quic_transport(HubLaneId::PRIMARY) {
+                break sample;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("no idle QUIC observation"))?;
+    assert!(first.transport.sent_quic_packets > 0 && first.transport.udp_rx_datagrams > 0);
+    assert!(control.quic_transport(HubLaneId::SECONDARY).is_none());
+    assert!(alice.control().quic_transport(HubLaneId::PRIMARY).is_none());
+
     // 1. Live UDP cover switch (quic-like -> media-like -> tls-like) without dropping session!
     alice
         .switch_udp_cover(Appearance::MediaLike, Duration::from_secs(2))
@@ -1429,6 +1446,22 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     .await?;
     assert_eq!(charlie.assigned_debug_info().peer_name, "charlie-live");
 
+    // Require a published sample before checking cleanup after revocation.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !server
+            .snapshot()
+            .await?
+            .quic_lanes
+            .keys()
+            .any(|(id, _, _)| *id == HubPeerId(3))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| io::Error::other("missing Charlie QUIC sample"))??;
+
     // Revoke Charlie live -> kicked AND subsequent reconnect must be rejected!
     assert!(server.revoke_peer_live(HubPeerId(3)).await?);
     charlie.close().await;
@@ -1453,6 +1486,26 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     let snap = server.snapshot().await?;
     assert!(snap.peer_metrics.contains_key(&HubPeerId(1)));
     assert!(snap.peer_metrics.contains_key(&HubPeerId(2)));
+    let current = control
+        .quic_transport(HubLaneId::PRIMARY)
+        .ok_or_else(|| io::Error::other("missing client QUIC sample"))?;
+    assert!(current.sampled_us > first.sampled_us);
+    assert!(current.transport.sent_quic_packets > first.transport.sent_quic_packets);
+    assert_eq!(snap.quic_lanes.len(), 1);
+    let bob_session = snap
+        .active_sessions
+        .iter()
+        .find(|s| s.peer_id == HubPeerId(2))
+        .ok_or_else(|| io::Error::other("missing bob session"))?;
+    let sample = snap
+        .quic_lanes
+        .get(&(
+            bob_session.peer_id,
+            bob_session.lane_id,
+            bob_session.generation,
+        ))
+        .ok_or_else(|| io::Error::other("missing server QUIC sample"))?;
+    assert!(sample.transport.cwnd_bytes > 0 && sample.transport.udp_rx_datagrams > 0);
 
     alice.close().await;
     bob.close().await;

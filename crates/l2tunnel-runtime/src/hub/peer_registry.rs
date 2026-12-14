@@ -101,6 +101,7 @@ pub(crate) struct LaneSnapshot {
     pub(super) active_sessions: Vec<ActiveSession>,
     pub(super) peer_bindings: BTreeMap<HubPeerId, HubPeerBindingSnapshot>,
     pub(super) peer_metrics: BTreeMap<HubPeerId, HubPeerMetrics>,
+    pub(super) quic_lanes: BTreeMap<(HubPeerId, HubLaneId, u64), QuicLaneSample>,
 }
 
 pub(super) struct LaneRegistry {
@@ -139,8 +140,12 @@ impl LaneRegistry {
             (sessions.iter().collect(), sessions.all_peer_bindings())
         };
         let mut peer_metrics = BTreeMap::new();
-        for (&(id, _), lane) in &self.active {
-            let m = lane.telemetry.metrics();
+        let mut quic_lanes = BTreeMap::new();
+        for (&(id, lane_id), lane) in &self.active {
+            let (m, quic) = lane.telemetry.snapshot();
+            if let Some(sample) = quic {
+                quic_lanes.insert((id, lane_id, lane.generation), sample);
+            }
             peer_metrics
                 .entry(id)
                 .and_modify(|cur| *cur = merge_lane_metrics(*cur, m))
@@ -150,6 +155,7 @@ impl LaneRegistry {
             active_sessions,
             peer_bindings,
             peer_metrics,
+            quic_lanes,
         })
     }
 

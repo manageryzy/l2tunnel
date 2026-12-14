@@ -150,7 +150,7 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
         .active_sessions
         .iter()
         .map(|s| {
-            serde_json::json!({
+            let mut session = serde_json::json!({
                 "peer_id": s.peer_id.0,
                 "lane_id": s.lane_id.0,
                 "lane_role": s.lane_role.as_str(),
@@ -162,7 +162,20 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                 "ssrc": format!("{:08x}", s.ssrc.0),
                 "activated_micros": s.activated_micros,
                 "last_authenticated_micros": s.last_authenticated_micros,
-            })
+            });
+            if let Some(sample) = snap.quic_lanes.get(&(s.peer_id, s.lane_id, s.generation)) {
+                let mut fields = serde_json::Map::new();
+                fields.insert("sampled_us".into(), sample.sampled_us.into());
+                fields.insert(
+                    "rtt_conversion_overflow".into(),
+                    sample.transport.rtt_conversion_overflow.into(),
+                );
+                for (name, value) in sample.transport.fields() {
+                    fields.insert(name.into(), value.into());
+                }
+                session["quic_transport"] = fields.into();
+            }
+            session
         })
         .collect();
     let peer_bindings: serde_json::Map<String, serde_json::Value> = snap

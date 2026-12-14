@@ -4,20 +4,7 @@ use std::io::{self, Write};
 /// Opt-in diagnostic sampling cadence, independent of every protocol timer.
 const SAMPLE_INTERVAL_US: u64 = 100_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Sample {
-    pub rtt_us: u64,
-    pub cwnd_bytes: u64,
-    pub congestion_events: u64,
-    pub lost_quic_packets: u64,
-    pub lost_quic_bytes: u64,
-    pub sent_quic_packets: u64,
-    pub udp_tx_datagrams: u64,
-    pub udp_rx_datagrams: u64,
-    pub udp_tx_payload_bytes: u64,
-    pub udp_rx_payload_bytes: u64,
-    pub rtt_conversion_overflow: bool,
-}
+pub(crate) use l2tunnel_quic::TransportSample as Sample;
 
 #[derive(Clone, Copy)]
 pub(super) struct Summary {
@@ -92,30 +79,22 @@ impl Summary {
             self.invalid,
             self.overflow
         )?;
-        self.first.write(out)?;
+        write_sample(self.first, out)?;
         write!(out, ",\"last\":")?;
-        self.last.write(out)?;
+        write_sample(self.last, out)?;
         write!(out, "}}")
     }
 }
 
-impl Sample {
-    fn write(self, out: &mut impl Write) -> io::Result<()> {
-        write!(
-            out,
-            "{{\"rtt_us\":{},\"cwnd_bytes\":{},\"congestion_events\":{},\"lost_quic_packets\":{},\"lost_quic_bytes\":{},\"sent_quic_packets\":{},\"udp_tx_datagrams\":{},\"udp_rx_datagrams\":{},\"udp_tx_payload_bytes\":{},\"udp_rx_payload_bytes\":{}}}",
-            self.rtt_us,
-            self.cwnd_bytes,
-            self.congestion_events,
-            self.lost_quic_packets,
-            self.lost_quic_bytes,
-            self.sent_quic_packets,
-            self.udp_tx_datagrams,
-            self.udp_rx_datagrams,
-            self.udp_tx_payload_bytes,
-            self.udp_rx_payload_bytes
-        )
+fn write_sample(sample: Sample, out: &mut impl Write) -> io::Result<()> {
+    out.write_all(b"{")?;
+    for (index, (key, value)) in sample.fields().into_iter().enumerate() {
+        if index != 0 {
+            out.write_all(b",")?;
+        }
+        write!(out, "\"{key}\":{value}")?;
     }
+    out.write_all(b"}")
 }
 
 #[cfg(test)]

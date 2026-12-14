@@ -293,6 +293,15 @@ pub enum HubClientCommand {
     },
 }
 
+/// Latest local observation for one authenticated Hub QUIC DATAGRAM lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuicLaneSample {
+    /// Monotonic microseconds since the lane runner started.
+    pub sampled_us: u64,
+    /// Connection statistics include the handshake and are never merged across lanes.
+    pub transport: l2tunnel_quic::TransportSample,
+}
+
 /// Shared live per-peer telemetry handle updated periodically by every session runner.
 #[derive(Clone, Default)]
 pub struct SharedPeerTelemetry {
@@ -304,6 +313,7 @@ struct PeerTelemetryState {
     cover: Option<Appearance>,
     cover_switches: u64,
     metrics: HubPeerMetrics,
+    quic: Option<QuicLaneSample>,
     negotiated: Option<HubNegotiatedProfile>,
     flow_recovery: HubUdpFlowRecoverySnapshot,
     termination: Option<HubSessionTermination>,
@@ -322,6 +332,7 @@ impl SharedPeerTelemetry {
                 cover: None,
                 cover_switches: 0,
                 metrics: HubPeerMetrics::default(),
+                quic: None,
                 negotiated,
                 flow_recovery: HubUdpFlowRecoverySnapshot::default(),
                 termination: None,
@@ -356,10 +367,30 @@ impl SharedPeerTelemetry {
 
     /// Update metrics & negotiated profile snapshot.
     pub fn update(&self, metrics: HubPeerMetrics, negotiated: Option<HubNegotiatedProfile>) {
+        self.publish(metrics, negotiated, None);
+    }
+
+    fn publish(
+        &self,
+        metrics: HubPeerMetrics,
+        negotiated: Option<HubNegotiatedProfile>,
+        quic: Option<QuicLaneSample>,
+    ) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.metrics = metrics;
             guard.negotiated = negotiated;
+            // An intervening control event must not erase the last transport sample.
+            if let Some(sample) = quic {
+                guard.quic = Some(sample);
+            }
         }
+    }
+
+    pub(super) fn snapshot(&self) -> (HubPeerMetrics, Option<QuicLaneSample>) {
+        self.inner
+            .lock()
+            .map(|g| (g.metrics, g.quic))
+            .unwrap_or_default()
     }
 
     /// Update bare-UDP same-flow recovery observation snapshot.
@@ -1226,11 +1257,8 @@ pub async fn run_quic_datagram_session<F>(
     // 3. Avoids an upstream `quinn-proto 0.11.17` panic in `Datagrams::send(..., drop = true)`
     //    when `VecDeque::capacity()` exceeds `datagram_send_buffer_size` at high throughput.
     let (dg_out_tx, mut dg_out_rx) = mpsc::channel::<Bytes>(64);
-    let quic_rtt_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let quic_rtt_writer = Arc::clone(&quic_rtt_us);
     let write_err_writer = Arc::clone(&write_err);
     let dg_write_task = tokio::spawn(async move {
-        let mut count = 0u64;
         while let Some(dg) = dg_out_rx.recv().await {
             let max_dg = dg_tx.max_datagram_size().unwrap_or(0);
             if dg.len() > max_dg {
@@ -1241,11 +1269,6 @@ pub async fn run_quic_datagram_session<F>(
                     *guard = Some(io::ErrorKind::BrokenPipe);
                 }
                 break;
-            }
-            count = count.wrapping_add(1);
-            if count.is_multiple_of(64) {
-                let rtt = u64::try_from(dg_tx.rtt().as_micros()).unwrap_or(0);
-                quic_rtt_writer.store(rtt, std::sync::atomic::Ordering::Relaxed);
             }
         }
     });
@@ -1307,11 +1330,23 @@ pub async fn run_quic_datagram_session<F>(
 
         if rpc.telemetry_due(now) {
             let mut m = pipeline.metrics();
-            let q_rtt = quic_rtt_us.load(std::sync::atomic::Ordering::Relaxed);
-            if q_rtt > 0 && (m.rtt_micros == 0 || q_rtt < m.rtt_micros) {
+            // Sample even if the writer is idle or waiting for congestion credit.
+            let transport = ctrl_r.transport_sample();
+            let q_rtt = transport.rtt_us;
+            if !transport.rtt_conversion_overflow
+                && q_rtt > 0
+                && (m.rtt_micros == 0 || q_rtt < m.rtt_micros)
+            {
                 m.rtt_micros = q_rtt;
             }
-            telemetry.update(m, pipeline.negotiated());
+            telemetry.publish(
+                m,
+                pipeline.negotiated(),
+                Some(QuicLaneSample {
+                    sampled_us: now,
+                    transport,
+                }),
+            );
         }
 
         if !tx_backpressured && pipeline.has_immediate_outbound(now) {

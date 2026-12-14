@@ -8,6 +8,7 @@ mod config;
 pub mod h3_masquerade;
 pub mod obfs_socket;
 mod owned_endpoint;
+mod transport_sample;
 mod tunnel_bbr;
 pub use bytes::Bytes;
 pub use config::{
@@ -19,6 +20,7 @@ pub use obfs_socket::{
     DEFAULT_PRELUDE_MAX_BYTES, DEFAULT_PRELUDE_MIN_BYTES, QuicWireDefense,
     bind_client_udp_for_remote,
 };
+pub use transport_sample::TransportSample;
 
 use std::fmt;
 use std::io;
@@ -751,6 +753,13 @@ pub struct ControlReader {
     session: Arc<Session>,
     _guard: Arc<ControlDropGuard>,
 }
+impl ControlReader {
+    /// Read Quinn's connection statistics without waiting for a datagram send.
+    pub fn transport_sample(&self) -> TransportSample {
+        TransportSample::from(&self.session.connection.stats())
+    }
+}
+
 impl AsyncRead for ControlReader {
     fn poll_read(
         mut self: Pin<&mut Self>,

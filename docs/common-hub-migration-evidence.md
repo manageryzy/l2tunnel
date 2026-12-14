@@ -5714,3 +5714,116 @@ Local receipts are under
 `matched/vm-results.json`, `check_routes.py`, `metrics-vm.txt`,
 `check.log` and `final-group.log`. The historical public receipts
 remain unchanged.
+
+#### Hub QUIC transport observations, 2026-12-14
+
+**FIX-07, implemented and integration-tested on Linux.** Common and
+Hub share [one typed Quinn sample](../crates/l2tunnel-quic/src/transport_sample.rs).
+Common keeps its existing counter names. Hub previously refreshed RTT
+only every 64 DATAGRAM sends. The session now reads Quinn on existing
+telemetry turns, including when writes stall. Local Hub
+[status and peers](modules/multi-client-hub.md#reading-quic-transport-counters)
+associate the observation with a peer, lane and generation. No extra
+wire message, timer, default change or automatic carrier switch.
+
+**JP2 and VM3925.** Repeated the [10 Mbps step](#public-hub-rate-steps-2026-12-14)
+twice with native QUIC, Swift FEC 1/4, one TUN peer and a fresh
+session per direction. Each sender had 12 seconds to write 15,000,000
+bytes. The controller checked the new release on both hosts. The
+receiver authenticated every byte written in all four cases. Rates
+cover first payload through EOF. The low column includes only complete
+one-second receiver intervals. These short paced runs measure delivery
+at one target and do not establish maximum sustained speed.
+
+| Trial | Sender → receiver | Bytes delivered | Receiver Mbps | Low Mbps | Drain s | JP2 median Quinn RTT ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | VM3925 → JP2 | 15,000,000 | 10.01 | 0.708 | 0.459 | 178.8 |
+| 1 | JP2 → VM3925 | 15,000,000 | 10.02 | 3.947 | 0.068 | 102.6 |
+| 2 | VM3925 → JP2 | 15,000,000 | 9.99 | 4.117 | 0.087 | 80.9 |
+| 2 | JP2 → VM3925 | 13,852,672 | 7.86 | 0.022 | 2.154 | 74.1 |
+
+JP2 polled its local control socket every 200 ms. Recomputed the
+deltas between the first and last observations inside the JP2 inner
+TCP_INFO window extended by 200 ms on each side. All counters were
+monotonic within one generation, lane and record epoch per leg.
+The following sender statistics describe downloads only. During an
+upload, JP2 sends reverse traffic and cannot report the client's
+outbound QUIC losses.
+
+| Download | Quinn declared lost / sent | UDP payload bytes sent | Swift sources | Repairs | Retransmits | Peak sampled inner sender RTT ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 14,529 / 46,212 | 48,652,324 | 16,410 | 23,413 | 569 | 195.2 |
+| 2 | 20,629 / 39,360 | 47,328,727 | 13,082 | 18,571 | 5,702 | 1,096.6 |
+
+The second download delivered just 2,696 bytes in its second full
+second. Its median outer RTT was lower even as peak inner RTT and
+Swift retries rose. JP2 sent about 3.24 and 3.42 UDP payload bytes
+per delivered application byte in the two windows, including recovery
+and control traffic. Quinn can declare loss late or spuriously. Its
+counts cannot establish how many packets disappeared on the wire.
+Neither endpoint recorded inner TCP retransmissions, socket drops,
+TUN drops or a Hub deadline. JP2 recorded zero peer queue drops.
+These observations do not identify an ISP policy, GFW filtering or
+the location of a bottleneck. HK was excluded from this QUIC repeat
+because its [observed route MTU](#linux-hub-quic-route-limits-2026-12-14)
+was 1200. Its earlier TCP and HTTPS measurements remain separate.
+
+The controller removed temporary units, listeners, sockets, devices
+and files. Both rounds preserved baseline host digests, routes, MTUs,
+qdiscs and the JP2 production service process and activation.
+
+**Isolated queue control.** A three-second TUN download with 35 ms
+of delay each way and no injected loss still recorded 302 Quinn
+loss declarations in 24,232 sends. With 10% injected in each
+direction the counts were 4,360 / 28,071. With 26% down and 2% up
+they were 2,359 / 9,356. The same release exposed samples through
+both control commands for native DATAGRAM and omitted them for
+legacy streams and UDP `quic-like`. The old build omitted them in
+all cases.
+
+To isolate the first observation, repeated the delay-only case with
+no explicit shaper, alternating builds within each queue setting.
+Changed only the two private netem queue limits between groups.
+Read kernel qdisc drop deltas at both ends of every transfer.
+
+| Limit in packets | Build | Median of three downloads, Mbps | Server egress drops by trial |
+| ---: | --- | ---: | --- |
+| 1,000 | Previous | 73.95 | 17,904 / 9,550 / 2,728 |
+| 1,000 | Current | 90.52 | 22,760 / 25,703 / 18,991 |
+| 40,000 | Previous | 246.34 | 0 / 0 / 0 |
+| 40,000 | Current | 249.06 | 0 / 0 / 0 |
+
+Reverse drops were zero throughout. The new sender's declared loss
+counts matched all three small-queue drop deltas. One large-queue
+run reported 13 declarations with zero qdisc drops. Delayed labs can
+lose packets to a full queue even with random loss disabled. Preserve
+queue counts alongside future rate comparisons. This experiment
+does not locate drops on either public route. Lab defaults are unchanged.
+
+**Verification.** Ran `python3 tools/check.py` with 3,328 Rust tests
+passed and six ignored, 738 Python tests run with five skips and two
+existing UDP echo socket warnings, and 1,895 simulator tests plus
+two subtests passed. Rebuilt using
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`
+(daemon `9eae8b6ae647`, control `3de7abaaa988`). Ran
+`sudo python3 tools/opengfw_lab.py --run-matrix` in nine isolated
+groups. All 288 verdicts matched the previous run, with 229 survivors,
+59 expected policy blocks and zero failures. All 36 observation cases
+passed. The 120 Hub UDP snapshots recorded zero receive queue overflows.
+
+Ran `python3 tools/benchmark_protocol_matrix.py --output ...`
+(13/13 Common) and `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 ...`
+(16/16 Hub, 32 directions). Against the prior run, Common median
+four-stream download went from 363.82 to 381.39 Mbps and median TCP
+from 317.67 to 339.48 Mbps. The largest individual decline was 4.9%
+for four-stream UDP quic-like FEC 1/8. Hub median download/upload
+went from 509.84/485.76 to 557.47/567.60 Mbps. No unexpected
+regression was observed. These short comparisons do not demonstrate
+a speedup caused by telemetry. Namespace inventory ended empty.
+
+Local receipts under `work/common-hub-migration-20261214/quic-counters/`
+include `trial-{1,2}/vm-results.json`, their `verified.json` reports
+from `tools/hub_wan_report.py`, `verify_transport.py`, `transport.txt`,
+`control-summary.txt`, `queue_pairs.jsonl`, `queues.txt`,
+`gfw-report.txt`, `common-compare.txt`, `hub-compare.txt`, hashes
+and `check.log`.

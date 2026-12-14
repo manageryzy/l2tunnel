@@ -46,7 +46,7 @@ pub use session_pipeline::{
 };
 pub use session_runner::{
     HubClientCommand, HubSessionExitReason, HubSessionTermination, HubTunnelPingResult,
-    HubTunnelSpeedResult, HubUdpFlowRecoveryConfig, HubUdpFlowRecoverySnapshot,
+    HubTunnelSpeedResult, HubUdpFlowRecoveryConfig, HubUdpFlowRecoverySnapshot, QuicLaneSample,
     SharedPeerTelemetry, run_udp_client_session_with_sender,
 };
 pub use virtual_port::{
@@ -426,6 +426,8 @@ pub struct HubSnapshot {
     pub udp: HubUdpStatsSnapshot,
     /// Per-peer live CSR throughput, RTT, drop, and Swift FEC/ARQ telemetry.
     pub peer_metrics: BTreeMap<HubPeerId, HubPeerMetrics>,
+    /// Per-generation QUIC DATAGRAM observations, keyed by peer, lane and generation.
+    pub quic_lanes: BTreeMap<(HubPeerId, HubLaneId, u64), QuicLaneSample>,
     /// Per-peer explicit control/uplink/downlink lane bindings and live states (`active`/`interrupted`/`unbound`).
     pub peer_bindings: BTreeMap<HubPeerId, HubPeerBindingSnapshot>,
 }
@@ -884,6 +886,16 @@ impl HubClientControl {
             }
             None => self.primary.telemetry.metrics(),
         }
+    }
+
+    /// Last local Quinn sample for the specified lane, absent before sampling or on other carriers.
+    pub fn quic_transport(&self, lane_id: HubLaneId) -> Option<QuicLaneSample> {
+        let lane = match lane_id {
+            HubLaneId::PRIMARY => &self.primary,
+            HubLaneId::SECONDARY => self.secondary.as_ref()?,
+            _ => return None,
+        };
+        lane.telemetry.snapshot().1
     }
 
     /// Current live negotiated transport profile.

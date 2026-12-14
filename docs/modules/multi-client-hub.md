@@ -296,6 +296,40 @@ SIGINT and SIGTERM close pending control connections, remove the socket
 if it still belongs to this listener, and shut down the Hub. Both signals
 also stop a Hub started without a control socket.
 
+### Reading QUIC transport counters
+
+For a genuine QUIC DATAGRAM session, the local Hub `status` and
+`peers` responses include an optional
+`active_sessions[].quic_transport` object. It appears after the
+runner publishes its first sample. Legacy QUIC streams and UDP
+appearances such as `quic-like` omit the object. On the client,
+`HubClientControl::quic_transport(lane_id)` reads the last local
+sample. The remote meter message stays unchanged.
+
+Use the same server process, peer, lane and generation for a pair
+of observations. `sampled_us` counts microseconds since the runner
+started. The runner samples on existing turns at least 50 ms apart,
+so several reads can return the same observation. Discard repeated
+timestamps and start over after reconnect, replacement or a counter
+decrease. Cumulative counts include setup. A local client handle can
+retain its last observation after shutdown.
+
+| Field | Interpretation |
+| --- | --- |
+| `rtt_us`, `cwnd_bytes` | Quinn’s smoothed path RTT and congestion window. Discard a saturated RTT if `rtt_conversion_overflow` is true. |
+| `sent_quic_packets`, `lost_quic_packets`, `lost_quic_bytes` | Sent QUIC packets, plus the packet and byte totals the sender declared lost. Some loss declarations can be spurious. |
+| `congestion_events` | Quinn path congestion events. |
+| `udp_tx_datagrams`, `udp_rx_datagrams` | UDP datagram counts at the local Quinn endpoint for that connection. |
+| `udp_tx_payload_bytes`, `udp_rx_payload_bytes` | UDP payload byte counts observed by Quinn, excluding IP and UDP headers. |
+
+For downloads, observe the server sender. Compare counter changes
+with `peer_metrics` Swift sources, repairs and retransmissions. Those
+meters can combine multiple lanes. Compare a single lane directly
+only for a single-lane peer with an unchanged record epoch. Loss
+declarations can lag sends and a UDP datagram can contain multiple
+QUIC packets. The observations do not establish wire loss, queue
+occupancy, endpoint TCP congestion state or the cause of a stall.
+
 ### Hub Share URIs (`l2tunnel://v1/hub-connect?...`)
 
 Multi-client hub clients use a dedicated `l2tunnel://v1/hub-connect?...` prefix
