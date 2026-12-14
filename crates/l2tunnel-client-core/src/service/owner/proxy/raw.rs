@@ -48,48 +48,18 @@ pub(in crate::service::owner) async fn common(
         setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
     })?;
     check(deadline)?;
-    let frame = ProxyCommonFrame {
-        requested_configuration: requested.requested_configuration()?,
-        effective_configuration: contract.expected_configuration(),
-        requested_carrier: carrier,
-        effective_carrier: info.authenticated.carrier,
-        requested_cover: requested.settings().cover.appearance,
-        effective_cover: None,
-        compact_wire: Some(
-            crate::secure_udp::common_status::CompactWireStatus::observe(
-                requested.compact_wire(),
-                None,
-            )?,
-        ),
-        maintained_request: None,
-        maintained: None,
-        local_addr: info.local_addr,
-        peer_addr: info.peer_addr,
-        installed: false,
-        running: false,
-        epoch: None,
-        liveness: Default::default(),
-        hot_switch: false,
-        socket_accepted_packets: 0,
-        socket_accepted_ip_bytes: 0,
-        graceful_close: effective.proxy_retirement(),
-    };
-    let (handle, control) = crate::proxy::control_channel();
-    let backend = Arc::new(Backend::common(handle, digest, &config, frame));
-    let runtime = make_runtime(
-        device,
-        parts,
-        contract,
-        config,
-        control,
-        backend.clone(),
-        shared.clone(),
-    );
-    Ok(Active {
-        runtime,
-        backend: ObservedBackend::Proxy(backend),
-        generation: accepted.operation,
-    })
+    let frame = session::frame(
+        &requested,
+        requested.requested_configuration()?,
+        carrier,
+        &info,
+        effective.proxy_retirement(),
+    )?;
+    let (backend, control) = session::fixed(&config, digest, frame);
+    let session = session::Session::new(backend, shared, accepted);
+    Ok(make_runtime(
+        device, parts, contract, config, control, session,
+    ))
 }
 
 // Keep eager fallible Driver construction outside readiness poll nesting. No
@@ -101,10 +71,8 @@ fn make_runtime(
     contract: transport::CommonTransactionContract,
     config: runtime::Config,
     control: runtime::Control,
-    backend: Arc<Backend>,
-    changed: Arc<Shared>,
-) -> RunFuture {
-    let sink = backend.clone();
+    session: session::Session,
+) -> Active {
     let driver = runtime::common::run_on_raw(
         device,
         parts,
@@ -112,14 +80,7 @@ fn make_runtime(
         config,
         control,
         None,
-        move |snapshot| {
-            sink.observe_common(snapshot);
-            changed.changed();
-        },
+        session.observe(),
     );
-    Box::pin(async move {
-        let result = driver.await;
-        backend.finished(&result);
-        result.map(|_| ())
-    })
+    session.active(driver)
 }

@@ -3491,3 +3491,99 @@ observation imports. The matched trials used verified copies of both
 helpers. Preserve the initial misses and keep performance qualification
 open. Receipts, patches, checksums and independent validation scripts are
 under `work/common-hub-migration-20261214/common-auth/`. No release cut.
+
+#### Common proxy setup and observation, 2026-12-14
+
+**Phase 4, FIX-07.** The [proxy session](../crates/l2tunnel-client-core/src/service/owner/proxy/session.rs)
+now builds the initial status, forwards driver observations and publishes
+completion once for UDP, maintained TLS/QUIC and raw carriers. Across the
+three owners, each operation went from three implementations to one.
+UDP and maintained paths share fixed/measured policy validation and
+channel creation. The selected configuration is cloned only when moving
+it into the driver. UDP still validates before authentication, maintained
+after binding its outer proof, and raw still refuses measured operation.
+The five typed runtime entry points, attachment order, deadlines and
+single driver ownership remain. No wire or API schema change.
+
+**Tests.** `cargo test --all-features --locked --offline --lib -p l2tunnel-client-core -- proxy_common`
+passed 20/20 before and after, including the [expanded assertions](../crates/l2tunnel-client-core/src/service/tests/proxy_common_maintained.rs)
+for configuration, policy, cover, carrier and both addresses. A clean
+`d2ed33b` archive with only this patch passed 20/20 and compiled
+client-core with all features for Android ARM64 and Windows x64 GNU.
+These were cross-checks only. The final `python3 tools/check.py` passed 3,306 Rust tests
+(six ignored), 693 Python unit tests (five skipped) and 1,895 simulator
+tests plus two subtests.
+
+Two earlier checker runs timed out, first in measured UDP proxy retirement
+and then in the local API v4 carrier socket test. The first timeout
+message includes the complete [retirement barrier](../crates/l2tunnel-runtime/src/proxy/common_bridge.rs),
+so the specific outstanding condition is unknown. Twelve direct repeats
+of the measured test passed. With identical workspace features, the
+same seven pre-existing edits and the original deadlines, ten alternating
+trials per build reproduced that retirement timeout once on each binary
+(round eight). The socket case passed all 20 trials. Both issues remain
+open. No timeout or assertion was relaxed.
+
+**Proxy migration probe.** Both historical native harnesses still issue
+`--record-profile frame`. All eight dry-run role, policy and duplex
+combinations hit the retired entry on both binaries. The default Swift
+plan also failed explicit Common proxy preflight. Using the project's
+typed descriptor encoder on the Aligned ARQ TLS template, the offline
+inspector accepted both roles for fixed and measured, full and paired
+half. All four pairs had equal requested digests and absent effective
+configuration. The [lab guide](modules/proxy-native.md#common-migration)
+describes the record requirements. Local `offline/` includes only
+non-secret plans, policies and inspection summaries. Keys were temporary.
+
+**Live Linux smoke, incomplete.** A private loopback network per pair
+held two TUN interfaces, temporary credentials and the two CLI processes.
+Early probes polled an absent status too soon, stopped before the production
+120 s cap or raced link setup. Final `links-*.log` trials provisioned both
+links first, checked both API 1 runtimes for Forwarding, requested one
+drain, and waited through retirement and the observation grace interval.
+No native TCP flows were injected. All seven pairs accepted drain.
+None closed cleanly. Both processes exited 1 around the original cap
+with Other or UnexpectedEof. This included the new fixed and measured
+TLS sessions in full and paired-half duplex, the prior fixed full build,
+a QUIC-like inner cover control on TLS and a debug pair. The debug
+peer-close observation saw confirmed source retirement, drained control
+and custody, peer EOF and actor join, with the local cap still about
+734 ms away. This sample does not identify the first failing owner.
+Keep native retirement open independently of the UDP pressure timeout.
+
+The [status adapter](../crates/l2tunnel-client-core/src/service/proxy_backend.rs)
+drops the whole Common projection for TLS-like and STUN-like covers.
+[Measured status](../crates/l2tunnel-client-core/src/proxy_measured/status.rs)
+reports those selections as not applicable. The TLS-like case reproduced
+on both binaries. The QUIC-like control published Common readiness.
+STUN-like is a source finding only. Preserve existing API encodings when
+extending the cover cases.
+
+**Linux regressions.** `cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`
+produced `1e397f099d3b` and `0b0a833a5ab0` with the pre-existing
+workspace changes. The previous binaries were `387a91370225` and
+`abd8bc8bab3e`. All lab runs used private namespaces with no leaks.
+
+* `tools/opengfw_lab.py --run-matrix` in six groups had five command
+  timeouts on the first run, four masked by blocked verdicts, and six
+  ping timeouts on the second. The third complete run matched all 288
+  previous outcomes with 229 surviving, 59 blocked, no errors, 36/36
+  observation cases and all 120 Hub snapshots. See the separate
+  `work/lmp14[0-5]`, `work/lmq14[0-5]` and `work/lmr14[0-5]` receipts.
+* `tools/benchmark_protocol_matrix.py` passed 13/13 and
+  `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+  passed 16/16. The largest download drops were Common 4096 over 1300
+  with FEC and Hub jumbo 9000. Two alternating repeats per build
+  produced overlapping rate ranges on each case.
+* `tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248`
+  passed 14/17. Hub TAP QUIC upload reached 3.02 Mbit/s. Common TLS-like
+  and OpenVPN-like downloads reached 40.74 and 48.39 Mbit/s. In paired
+  repeats TLS-like passed twice on both builds. Hub TAP QUIC passed
+  once on the new build and twice on the old one. Common OpenVPN-like
+  downloads stayed below 50 Mbit/s on the new build (48.24, 47.80)
+  and above on the old one (64.88, 57.19). These are non-proxy paths.
+  The samples warrant further comparison and do not establish causality.
+
+Local inputs, diffs, binaries, trial logs, checksums and validation
+scripts are under `work/common-hub-migration-20261214/common-proxy/`.
+Performance qualification remains open. No release was cut.

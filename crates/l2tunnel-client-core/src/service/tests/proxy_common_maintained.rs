@@ -61,6 +61,30 @@ fn exercise(
             exchange_native_tcp(&hosts, &handles).await?;
             for (index, handle) in handles.iter().enumerate() {
                 let frame = proxy_frame(handle)?;
+                let bound = frame.common.as_ref().ok_or("authenticated Common frame")?;
+                assert_eq!(
+                    bound.requested_configuration,
+                    requested.requested_configuration()?
+                );
+                assert_ne!(bound.effective_configuration, bound.requested_configuration);
+                assert_eq!(bound.requested_carrier, bound.effective_carrier);
+                assert_eq!(bound.requested_cover, requested.settings().cover.appearance);
+                assert_eq!(bound.effective_cover, Some(bound.requested_cover));
+                assert_eq!(bound.local_addr, addresses[index]);
+                assert_eq!(bound.peer_addr, addresses[1 - index]);
+                let digest = if measured {
+                    l2tunnel_runtime::proxy::measured::session_config(
+                        requested.proxy_measured_config().ok_or("measured policy")?,
+                    )?
+                    .digest
+                } else {
+                    l2tunnel_runtime::proxy::session_config(
+                        requested.proxy_config().ok_or("fixed policy")?,
+                    )?
+                    .digest
+                };
+                assert_eq!(frame.requested_digest, digest);
+                assert_eq!(frame.effective_digest, digest);
                 let common = frame.common_status().ok_or("Common proxy status")?;
                 assert!(common.installed && common.running && common.graceful_close);
                 let wire = common.compact_wire.ok_or("actual protection")?;

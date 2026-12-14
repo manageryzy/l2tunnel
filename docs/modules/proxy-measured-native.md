@@ -1,6 +1,13 @@
 # Measured native TUN acceptance harness
 
-Status: the dry-run-first harness and its unprivileged validators/endpoints are
+This harness still generates `--record-profile frame` for measured proxy
+traffic. The current Linux CLI rejects that entry. See the
+[Common migration steps](proxy-native.md#common-migration) before using a
+new binary. The clean results below apply to the historical build only.
+
+## Historical frame results
+
+The dry-run-first harness and its unprivileged validators/endpoints are
 implemented. Actual clean full and paired-half cases passed on the immutable
 [snapshot15 observation build](../../work/native-build15-observation/receipt.json),
 with independent [full](../../work/native-proxy-measured-full15-audit3.json) and

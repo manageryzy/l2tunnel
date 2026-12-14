@@ -1,6 +1,44 @@
 # Fixed-credit native TUN proxy qualification
 
-Status: clean Linux TUN full and paired-half duplex passed the finite native
+The fixed and [measured](proxy-measured-native.md) native harnesses still
+generate `--record-profile frame`. The current Linux CLI rejects that entry
+before opening credentials. Dry runs describe the historical fixtures.
+Use a matching historical binary and build receipt to reproduce those runs.
+
+## Common migration
+
+Current Common proxy coverage includes [service tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
+and [retained TLS and QUIC tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common_maintained.rs).
+Native TUN qualification of these CLI paths remains open. Migrate the labs
+in the following order.
+
+1. Build one immutable descriptor matching the connection duplex.
+   Both directions require split TCP ownership on TUN. The [record
+   adapter](../../crates/l2tunnel/src/record_engine/proxy_records.rs)
+   requires one Aligned channel, raw IP, no repair symbols, explicit
+   payload lengths, no prediction, no timestamp dictionary and zero
+   independent short-frame bytes. The proxy actor still owns its own
+   flow channels. The [capacity check](../../crates/l2tunnel-runtime/src/proxy/common.rs)
+   requires at least `max(max_packet, relay.max_record_bytes + 56, 142) + 24 + 5`
+   bytes per direction. The original 1,600-byte packet and relay maxima
+   require 1,685 bytes. A transparent Swift plan cannot substitute.
+2. Generate a complete Common plan and a matching maintained TLS policy.
+   Pass `--record-profile common`, `--common-transaction-plan` and
+   `--maintained-policy` with explicit Noise, member and TLS credentials.
+   Keep fixed and measured proxy policies distinct. Select retained close
+   for retirement checks. The [measured selector](../../crates/l2tunnel-client-core/src/secure_udp/common_proxy_cli.rs)
+   requires `--proxy-close retained`.
+3. Check both roles and both duplex modes against the built CLI before
+   provisioning a lab. Verify the offline plan digest separately from the
+   authenticated configuration and require actual carrier installation
+   on both peers. Retain the current namespace journal and cleanup checks.
+4. Repeat the clean fixed and measured transfers, native FIN and peer
+   closure checks. Record new receipts against the exact binary. Evaluate
+   measured pressure separately and preserve the historical receipts.
+
+## Historical frame results
+
+Clean Linux TUN full and paired-half duplex passed the finite native
 gates, an [independent final audit](../../work/native-proxy-clean-audit.json), and the
 [stable wave9 aggregate](../../work/implementation-wave9/validation.json). The harness has focused validator
 and ordinary kernel loopback tests. The privileged
@@ -9,14 +47,9 @@ windows, impairment, raw/UDP/QUIC carriers, TAP, or Python mode parity.
 
 ## Owned files and entry points
 
-Owned files are `tools/proxy_native_smoke.py` and
-`tools/test_proxy_native_smoke.py`, plus this document. Reuse `netns_lab.LabSpec`,
-`apply`, `cleanup` and its identity-checked journal unchanged. Read shared
-`netns_lab.py` and existing native harnesses as references; do not edit them or
-import their changing profile-specific orchestration. Register the new pure
-Python tests in `tools/check.py` only through a separately coordinated narrow edit.
-
-The dedicated harness defaults to dry run. Its CLI is:
+The harness uses the shared namespace lifecycle in `tools/netns_lab.py`.
+Both native proxy test modules run under `python3 tools/check.py`.
+The dedicated harness defaults to dry run.
 
 ```text
 python3 tools/proxy_native_smoke.py --lab-id NAME --output NEW_DIRECTORY
