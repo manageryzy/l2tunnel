@@ -75,9 +75,14 @@ class Pair:
     def network(self, *, layer: str, mtu: int, loss_pct: float | tuple[float, float],
                 one_way_delay_ms: float,
                 rates: tuple[float, float] | None = None, seed: int | None = None,
-                inner_prefix: int = 24, tun_queue: int | None = None):
+                inner_prefix: int = 24, tun_queue: int | None = None, queue_limit: int | None = None):
         """Create both veth ends inside owned namespaces. Never pre-delete a name."""
         losses = loss_pair(loss_pct, one_way_delay_ms, seed)
+        if queue_limit is not None and (
+            type(queue_limit) is not int or queue_limit not in (1000, 40000) or rates is not None
+            or not (one_way_delay_ms or any(losses))
+        ):
+            raise ValueError("queue limit requires an impaired, unshaped link and 1000 or 40000 packets")
         with ExitStack() as stack:
             owned = {}
             for name in (self.server, self.client):
@@ -116,10 +121,14 @@ class Pair:
                         options.extend(["delay", f"{one_way_delay_ms:.1f}ms"])
                     if rates:
                         options.extend(["rate", f"{rates[index]:.1f}mbit", "limit", "40000"])
+                    elif queue_limit is not None:
+                        options.extend(["limit", str(queue_limit)])
                     if loss:
                         options.extend(["loss", f"{loss:.2f}%"])
                     _run(*ns_cmd(ns, "tc", "qdisc", "add", "dev", dev, "root", "handle", "10:", "netem", *options))
                     egress[ns] = {"interface": dev, "loss_percent": loss}
+                    if queue_limit is not None:
+                        egress[ns]["limit_packets"] = queue_limit
             trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms, egress=egress)
             if seed is not None:
                 trial.reset_loss()
@@ -200,13 +209,17 @@ class Trial:
         for ns, seed, loss in ((self.pair.client, schedule["a"], self.upload_loss),
                                (self.pair.server, schedule["b"], self.download_loss)):
             inode = self.owned[ns].st_ino
+            limit = self.egress.get(ns, {}).get("limit_packets")
+            extra = ["--stream-limit", str(limit)] if limit is not None else []
             record = json.loads(_run(*ns_cmd(ns, sys.executable, str(helper), ns, str(seed),
                                             "--stream-inode", str(inode), "--loss-percent", str(int(loss)),
-                                            "--delay-ms", str(int(self.delay_ms)))))
+                                            "--delay-ms", str(int(self.delay_ms)), *extra)))
             if (record["namespace"], record["namespace_inode"], record["seed"]) != (ns, inode, seed):
                 raise ValueError("netem identity or seed mismatch")
             if (record["loss_percent"], record["delay_ms"]) != (loss, self.delay_ms):
                 raise ValueError("netem loss or delay mismatch")
+            if limit is not None and record.get("limit_packets") != limit:
+                raise ValueError("netem queue limit mismatch")
             seeds[ns] = record
         return seeds
 
@@ -220,6 +233,8 @@ class Trial:
         for ns, record in egress.items():
             raw = _run(*ns_cmd(ns, "tc", "-s", "-j", "qdisc", "show", "dev", record["interface"]))
             queues[ns] = netem_sample(raw)
+            if "limit_packets" in record and queues[ns]["limit_packets"] != record["limit_packets"]:
+                raise ValueError("netem queue limit mismatch")
         cpu = cpu_snapshot(self.children)
         if len(cpu["processes"]) != 2:
             raise RuntimeError("missing benchmark daemon")

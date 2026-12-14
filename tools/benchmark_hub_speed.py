@@ -49,6 +49,7 @@ def run_cell(
     device_mtu: int,
     duration_secs: float,
     netem_seed: int | None = None,
+    queue_limit: int | None = None,
 ) -> dict:
     port = 24600
     row = {
@@ -59,6 +60,7 @@ def run_cell(
     with setup.record_failure(row, "setup or cleanup"), \
             tempfile.TemporaryDirectory(prefix=f"l2t-hub-bm-{name}-") as directory, PAIR.network(
         layer=layer, mtu=device_mtu, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms, seed=netem_seed,
+        queue_limit=queue_limit,
     ) as trial:
         tmp = Path(directory)
         srv_args, cli_args = setup.hub_commands(
@@ -82,6 +84,8 @@ def main() -> int:
     parser.add_argument("--filter", type=str, default="", help="Substring filter for cell names")
     parser.add_argument("--netem-seed", type=stream.netem.parse_seed,
                         help="Reset verified directional kernel seeds before each stream in lossy cases")
+    parser.add_argument("--queue-limit", type=int, choices=(1000, 40000),
+                        help="Packets per netem queue in impaired cases only (default: tc default)")
     parser.add_argument("--output", type=Path, help="Optional JSON receipt output path")
     args = parser.parse_args()
     if not math.isfinite(args.duration) or args.duration <= 0:
@@ -123,11 +127,15 @@ def main() -> int:
             parser.error("--filter matched no benchmark cases")
     if args.netem_seed is not None and not any(cell["loss_pct"] for cell in cells):
         parser.error("--netem-seed requires at least one lossy case")
+    if args.queue_limit is not None and not any(cell["loss_pct"] or cell["one_way_delay_ms"] for cell in cells):
+        parser.error("--queue-limit requires at least one impaired case")
     results = []
     print(f"{'Cell':<28} {'Layer':<5} {'Carrier':<13} {'Engine':<10} {'Loss%':<6} {'RTTms':<7} {'UL Mbps':>9} {'DL Mbps':>9} {'OK'}")
     print("-" * 100)
     for spec in cells:
-        res = run_cell(duration_secs=args.duration, netem_seed=args.netem_seed if spec["loss_pct"] else None, **spec)
+        impaired = spec["loss_pct"] or spec["one_way_delay_ms"]
+        res = run_cell(duration_secs=args.duration, netem_seed=args.netem_seed if spec["loss_pct"] else None,
+                       queue_limit=args.queue_limit if impaired else None, **spec)
         results.append(res)
         if res.get("ok"):
             rtt_s = f"{res['avg_ping_ms']:.2f}" if res.get("avg_ping_ms") is not None else "-"

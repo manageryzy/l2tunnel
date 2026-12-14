@@ -100,7 +100,8 @@ def options(sock, index, seq, parent_id=0x10010, loss_percent=15, *, delay_ms=35
     return result
 
 
-def run(name, seed, router_interface=None, loss_percent=15, *, stream_inode=None, delay_ms=35):
+def run(name, seed, router_interface=None, loss_percent=15, *, stream_inode=None, delay_ms=35,
+        stream_limit=None):
     inode = os.stat("/proc/self/ns/net").st_ino
     router = router_interface is not None
     if router and router_interface not in ("a0", "b0"):
@@ -109,6 +110,11 @@ def run(name, seed, router_interface=None, loss_percent=15, *, stream_inode=None
     interface = router_interface if router else "wan0"
     parent = 0xFFFFFFFF if router else 0x10010
     queue_limit = 1000
+    if stream_limit is not None:
+        if (stream_inode is None or name not in ("hub-bm-srv", "hub-bm-cli")
+                or stream_limit not in (1000, 40000)):
+            raise ValueError("expected a Hub stream queue limit")
+        queue_limit = stream_limit
     if stream_inode is not None:
         endpoints = {"hub-bm-srv": "hveth-s", "hub-bm-cli": "hveth-c",
                      "bm100-srv": "hveth-s", "bm100-cli": "hveth-c"}
@@ -166,6 +172,7 @@ def run(name, seed, router_interface=None, loss_percent=15, *, stream_inode=None
         seed=seed,
         loss_percent=loss_percent,
         delay_ms=delay_ms,
+        limit_packets=queue_limit,
     )
 
 
@@ -176,7 +183,8 @@ if __name__ == "__main__":
     parser.add_argument("--router-interface", choices=("a0", "b0"))
     parser.add_argument("--loss-percent", type=int, default=15)
     parser.add_argument("--stream-inode", type=int)
+    parser.add_argument("--stream-limit", type=int, choices=(1000, 40000))
     parser.add_argument("--delay-ms", type=int, default=35)
     args = parser.parse_args()
     print(json.dumps(run(args.name, args.seed, args.router_interface, args.loss_percent,
-                         stream_inode=args.stream_inode, delay_ms=args.delay_ms)))
+                         stream_inode=args.stream_inode, delay_ms=args.delay_ms, stream_limit=args.stream_limit)))

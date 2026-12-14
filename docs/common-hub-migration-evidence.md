@@ -6382,3 +6382,154 @@ includes `verified-public.txt`, `retry-history.json`, `proof.txt`,
 `spread_hold.txt`, `release.sha256`, `lab-verified.json`,
 `gfw-report.txt`, `first-summary.txt`, `repeated-comparison.txt`,
 `paired-rates.txt`, `wide-rates.txt`, `focused.log` and `check.log`.
+
+#### Carrier delivery intervals and Hub queue limits, 2026-12-14
+
+**FIX-07, public Hub evidence.** Rechecked 13 existing transfers from
+the [rate steps](#public-hub-rate-steps-2026-12-14) and
+[sustained downloads](#swift-recovery-during-recurring-loss-2026-12-14).
+The [WAN checker](../tools/hub_wan_report.py) now counts complete
+receiver seconds delivering strictly less than half the offered rate.
+The denominator includes drain through EOF, starting at first payload.
+Empty trailing whole seconds count as zero. The last partial second is
+excluded from the counts and included in total Mbps. The threshold
+is descriptive and does not change the existing step criteria.
+
+| Client | Hub carrier | Target Mbps × sender seconds | Download Mbps | Download seconds below half / complete | Upload Mbps | Upload seconds below half / complete |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| VM3925 | TCP/TLS Direct | 5 × 12 | 3.786 | 5/15 | 5.003 | 0/11 |
+| VM3925 | Native QUIC Swift FEC 1/4 | 5 × 12 | 4.995 | 0/12 | 4.999 | 1/12 |
+| VM3925 | HTTPS Direct | 5 × 12 | 1.518 | 13/13 | 4.969 | 0/12 |
+| HK | TCP/TLS Direct | 80 × 10 | 80.096 | 0/9 | 80.047 | 0/9 |
+| HK | HTTPS Direct | 80 × 10 | 80.146 | 0/9 | 79.891 | 0/10 |
+| VM3925 | Native QUIC Swift FEC 1/4 | 10 × 35 | 7.181 | 15/41 | — | — |
+| HK | TCP/TLS Direct | 80 × 20 | 80.076 | 0/19 | — | — |
+| HK | HTTPS Direct | 80 × 20 | 80.070 | 0/19 | — | — |
+
+Only the 5 Mbps TCP/TLS upload and QUIC download reached the exact
+byte targets. All written bytes matched the receiver digests. Each
+HK leg fell short by 256 or 512 bytes at the sender. The 1200-byte HK
+route MTU prevented a native QUIC comparison. These are paced tests.
+They cannot establish ceiling rates. The directional difference on
+VM3925 warrants repeated, interleaved trials on the same route with
+matched offers and fresh sessions. The carrier, recovery engine and
+time window varied. No endpoint evidence identifies provider QoS,
+GFW filtering or a specific location of loss. Keep route, direction,
+carrier and negotiated mode separate when choosing a profile.
+
+**Linux lab.** Added [explicit netem limits](modules/multi-client-hub.md#comparing-hub-queue-limits)
+to the Hub benchmark. Both limits passed the native QUIC 70 ms,
+10% cell with four-second streams and seed 31248. Server download
+drop fractions were 10.07% at 1,000 packets and 10.00% at 40,000.
+The previous 39% observation therefore does not recur on every
+small-queue run. A configured queue size alone cannot establish
+overflow. The kernel combines injected loss and queue drops.
+
+**Release comparison.** Repeated native QUIC, Swift FEC 1/4, TUN
+MTU 1500 on two disjoint CPU sets on the shared host. Each group
+used four blocks with seeds 31248, 48761, 9237 and 28813. Each
+block contained all four server/client combinations of the binary
+pair from the [previous comparison](#swift-feedback-and-idle-probes-on-hub-quic-2026-12-14).
+Each combination appeared once in every order position. Checked
+both running executable digests, both directional seeds, limits
+and endpoint byte counts for every stream. Each new session ran
+a four-second upload followed by a four-second download.
+
+| Added RTT, queue packets | Server / client | Median download Mbps | Median upload Mbps |
+| --- | --- | ---: | ---: |
+| 0 ms, 1,000 | Earlier / earlier | 114.23 | 147.05 |
+| 0 ms, 1,000 | New / earlier | 146.79 | 117.18 |
+| 0 ms, 1,000 | Earlier / new | 116.38 | 144.81 |
+| 0 ms, 1,000 | New / new | 158.91 | 136.28 |
+| 70 ms, 40,000 | Earlier / earlier | 122.76 | 61.13 |
+| 70 ms, 40,000 | New / earlier | 88.02 | 41.34 |
+| 70 ms, 40,000 | Earlier / new | 75.33 | 73.83 |
+| 70 ms, 40,000 | New / new | 96.31 | 71.05 |
+
+At 70 ms the new pair was slower in three of four downloads
+(median paired change −22.76%) and faster in three of four uploads
+(+48.77%). Changing only the server improved four of eight downloads.
+Changing only the client improved three of eight. At zero delay the
+new pair was faster in all four downloads. Host load varied markedly
+and overlapped with a build and project checks. No CPU set was
+exclusive. Keep the possible lossy download regression open.
+
+**Cost of request counting.** Built a temporary release executable
+from an archive of `d06432f`. Two test-only switches independently
+controlled counting cumulative head requests and including the
+Swift observation in the lane sample. They were read once at lane
+startup. The production workspace binaries retained their original
+digests. The diagnostic executable stayed in private Linux labs.
+
+First used the same modified Swift library source in an optimized,
+single-thread timing test. Generated actual receiver feedback for
+64 source transmissions using Swift ARQ and repeated the same
+report at a fixed timestamp with any requested retries already
+queued. Checked the feedback, head and retry counters. Alternated
+order over 16 pairs per row with 200,000 calls per timed batch.
+
+| Requests per report | Counting off, median ns/call | Counting on, median ns/call | Median paired difference ns/call |
+| ---: | ---: | ---: | ---: |
+| 0 | 38.52 | 38.23 | −0.72 |
+| 1 | 41.17 | 40.34 | −0.46 |
+| 8 | 62.08 | 61.11 | +0.01 |
+| 32 | 128.71 | 133.29 | +4.14 |
+
+These small differences include scheduling noise. This test omits
+advancing ACKs, fresh retry enqueue work, packet I/O and telemetry.
+It does not measure end-to-end speed.
+
+**Independent switches.** Checked both running daemon hashes and
+the selected switches at both ends in four separate sessions. Read
+the server control socket after a two-second download. With sample
+publication off, both sessions omitted Swift recovery. With it on,
+the counting-disabled session showed 259 feedback reports, zero
+head requests and zero retry batches. The enabled session showed
+594 reports, 11 head requests and seven retry batches. The timed
+trials below used no control socket. They exercise in-process
+publication and exclude JSON serialization and polling.
+
+Ran eight four-session blocks at 70 ms added RTT, 10% loss per
+direction and 40,000 packets per queue. Reused the release trial
+order with the switch positions replacing the endpoint versions.
+Each CPU set ran four blocks with different seeds. Both endpoints
+used the same setting. One preflight could not verify both startup
+markers before traffic. Retained the error and restarted at the
+unmeasured case with a bounded log recheck. The repeat found both
+markers immediately. All 32 measured cases passed.
+
+| Switch enabled | Download faster | Median paired download change | Median paired upload change | Median paired download CPU cost change |
+| --- | ---: | ---: | ---: | ---: |
+| Count requests, publication held fixed | 7/16 | −3.96% | +0.66% | −1.66% |
+| Publish Swift sample, counting held fixed | 7/16 | −4.51% | +18.77% | −1.62% |
+| Both versus neither | 3/8 | −4.65% | +36.23% | −4.63% |
+
+CPU cost combines both daemons' user and kernel seconds per GB of
+delivered application data. The 16 contrasts per switch share eight
+blocks. Treat them as descriptive comparisons. With both off, download
+ranged from 34.02 to 212.70 Mbps. With both on it ranged from 46.11
+to 141.51 Mbps. Median server drop fractions were 10.07% and 10.04%.
+The one-minute host load average at trial start ranged from 159 to
+204. Neither switch shows a consistent added CPU cost here. The
+temporary binary retains the same structure sizes and executable
+layout across the four settings. It cannot isolate differences
+in memory layout or generated code between the release builds.
+
+**Decision.** Keep production and recovery settings unchanged.
+Repeat the paired delayed-link tests on a quiet host before deploying
+the new observations. Preserve the separate public carrier comparisons
+above. No fresh Internet traffic or production changes in this step.
+
+**Checks.** Ran the two focused unittest modules (62 passed) and
+`python3 tools/check.py` (3,329 Rust tests passed, six ignored, 753
+Python tests run with five skips, 1,895 simulator tests and two
+subtests passed). Two existing UDP echo socket warnings remain.
+The 32 release and 32 diagnostic measurements used isolated Linux
+namespaces. All private inventories were empty after the runs and
+the host namespace list was empty. No remote CI or device tests.
+
+Local evidence under `work/common-hub-migration-20261214/quic-isolation/`
+includes `wan.txt`, `public.json`, `cli.jsonl`, `release-complete.txt`,
+`variant.patch`, `variant.sha256`, `micro_report.txt`, `proof.txt`,
+`lab-report.txt`, the raw per-session JSONL files, `focused.log` and
+`check.log`.

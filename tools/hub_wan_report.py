@@ -217,12 +217,14 @@ def transfer(run, summary, client, peer, seconds):
     audit.require(summary["passed"] is full, "incorrect target completion")
     # Bins start at first payload. Empty trailing seconds before EOF may be omitted.
     whole = math.floor(rx["receiver_seconds"])
-    bins = rx["receiver_bins_bytes"]
-    low = min(bins[:whole]) if whole and len(bins) >= whole else 0
+    bins = rx["receiver_bins_bytes"][:whole]
+    bins.extend([0] * (whole - len(bins)))
     return dict(case=run["case"], direction=direction, carrier=carrier, mode=negotiated["mode"],
                 offered_mbps=offered, received_bytes=rx["bytes"], target_bytes=target,
                 receiver_seconds=rx["receiver_seconds"], receiver_mbps=rate, full=full,
-                slowest_full_second_mbps=low * 8e-6 if whole else None,
+                full_receiver_seconds=whole,
+                seconds_below_half_rate=sum(n * 16 < offered * 1_000_000 for n in bins),
+                slowest_full_second_mbps=min(bins) * 8e-6 if whole else None,
                 met_rate=met)
 
 

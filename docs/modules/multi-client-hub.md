@@ -593,6 +593,11 @@ through EOF, including drain. `slowest_full_second_mbps` is the
 minimum over complete seconds starting at the first payload. It
 includes the first second and counts omitted trailing idle seconds
 as zero. For intervals shorter than one second it is null.
+`seconds_below_half_rate` counts how many of the `full_receiver_seconds`
+delivered strictly less than half the offered rate, including drain.
+Both counts are zero when there is no complete second. Use the counts
+to distinguish brief dips from sustained low delivery. They cannot
+identify a network policy or measure packet loss.
 A verified partial transfer has a measured rate but cannot pass a step.
 `met_rate` requires full delivery
 at 90% or more of the offered rate. Each direction on each carrier
@@ -601,6 +606,24 @@ A successful command means the evidence matches the schedule.
 Inspect the individual results to see which targets were met.
 An unverified result, inconsistent total or missing scheduled leg
 causes the command to fail.
+
+### Comparing Hub queue limits
+
+Use the same cell and seed for both queue sizes. The following commands
+run inside the lab's temporary Linux namespaces. Use fresh output paths.
+
+```sh
+for limit in 1000 40000; do
+  sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 \
+    --filter l3-quic-v2-70ms-10pct --queue-limit "$limit" --output "work/hub-$limit.json"
+done
+```
+
+The limit applies to both netem queues in impaired cells. Clean cells
+remain unshaped. Omitting the option preserves the existing `tc` default.
+Inspect `netem_egress` per direction for the observed limit and total
+drops. Queue exhaustion and injected loss contribute to the same counter.
+These unpaced results do not predict public route throughput.
 
 ### Comparing different download and upload loss rates
 

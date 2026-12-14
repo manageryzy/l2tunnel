@@ -191,6 +191,15 @@ class HubWanReportTests(unittest.TestCase):
         self.assertFalse(row["met_rate"])
         self.assertEqual(row["receiver_mbps"], 0.5)
         self.assertEqual(row["slowest_full_second_mbps"], 0)
+        self.assertEqual((row["seconds_below_half_rate"], row["full_receiver_seconds"]), (1, 2))
+
+    def test_half_rate_is_strict_and_includes_the_first_second(self):
+        doc = receipt(leg("upload", 1, seconds=2.1), leg("download", 1))
+        bins = [62_499, 62_500, 1]
+        doc["runs"][0]["endpoints"]["b"]["meter"]["receiver_bins_bytes"] = bins
+        doc["summary"][0]["receiver_bins_bytes"] = bins
+        row = check(doc)[0]
+        self.assertEqual((row["seconds_below_half_rate"], row["full_receiver_seconds"]), (1, 2))
 
     def test_only_complete_receiver_seconds_count_for_minimum(self):
         doc = receipt(leg("upload", 1, seconds=1.1), leg("download", 1, seconds=0.95))
@@ -199,6 +208,7 @@ class HubWanReportTests(unittest.TestCase):
         up, down = check(doc)
         self.assertAlmostEqual(up["slowest_full_second_mbps"], 0.96)
         self.assertIsNone(down["slowest_full_second_mbps"])
+        self.assertEqual((down["seconds_below_half_rate"], down["full_receiver_seconds"]), (0, 0))
 
     def test_matching_summary_does_not_mask_different_payloads(self):
         doc = receipt(leg("upload", 1), leg("download", 1))

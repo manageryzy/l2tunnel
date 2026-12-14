@@ -31,6 +31,44 @@ def snapshot(n):
 
 
 class StreamTest(unittest.TestCase):
+    def test_queue_limit_validation_precedes_namespace_creation(self):
+        with patch.object(meter, "_run") as run:
+            for limit, loss, rates in ((999, 10, None), (1000.0, 10, None), (40000, 0, None),
+                                       (1000, 10, (100, 10))):
+                with self.subTest(limit=limit, loss=loss, rates=rates), self.assertRaisesRegex(
+                        ValueError, "queue limit"), PAIR.network(layer="tun", mtu=1500, loss_pct=loss,
+                        one_way_delay_ms=0, rates=rates, queue_limit=limit):
+                    self.fail("unexpected network")
+            run.assert_not_called()
+
+    def test_explicit_queue_limit_checks_seed_and_snapshot(self):
+        trial = meter.Trial(PAIR, None, {"client": MagicMock(st_ino=12)}, 7, 10, 35,
+                            egress={"client": dict(interface="hveth-c", limit_packets=40000)})
+        stale = dict(namespace="client", namespace_inode=12, seed=7, delay_ms=35,
+                     loss_percent=10, limit_packets=1000)
+        with patch.object(meter, "_run", return_value=json.dumps(stale)) as run:
+            with self.assertRaisesRegex(ValueError, "queue limit"):
+                trial.reset_loss()
+            self.assertEqual(run.call_args.args[-2:], ("--stream-limit", "40000"))
+        with patch.object(meter, "_run"), patch.object(meter, "netem_sample", return_value=stale):
+            with self.assertRaisesRegex(ValueError, "queue limit"):
+                trial.snapshot(trial.egress)
+
+    def test_queue_override_restricted_to_hub_endpoints(self):
+        with patch.object(netem.socket, "socket") as sock:
+            for name, inode, limit in (("bm100-cli", 1, 1000), ("hub-bm-cli", None, 40000),
+                                       ("hub-bm-srv", 1, 1234), ("l2t-test-ea", None, 40000)):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "queue limit"):
+                    netem.run(name, 7, stream_inode=inode, stream_limit=limit)
+            sock.assert_not_called()
+
+    def test_hub_queue_limit_skips_clean_cases(self):
+        with patch.object(os, "geteuid", return_value=0), patch.object(Path, "is_file", return_value=True), \
+                redirect_stdout(StringIO()), patch.object(hub, "run_cell", return_value={"name": "mock", "ok": False}) as run, \
+                patch.object(sys, "argv", ["benchmark", "--queue-limit", "40000", "--filter", "l3-quic-v2-"]):
+            self.assertEqual(hub.main(), 1)
+            self.assertEqual([c.kwargs["queue_limit"] for c in run.call_args_list], [None, 40000, 40000])
+
     def test_directional_loss_validated_before_creating_namespaces(self):
         self.assertEqual(meter.loss_pair(10, 35, 7), (10, 10))
         self.assertEqual(meter.loss_pair((26, 0), 35, 7), (26, 0))
