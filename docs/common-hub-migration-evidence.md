@@ -5112,3 +5112,177 @@ regression with no release publication. Receipts are in
 `verified-direct.txt`, `verified-hub.txt`, `verified-hk.txt`,
 `lanes.txt`, `gfw-second-report.txt`, `loss-compare.txt`,
 `matched.txt` and `matched-common.txt`.
+
+#### Directional loss on the JP2 route, 2026-12-14
+
+**FIX-07, public measurements of `888ad53`.** The deployment
+controller verified the release pair from the
+[Linux segment limit test](#linux-hub-client-segment-limits-2026-12-14).
+VM3925 was the client. Download means JP2 to VM3925. Both hosts
+used the public route. No artificial loss was added.
+
+**Direct controls.** The previous 1,100-byte MSS tests showed
+a strong directional difference. Summing the last sender samples
+for each connection, retransmitted bytes accounted for 29.57% of
+direct TCP bytes sent on downloads and 3.32% on uploads. The Hub
+outer TCP shares were 25.79% and 3.16%. Those counters include
+retries and control traffic. They do not directly measure loss.
+
+The new UDP test counted unique authenticated datagrams. Each
+endpoint attempted two rounds of 100 randomized blocks containing
+one datagram per size on a single flow. Each direction sent about
+100 packets per second with IPv4 fragmentation prohibited. Checked
+every received identifier against its sender. No size group had
+duplicates or reordering within the group.
+
+| UDP payload bytes | Download received / accepted | Upload received / accepted |
+| ---: | ---: | ---: |
+| 256 | 166 / 200 | 197 / 200 |
+| 1024 | 143 / 200 | 194 / 200 |
+| 1200 | 149 / 200 | 194 / 200 |
+| 1320 | 141 / 200 | 197 / 200 |
+| 1400 | 142 / 200 | 199 / 200 |
+| 1452 | 0 / 137 | 0 / 18 |
+
+Through 1,400 bytes, 259 of 1,000 downloads and 19 of 1,000 uploads
+were missing. Download delivery was 385/500 and 356/500 across the
+two rounds. Upload delivery was 491/500 and 490/500. At 1,452 bytes
+another 63 sends on JP2 and 182 on VM3925 failed locally with
+`EMSGSIZE`. These are excluded from accepted totals. Both route
+lookups afterward showed an IPv4 path MTU of 1,476, leaving 1,448
+bytes for UDP without IPv4 options. The largest payload observed
+arriving was 1,400. This does not establish the exact limit for
+successful delivery.
+
+**UDP Hub.** Both fresh sessions negotiated Swift FEC at 1/4,
+one channel each way, no compression and 1,400-byte device and
+path MTUs. The UDP-only listener and client used the ordinary
+`quic-like` profile, distinct from the QUIC transport. The client
+reported the negotiated engine. Its active carrier field was empty.
+In both attempts the inner TCP connection timed out before the
+authenticated transfer started. No rate is available.
+
+On the two attempts VM3925 recorded 105 and 89 outgoing UDP packets.
+JP2 recorded only five incoming packets each time, with payloads
+307, 156, 103, 106 and 115 bytes, while its TUN received one
+60-byte packet. JP2 recorded 35 outbound packets each time and the
+client recorded 32 and 27 incoming. Neither capture reported kernel
+drops. Neither TUN reported drops. These observations identify a
+delivery gap without establishing its cause or the location of a
+drop. The earlier direct upload sample cannot predict this behavior.
+
+**TCP/TLS and HTTPS Hub.** Tested fresh TCP/TLS and HTTPS HTTP/2
+connections with native sockets, raw capsule off, a single channel
+each way, Swift FEC and 1,400-byte device and path MTUs. Each sender
+targeted 625,000 bytes in five seconds, equivalent to 1 Mbps.
+Receiver time ran from first payload to EOF, including drain.
+Authenticated receipts and endpoint byte counts agreed for every
+full or partial transfer. A timeout has no usable speed.
+
+| Trial in order | Client MSS request | JP2 send MSS | Application bytes received | Receiver Mbps |
+| --- | ---: | ---: | ---: | ---: |
+| TCP download | Default | 1424 | 625000 | 1.009 |
+| TCP download | 1400 | 1388 | 512000 | 0.492 partial |
+| HTTPS download | 1400 | 1388 | 625000 | 0.976 |
+| HTTPS upload | 1400 | 1388 | 625000 | 0.998 |
+| TCP upload | 1400 | 1388 | 625000 | 0.988 |
+| TCP upload | Default | 1440 | 625000 | 0.998 |
+| TCP download | Default | 1440 | 0 | Timeout |
+| HTTPS upload | 1400 | 1388 | 625000 | 0.992 |
+| HTTPS download | 1400 | 1388 | 625000 | 0.567 |
+| TCP download | Default | 1440 | 0 | Timeout |
+
+Both hosts still had a 1,476-byte route MTU cached at the first
+three connections. The fourth straddled expiration. For the
+remaining six, the route lookups had no explicit MTU and both
+sockets reported PMTU 1500. No cache was flushed. The final four
+trials were a separate comparison after natural expiry. The default
+TCP downloads bracketing the HTTPS tests both accepted 163,840 bytes
+at the sender and timed out before delivering any application bytes.
+With the earlier cached MTU the default download completed, despite
+309 JP2 outer retransmissions. The later HTTPS download also saw 309.
+
+The results are consistent with a size limit as well as substantial
+loss below it. HTTPS with the Linux client MSS request set to 1400
+completed four of four transfers. This is a candidate for the VM3925
+route, subject to longer tests. These measurements do not isolate
+the effect of HTTP/2 from socket size, test order or changes in the
+route. Leave other routes and clients at their existing defaults.
+
+**Longer Hong Kong comparison.** In one new JP2–Hong Kong Hub
+session, upload then download ran over native TCP/TLS with the
+default MSS, raw capsule off and MTU 1400. Each sender had 12 seconds
+at a 100 Mbps cap. Hong Kong sent 136,511,488 bytes and JP2 received
+them in 12.1075 seconds (90.20 Mbps). JP2 sent 139,624,448 bytes and
+Hong Kong received them in 12.7470 seconds (87.63 Mbps). Both
+authenticated receipts matched. Independently checked all per-second
+receiver totals and the socket counter changes. The upload sender
+recorded zero outer retransmissions, the download sender 176.
+Neither sender was limited by the send buffer. Both sockets reported
+an effective MSS of 1148. No TUN drops were recorded.
+
+These are short single-stream observations with no direct control
+in the longer run. They do not establish sustained capacity or rule
+out the earlier low upload. The controller verified removal of
+temporary processes, listeners, TUN devices and files, unchanged
+main IPv4 route digests and unchanged JP2 production service process
+and activation for all public comparisons.
+
+**Repeatable Linux comparison.** The [single-stream benchmark](modules/multi-client-hub.md#comparing-different-download-and-upload-loss-rates)
+now accepts separate download and upload loss percentages, verifies
+the seed and impairment readback for each egress and exposes the
+Swift repair ratio. Missing transfers display as dashes. Existing
+symmetric options and default data-plane settings are unchanged.
+
+The initial Hub sensitivity test used 1% loss for setup, then
+26% server and 2% client egress loss for five-second downloads.
+The percentages approximate the smaller direct datagram results.
+Each cell ran in private Linux namespaces with 100/10 Mbps rate
+limits, 35 ms each way, TUN MTU 1400 and four seeds (31248–31251).
+All 16 transfers had matching endpoint counts. Median rates across
+the four seeds follow.
+
+| Path MTU | 1/4 repair floor, Mbps | 1/2 repair floor, Mbps |
+| ---: | ---: | ---: |
+| 1200 | 53.96 | 71.53 |
+| 1400 | 46.17 | 73.04 |
+
+Ran `sudo python3 tools/benchmark_100_10_single_stream.py` in
+private mount and network namespaces with `--filter l3-quic-like`,
+`--directional-loss-pct 26 2 --duration 5`, seeds 31248 and 31249
+and both repair settings in opposite order. These cases used the
+benchmark's standard MTUs and impairment from setup onward. The
+second group used CPUs 64–95. The table shows download / upload
+Mbps. The target was at least 50 / 5 Mbps.
+
+| Seed | Hub 1/4 | Hub 1/2 | Common 1/4 | Common 1/2 |
+| --- | ---: | ---: | ---: | ---: |
+| 31248 | 62.54 / 6.47 | 72.64 / 5.23 | Download timed out | 67.47 / 4.67 |
+| 31249 | 54.35 / 6.47 | 69.25 / 5.20 | 10.52 / 4.96 | 66.46 / 5.48 |
+
+On the timeout Common sent 786,432 bytes, the receiver saw 233,128
+and upload did not run. Higher repair improved Hub download on both
+seeds and reduced Hub upload. Common missed the target on three
+of four directional-loss cases. Both one-sided Hub controls passed
+(0/2 and 2/0). All four 10/10 symmetric controls passed. The two
+batches used the same shaping logic. The second included the CLI
+display fix. Verified matching byte counts and receiver durations
+for every completed transfer, directional seed, delay and loss
+readback and threshold decisions. Private namespaces were removed.
+This model does not reproduce the abrupt interruption of the public
+UDP flow. Keep the production repair settings unchanged.
+
+**Verification and receipts.** Ran `python3 -B -m unittest tools.test_benchmark_stream`
+(38 tests passed), `python3 tools/check_checklists.py` and
+`python3 tools/check.py` offline. Rust passed 3,326 tests with six
+ignored. Python ran 720 tests with five skips. Two UDP echo socket
+resource warnings remain. The simulator passed 1,895 tests and two
+subtests. The changes are confined to benchmark tools, tests and
+documentation. No runtime or production setting changed.
+
+Local receipts are under
+`work/common-hub-migration-20261214/wan-controls/`. See
+`udp-results.json`, `stream-results.json`, `expiry-results.json`,
+`longer-results.json`, the matching verification scripts,
+`tcp.txt`, `lab.txt`, `cells.txt`, `repeat.txt`, `evidence.sha256`
+and `check.log`.

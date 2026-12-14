@@ -29,6 +29,57 @@ def snapshot(n):
 
 
 class StreamTest(unittest.TestCase):
+    def test_directional_loss_validated_before_creating_namespaces(self):
+        self.assertEqual(meter.loss_pair(10, 35, 7), (10, 10))
+        self.assertEqual(meter.loss_pair((26, 0), 35, 7), (26, 0))
+        self.assertEqual(meter.loss_pair((0.5, 2.5), 12, None), (0.5, 2.5))
+        with patch.object(meter, "_run") as run:
+            for loss in ((26, -1), (101, 2), (2, float("nan")), (26,), (0, 0), (26, 1.5)):
+                with self.subTest(loss=loss), self.assertRaises(ValueError), PAIR.network(
+                        layer="tun", mtu=1400, loss_pct=loss, one_way_delay_ms=35, seed=7):
+                    self.fail("unexpected setup")
+            run.assert_not_called()
+
+    def test_directional_seed_uses_egress_loss_and_rejects_swapped_readback(self):
+        owned = {"client": MagicMock(st_ino=12), "server": MagicMock(st_ino=13)}
+        trial = meter.Trial(PAIR, None, owned, 7, (26, 2), 35)
+
+        def readback(*cmd):
+            ns = cmd[3]
+            expected = 2 if ns == "client" else 26
+            self.assertEqual(int(cmd[cmd.index("--loss-percent") + 1]), expected)
+            return json.dumps(dict(namespace=ns, namespace_inode=owned[ns].st_ino,
+                                   seed=7 if ns == "client" else 7 ^ netem.SEED_XOR,
+                                   loss_percent=28 - expected if swapped else expected, delay_ms=35))
+
+        with patch.object(meter, "_run", side_effect=readback):
+            swapped = False
+            self.assertEqual(set(trial.reset_loss()), set(owned))
+            swapped = True
+            with self.assertRaisesRegex(ValueError, "loss or delay"):
+                trial.reset_loss()
+
+    def test_missing_direction_is_not_reported_as_measured_zero(self):
+        result = dict(dl_mbps=0, dl_pct=0)
+        self.assertNotIn("0", limited.format_direction(result, "download", "dl"))
+        result["download"] = {"bytes": 1, "elapsed_ns": 1000000000}
+        self.assertIn("0.00", limited.format_direction(result, "download", "dl"))
+
+    def test_directional_profile_and_repair_ratio_reach_both_modes(self):
+        with TemporaryDirectory() as d, patch.object(os, "geteuid", return_value=0), \
+                patch.object(Path, "is_file", return_value=True), redirect_stdout(StringIO()), \
+                patch.object(sys, "argv", ["benchmark", "--output", d + "/out.json", "--netem-seed", "7",
+                                           "--directional-loss-pct", "26", "2", "--fec", "1/2",
+                                           "--filter", "l3-quic-like"]), \
+                patch.object(meter.Pair, "network", side_effect=RuntimeError("setup")) as network:
+            self.assertEqual(limited.main(), 1)
+            doc = json.loads((Path(d) / "out.json").read_text())
+        self.assertEqual([call.kwargs["loss_pct"] for call in network.call_args_list], [(26, 2)] * 2)
+        self.assertEqual({(row["topology"], row["fec"]) for row in doc["cells"]},
+                         {("hub", "1/2"), ("p2p", "1/2")})
+        self.assertIsNone(doc["profile"]["loss_pct"])
+        self.assertEqual([doc["profile"][k] for k in ("dl_loss_pct", "ul_loss_pct", "netem_seed")], [26, 2, 7])
+
     def test_seed_pair_is_the_common_schedule_and_neither_side_can_be_zero(self):
         self.assertEqual(netem.directional_seeds(31248), {"a": 31248, "b": 31248 ^ 0x9e3779b97f4a7c15})
         for value in (0, -1, 2**64, netem.SEED_XOR, True, 1.5):

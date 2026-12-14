@@ -55,7 +55,7 @@ def run_cell(
     duration_secs: float,
     dl_mbit: float,
     ul_mbit: float,
-    loss_pct: float,
+    loss_pct: float | tuple[float, float],
     one_way_delay_ms: float,
     engine: str = "common-swift",
     netem_seed: int | None = None,
@@ -108,13 +108,23 @@ def run_cell(
     return result
 
 
+def format_direction(result: dict, direction: str, key: str) -> str:
+    if direction not in result:
+        return f"{'-':>9} {'-':>6}"
+    return f"{result[key + '_mbps']:>9.2f} {result[key + '_pct']:>5.1f}%"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="100/10 Mbps 70ms 10% single-stream TCP benchmark across all carriers")
     parser.add_argument("--duration", type=float, default=6.0, help="Seconds per TCP direction (default 6.0)")
     parser.add_argument("--filter", type=str, default="", help="Substring filter for cell names")
     parser.add_argument("--dl-mbit", type=float, default=100.0)
     parser.add_argument("--ul-mbit", type=float, default=10.0)
-    parser.add_argument("--loss-pct", type=float, default=10.0)
+    loss = parser.add_mutually_exclusive_group()
+    loss.add_argument("--loss-pct", type=float, default=10.0, help="Symmetric loss percentage (default 10)")
+    loss.add_argument("--directional-loss-pct", type=float, nargs=2, metavar=("DOWN", "UP"),
+                      help="Independent server and client egress loss percentages")
+    parser.add_argument("--fec", choices=("1/4", "1/2"), default="1/4", help="Swift repair ratio (default 1/4)")
     parser.add_argument("--delay-ms", type=float, default=35.0, help="One-way delay ms (35ms = 70ms RTT)")
     parser.add_argument("--netem-seed", type=stream.netem.parse_seed,
                         help="Reset verified directional kernel seeds before each stream in lossy cases")
@@ -125,12 +135,11 @@ def main() -> int:
 
     if any(not math.isfinite(x) or x <= 0 for x in (args.dl_mbit, args.ul_mbit)):
         parser.error("link rates must be positive and finite")
-    if not 0 <= args.loss_pct <= 100 or not math.isfinite(args.delay_ms) or args.delay_ms < 0:
-        parser.error("invalid impairment settings")
-    if args.netem_seed is not None and (
-        args.delay_ms not in (0, 35) or not args.loss_pct.is_integer() or not args.loss_pct
-    ):
-        parser.error("--netem-seed requires integer loss and zero or 35 ms one-way delay")
+    loss_pct = tuple(args.directional_loss_pct) if args.directional_loss_pct else args.loss_pct
+    try:
+        down_loss, up_loss = stream.loss_pair(loss_pct, args.delay_ms, args.netem_seed)
+    except ValueError as error:
+        parser.error(str(error))
     if not DAEMON.is_file() or not CTL.is_file():
         print("Build release binaries first: cargo build --release --bin l2tunneld --bin l2tunnelctl", file=sys.stderr)
         return 2
@@ -142,7 +151,7 @@ def main() -> int:
     tap = ("quic-like", "quic", "tcp")
     cells = [
         dict(kind=kind, name=f"{kind}-{level}-{carrier}", layer=layer, carrier=carrier,
-             engine="swift-fec" if kind == "hub" else "common-swift", fec="1/4")
+             engine="swift-fec" if kind == "hub" else "common-swift", fec=args.fec)
         for kind, level, layer, carriers in (
             ("hub", "l3", "tun", tun), ("hub", "l2", "tap", tap), ("p2p", "l3", "tun", tun),
         )
@@ -155,7 +164,7 @@ def main() -> int:
 
     print(
         f"Profile: {args.dl_mbit:.0f}/{args.ul_mbit:.0f} Mbps | {args.delay_ms*2:.0f} ms RTT | "
-        f"{args.loss_pct:.0f}% loss/dir | Single TCP stream (target >= {args.dl_mbit*0.5:.1f} / {args.ul_mbit*0.5:.1f} Mbps)"
+        f"{down_loss:g}/{up_loss:g}% loss down/up | FEC {args.fec} | Single TCP stream (target >= {args.dl_mbit*0.5:.1f} / {args.ul_mbit*0.5:.1f} Mbps)"
     )
     print(f"{'Cell':<22} {'Layer':<5} {'Carrier':<13} {'RTTms':>7} {'DL Mbps':>9} {'DL%':>6} {'UL Mbps':>9} {'UL%':>6}  Status")
     print("-" * 92)
@@ -163,13 +172,13 @@ def main() -> int:
     results = []
     for spec in cells:
         res = run_cell(**spec, duration_secs=args.duration, dl_mbit=args.dl_mbit, ul_mbit=args.ul_mbit,
-                       loss_pct=args.loss_pct, one_way_delay_ms=args.delay_ms, netem_seed=args.netem_seed)
+                       loss_pct=loss_pct, one_way_delay_ms=args.delay_ms, netem_seed=args.netem_seed)
         results.append(res)
         rtt_s = f"{res['avg_ping_ms']:.1f}" if res.get("avg_ping_ms") is not None else "-"
         status = "PASS" if res["ok"] else f"FAIL ({res.get('error', '')[:45]})"
         print(
             f"{res['name']:<22} {res['layer']:<5} {res['carrier']:<13} {rtt_s:>7} "
-            f"{res['dl_mbps']:>9.2f} {res['dl_pct']:>5.1f}% {res['ul_mbps']:>9.2f} {res['ul_pct']:>5.1f}%  {status}",
+            f"{format_direction(res, 'download', 'dl')} {format_direction(res, 'upload', 'ul')}  {status}",
             flush=True,
         )
 
@@ -184,7 +193,11 @@ def main() -> int:
                 "dl_mbit": args.dl_mbit,
                 "ul_mbit": args.ul_mbit,
                 "rtt_ms": args.delay_ms * 2.0,
-                "loss_pct": args.loss_pct,
+                "loss_pct": down_loss if down_loss == up_loss else None,
+                "dl_loss_pct": down_loss,
+                "ul_loss_pct": up_loss,
+                "fec": args.fec,
+                "netem_seed": args.netem_seed,
                 "streams": 1,
                 "duration_secs": args.duration,
             },

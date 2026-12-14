@@ -23,6 +23,20 @@ else:
     import common_native_netem_seed as netem
 
 
+def loss_pair(loss_pct: float | tuple[float, float], delay_ms: float, seed: int | None) -> tuple[float, float]:
+    """Return server and client egress loss, in the same order as link rates."""
+    losses = loss_pct if isinstance(loss_pct, tuple) else (loss_pct, loss_pct)
+    if len(losses) != 2 or any(not 0 <= value <= 100 for value in losses):
+        raise ValueError("loss must be between 0 and 100 percent in both directions")
+    if not math.isfinite(delay_ms) or delay_ms < 0:
+        raise ValueError("delay must be finite and nonnegative")
+    if seed is not None:
+        netem.directional_seeds(seed)
+        if delay_ms not in (0, 35) or not any(losses) or any(int(value) != value for value in losses):
+            raise ValueError("seeded labs require integer percentages, loss on at least one link and 0 or 35 ms delay")
+    return losses
+
+
 def ns_cmd(namespace: str, *args: str) -> list[str]:
     return ["ip", "netns", "exec", namespace, *args]
 
@@ -58,14 +72,12 @@ class Pair:
     client_inner: str
 
     @contextmanager
-    def network(self, *, layer: str, mtu: int, loss_pct: float, one_way_delay_ms: float,
+    def network(self, *, layer: str, mtu: int, loss_pct: float | tuple[float, float],
+                one_way_delay_ms: float,
                 rates: tuple[float, float] | None = None, seed: int | None = None,
                 inner_prefix: int = 24, tun_queue: int | None = None):
         """Create both veth ends inside owned namespaces. Never pre-delete a name."""
-        if seed is not None:
-            netem.directional_seeds(seed)
-            if one_way_delay_ms not in (0, 35) or not 0 < loss_pct <= 100 or int(loss_pct) != loss_pct:
-                raise ValueError("seeded labs require integer loss and zero or 35 ms one-way delay")
+        losses = loss_pair(loss_pct, one_way_delay_ms, seed)
         with ExitStack() as stack:
             owned = {}
             for name in (self.server, self.client):
@@ -96,14 +108,15 @@ class Pair:
                 _run(*ip, "addr", "add", f"{inner}/{inner_prefix}", "dev", "tun0")
                 _run(*ip, "link", "set", "tun0", "mtu", str(mtu),
                      *(["txqueuelen", str(tun_queue)] if tun_queue is not None else []), "up")
-                if rates or loss_pct or one_way_delay_ms:
+                loss = losses[index]
+                if rates or loss or one_way_delay_ms or seed is not None:
                     options = []
                     if one_way_delay_ms:
                         options.extend(["delay", f"{one_way_delay_ms:.1f}ms"])
                     if rates:
                         options.extend(["rate", f"{rates[index]:.1f}mbit", "limit", "40000"])
-                    if loss_pct:
-                        options.extend(["loss", f"{loss_pct:.2f}%"])
+                    if loss:
+                        options.extend(["loss", f"{loss:.2f}%"])
                     _run(*ns_cmd(ns, "tc", "qdisc", "add", "dev", dev, "root", "handle", "10:", "netem", *options))
             trial = Trial(self, stack, owned, seed, loss_pct, one_way_delay_ms)
             if seed is not None:
@@ -160,7 +173,8 @@ class Trial:
 
     def __init__(self, pair, stack, owned, seed, loss_pct, delay_ms):
         self.pair, self.stack, self.owned = pair, stack, owned
-        self.seed, self.loss_pct, self.delay_ms = seed, loss_pct, delay_ms
+        self.seed, self.delay_ms = seed, delay_ms
+        self.download_loss, self.upload_loss = loss_pair(loss_pct, delay_ms, seed)
         self.children = []
 
     def start(self, namespace: str, args: list[str], log: Path, *, env=None) -> None:
@@ -180,13 +194,16 @@ class Trial:
         helper = Path(__file__).resolve().with_name("common_native_netem_seed.py")
         seeds = {}
         schedule = netem.directional_seeds(self.seed)
-        for ns, seed in ((self.pair.client, schedule["a"]), (self.pair.server, schedule["b"])):
+        for ns, seed, loss in ((self.pair.client, schedule["a"], self.upload_loss),
+                               (self.pair.server, schedule["b"], self.download_loss)):
             inode = self.owned[ns].st_ino
             record = json.loads(_run(*ns_cmd(ns, sys.executable, str(helper), ns, str(seed),
-                                            "--stream-inode", str(inode), "--loss-percent", str(int(self.loss_pct)),
+                                            "--stream-inode", str(inode), "--loss-percent", str(int(loss)),
                                             "--delay-ms", str(int(self.delay_ms)))))
             if (record["namespace"], record["namespace_inode"], record["seed"]) != (ns, inode, seed):
                 raise ValueError("netem identity or seed mismatch")
+            if (record["loss_percent"], record["delay_ms"]) != (loss, self.delay_ms):
+                raise ValueError("netem loss or delay mismatch")
             seeds[ns] = record
         return seeds
 

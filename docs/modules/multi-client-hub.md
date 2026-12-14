@@ -403,6 +403,36 @@ rejects it to avoid losing the value. Apply the setting locally after
 import. For route-specific results, see the
 [matched Linux tests](../common-hub-migration-evidence.md#linux-hub-client-segment-limits-2026-12-14).
 
+### Comparing different download and upload loss rates
+
+Use the [single-stream lab](../../tools/benchmark_100_10_single_stream.py)
+to compare Hub and Common under the same directional loss profile.
+For example, this runs one Linux TUN case per mode with 26% loss
+from server to client and 2% from client to server. Use a fresh
+output path for each run.
+
+```sh
+sudo python3 tools/benchmark_100_10_single_stream.py \
+  --filter l3-quic-like --directional-loss-pct 26 2 \
+  --netem-seed 31248 --duration 5 --fec 1/2 \
+  --output work/directional-26-2-half.json
+```
+
+Repeat with `--fec 1/4` for the default repair setting. The Hub
+adaptive sender may add more repairs than this floor. Common uses
+the configured ratio. Omit both loss options for the original
+symmetric 10% profile or use `--loss-pct` for a different symmetric
+value. Seeded runs require whole percentages, at least one nonzero
+loss and either 0 or 35 ms of one-way delay.
+
+The receipt records `dl_loss_pct` and `ul_loss_pct`. The original
+`loss_pct` is null for unequal rates. Check each direction's transfer
+record before using a speed. A dash in the table means that direction
+has no completed measurement. The lab fails if a transfer fails or
+either rate falls below half its configured link speed. The
+[public measurements](../common-hub-migration-evidence.md#directional-loss-on-the-jp2-route-2026-12-14)
+illustrate what independent random loss can miss.
+
 ## Verification & Release Throughput
 
 - **Pure protocol & runtime unit/integration tests:**
