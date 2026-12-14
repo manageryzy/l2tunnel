@@ -75,6 +75,15 @@ replace that original admission time or renew its handoff deadline. Demand and
 echo work retain their existing report/probe budgets, producer admission cursor,
 flow weight and framed-byte charges; they have no free or reserved probe channel.
 
+The [runtime](../../crates/l2tunnel-runtime/src/proxy/measured.rs)
+preserves the original measured controller error locally. When the
+controller latches `Record(HandoffExpired)`, the service reports
+`TimedOut` regardless of whether a service tick, drain request or
+writer callback first saw the expiry. An already expired handoff keeps
+its proof even after the writer reports a flush. A stale proposal or
+invalid clock alone does not establish a handoff timeout. The portable
+error kind alone cannot identify which deadline expired.
+
 The [existing ledger](../../crates/l2tunnel-runtime/src/proxy/measured/ledger.rs)
 retains each opaque `OutputId`, immutable canonical body, channel and all-user
 ordinal. The single bulk writer advances cumulative `Progress.users` only after

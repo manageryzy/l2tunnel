@@ -4502,3 +4502,141 @@ three Rust test threads, optimization level 1 and debug assertions and
 overflow checks enabled. Rust passed 3,320 with six ignored. Python
 unittest ran 714 with five skipped. Simulator pytest passed 1,895
 and two subtests. Two UDP echo socket resource warnings remain.
+
+#### Measured handoff timeouts and credit decisions, 2026-12-14
+
+**FIX-07 phase 4 and MOD-PROXY-OBS-04.** The previous
+[constrained case](#measured-proxy-replay-and-status-waits-2026-12-14)
+had sparse status samples. A separate archive of `5f10448` matched
+all 1,434 recorded inputs before instrumentation. Added diagnostic output
+only in the archive, at the observation, target decision, committed
+allocation and driver failure sites. Used an optimized development daemon
+with assertions and overflow checks. These traces can change scheduling.
+They diagnose these trials and cannot identify the original failure.
+
+Each case ran the unchanged Common measured pressure harness in its own
+private network and mount namespaces. In `d1` both eight-CPU cases grew
+above 32 KiB on both peers. Both subsequently exhausted a local status
+read during drain. Each of three other groups ran full and half duplex
+together on one CPU. Three of those six cases completed the exact transfer
+checks without qualifying growth. Three terminated on handoff expiry.
+
+| Completed constrained transfers | Decisions at 32 KiB eligible except for utilization, A / B | Largest eligible backlogged delivery in bytes, A / B |
+| --- | --- | --- |
+| g1 half | 243 / 249 | 27,340 / 25,620 |
+| g2 full | 70 / 133 | 27,200 / 28,800 |
+| g3 half | 122 / 152 | 22,400 / 27,200 |
+
+Matched observation, proposed target and successful apply by controller
+time. The 969 decisions above had fresh rate and service latency, known
+demand, no active or recent pressure, an elapsed service RTT and caps
+of at least 64 KiB and 64 records. None had enough qualifying delivery,
+instantaneous flight or an exhausted current grant to increase the
+target. The applied targets agreed with the policy. Keep the 32 KiB
+growth criterion. In a second diagnostic batch (`d2`) all six shared-CPU
+cases exceeded the 4 MiB receipt limit. These remain failed evidence.
+
+The separate handoff failures passed `Record(HandoffExpired)` through
+a generic I/O conversion. The initiating service reported `Other`
+in all three cases. The [actor](../crates/l2tunnel-runtime/src/proxy/actor.rs)
+and [state](../crates/l2tunnel-runtime/src/proxy/measured/state.rs)
+now use a [single conversion](../crates/l2tunnel-runtime/src/proxy/measured.rs).
+The local error retains its typed cause and exposes `TimedOut`.
+The public error kind alone cannot distinguish this expiry from
+other deadlines. No timer, controller decision, ownership rule,
+message or status field changed. Two paused-clock regressions failed
+before the fix. All 26 focused tests passed afterward, including
+late physical completion, repeated failure, service and drain order,
+unrelated errors and retained callback proof.
+
+**Verification.** `python3 tools/check.py` passed locally with cached
+offline dependencies, optimized tests with debug assertions and overflow
+checks, and three Rust test threads. Rust reported 3,322 passed and six
+ignored. The Python suites ran 714 tests including five skips. The simulator
+passed 1,895 tests plus two subtests. The run emitted unused-parameter
+warnings in vendored KCP and two unclosed UDP socket warnings in the echo
+test. `cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`
+passed with all 1,434 inputs stable. Daemon and CLI SHA-256 prefixes
+were `57a1cfa61879` and `c8ccaa0ee608`.
+
+On the release build, the first six measured pressure cases in `v1`
+all failed to qualify. Both eight-CPU cases exhausted the status
+decode deadline with over five seconds of thread CPU each. Both
+single-CPU `g1` cases transferred all 12 endpoints but neither peer
+grew. In `g2` full duplex exceeded the receipt limit with only four
+endpoints recorded. Half duplex reported a peer timeout at `tcp_owned`.
+
+When repeated without other network labs, both eight-CPU cases (`v2`)
+passed transfer checks with 12 endpoints each. Both peers in each case
+reached 65,536 bytes. Both cases then failed during drain. Status
+requests to peer A began 120.217 s and 120.195 s after the recorded
+drain start at polls 1,158 and 1,159. Each received zero bytes in
+two seconds, with under 1.2 ms of runner thread CPU. The paired-half B
+daemon recorded a closed terminal. Neither A log contained a terminal
+report. The [frontend](../crates/l2tunnel-client-core/src/proxy/cli_service.rs)
+keeps a five-second local observation period after terminal publication
+in this configuration. The logs cannot establish whether A entered it.
+Preserve the failures and trace timing during an actual recurrence.
+
+Ran `tools/benchmark_protocol_matrix.py --output …` and
+`tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`.
+Common passed all 13 cases. Against the preceding local binaries the
+median per-case change was +2.1% for the four-stream download and
+−0.3% for TCP over TUN. Hub passed 15 of 16 on the first attempt.
+The clean L3 QUIC v2 ping timed out.
+The separate Hub repeat passed all 16 with 32 independently checked
+directions. Median per-case differences were −0.5% download and +5.5%
+upload. One legacy L3 QUIC download at 70 ms and 10% loss fell from
+7.31 to 3.50 Mbps.
+
+For the six slower cases, alternated preserved and new binaries in
+four pairs per case, reversing order on alternate pairs. All 48 trials
+passed. The two Common cases had four-stream median changes of −8.6%
+and −0.3%, and TCP changes of +3.3% and +2.6%. Both clean Hub cases
+were within 6% in each direction. Under 70 ms RTT and 10% loss, Hub
+L3 QUIC-like and QUIC v2 upload medians fell by 21.5% and 17.1%
+respectively. The initial trials shared the host with other labs.
+
+Repeated both lossy uploads separately with the same four seeds and
+the opposite build order per seed. All 16 trials passed. QUIC-like
+upload changed by +5.1% and QUIC v2 by −8.5%. The respective download
+changes were −7.1% and −7.5%. Across all eight QUIC v2 pairs the new
+upload was slower in seven, with pooled medians of 50.14 and 43.82
+Mbps (−12.6%). The separate round's median sender rate fell from
+54.24 to 48.44 Mbps even as median time from sender completion to
+receiver completion fell from 556 to 396 ms. Client egress drops as
+a share of packets plus drops moved from 13.7% to 14.5%. These
+counters combine queue and configured loss. The rate difference is
+unresolved. Hub does not run the measured Common proxy code changed here.
+
+Four further isolated pairs on legacy QUIC at the same RTT and loss
+passed all eight trials. Median download fell from 7.74 to 5.18 Mbps
+and upload from 7.80 to 5.14 Mbps, lower in three of four pairs in
+each direction. Individual downloads spanned 3.76–14.76 Mbps before
+and 3.03–11.93 Mbps after. This small variable sample also needs
+follow-up. A functional pass does not resolve either performance concern.
+
+Ran `tools/opengfw_lab.py --run-matrix` in six disjoint carrier groups
+of 48 cells each. The first attempt failed six cells (four ping
+command timeouts, a TCP probe failure and one partial ping). All six
+matched baseline on the full repeat. The repeat had a different
+ping timeout for fragmented HTTPS with blocked SNI under
+`block-sni-blocklist`. Both attempts returned failure as required.
+The remaining 48-cell group cleared that case on its next run, but
+a QUIC prelude case timed out on ping under the same ruleset.
+Retested those six carriers separately across all eight rulesets.
+The QUIC prelude case matched baseline. One raw-packet ping timed
+out under the composite ruleset. Retained each of these failures.
+The last carrier passed all eight rulesets alone. Together the five
+passing groups from the second matrix, five passing individual
+carriers and the final carrier rerun cover all 288 unique cells.
+Verified identical binaries and rulesets, 229 survived and 59 blocked,
+36/36 observation passes, all 120 Hub counter sets and zero UDP worker
+queue drops. Every verdict matched the earlier reference and preceding
+local build. Neither full attempt passed in one run.
+
+All labs used private network and mount namespaces. Owned namespace
+lists and the host namespace list ended empty. Local receipts are under
+`work/common-hub-migration-20261214/decision-trace`, with OpenGFW
+outputs under `work/zm[d-h]14*`. No remote CI, device qualification
+or 304-cell release run is claimed.

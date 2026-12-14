@@ -215,6 +215,56 @@ async fn measured_admitted_terminal_flow_survives_quiesce_until_exact_full_flush
     Ok(())
 }
 
+#[test]
+fn measured_controller_rejections_do_not_claim_handoff_timeout() {
+    for cause in [
+        measurement::ControllerError::Time,
+        measurement::ControllerError::Record(measurement::Error::Time),
+        measurement::ControllerError::StalePlan,
+    ] {
+        let error = profile::controller_error(cause);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<measurement::ControllerError>()),
+            Some(&cause)
+        );
+    }
+}
+
+fn assert_handoff_timeout(result: io::Result<()>) -> Result {
+    let error = result.err().ok_or("expired handoff was accepted")?;
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<measurement::ControllerError>()),
+        Some(&measurement::ControllerError::Record(
+            measurement::Error::HandoffExpired
+        ))
+    );
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn measured_expired_handoff_is_a_timeout_at_service_and_drain() -> Result {
+    for drain_first in [false, true] {
+        let mut lab = Lab::active().await?;
+        lab.probe()?;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        if drain_first {
+            assert_handoff_timeout(lab.a.actor.drain(Instant::now()))?;
+        }
+        assert_handoff_timeout(lab.a.actor.measured_service())?;
+        if !drain_first {
+            assert_handoff_timeout(lab.a.actor.drain(Instant::now()))?;
+        }
+        assert_handoff_timeout(lab.a.actor.measured_callbacks())?;
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn measured_expired_handoff_keeps_proof_even_when_writer_reports_flush() -> Result {
     let mut lab = Lab::active().await?;
@@ -227,7 +277,7 @@ async fn measured_expired_handoff_keeps_proof_even_when_writer_reports_flush() -
         ready: true,
         ..Progress::default()
     });
-    assert!(lab.a.actor.measured_callbacks().is_err());
+    assert_handoff_timeout(lab.a.actor.measured_callbacks())?;
     assert_eq!(
         lab.a
             .actor
@@ -238,7 +288,7 @@ async fn measured_expired_handoff_keeps_proof_even_when_writer_reports_flush() -
             .counts(),
         (0, 1)
     );
-    assert!(lab.a.actor.measured_callbacks().is_err());
+    assert_handoff_timeout(lab.a.actor.measured_callbacks())?;
     assert!(
         !lab.a
             .actor

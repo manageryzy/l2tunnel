@@ -148,7 +148,7 @@ impl Actor {
                         flow: id,
                         weight: binding.weight,
                     })
-                    .map_err(error)?;
+                    .map_err(measured::controller_error)?;
             }
             entry.insert(binding);
         }
@@ -216,7 +216,10 @@ impl Actor {
         }
         let now = self.micros()?;
         if let Some(state) = &mut self.measured {
-            state.controller.quiesce(now).map_err(error)?;
+            state
+                .controller
+                .quiesce(now)
+                .map_err(measured::controller_error)?;
         }
         Ok(())
     }
@@ -776,7 +779,10 @@ impl Actor {
                     .measured
                     .as_mut()
                     .ok_or_else(|| invalid("missing measured actor"))?;
-                let Some(pending) = state.controller.pending(&self.table, at).map_err(error)?
+                let Some(pending) = state
+                    .controller
+                    .pending(&self.table, at)
+                    .map_err(measured::controller_error)?
                 else {
                     continue;
                 };
@@ -823,7 +829,7 @@ impl Actor {
                         state
                             .controller
                             .confirm_admission(admission.token(), at)
-                            .map_err(error)?;
+                            .map_err(measured::controller_error)?;
                         state.ledger.admit(admission)?;
                         state.admitted[kind] = admitted;
                         state.framed_bytes = framed;
@@ -973,7 +979,7 @@ impl Actor {
                 .ok_or_else(|| invalid("measurement outside explicit profile"))?
                 .controller
                 .receive_authenticated(&self.table, user.body, at)
-                .map_err(error)?;
+                .map_err(measured::controller_error)?;
         } else if user.flow == 0 {
             if user.body.len() > self.config.runtime.max_packet
                 || !super::super::packet_valid(PacketLayer::Ip, user.body)

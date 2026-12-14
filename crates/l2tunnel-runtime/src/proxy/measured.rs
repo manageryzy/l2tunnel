@@ -20,6 +20,18 @@ pub(super) use ledger::{Id, Ledger};
 pub(super) use state::State;
 pub use state::{FlowSnapshot, PhysicalCallback, Snapshot};
 
+// The first operation to observe the original handoff deadline can be a
+// service tick, admission, or a late physical callback. Preserve the typed
+// cause in all paths while exposing the same terminal kind to the service.
+pub(super) fn controller_error(error: measurement::ControllerError) -> io::Error {
+    match error {
+        measurement::ControllerError::Record(measurement::Error::HandoffExpired) => {
+            io::Error::new(io::ErrorKind::TimedOut, error)
+        }
+        _ => io::Error::other(error),
+    }
+}
+
 const DOMAIN: &[u8] = b"l2tunnel/tun-tcp-proxy-adaptive/v1/fixed-rings/measured-relay\0";
 const MAX_MICROS: u64 = 120_000_000;
 /// Bounded actor scheduling, authenticated before any native input.

@@ -119,7 +119,7 @@ impl State {
         let bound = config.validate()?;
         Ok(Self {
             controller: measurement::Controller::new(config.measured, table, now)
-                .map_err(io::Error::other)?,
+                .map_err(controller_error)?,
             ledger: Ledger::new(bound.token_slots)?,
             physical_callbacks: std::array::from_fn(|_| None),
             report_due: vec![Micros(0); config.fixed.relay.max_flows].into_boxed_slice(),
@@ -231,7 +231,7 @@ impl State {
         {
             observe(crate::proxy::timing::Event::GateFailed);
         }
-        gate.map_err(io::Error::other)?;
+        gate.map_err(controller_error)?;
         self.ledger.observe_flushed(count)?;
         for _ in 0..self.config.service.callback_work_per_turn {
             let Some(next) = self.ledger.next_completed() else {
@@ -245,7 +245,7 @@ impl State {
             }
             self.controller
                 .confirm_written(table, next.token.clone(), now)
-                .map_err(io::Error::other)?;
+                .map_err(controller_error)?;
             self.ledger.confirmed(next.id)?;
             if let Some(physical) = next.physical {
                 let callback =
@@ -281,7 +281,7 @@ impl State {
     ) -> io::Result<()> {
         self.controller
             .observe_table(table, now)
-            .map_err(io::Error::other)?;
+            .map_err(controller_error)?;
         // Source-native unread bytes at exhausted peer relay credit are already
         // authenticated Demand, which qualifies sender growth. They are not local
         // downstream receiver pressure. Observe the opposite direction here:
@@ -299,7 +299,7 @@ impl State {
         if self
             .controller
             .observations(table, now)
-            .map_err(io::Error::other)?
+            .map_err(controller_error)?
             .owner
             .quiescing
         {
@@ -313,7 +313,7 @@ impl State {
             if now >= self.report_due[index] && active(table, id) {
                 self.controller
                     .stage_demand(table, id, now)
-                    .map_err(io::Error::other)?;
+                    .map_err(controller_error)?;
                 self.report_due[index] =
                     later(now, self.config.measured.observation.report_interval_micros)?;
             }
@@ -328,7 +328,7 @@ impl State {
                         | Err(measurement::ControllerError::Record(
                             measurement::Error::ProbeBusy,
                         )) => {}
-                        Err(e) => return Err(io::Error::other(e)),
+                        Err(e) => return Err(controller_error(e)),
                     }
                     break;
                 }
@@ -340,11 +340,11 @@ impl State {
             let plan = self
                 .controller
                 .prepare(table, pressure, now)
-                .map_err(io::Error::other)?;
+                .map_err(controller_error)?;
             self.applied = Some(
                 self.controller
                     .apply(table, plan, now)
-                    .map_err(io::Error::other)?,
+                    .map_err(controller_error)?,
             );
             self.plan_due = next;
         }
@@ -376,7 +376,7 @@ impl State {
             observations: self
                 .controller
                 .observations(table, now)
-                .map_err(io::Error::other)?,
+                .map_err(controller_error)?,
             applied: self.applied.clone(),
             pressure: self.pressure,
             queued,

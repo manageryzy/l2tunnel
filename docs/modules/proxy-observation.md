@@ -175,6 +175,13 @@ only received bytes awaiting native ACKs. Grant exhaustion still requires
 an exact current grant. Fresh rate, fresh service latency, known demand,
 quiet recovery, RTT pacing and all allocation limits still apply.
 
+A fresh ACK rate alone does not prove the full target was used.
+In [constrained Linux trials](../common-hub-migration-evidence.md#measured-handoff-timeouts-and-credit-decisions-2026-12-14),
+the two peers could both report demand while the bytes delivered
+under continuous backlog stayed below the target. A diagnostic trace
+matched each proposal to its committed target. Periodic status alone
+does not capture every such decision.
+
 Applying a plan in any phase other than Steady clears the starting
 prefixes. This consumes the evidence after growth and prevents reuse
 across pressure or a measurement restart. A gap that resets ACK history
