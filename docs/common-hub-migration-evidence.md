@@ -2466,3 +2466,37 @@ patterns on both builds, record CPU and queue pressure, and separate the
 seven workspace edits from the committed tree. Keep the live delivery
 adapters separate. These Linux tests do not qualify native Windows or
 Android, sustained multi-peer saturation, or the pre-release 15% matrix.
+
+#### Single-stream benchmark ownership, 2026-12-14
+
+FIX-07, phases 1 and 4. The [Hub speed matrix](../tools/benchmark_hub_speed.py)
+and [asymmetric Common and Hub matrix](../tools/benchmark_100_10_single_stream.py)
+now share [one TCP meter and namespace owner](../tools/benchmark_stream.py).
+Previously both generated Python workers and accepted a positive receiver
+sample without checking the download sender. After a loopback reset at
+32 KiB, the old sender exited zero and the new sender exited one. Each
+direction now requires clean exits, matching positive byte counts and a
+positive receiver interval. Its receipt retains bytes and elapsed nanoseconds.
+The worker timeout path reaps both children.
+
+The lab creates both veth ends directly in the new namespaces and removes
+only names it created whose namespace identity still matches. An occupied
+client name in a private mount namespace survived the failed setup with
+the same inode. The new server namespace was removed. Temporary Hub
+credentials are scoped to each new run. Older receipts remain unchanged.
+
+The production binaries were unchanged. Inside private network and mount
+namespaces on CPUs 72–83, the four-second Hub matrix passed all 16 cases.
+All 17 six-second asymmetric cases completed both directions. Only 14 met
+both the 50 Mbit/s down and 5 Mbit/s up thresholds. Hub QUIC-like, Hub
+OpenVPN-like and Common OpenVPN-like downloaded 31.74, 32.25 and 46.58
+Mbit/s respectively with 10% independent random loss. The command exited
+one. Namespace lists remained empty. These results do not establish a
+regression against a prior build.
+
+See `meter-hub.json`, `meter-both.json`, `meter-reset.log`,
+`meter-collision.log` and `meter-tests.log` in
+`work/common-hub-migration-20261214/`. All nine focused tests passed.
+The first `python3 tools/check.py` run stopped after a timeout in the
+OpenVPN paired UDP transfer test. The same binary passed five isolated
+reruns without changing its timeout (`check-meter.log`, `meter-openvpn.log`).

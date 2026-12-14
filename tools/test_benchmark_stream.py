@@ -1,0 +1,114 @@
+"""Unprivileged checks for the shared Hub and Common single-stream benchmark."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import unittest
+from unittest.mock import MagicMock, patch
+
+from tools import benchmark_100_10_single_stream as limited
+from tools import benchmark_hub_speed as hub
+from tools import benchmark_stream as meter
+
+
+PAIR = meter.Pair("server", "client", "198.18.0.1", "198.18.0.2", "127.0.0.1", "127.0.0.2")
+
+
+class StreamTest(unittest.TestCase):
+    def test_receipts_require_both_counts_and_valid_timing(self):
+        self.assertEqual(meter.verify_transfer(125000, {"bytes": 125000, "elapsed_ns": 1000000})["mbps"], 1000)
+        for sent, count, elapsed in ((0, 0, 1), (4, 3, 1), (3, 4, 1), (1, 1, 0), (1, 1, -1)):
+            with self.subTest(sent=sent, count=count, elapsed=elapsed), self.assertRaises(ValueError):
+                meter.verify_transfer(sent, {"bytes": count, "elapsed_ns": elapsed})
+
+    def test_loopback_both_directions(self):
+        with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
+            for direction in ("upload", "download"):
+                with socket.create_server(("127.0.0.1", 0)) as sock:
+                    port = sock.getsockname()[1]
+                sample = PAIR.measure(direction, port, 0.05)
+                self.assertGreater(sample["mbps"], 0)
+                self.assertGreaterEqual(sample["bytes"], 65536)
+
+    def test_partial_download_cannot_hide_sender_failure(self):
+        def commands(ns, *args):
+            output = ("print('ready', flush=True); print(100); raise SystemExit(9)"
+                      if ns == "server" else """print('{"bytes": 100, "elapsed_ns": 100}')""")
+            return [sys.executable, "-c", output]
+
+        with patch.object(meter, "ns_cmd", side_effect=commands):
+            with self.assertRaisesRegex(RuntimeError, "server TCP meter exited 9"):
+                PAIR.measure("download", 29101, 1)
+
+    def test_download_worker_propagates_reset_after_one_write(self):
+        with patch.object(socket, "create_server") as create, redirect_stdout(StringIO()):
+            listener = create.return_value.__enter__.return_value
+            conn = MagicMock()
+            listener.accept.return_value = (conn, None)
+            stream = conn.__enter__.return_value
+            stream.sendall.side_effect = [None, ConnectionResetError()]
+            with self.assertRaises(ConnectionResetError):
+                meter._worker("download", "127.0.0.1", 0, 10, True)
+            self.assertEqual(stream.sendall.call_count, 2)
+
+    def test_deadline_reaps_listener(self):
+        children = []
+        popen = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with patch.object(meter, "ns_cmd", return_value=[sys.executable, "-c",
+                "import time; print('ready', flush=True); time.sleep(30)"]), \
+                patch.object(subprocess, "Popen", side_effect=launch), \
+                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("client", 1)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                PAIR.measure("upload", 29102, 1)
+        self.assertIsNotNone(children[0].returncode)
+
+    def test_failed_client_never_qualifies_the_rate_target(self):
+        with patch.object(meter, "start"), patch.object(meter.Pair, "ping", return_value=8), \
+                patch.object(meter.Pair, "measure", side_effect=[{"mbps": 90}, RuntimeError("failed")]), \
+                patch.object(limited.time, "sleep"):
+            row = limited.measure_cell(None, Path("."), [], [], name="x", topology="hub", layer="tun",
+                                       carrier="quic", engine="legacy", fec="off", duration_secs=1,
+                                       dl_mbit=100, ul_mbit=10)
+        self.assertEqual(row["dl_mbps"], 90)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["error"], "failed")
+
+    def test_namespace_collision_never_removes_an_existing_name(self):
+        for occupied in ("server", "client"):
+            calls = []
+
+            def run(*args):
+                calls.append(args)
+                if args == ("ip", "netns", "add", occupied):
+                    raise FileExistsError(occupied)
+
+            with patch.object(meter, "_run", side_effect=run), patch.object(Path, "stat", return_value=os.stat(".")):
+                with self.assertRaises(FileExistsError):
+                    with PAIR.network(layer="tun", mtu=1500, loss_pct=0, one_way_delay_ms=0):
+                        self.fail("entered occupied lab")
+            removed = [cmd[-1] for cmd in calls if cmd[2] == "delete"]
+            self.assertEqual(removed, ["server"] if occupied == "client" else [])
+
+    def test_namespace_replacement_is_preserved(self):
+        with patch.object(meter, "_run") as run, patch.object(Path, "stat", return_value=os.stat("/")):
+            with self.assertRaisesRegex(RuntimeError, "replaced"):
+                meter._remove_owned("server", os.stat(__file__))
+            run.assert_not_called()
+
+    def test_empty_filters_and_invalid_durations_are_errors(self):
+        for module in (hub, limited):
+            for args in (["--filter", "unknown-case"], ["--duration", "nan"], ["--duration", "0"]):
+                with patch.object(sys, "argv", ["benchmark", *args]), patch.object(os, "geteuid", return_value=0), \
+                        patch.object(Path, "is_file", return_value=True), redirect_stderr(StringIO()):
+                    with self.assertRaises(SystemExit) as result:
+                        module.main()
+                self.assertEqual(result.exception.code, 2)

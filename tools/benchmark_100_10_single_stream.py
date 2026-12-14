@@ -14,14 +14,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+if __package__:
+    from . import benchmark_stream as stream
+else:
+    import benchmark_stream as stream
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON = ROOT / "target/release/l2tunneld"
@@ -37,6 +42,9 @@ CLI_INNER = "10.243.0.2"
 RAW_MARK = 0x12AA0077
 
 
+PAIR = stream.Pair(SRV_NS, CLI_NS, SRV_OUTER, CLI_OUTER, SRV_INNER, CLI_INNER)
+
+
 def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
     res = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if check and res.returncode != 0:
@@ -44,106 +52,6 @@ def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.Comp
             f"cmd failed ({res.returncode}): {' '.join(args)}\nstderr={res.stderr}\nstdout={res.stdout}"
         )
     return res
-
-
-def ns_cmd(ns: str, *args: str) -> list[str]:
-    return ["ip", "netns", "exec", ns, *args]
-
-
-def cleanup_namespaces() -> None:
-    for ns in (SRV_NS, CLI_NS):
-        subprocess.run(["ip", "netns", "del", ns], capture_output=True)
-
-
-def setup_namespaces(
-    *,
-    layer: str,
-    dl_mbit: float = 100.0,
-    ul_mbit: float = 10.0,
-    one_way_delay_ms: float = 35.0,
-    loss_pct: float = 10.0,
-    mtu: int = 1500,
-) -> None:
-    cleanup_namespaces()
-    sh("ip", "netns", "add", SRV_NS)
-    sh("ip", "netns", "add", CLI_NS)
-    sh("ip", "link", "add", "hveth-s", "type", "veth", "peer", "name", "hveth-c")
-    sh("ip", "link", "set", "hveth-s", "netns", SRV_NS)
-    sh("ip", "link", "set", "hveth-c", "netns", CLI_NS)
-
-    dev_mode = "tap" if layer == "tap" else "tun"
-    for ns, veth, outer_ip, inner_ip, rate_mbit in (
-        (SRV_NS, "hveth-s", SRV_OUTER, SRV_INNER, dl_mbit),
-        (CLI_NS, "hveth-c", CLI_OUTER, CLI_INNER, ul_mbit),
-    ):
-        sh(*ns_cmd(ns, "ip", "link", "set", "lo", "up"))
-        sh(*ns_cmd(ns, "ip", "addr", "add", f"{outer_ip}/24", "dev", veth))
-        sh(*ns_cmd(ns, "ip", "link", "set", veth, "mtu", "1500", "txqueuelen", "10000", "up"))
-        sh(*ns_cmd(ns, "ip", "tuntap", "add", "dev", "tun0", "mode", dev_mode))
-        sh(*ns_cmd(ns, "ip", "addr", "add", f"{inner_ip}/24", "dev", "tun0"))
-        sh(*ns_cmd(ns, "ip", "link", "set", "tun0", "mtu", str(mtu), "txqueuelen", "4000", "up"))
-        qdisc = [
-            *ns_cmd(ns, "tc", "qdisc", "add", "dev", veth, "root", "netem"),
-            "delay", f"{one_way_delay_ms:.1f}ms",
-            "rate", f"{rate_mbit:.1f}mbit",
-            "limit", "40000",
-        ]
-        if loss_pct > 0.0:
-            qdisc.extend(["loss", f"{loss_pct:.2f}%"])
-        sh(*qdisc)
-
-
-def write_meter_script(path: Path) -> None:
-    path.write_text(
-        "import socket, sys, time\n"
-        "mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "dur = float(sys.argv[4])\n"
-        "if mode == 'srv_rx':\n"
-        "    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-        "    s.bind((host, port)); s.listen(1); s.settimeout(dur + 20)\n"
-        "    c, _ = s.accept(); c.settimeout(dur + 15)\n"
-        "    t0 = None; total = 0\n"
-        "    while True:\n"
-        "        d = c.recv(65536)\n"
-        "        if not d: break\n"
-        "        if t0 is None: t0 = time.monotonic()\n"
-        "        total += len(d)\n"
-        "    elapsed = max(time.monotonic() - (t0 or time.monotonic()), 1e-6)\n"
-        "    c.close(); s.close()\n"
-        "    print(f'{total * 8.0 / elapsed / 1e6:.2f}', flush=True)\n"
-        "elif mode == 'cli_tx':\n"
-        "    c = socket.create_connection((host, port), timeout=15)\n"
-        "    c.settimeout(dur + 15)\n"
-        "    buf = b'A' * 65536\n"
-        "    end = time.monotonic() + dur\n"
-        "    while time.monotonic() < end:\n"
-        "        c.sendall(buf)\n"
-        "    c.shutdown(socket.SHUT_WR); c.close()\n"
-        "elif mode == 'srv_tx':\n"
-        "    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-        "    s.bind((host, port)); s.listen(1); s.settimeout(dur + 20)\n"
-        "    c, _ = s.accept(); c.settimeout(dur + 15)\n"
-        "    buf = b'B' * 65536\n"
-        "    end = time.monotonic() + dur\n"
-        "    while time.monotonic() < end:\n"
-        "        try: c.sendall(buf)\n"
-        "        except OSError: break\n"
-        "    try: c.shutdown(socket.SHUT_WR)\n"
-        "    except OSError: pass\n"
-        "    c.close(); s.close()\n"
-        "elif mode == 'cli_rx':\n"
-        "    c = socket.create_connection((host, port), timeout=15)\n"
-        "    c.settimeout(dur + 15)\n"
-        "    t0 = None; total = 0\n"
-        "    while True:\n"
-        "        d = c.recv(65536)\n"
-        "        if not d: break\n"
-        "        if t0 is None: t0 = time.monotonic()\n"
-        "        total += len(d)\n"
-        "    elapsed = max(time.monotonic() - (t0 or time.monotonic()), 1e-6)\n"
-        "    c.close()\n"
-        "    print(f'{total * 8.0 / elapsed / 1e6:.2f}', flush=True)\n"
-    )
 
 
 def gen_tls_certs(sec: Path) -> None:
@@ -160,84 +68,36 @@ def gen_tls_certs(sec: Path) -> None:
         os.chmod(p, 0o600)
 
 
-def measure_ping_and_streams(meter: Path, duration_secs: float) -> tuple[float | None, float, float, str]:
-    # Wait for tunnel readiness via ICMP ping.
-    ready = False
-    deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline:
-        r = subprocess.run(
-            ns_cmd(CLI_NS, "ping", "-n", "-c", "1", "-W", "2", SRV_INNER),
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode == 0:
-            ready = True
-            break
-        time.sleep(0.25)
-    if not ready:
-        return None, 0.0, 0.0, "tunnel not ready (ping failed)"
-
-    ping_r = subprocess.run(
-        ns_cmd(CLI_NS, "ping", "-n", "-c", "5", "-i", "0.15", "-W", "2", SRV_INNER),
-        capture_output=True,
-        text=True,
-    )
-    m_rtt = re.search(r"min/avg/max/mdev = [\d.]+/([\d.]+)/", ping_r.stdout)
-    avg_rtt = float(m_rtt.group(1)) if m_rtt else None
-
-    # 1. Downlink single TCP stream (100 Mbps link limit: server -> client)
-    tx_p = subprocess.Popen(
-        ns_cmd(SRV_NS, sys.executable, str(meter), "srv_tx", SRV_INNER, "29101", str(duration_secs)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    time.sleep(0.25)
-    dl_err = ""
+def measure_cell(stack, tmp: Path, srv_args: list[str], cli_args: list[str], *,
+                 name: str, topology: str, layer: str, carrier: str, engine: str, fec: str,
+                 duration_secs: float, dl_mbit: float, ul_mbit: float) -> dict:
+    stream.start(stack, SRV_NS, srv_args, tmp / "srv.log")
+    time.sleep(0.35)
+    stream.start(stack, CLI_NS, cli_args, tmp / "cli.log")
+    result = {
+        "name": name, "topology": topology, "layer": layer, "carrier": carrier,
+        "engine": engine, "fec": fec, "duration_secs": duration_secs, "avg_ping_ms": None,
+        "dl_mbps": 0.0, "ul_mbps": 0.0, "dl_pct": 0.0, "ul_pct": 0.0, "ok": False, "error": "",
+    }
     try:
-        dl_r = subprocess.run(
-            ns_cmd(CLI_NS, sys.executable, str(meter), "cli_rx", SRV_INNER, "29101", str(duration_secs)),
-            capture_output=True, text=True, timeout=duration_secs + 25,
-        )
-        dl_mbps = float(dl_r.stdout.strip()) if dl_r.stdout.strip() else 0.0
-        if dl_r.returncode != 0:
-            dl_err = dl_r.stderr.strip()[-180:]
-    except subprocess.TimeoutExpired:
-        dl_mbps = 0.0
-        dl_err = "dl timeout"
-    try:
-        tx_p.communicate(timeout=10)
-    except subprocess.TimeoutExpired:
-        tx_p.kill()
-        tx_p.communicate()
-
-    time.sleep(0.3)
-
-    # 2. Uplink single TCP stream (10 Mbps link limit: client -> server)
-    rx_p = subprocess.Popen(
-        ns_cmd(SRV_NS, sys.executable, str(meter), "srv_rx", SRV_INNER, "29102", str(duration_secs)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    time.sleep(0.25)
-    ul_err = ""
-    try:
-        tx_r = subprocess.run(
-            ns_cmd(CLI_NS, sys.executable, str(meter), "cli_tx", SRV_INNER, "29102", str(duration_secs)),
-            capture_output=True, text=True, timeout=duration_secs + 25,
-        )
-        if tx_r.returncode != 0:
-            ul_err = tx_r.stderr.strip()[-180:]
-    except subprocess.TimeoutExpired:
-        ul_err = "ul timeout"
-    try:
-        ul_out, _ = rx_p.communicate(timeout=15)
-        ul_mbps = float(ul_out.strip()) if ul_out.strip() else 0.0
-    except subprocess.TimeoutExpired:
-        rx_p.kill()
-        rx_p.communicate()
-        ul_mbps = 0.0
-        ul_err = ul_err or "ul rx timeout"
-
-    err = "; ".join(x for x in (dl_err, ul_err) if x)
-    return avg_rtt, dl_mbps, ul_mbps, err
+        result["avg_ping_ms"] = PAIR.ping(wait=20, interval=0.15)
+        for direction, key, port, rate in (
+            ("download", "dl", 29101, dl_mbit), ("upload", "ul", 29102, ul_mbit),
+        ):
+            if direction == "upload":
+                time.sleep(0.3)
+            sample = PAIR.measure(direction, port, duration_secs)
+            result[direction] = sample
+            result[key + "_mbps"] = sample["mbps"]
+            result[key + "_pct"] = round(100.0 * sample["mbps"] / rate, 1)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        result["error"] = str(exc)
+        return result
+    dl, ul = result["dl_mbps"], result["ul_mbps"]
+    result["ok"] = dl >= dl_mbit * 0.5 and ul >= ul_mbit * 0.5
+    if not result["ok"]:
+        result["error"] = f"below 50% target (DL={dl:.2f}/{dl_mbit*0.5:.1f}, UL={ul:.2f}/{ul_mbit*0.5:.1f})"
+    return result
 
 
 def run_hub_cell(
@@ -253,20 +113,10 @@ def run_hub_cell(
     loss_pct: float,
     one_way_delay_ms: float,
 ) -> dict:
-    srv_proc = cli_proc = None
     with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
         tmp = Path(td)
-        meter = tmp / "meter.py"
-        write_meter_script(meter)
-        try:
-            setup_namespaces(
-                layer=layer,
-                dl_mbit=dl_mbit,
-                ul_mbit=ul_mbit,
-                one_way_delay_ms=one_way_delay_ms,
-                loss_pct=loss_pct,
-                mtu=1500,
-            )
+        with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
+                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit)) as stack:
             port = 24700
             mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
             init_cmd = [str(CTL), "hub", "init", "--mode", mode, "--output", str(tmp)]
@@ -288,7 +138,7 @@ def run_hub_cell(
                     (SRV_NS, SRV_OUTER, CLI_OUTER, "--sport"),
                 ):
                     sh(
-                        *ns_cmd(
+                        *stream.ns_cmd(
                             ns, "iptables", "-I", "OUTPUT", "1",
                             "-p", "tcp", "-s", local_ip, "-d", peer_ip,
                             pflag, str(port), "--tcp-flags", "RST", "RST",
@@ -333,48 +183,13 @@ def run_hub_cell(
                 cli_cfg["tcp_raw_capsule"] = "on"
             cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2))
 
-            srv_log = (tmp / "srv.log").open("w")
-            cli_log = (tmp / "cli.log").open("w")
-            srv_proc = subprocess.Popen(
-                ns_cmd(SRV_NS, str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)),
-                stdout=srv_log, stderr=subprocess.STDOUT,
+            srv_args = [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)]
+            cli_args = [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)]
+            return measure_cell(
+                stack, tmp, srv_args, cli_args, name=name, topology="hub", layer=layer,
+                carrier=carrier, engine=engine, fec=fec, duration_secs=duration_secs,
+                dl_mbit=dl_mbit, ul_mbit=ul_mbit,
             )
-            time.sleep(0.35)
-            cli_proc = subprocess.Popen(
-                ns_cmd(CLI_NS, str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)),
-                stdout=cli_log, stderr=subprocess.STDOUT,
-            )
-
-            avg_rtt, dl_mbps, ul_mbps, err = measure_ping_and_streams(meter, duration_secs)
-            dl_pass = dl_mbps >= dl_mbit * 0.5
-            ul_pass = ul_mbps >= ul_mbit * 0.5
-            res = {
-                "name": name,
-                "topology": "hub",
-                "layer": layer,
-                "carrier": carrier,
-                "engine": engine,
-                "fec": fec,
-                "avg_ping_ms": avg_rtt,
-                "dl_mbps": dl_mbps,
-                "ul_mbps": ul_mbps,
-                "dl_pct": round(100.0 * dl_mbps / dl_mbit, 1),
-                "ul_pct": round(100.0 * ul_mbps / ul_mbit, 1),
-                "ok": dl_pass and ul_pass,
-                "error": err,
-            }
-            if not res["ok"] and not err:
-                res["error"] = f"below 50% target (DL={dl_mbps:.2f}/{dl_mbit*0.5:.1f}, UL={ul_mbps:.2f}/{ul_mbit*0.5:.1f})"
-            return res
-        finally:
-            for p in (cli_proc, srv_proc):
-                if p is not None and p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
-            cleanup_namespaces()
 
 
 def build_openvpn_plan(base_plan_path: Path, out_path: Path, path_mtu: int) -> None:
@@ -417,22 +232,12 @@ def run_p2p_cell(
     loss_pct: float,
     one_way_delay_ms: float,
 ) -> dict:
-    srv_proc = cli_proc = None
     with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
         tmp = Path(td)
         sec = tmp / "sec"
         sec.mkdir(mode=0o700)
-        meter = tmp / "meter.py"
-        write_meter_script(meter)
-        try:
-            setup_namespaces(
-                layer=layer,
-                dl_mbit=dl_mbit,
-                ul_mbit=ul_mbit,
-                one_way_delay_ms=one_way_delay_ms,
-                loss_pct=loss_pct,
-                mtu=1500,
-            )
+        with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
+                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit)) as stack:
             # Generate Common credentials.
             sh(str(CTL), "key", "generate", "--private", str(sec / "member.pk8"), "--public", str(sec / "member.pub"))
             sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-srv.key"), "--public", str(sec / "noise-srv.pub"))
@@ -580,7 +385,7 @@ def run_p2p_cell(
                     (CLI_NS, CLI_OUTER, port + 1, SRV_OUTER, port),
                 ):
                     sh(
-                        *ns_cmd(
+                        *stream.ns_cmd(
                             ns, "iptables", "-I", "OUTPUT", "1",
                             "-p", "tcp", "-s", lip, "--sport", str(lport),
                             "-d", pip, "--dport", str(pport),
@@ -618,42 +423,11 @@ def run_p2p_cell(
                     "--ca", str(sec / "server.crt"), "--server-name", "l2tunnel.local",
                 ]
 
-            srv_log = (tmp / "srv.log").open("w")
-            cli_log = (tmp / "cli.log").open("w")
-            srv_proc = subprocess.Popen(ns_cmd(SRV_NS, *srv_args), stdout=srv_log, stderr=subprocess.STDOUT)
-            time.sleep(0.35)
-            cli_proc = subprocess.Popen(ns_cmd(CLI_NS, *cli_args), stdout=cli_log, stderr=subprocess.STDOUT)
-
-            avg_rtt, dl_mbps, ul_mbps, err = measure_ping_and_streams(meter, duration_secs)
-            dl_pass = dl_mbps >= dl_mbit * 0.5
-            ul_pass = ul_mbps >= ul_mbit * 0.5
-            res = {
-                "name": name,
-                "topology": "p2p",
-                "layer": layer,
-                "carrier": carrier,
-                "engine": "common-swift",
-                "fec": fec,
-                "avg_ping_ms": avg_rtt,
-                "dl_mbps": dl_mbps,
-                "ul_mbps": ul_mbps,
-                "dl_pct": round(100.0 * dl_mbps / dl_mbit, 1),
-                "ul_pct": round(100.0 * ul_mbps / ul_mbit, 1),
-                "ok": dl_pass and ul_pass,
-                "error": err,
-            }
-            if not res["ok"] and not err:
-                res["error"] = f"below 50% target (DL={dl_mbps:.2f}/{dl_mbit*0.5:.1f}, UL={ul_mbps:.2f}/{ul_mbit*0.5:.1f})"
-            return res
-        finally:
-            for p in (cli_proc, srv_proc):
-                if p is not None and p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
-            cleanup_namespaces()
+            return measure_cell(
+                stack, tmp, srv_args, cli_args, name=name, topology="p2p", layer=layer,
+                carrier=carrier, engine="common-swift", fec=fec, duration_secs=duration_secs,
+                dl_mbit=dl_mbit, ul_mbit=ul_mbit,
+            )
 
 
 def main() -> int:
@@ -666,7 +440,13 @@ def main() -> int:
     parser.add_argument("--delay-ms", type=float, default=35.0, help="One-way delay ms (35ms = 70ms RTT)")
     parser.add_argument("--output", type=Path, help="Optional JSON receipt output path")
     args = parser.parse_args()
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        parser.error("--duration must be positive and finite")
 
+    if any(not math.isfinite(x) or x <= 0 for x in (args.dl_mbit, args.ul_mbit)):
+        parser.error("link rates must be positive and finite")
+    if not 0 <= args.loss_pct <= 100 or not math.isfinite(args.delay_ms) or args.delay_ms < 0:
+        parser.error("invalid impairment settings")
     if not DAEMON.is_file() or not CTL.is_file():
         print("Build release binaries first: cargo build --release --bin l2tunneld --bin l2tunnelctl", file=sys.stderr)
         return 2
@@ -698,6 +478,8 @@ def main() -> int:
     ]
     if args.filter:
         cells = [c for c in cells if args.filter in c["name"]]
+        if not cells:
+            parser.error("--filter matched no benchmark cases")
 
     print(
         f"Profile: {args.dl_mbit:.0f}/{args.ul_mbit:.0f} Mbps | {args.delay_ms*2:.0f} ms RTT | "
