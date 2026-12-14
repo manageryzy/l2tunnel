@@ -2996,3 +2996,119 @@ include `red.log`, `probe1/`, `summary.txt`, `paired-summary.txt`,
 `alt-repeat-summary.txt`, `hub-repeat-summary.txt`, `hub-attachments.json`,
 `pressure-summary.txt`, `gfw-initial.txt`, `gfw-selected.txt`,
 `check.log`, `focused.log`, `swift-clean.log`, hashes and attempt logs.
+
+#### Shared speed lab setup and timeout receipts, 2026-12-14
+
+**FIX-07 phases 1 and 4.** Two focused tests reproduced the missing
+receipt on network setup timeout in Common and Hub. Each speed tool
+now records operational errors against the selected case, including
+setup and cleanup. A Common credential failure marks every selected
+case failed without starting the network. A capture failure preserves
+completed TCP measurements and diagnostics. It cannot pass the case.
+A listener startup timeout is distinct from an early worker exit.
+Normal lab and measurement deadlines remain unchanged. A process killed
+before the final report or an unwritable output path can still prevent
+receipt creation.
+
+[Shared setup](../tools/benchmark_setup.py) now owns credential
+generation, Common plan tuning, carrier arguments, Hub provisioning
+and failure recording. The [Common matrix](../tools/benchmark_protocol_matrix.py),
+[Hub suite](../tools/benchmark_hub_speed.py) and
+[asymmetric suite](../tools/benchmark_100_10_single_stream.py) retain
+their port assignments, traffic profiles, policies and success criteria.
+The asymmetric suite covers seven TUN carriers each for Hub and Common,
+and three Hub TAP carriers. Only that suite requests raw TCP capsules
+and the more tolerant OpenVPN-like settings.
+
+A local comparison with `005f27b` matched all 13, 16 and 17 case setups.
+It used the real Common plan tuner, mock Hub input files, launch
+arguments compared by option, and recorded namespace commands. It
+did not start the daemons. The separate Linux runs below used the
+unchanged `d6d9fa3f54a7` daemon and `d3a8a8278991` CLI, private network
+and mount namespaces and a private `/run`.
+
+**Capture and fault checks.** The [existing pcap reader](../tools/common_native_outer_tcp.py)
+checks the record bound before reading its payload. The Common matrix
+reads one IPv4 header at a time, checks its length against the wire
+extent and keeps the count and maximum. The TCP analyzer keeps its
+40-byte minimum. With 32,000 valid little-endian microsecond records
+and 32,000 big-endian nanosecond records the new reader matched the
+old text parser on count and maximum. The old regular expression
+skipped lines annotated by tcpdump for a bad IP checksum. The new
+measurement checks size and framing only.
+
+A separate three-case test injected a veth creation timeout after
+creating both namespaces and a capture timeout after a live transfer.
+It exited one, retained both errors and the second case's 46,826,896
+received bytes, then passed the third case. The private namespace
+list was empty on exit.
+
+**Serial performance comparison.** Before testing the new setup,
+we froze the original `005f27b` meter on both releases. Six alternating
+pairs per profile ran serially on CPUs 132–143, with no other project
+labs or builds started by this comparison. The shared host remained
+busy. One-minute load averages ranged from 77.33 to 82.34. Median
+paired changes are relative to the `dd56fd7` daemon. Only complete
+pairs contribute.
+
+| Common profile | Seconds | Before | After | Pairs | TUN TCP | In-process download |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1500 over 1280 | 15 | 5/6 | 6/6 | 5 | −26.62% | −14.94% |
+| UDP media-like | 6 | 4/6 | 5/6 | 3 | +5.95% | −6.78% |
+| TCP/TLS | 6 | 6/6 | 6/6 | 6 | −0.33% | +7.81% |
+
+All three earlier failures reported Swift malformed data. The newer
+build lost one media-like trial at TCP listener readiness. The frozen
+meter cannot distinguish timeout from early exit. The 1500-over-1280
+in-process decline recurred in the median, with three declines and two
+increases. Keep the performance comparison open. A useful next check
+is to count receiver stalls and time spent holding acknowledgements
+in a diagnostic build alongside an unchanged control.
+
+**Linux regressions after consolidation.**
+
+- `python3 tools/benchmark_protocol_matrix.py --output <directory>`
+  passed 13/13. Independent recomputation checked the four overlapping
+  streams, counts, timing and all five oversized DF and capture checks.
+- `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output <receipt>`
+  passed 16/16. All 32 direction rates recomputed from the receipts.
+- `python3 tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248 --output <receipt>`
+  completed 34 transfers. All 17 uploads met 5 Mbit/s. Only 15 downloads
+  met 50 Mbit/s. Hub L3 QUIC-like measured 40.07 and Hub L2 QUIC
+  measured 29.06 Mbit/s. The suite exited one. All 50 seeded transfers
+  across the two suites had the expected directional seeds, advancing
+  sample times and unchanged daemon identities.
+
+We repeated the two misses with the original and current scripts,
+the same binaries, six seconds per direction and seed 31248.
+`--filter hub-l3-quic-like` selected one case and
+`--filter hub-l2-quic` selected both QUIC and QUIC-like. The two
+groups ran on separate CPU sets (184–195 and 96–107) with order
+reversed for the second pair. The first control receipts were retained
+when an output filter interrupted the wrapper. All twelve case results
+passed. L3 QUIC-like downloaded at 67.86 and 74.01 Mbit/s before,
+70.26 and 74.57 after. L2 QUIC measured 67.31 and 66.83 before,
+53.98 and 56.46 after.
+
+A second L2 comparison ran on the original CPUs 72–83 with the other
+network labs idle. All eight cases passed. L2 QUIC measured 64.04
+and 56.83 Mbit/s before, 66.07 and 59.78 after. The change reversed
+direction. The trials do not establish a causal effect of the harness.
+Keep the full 15/17 run and the repeats separate. The host namespace
+inventory was empty before and after the labs.
+
+**Local checks.** `python3 tools/check.py` passed with serial Rust
+execution. It reported 3,302 Rust passes and six ignored, 688 Python
+unit passes and five skips, and 1,895 simulator passes plus two
+subtests. In an archive of `005f27b` with only the tooling patch,
+`python3 -m unittest tools.test_benchmark_stream tools.test_common_native_outer_tcp tools.test_path_bundle_netns_observe -v`
+passed 37/37 and all three scripts loaded with `--help`. The change
+removed 272 net lines from the tools excluding tests. It changed no
+Rust runtime or wire code. No new device, OpenGFW or release
+qualification was run for this tooling change.
+
+Local evidence under `work/common-hub-migration-20261214/matrix-receipts/`
+includes `red.log`, `parity.py`, `parity.log`, `capture-valid.txt`,
+`fault/`, `serial-report.txt`, `verify.txt`, `repeat-verify.txt`,
+`isolated-verify.txt`, `check.log`, `clean-tests.log`, hashes and
+individual run logs and receipts.

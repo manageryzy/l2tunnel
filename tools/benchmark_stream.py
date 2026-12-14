@@ -135,8 +135,13 @@ class Pair:
                 ns_cmd(self.server, *worker, "server"), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True))
             stack.callback(stop, server)
-            if not select.select([server.stdout], [], [], 5)[0] or server.stdout.readline() != "ready\n":
-                raise RuntimeError("TCP meter failed to listen")
+            if not select.select([server.stdout], [], [], 5)[0]:
+                raise TimeoutError("TCP meter listener was not ready within 5 seconds")
+            # The worker flushes one short ready line. Never block on a partial line.
+            if os.read(server.stdout.fileno(), 6) != b"ready\n":
+                stop(server)
+                _, error = server.communicate(timeout=3)
+                raise RuntimeError(f"TCP meter listener failed (exit {server.returncode}): {error[-240:]}")
             # Bound setup, traffic and drain together for both children.
             deadline = time.monotonic() + duration + 32
             client = subprocess.run(ns_cmd(self.client, *worker, "client"),

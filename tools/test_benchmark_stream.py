@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -131,7 +132,7 @@ class StreamTest(unittest.TestCase):
                 self.assertFalse(matrix.cell_passed({k: v for k, v in row.items() if k != key}))
 
     def test_failed_transfer_keeps_original_port_and_fails_report_and_exit(self):
-        with TemporaryDirectory() as d, patch.object(matrix, "sh"), patch.object(matrix, "gen_tls_certs"), \
+        with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials"), \
                 patch.object(meter.Pair, "network"), patch.object(matrix, "run_cell") as cell, \
                 redirect_stdout(StringIO()):
             cell.return_value = dict(case_id="mtu_1500_over_1280", carrier="quic-like", internal_mtu=1500,
@@ -144,6 +145,31 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(receipt["failed"], 1)
             self.assertEqual(receipt["results"][0]["tcp_tun"]["err"], "deadline")
             self.assertIn("| FAIL |", (Path(d) / "RESULTS.md").read_text())
+
+    def test_network_timeout_fails_only_that_case(self):
+        failure = subprocess.TimeoutExpired(("ip", "link", "add"), 30)
+        with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials"), \
+                patch.object(meter.Pair, "network", side_effect=[failure, MagicMock()]), \
+                patch.object(matrix, "MATRIX", matrix.MATRIX[:2]), patch.object(matrix, "run_cell") as cell, \
+                redirect_stdout(StringIO()):
+            cell.return_value = dict(connected=True, ping_64b={"ok": True}, tcp_tun={"ok": True},
+                                     tunnel_test_dl_mbps=1)
+            self.assertEqual(matrix.run_all(Path(d), 1), 1)
+            first, second = json.loads((Path(d) / "receipt.json").read_text())["results"]
+            self.assertEqual(first["case_id"], matrix.MATRIX[0][0])
+            self.assertFalse(first["ok"])
+            self.assertIn("timed out", first["error"])
+            self.assertTrue(second["ok"])
+            self.assertEqual(cell.call_count, 1)
+            self.assertEqual(cell.call_args.args[-2], 26410)
+
+    def test_hub_setup_timeout_returns_failure(self):
+        with patch.object(meter.Pair, "network", side_effect=subprocess.TimeoutExpired(["ip"], 30)):
+            row = hub.run_cell(name="example", layer="tun", carrier="quic", engine="legacy", fec="off",
+                               loss_pct=0, one_way_delay_ms=0, device_mtu=1500, duration_secs=1)
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["name"], "example")
+        self.assertIn("timed out", row["error"])
 
     def test_matrix_separates_terminal_during_measurement_from_teardown(self):
         @contextmanager
@@ -163,7 +189,7 @@ class StreamTest(unittest.TestCase):
 
         directory = None
         for failed in (False, True):
-            with TemporaryDirectory() as d, patch.object(matrix, "sh"), patch.object(matrix, "gen_tls_certs"), \
+            with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials"), \
                     patch.object(meter.Pair, "network", network), patch.object(matrix, "run_cell", run), \
                     redirect_stdout(StringIO()):
                 self.assertEqual(matrix.run_all(Path(d), 4, "tcp_tls13_sni_arq"), int(failed))
@@ -171,6 +197,86 @@ class StreamTest(unittest.TestCase):
                 self.assertEqual(set(row["terminal_failures"]), {"cli"} if failed else set())
                 if failed:
                     self.assertEqual(len(row["terminal_failures"]["cli"]), 512)
+
+    def test_capture_failure_retains_completed_transfer_and_cleanup_failure(self):
+        @contextmanager
+        def network(_pair, **kwargs):
+            yield MagicMock()
+            raise RuntimeError("cleanup failed")
+
+        with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials"), \
+                patch.object(matrix.setup, "common_plan"), patch.object(meter.Pair, "network", network), \
+                patch.object(matrix, "wait_connected", return_value=(True, {})), \
+                patch.object(matrix, "ctl", return_value={"test": {"test": {"bits_per_second": 12000000}}}), \
+                patch.object(matrix, "measure_ping", return_value={"ok": True, "payload_bytes": 1472, "loss_pct": 0}), \
+                patch.object(matrix, "measure_tcp_throughput", return_value={"ok": True, "received_bytes": 777}), \
+                patch.object(subprocess, "Popen") as process, patch.object(matrix.time, "sleep"), \
+                patch.object(matrix, "read_pcap", side_effect=TimeoutError("capture deadline")), redirect_stdout(StringIO()):
+            process.return_value.wait.return_value = 0
+            self.assertEqual(matrix.run_all(Path(d), 1, "mtu_1500_over_1280"), 1)
+            row, = json.loads((Path(d) / "receipt.json").read_text())["results"]
+            self.assertFalse(row["ok"])
+            self.assertEqual(row["tcp_tun"]["received_bytes"], 777)
+            self.assertEqual(row["tunnel_test_dl_mbps"], 12)
+            self.assertIn("capture deadline", row["error"])
+            self.assertIn("cleanup failed", row["error"])
+            self.assertNotIn("outer_wire_within_capsule_mtu", row)
+
+    def test_capture_counts_ip_bytes_and_rejects_incomplete_records(self):
+        process = MagicMock()
+        process.wait.return_value = 0
+        header = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 64, 1)
+
+        def record(size, wire):
+            frame = bytes(12) + b"\x08\x00\x45\x00" + size.to_bytes(2, "big") + bytes(46)
+            return struct.pack("<IIII", 1, 0, len(frame), wire) + frame
+
+        with TemporaryDirectory() as d:
+            p = Path(d) / "outer.pcap"
+            valid = header + record(1279, 1293) + record(1280, 1294)
+            p.write_bytes(valid)
+            self.assertEqual(matrix.capture_limits(process, p, 1280), dict(
+                outer_wire_packets_captured=2, outer_wire_max_ip_bytes=1280, outer_wire_within_capsule_mtu=True))
+            self.assertFalse(matrix.capture_limits(process, p, 1279)["outer_wire_within_capsule_mtu"])
+            with patch.object(matrix.time, "monotonic", side_effect=[0, 1, 10]):
+                with self.assertRaises(TimeoutError):
+                    matrix.capture_limits(process, p, 1280)
+            for bad in (header, valid[:-1], header + record(1280, 1295),
+                        valid + struct.pack("<IIII", 1, 0, 0xffffffff, 0xffffffff)):
+                p.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    matrix.capture_limits(process, p, 1280)
+
+    def test_credential_failure_marks_every_selected_case_without_network(self):
+        with TemporaryDirectory() as d, patch.object(matrix.setup, "common_credentials", side_effect=OSError("keys")), \
+                patch.object(meter.Pair, "network") as network, redirect_stdout(StringIO()):
+            self.assertEqual(matrix.run_all(Path(d), 1), 1)
+            doc = json.loads((Path(d) / "receipt.json").read_text())
+            self.assertEqual(doc["failed"], len(matrix.MATRIX))
+            self.assertEqual([r["case_id"] for r in doc["results"]], [c[0] for c in matrix.MATRIX])
+            self.assertTrue(all("keys" in r["error"] for r in doc["results"]))
+            network.assert_not_called()
+
+    def test_common_plan_preserves_both_openvpn_profiles(self):
+        base = {"runtime": {"control": {"recovery": {"max_retries": 9}}},
+                "traffic": {"forward": {}, "reverse": {}}}
+        with TemporaryDirectory() as d, patch.object(matrix.setup, "run") as run:
+            p = Path(d) / "plan.json"
+            for rates in (None, (100, 10)):
+                p.write_text(json.dumps(base))
+                matrix.setup.common_plan(matrix.CTL, matrix.BASE_PLAN, p, "openvpn-like", 1500, 1480, "1/4", rates=rates)
+                self.assertEqual(run.call_args.args[-3:], ("--overhead-bytes", "50", "--force"))
+                doc = json.loads(p.read_text())
+                self.assertEqual(base["runtime"], doc["runtime"])
+                outer = doc["outer_carrier"]
+                self.assertEqual(outer["max_record_bytes"], 1451)
+                self.assertEqual(outer["packet_slots"], 512 if rates else 64)
+                self.assertEqual(outer["control_arq"]["max_retries"], 24 if rates else 9)
+                if rates:
+                    self.assertEqual(doc["traffic"]["forward"]["rate_bytes_per_second"], 1_250_000)
+                    self.assertEqual(doc["traffic"]["reverse"]["rate_bytes_per_second"], 12_500_000)
+                else:
+                    self.assertEqual(doc["traffic"], base["traffic"])
 
     def test_receiver_deadline_is_shared_across_reads(self):
         stream = MagicMock()
@@ -212,6 +318,15 @@ class StreamTest(unittest.TestCase):
                 meter.verify_streams(sent, [dict(port=50101, bytes=32767, start_ns=1, end_ns=2)], 1)
             self.assertEqual(stream.send.call_count, 2)
 
+    def test_listener_reports_exit_and_timeout_separately(self):
+        command = [sys.executable, "-c", "import sys; sys.exit('bind failed')"]
+        with patch.object(meter, "ns_cmd", return_value=command):
+            with self.assertRaisesRegex(RuntimeError, "exit 1.*bind failed"):
+                PAIR.measure("upload", 29102, 1)
+            with patch.object(meter.select, "select", return_value=([], [], [])):
+                with self.assertRaisesRegex(TimeoutError, "5 seconds"):
+                    PAIR.measure("upload", 29102, 1)
+
     def test_deadline_reaps_listener(self):
         children = []
         popen = subprocess.Popen
@@ -232,13 +347,31 @@ class StreamTest(unittest.TestCase):
     def test_failed_client_never_qualifies_the_rate_target(self):
         trial = MagicMock()
         trial.measure.side_effect = [{"mbps": 90}, RuntimeError("failed")]
-        with patch.object(meter.Pair, "ping", return_value=8), patch.object(limited.time, "sleep"):
-            row = limited.measure_cell(trial, Path("."), [], [], name="x", topology="hub", layer="tun",
-                                       carrier="quic", engine="legacy", fec="off", duration_secs=1,
-                                       dl_mbit=100, ul_mbit=10)
+        with patch.object(meter.Pair, "network") as network, patch.object(limited.time, "sleep"), \
+                patch.object(limited.setup, "hub_commands", return_value=([], [])), \
+                patch.object(meter.Pair, "ping", return_value=8):
+            network.return_value.__enter__.return_value = trial
+            row = limited.run_cell(name="x", kind="hub", layer="tun", carrier="quic", engine="legacy",
+                                   fec="off", duration_secs=1, dl_mbit=100, ul_mbit=10,
+                                   loss_pct=10, one_way_delay_ms=35)
         self.assertEqual(row["dl_mbps"], 90)
         self.assertFalse(row["ok"])
-        self.assertEqual(row["error"], "failed")
+        self.assertIn("RuntimeError: failed", row["error"])
+
+    def test_asymmetric_setup_timeout_covers_each_case_and_fails_exit(self):
+        with TemporaryDirectory() as d, patch.object(os, "geteuid", return_value=0), \
+                patch.object(Path, "is_file", return_value=True), redirect_stdout(StringIO()), \
+                patch.object(sys, "argv", ["benchmark", "--output", d + "/results.json"]), \
+                patch.object(meter.Pair, "network", side_effect=subprocess.TimeoutExpired(["ip"], 30)):
+            self.assertEqual(limited.main(), 1)
+            doc = json.loads((Path(d) / "results.json").read_text())
+        self.assertEqual(doc["failed"], 17)
+        self.assertEqual(len({row["name"] for row in doc["cells"]}), 17)
+        self.assertTrue(all("timed out" in row["error"] for row in doc["cells"]))
+        for kind in ("hub", "p2p"):
+            carriers = {r["carrier"] for r in doc["cells"] if r["layer"] == "tun" and r["topology"] == kind}
+            self.assertEqual(carriers, set(matrix.setup.OVERHEAD_BYTES))
+        self.assertEqual({r["carrier"] for r in doc["cells"] if r["layer"] == "tap"}, {"quic-like", "quic", "tcp"})
 
     def test_namespace_collision_never_removes_an_existing_name(self):
         for occupied in ("server", "client"):

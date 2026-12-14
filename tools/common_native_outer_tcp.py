@@ -120,7 +120,7 @@ class SequenceTrack:
         }
 
 
-def read_pcap(path, snaplen=DEFAULT_SNAPLEN):
+def read_pcap(path, snaplen=DEFAULT_SNAPLEN, *, minimum_ip_bytes=40):
     """Yield ``(wall_ns, ipv4_packet, wire_length, link_header_bytes)`` from a classic pcap."""
     with path.open("rb") as stream:
         header = stream.read(24)
@@ -132,9 +132,10 @@ def read_pcap(path, snaplen=DEFAULT_SNAPLEN):
         while head := stream.read(16):
             require(len(head) == 16, "truncated pcap record header")
             seconds, fraction, cap, wire = struct.unpack(endian + "IIII", head)
-            frame = stream.read(cap)
-            require(len(frame) == cap and skip + 40 <= cap <= min(snaplen, wire),
+            require(skip + minimum_ip_bytes <= cap <= min(snaplen, wire),
                     "unexpected truncated or oversize outer header record")
+            frame = stream.read(cap)
+            require(len(frame) == cap, "truncated pcap frame")
             if skip:
                 require(frame[12:14] == b"\x08\x00", "non-IPv4 Ethernet frame")
             yield seconds * 1_000_000_000 + fraction * multiplier, frame[skip:], wire, skip

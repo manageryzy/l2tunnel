@@ -13,14 +13,14 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
 
 if __package__:
-    from . import benchmark_stream as stream
+    from . import benchmark_setup as setup, benchmark_stream as stream
 else:
+    import benchmark_setup as setup
     import benchmark_stream as stream
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,16 +38,6 @@ CLI_INNER = "10.242.0.2"
 PAIR = stream.Pair(SRV_NS, CLI_NS, SRV_OUTER, CLI_OUTER, SRV_INNER, CLI_INNER)
 
 
-def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
-    res = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    if check and res.returncode != 0:
-        raise RuntimeError(
-            f"cmd failed ({res.returncode}): {' '.join(args)}\n"
-            f"stderr={res.stderr}\nstdout={res.stdout}"
-        )
-    return res
-
-
 def run_cell(
     *,
     name: str,
@@ -62,70 +52,24 @@ def run_cell(
     netem_seed: int | None = None,
 ) -> dict:
     port = 24600
-    with tempfile.TemporaryDirectory(prefix=f"l2t-hub-bm-{name}-") as directory, PAIR.network(
+    row = {
+        "name": name, "layer": layer, "carrier": carrier, "engine": engine,
+        "fec": fec or "auto", "loss_pct": loss_pct, "rtt_injected_ms": one_way_delay_ms * 2,
+        "device_mtu": device_mtu, "duration_secs": duration_secs, "ok": False,
+    }
+    with setup.record_failure(row, "setup or cleanup"), \
+            tempfile.TemporaryDirectory(prefix=f"l2t-hub-bm-{name}-") as directory, PAIR.network(
         layer=layer, mtu=device_mtu, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms, seed=netem_seed,
     ) as trial:
         tmp = Path(directory)
-        mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
-        init_cmd = [
-            str(CTL), "hub", "init",
-            "--mode", mode,
-            "--output", str(tmp),
-        ]
-        if layer == "tap":
-            init_cmd.extend(["--domain", "1::tun0"])
-        else:
-            init_cmd.extend(["--host-tun", "0:tun0"])
-
-        if carrier in ("quic-like", "media-like", "tls-like", "openvpn-like"):
-            init_cmd.extend(["--udp-bind", f"{SRV_OUTER}:{port}"])
-        elif carrier == "tcp":
-            init_cmd.extend(["--tcp-bind", f"{SRV_OUTER}:{port}"])
-        elif carrier == "quic":
-            init_cmd.extend(["--quic-bind", f"{SRV_OUTER}:{port}"])
-        else:
-            raise ValueError(f"unsupported carrier {carrier}")
-        sh(*init_cmd)
-
-        peer_cmd = [
-            str(CTL), "hub", "add-peer",
-            "--hub-dir", str(tmp),
-            "--name", "bench",
-            "--carrier", carrier,
-            "--remote", f"{SRV_OUTER}:{port}",
-            "--device", "tun0",
-        ]
-        if layer == "tap":
-            peer_cmd.extend(["--domain-id", "1"])
-        else:
-            peer_cmd.extend(["--allowed-ips", f"{CLI_INNER}/32", "--assigned-ipv4", CLI_INNER])
-        sh(*peer_cmd)
-
-        # Tune client & server configs for this cell.
-        srv_cfg_path = tmp / "hub-server.json"
-        srv_cfg = json.loads(srv_cfg_path.read_text())
-        if layer == "tap" and srv_cfg.get("domains"):
-            srv_cfg["domains"][0]["max_frame_bytes"] = max(device_mtu + 18, 1518)
-        srv_cfg_path.write_text(json.dumps(srv_cfg, indent=2))
-
-        cli_cfg_path = tmp / "client-bench.json"
-        cli_cfg = json.loads(cli_cfg_path.read_text())
-        cli_cfg["engine"] = engine
-        if fec is not None:
-            cli_cfg["fec"] = fec
-        cli_cfg["device_mtu"] = device_mtu
-        cli_cfg["path_mtu"] = 1400
-        cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2))
-
-        trial.start(SRV_NS, [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)], tmp / "srv.log")
+        srv_args, cli_args = setup.hub_commands(
+            CTL, DAEMON, PAIR, tmp, carrier=carrier, layer=layer, engine=engine, fec=fec, device_mtu=device_mtu,
+            port=port, tcp_raw_capsule=False, size_tap_frames=True,
+        )
+        trial.start(SRV_NS, srv_args, tmp / "srv.log")
         time.sleep(0.3)
-        trial.start(CLI_NS, [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)], tmp / "cli.log")
-        row = {
-            "name": name, "layer": layer, "carrier": carrier, "engine": engine,
-            "fec": fec or "auto", "loss_pct": loss_pct, "rtt_injected_ms": one_way_delay_ms * 2,
-            "device_mtu": device_mtu, "duration_secs": duration_secs, "ok": False,
-        }
-        try:
+        trial.start(CLI_NS, cli_args, tmp / "cli.log")
+        with setup.record_failure(row, "measurement"):
             row["avg_ping_ms"] = PAIR.ping(wait=12, interval=0.1)
             for direction, meter_port in (("upload", 29001), ("download", 29002)):
                 sample = trial.measure(direction, meter_port, duration_secs)
@@ -134,9 +78,7 @@ def run_cell(
             row["ok"] = row["upload_mbps"] > 0 and row["download_mbps"] > 0
             if not row["ok"]:
                 row["error"] = "zero TCP goodput"
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            row["error"] = str(exc)
-        return row
+    return row
 
 
 def main() -> int:

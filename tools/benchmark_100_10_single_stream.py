@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolated Linux netns single-stream TCP benchmark at 100/10 Mbps, 70 ms RTT, 10% per-direction loss.
 
-Evaluates ALL runnable Hub v2 carriers (L3 TUN + L2 TAP) and P2P Common carriers (L3 TUN)
+Evaluates seven Hub v2 and Common P2P carriers on L3 TUN and three Hub carriers on L2 TAP
 against the target threshold: >= 50% of link speed limits on a SINGLE TCP stream:
   - 100 Mbps downlink (server -> client): >= 50.0 Mbps
   -  10 Mbps uplink   (client -> server): >=  5.0 Mbps
@@ -17,15 +17,14 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
 if __package__:
-    from . import benchmark_stream as stream
+    from . import benchmark_setup as setup, benchmark_stream as stream
 else:
+    import benchmark_setup as setup
     import benchmark_stream as stream
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,391 +44,66 @@ RAW_MARK = 0x12AA0077
 PAIR = stream.Pair(SRV_NS, CLI_NS, SRV_OUTER, CLI_OUTER, SRV_INNER, CLI_INNER)
 
 
-def sh(*args: str, check: bool = True, timeout: float = 30.0) -> subprocess.CompletedProcess:
-    res = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-    if check and res.returncode != 0:
-        raise RuntimeError(
-            f"cmd failed ({res.returncode}): {' '.join(args)}\nstderr={res.stderr}\nstdout={res.stdout}"
-        )
-    return res
-
-
-def gen_tls_certs(sec: Path) -> None:
-    sh(
-        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-        "-nodes", "-keyout", str(sec / "server.key.pem"), "-out", str(sec / "server.crt.pem"),
-        "-days", "1", "-subj", "/CN=l2tunnel.local",
-        "-addext", "subjectAltName=DNS:l2tunnel.local",
-        "-addext", "basicConstraints=critical,CA:FALSE",
-    )
-    sh("openssl", "x509", "-in", str(sec / "server.crt.pem"), "-outform", "DER", "-out", str(sec / "server.crt"))
-    sh("openssl", "pkcs8", "-topk8", "-nocrypt", "-in", str(sec / "server.key.pem"), "-outform", "DER", "-out", str(sec / "server.key"))
-    for p in sec.iterdir():
-        os.chmod(p, 0o600)
-
-
-def measure_cell(trial, tmp: Path, srv_args: list[str], cli_args: list[str], *,
-                 name: str, topology: str, layer: str, carrier: str, engine: str, fec: str,
-                 duration_secs: float, dl_mbit: float, ul_mbit: float) -> dict:
-    trial.start(SRV_NS, srv_args, tmp / "srv.log")
-    time.sleep(0.35)
-    trial.start(CLI_NS, cli_args, tmp / "cli.log")
+def run_cell(
+    *,
+    kind: str,
+    name: str,
+    layer: str,
+    carrier: str,
+    fec: str,
+    duration_secs: float,
+    dl_mbit: float,
+    ul_mbit: float,
+    loss_pct: float,
+    one_way_delay_ms: float,
+    engine: str = "common-swift",
+    netem_seed: int | None = None,
+) -> dict:
     result = {
-        "name": name, "topology": topology, "layer": layer, "carrier": carrier,
+        "name": name, "topology": kind, "layer": layer, "carrier": carrier,
         "engine": engine, "fec": fec, "duration_secs": duration_secs, "avg_ping_ms": None,
         "dl_mbps": 0.0, "ul_mbps": 0.0, "dl_pct": 0.0, "ul_pct": 0.0, "ok": False, "error": "",
     }
-    try:
-        result["avg_ping_ms"] = PAIR.ping(wait=20, interval=0.15)
-        for direction, key, port, rate in (
-            ("download", "dl", 29101, dl_mbit), ("upload", "ul", 29102, ul_mbit),
-        ):
-            if direction == "upload":
-                time.sleep(0.3)
-            sample = trial.measure(direction, port, duration_secs)
-            result[direction] = sample
-            result[key + "_mbps"] = sample["mbps"]
-            result[key + "_pct"] = round(100.0 * sample["mbps"] / rate, 1)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        result["error"] = str(exc)
-        return result
-    dl, ul = result["dl_mbps"], result["ul_mbps"]
-    result["ok"] = dl >= dl_mbit * 0.5 and ul >= ul_mbit * 0.5
-    if not result["ok"]:
-        result["error"] = f"below 50% target (DL={dl:.2f}/{dl_mbit*0.5:.1f}, UL={ul:.2f}/{ul_mbit*0.5:.1f})"
+    rates = (dl_mbit, ul_mbit)
+    with setup.record_failure(result, "setup or cleanup"), \
+            tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as directory, PAIR.network(
+        layer=layer, mtu=1500, loss_pct=loss_pct, one_way_delay_ms=one_way_delay_ms, rates=rates, seed=netem_seed,
+    ) as trial:
+        tmp = Path(directory)
+        if kind == "hub":
+            srv_args, cli_args = setup.hub_commands(
+                CTL, DAEMON, PAIR, tmp, carrier=carrier, layer=layer, engine=engine, fec=fec, device_mtu=1500,
+                port=24700, tcp_raw_capsule=True, raw_mark=RAW_MARK,
+            )
+        elif kind == "p2p":
+            sec = tmp / "sec"
+            setup.common_credentials(CTL, sec)
+            setup.common_plan(CTL, BASE_PLAN, tmp / "plan.json", carrier, 1500, 1480, fec, rates=rates)
+            srv_args, cli_args = setup.common_commands(
+                DAEMON, PAIR, tmp, sec, carrier=carrier, layer=layer, device_mtu=1500, path_mtu=1480,
+                port=24800, tcp_raw_capsule=True,
+            )
+        else:
+            raise ValueError(f"unsupported topology {kind}")
+        trial.start(SRV_NS, srv_args, tmp / "srv.log")
+        time.sleep(0.35)
+        trial.start(CLI_NS, cli_args, tmp / "cli.log")
+        with setup.record_failure(result, "measurement"):
+            result["avg_ping_ms"] = PAIR.ping(wait=20, interval=0.15)
+            for direction, key, port, rate in (
+                ("download", "dl", 29101, dl_mbit), ("upload", "ul", 29102, ul_mbit),
+            ):
+                if direction == "upload":
+                    time.sleep(0.3)
+                sample = trial.measure(direction, port, duration_secs)
+                result[direction] = sample
+                result[key + "_mbps"] = sample["mbps"]
+                result[key + "_pct"] = round(100.0 * sample["mbps"] / rate, 1)
+            dl, ul = result["dl_mbps"], result["ul_mbps"]
+            result["ok"] = dl >= dl_mbit * 0.5 and ul >= ul_mbit * 0.5
+            if not result["ok"]:
+                result["error"] = f"below 50% target (DL={dl:.2f}/{dl_mbit*0.5:.1f}, UL={ul:.2f}/{ul_mbit*0.5:.1f})"
     return result
-
-
-def run_hub_cell(
-    *,
-    name: str,
-    layer: str,
-    carrier: str,
-    engine: str,
-    fec: str,
-    duration_secs: float,
-    dl_mbit: float,
-    ul_mbit: float,
-    loss_pct: float,
-    one_way_delay_ms: float,
-    netem_seed: int | None = None,
-) -> dict:
-    with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
-        tmp = Path(td)
-        with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
-                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit), seed=netem_seed) as trial:
-            port = 24700
-            mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
-            init_cmd = [str(CTL), "hub", "init", "--mode", mode, "--output", str(tmp)]
-            if layer == "tap":
-                init_cmd.extend(["--domain", "1::tun0"])
-            else:
-                init_cmd.extend(["--host-tun", "0:tun0"])
-
-            if carrier in ("quic-like", "media-like", "tls-like", "openvpn-like"):
-                init_cmd.extend(["--udp-bind", f"{SRV_OUTER}:{port}"])
-            elif carrier == "tcp":
-                init_cmd.extend(["--tcp-bind", f"{SRV_OUTER}:{port}"])
-            elif carrier == "quic":
-                init_cmd.extend(["--quic-bind", f"{SRV_OUTER}:{port}"])
-            elif carrier == "raw-packet":
-                init_cmd.extend(["--raw-bind", f"{SRV_OUTER}:{port}"])
-                for ns, local_ip, peer_ip, pflag in (
-                    (CLI_NS, CLI_OUTER, SRV_OUTER, "--dport"),
-                    (SRV_NS, SRV_OUTER, CLI_OUTER, "--sport"),
-                ):
-                    sh(
-                        *stream.ns_cmd(
-                            ns, "iptables", "-I", "OUTPUT", "1",
-                            "-p", "tcp", "-s", local_ip, "-d", peer_ip,
-                            pflag, str(port), "--tcp-flags", "RST", "RST",
-                            "-m", "mark", "!", "--mark", hex(RAW_MARK), "-j", "DROP",
-                        )
-                    )
-            else:
-                raise ValueError(f"unsupported hub carrier {carrier}")
-            sh(*init_cmd)
-
-            peer_cmd = [
-                str(CTL), "hub", "add-peer",
-                "--hub-dir", str(tmp),
-                "--name", "bench",
-                "--carrier", carrier,
-                "--remote", f"{SRV_OUTER}:{port}",
-                "--device", "tun0",
-            ]
-            if layer == "tap":
-                peer_cmd.extend(["--domain-id", "1"])
-            else:
-                peer_cmd.extend(["--allowed-ips", f"{CLI_INNER}/32", "--assigned-ipv4", CLI_INNER])
-            sh(*peer_cmd)
-
-            srv_cfg_path = tmp / "hub-server.json"
-            srv_cfg = json.loads(srv_cfg_path.read_text())
-            if carrier == "raw-packet":
-                srv_cfg["raw_mark"] = RAW_MARK
-            if carrier == "tcp":
-                srv_cfg["tcp_raw_capsule"] = "on"
-            srv_cfg_path.write_text(json.dumps(srv_cfg, indent=2))
-
-            cli_cfg_path = tmp / "client-bench.json"
-            cli_cfg = json.loads(cli_cfg_path.read_text())
-            cli_cfg["engine"] = engine
-            cli_cfg["fec"] = fec
-            cli_cfg["device_mtu"] = 1500
-            cli_cfg["path_mtu"] = 1400
-            if carrier == "raw-packet":
-                cli_cfg["raw_mark"] = RAW_MARK
-            if carrier == "tcp":
-                cli_cfg["tcp_raw_capsule"] = "on"
-            cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2))
-
-            srv_args = [str(DAEMON), "hub-serve", "--config", str(srv_cfg_path)]
-            cli_args = [str(DAEMON), "hub-connect", "--config", str(cli_cfg_path)]
-            return measure_cell(
-                trial, tmp, srv_args, cli_args, name=name, topology="hub", layer=layer,
-                carrier=carrier, engine=engine, fec=fec, duration_secs=duration_secs,
-                dl_mbit=dl_mbit, ul_mbit=ul_mbit,
-            )
-
-
-def build_openvpn_plan(base_plan_path: Path, out_path: Path, path_mtu: int) -> None:
-    doc = json.loads(base_plan_path.read_text())
-    control_arq = dict(doc["runtime"]["control"]["recovery"])
-    control_arq["max_retries"] = max(int(control_arq.get("max_retries", 8)), 24)
-    control_arq["initial_rto_micros"] = 100_000
-    doc["outer_carrier"] = {
-        "version": 1,
-        "backend": "openvpn_wire_common",
-        "max_record_bytes": path_mtu - 29,
-        "control_arq": control_arq,
-        "handshake_timeout_micros": 15_000_000,
-        "lifetime_micros": 600_000_000,
-        "packet_slots": 512,
-        "stream_bytes": 131_072,
-        "poll_interval_micros": 250,
-        "work_limit": 256,
-        "wire_budget": {
-            "interval_micros": 1000,
-            "packets": 512,
-            "ip_bytes": 768_000,
-            "reserved_control_packets": 16,
-            "reserved_control_bytes": 16_384,
-            "maximum_control_packets": 128,
-        },
-    }
-    out_path.write_text(json.dumps(doc, indent=2) + "\n")
-
-
-def run_p2p_cell(
-    *,
-    name: str,
-    layer: str,
-    carrier: str,
-    fec: str,
-    duration_secs: float,
-    dl_mbit: float,
-    ul_mbit: float,
-    loss_pct: float,
-    one_way_delay_ms: float,
-    netem_seed: int | None = None,
-) -> dict:
-    with tempfile.TemporaryDirectory(prefix=f"l2t-bm100-{name}-") as td:
-        tmp = Path(td)
-        sec = tmp / "sec"
-        sec.mkdir(mode=0o700)
-        with PAIR.network(layer=layer, mtu=1500, loss_pct=loss_pct,
-                          one_way_delay_ms=one_way_delay_ms, rates=(dl_mbit, ul_mbit), seed=netem_seed) as trial:
-            # Generate Common credentials.
-            sh(str(CTL), "key", "generate", "--private", str(sec / "member.pk8"), "--public", str(sec / "member.pub"))
-            sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-srv.key"), "--public", str(sec / "noise-srv.pub"))
-            sh(str(CTL), "key", "generate-noise", "--private", str(sec / "noise-cli.key"), "--public", str(sec / "noise-cli.pub"))
-            sh(str(CTL), "key", "generate-secret", "--output", str(sec / "admission.key"))
-            sh(str(CTL), "key", "generate-secret", "--output", str(sec / "cookie.key"))
-            for p in sec.iterdir():
-                os.chmod(p, 0o600)
-            gen_tls_certs(sec)
-
-            path_mtu = 1480
-            overhead_map = {
-                "quic-like": 49, "media-like": 49, "tls-like": 49,
-                "openvpn-like": 50, "raw-packet": 66, "tcp": 91, "quic": 177,
-            }
-            tuned = tmp / "tuned.json"
-            plan_path = tmp / "plan.json"
-            sh(
-                str(CTL), "plan", "tune",
-                "--input", str(BASE_PLAN),
-                "--output", str(tuned),
-                "--device-mtu", "1500",
-                "--path-mtu", str(path_mtu),
-                "--repair", fec,
-                "--overhead-bytes", str(overhead_map[carrier]),
-                "--force",
-            )
-            # Tune Common plan wire rates for 100/10 asymmetric link (forward=client->server 10M, reverse=server->client 100M).
-            pdoc = json.loads(tuned.read_text())
-            for k, rate_bps in (("forward", int(ul_mbit * 1_000_000)), ("reverse", int(dl_mbit * 1_000_000))):
-                if k in pdoc.get("traffic", {}):
-                    pdoc["traffic"][k]["rate_bytes_per_second"] = max(rate_bps // 8, 125_000)
-            tuned.write_text(json.dumps(pdoc, indent=2) + "\n")
-            if carrier == "openvpn-like":
-                build_openvpn_plan(tuned, plan_path, path_mtu)
-            else:
-                shutil.copyfile(tuned, plan_path)
-
-            port = 24800
-            srv_sock = tmp / "srv.sock"
-            cli_sock = tmp / "cli.sock"
-            common_args = [
-                "--record-profile", "common",
-                "--common-transaction-plan", str(plan_path),
-                "--duplex", "full",
-                "--compression", "off",
-                "--layer", layer,
-                "--max-packet", "1500",
-                "--max-path-mtu", str(path_mtu),
-                "--noise-profile", "ik",
-                "--session-admission-key-file", str(sec / "admission.key"),
-            ]
-            srv_args = [
-                str(DAEMON), "serve", *common_args,
-                "--carrier", carrier,
-                "--device", "tun0",
-                "--control-socket", str(srv_sock),
-                "--noise-private-key-file", str(sec / "noise-srv.key"),
-                "--noise-peer-key-file", str(sec / "noise-cli.pub"),
-                "--session-cookie-key-file", str(sec / "cookie.key"),
-                "--allow-key", str(sec / "member.pub"),
-            ]
-            cli_args = [
-                str(DAEMON), "connect", *common_args,
-                "--carrier", carrier,
-                "--device", "tun0",
-                "--control-socket", str(cli_sock),
-                "--noise-private-key-file", str(sec / "noise-cli.key"),
-                "--noise-peer-key-file", str(sec / "noise-srv.pub"),
-                "--identity", str(sec / "member.pk8"),
-            ]
-
-            if carrier in ("quic-like", "media-like", "tls-like"):
-                srv_args += ["--udp-bind", f"{SRV_OUTER}:{port}", "--udp-peer", f"{CLI_OUTER}:{port}"]
-                cli_args += ["--udp-bind", f"{CLI_OUTER}:{port}", "--udp-peer", f"{SRV_OUTER}:{port}"]
-            elif carrier == "openvpn-like":
-                srv_args += [
-                    "--udp-cover", "quic-like",
-                    "--udp-bind", f"{SRV_OUTER}:{port}", "--udp-peer", f"{CLI_OUTER}:{port}",
-                    "--cert", str(sec / "server.crt"), "--key", str(sec / "server.key"),
-                ]
-                cli_args += [
-                    "--udp-cover", "quic-like",
-                    "--udp-bind", f"{CLI_OUTER}:{port}", "--udp-peer", f"{SRV_OUTER}:{port}",
-                    "--ca", str(sec / "server.crt"), "--server-name", "l2tunnel.local",
-                ]
-            elif carrier in ("tcp", "quic"):
-                mpol = tmp / "maintained.json"
-                if carrier == "tcp":
-                    mpol.write_text(json.dumps({
-                        "version": 1,
-                        "first": {"client": f"{CLI_OUTER}:{port + 1}", "server": f"{SRV_OUTER}:{port}"},
-                        "second": None,
-                        "geometry": {
-                            "path_mtu": path_mtu,
-                            "max_record_bytes": path_mtu - 70,
-                            "max_bootstrap_bytes": path_mtu - 70,
-                            "charged_overhead_bytes": 70,
-                            "bootstrap_overhead_bytes": 70,
-                            "framing_bytes": 5,
-                        },
-                        "transport": {"kind": "tls", "record_timeout_micros": 5_000_000},
-                    }))
-                    srv_args += ["--tcp-raw-capsule", "on"]
-                    cli_args += ["--tcp-raw-capsule", "on"]
-                    cover_arg = "tls-like"
-                else:
-                    mpol.write_text(json.dumps({
-                        "version": 1,
-                        "first": {"client": f"{CLI_OUTER}:{port + 1}", "server": f"{SRV_OUTER}:{port}"},
-                        "second": None,
-                        "geometry": {
-                            "path_mtu": path_mtu,
-                            "max_record_bytes": path_mtu - 156,
-                            "max_bootstrap_bytes": path_mtu - 204,
-                            "charged_overhead_bytes": 156,
-                            "bootstrap_overhead_bytes": 204,
-                            "framing_bytes": 0,
-                        },
-                        "transport": {
-                            "kind": "quic",
-                            "application_id": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-                            "queued_datagrams": 128,
-                            "control_window_bytes": 131072,
-                            "idle_timeout_micros": 30_000_000,
-                            "io_timeout_micros": 5_000_000,
-                        },
-                    }))
-                    cover_arg = "quic-like"
-                srv_args += [
-                    "--udp-cover", cover_arg, "--maintained-policy", str(mpol),
-                    "--listen", f"{SRV_OUTER}:{port}",
-                    "--cert", str(sec / "server.crt"), "--key", str(sec / "server.key"),
-                ]
-                cli_args += [
-                    "--udp-cover", cover_arg, "--maintained-policy", str(mpol),
-                    "--remote", f"{SRV_OUTER}:{port}",
-                    "--ca", str(sec / "server.crt"), "--server-name", "l2tunnel.local",
-                ]
-                if carrier == "tcp":
-                    cli_args += ["--sni", "cdn.example.net"]
-            elif carrier == "raw-packet":
-                for ns, lip, lport, pip, pport in (
-                    (SRV_NS, SRV_OUTER, port, CLI_OUTER, port + 1),
-                    (CLI_NS, CLI_OUTER, port + 1, SRV_OUTER, port),
-                ):
-                    sh(
-                        *stream.ns_cmd(
-                            ns, "iptables", "-I", "OUTPUT", "1",
-                            "-p", "tcp", "-s", lip, "--sport", str(lport),
-                            "-d", pip, "--dport", str(pport),
-                            "--tcp-flags", "RST", "RST",
-                            "-m", "mark", "!", "--mark", hex(77), "-j", "DROP",
-                        )
-                    )
-                pkt_cfg = {
-                    "mtu": path_mtu, "protection": "aead", "queue_packets": 64,
-                    "horizon_bytes": 1_048_576, "minimum_transfer_bytes": 65536,
-                    "bytes_per_second": 125_000_000, "packets_per_second": 200_000,
-                    "burst_bytes": 1_048_576, "burst_packets": 1024,
-                    "max_key_packets": 268_435_456, "max_key_bytes": 1_099_511_627_776,
-                }
-                rpol_srv = tmp / "raw_srv.json"
-                rpol_cli = tmp / "raw_cli.json"
-                rpol_srv.write_text(json.dumps({
-                    "version": 1, "profile": "raw-common-carrier-v1",
-                    "forward": {"local": f"{SRV_OUTER}:{port}", "peer": f"{CLI_OUTER}:{port + 1}"},
-                    "reverse": None, "packet": pkt_cfg,
-                }))
-                rpol_cli.write_text(json.dumps({
-                    "version": 1, "profile": "raw-common-carrier-v1",
-                    "forward": {"local": f"{CLI_OUTER}:{port + 1}", "peer": f"{SRV_OUTER}:{port}"},
-                    "reverse": None, "packet": pkt_cfg,
-                }))
-                srv_args += [
-                    "--udp-cover", "tls-like", "--raw-mark", "77", "--raw-policy", str(rpol_srv),
-                    "--listen", f"{SRV_OUTER}:{port}",
-                    "--cert", str(sec / "server.crt"), "--key", str(sec / "server.key"),
-                ]
-                cli_args += [
-                    "--udp-cover", "tls-like", "--raw-mark", "77", "--raw-policy", str(rpol_cli),
-                    "--remote", f"{SRV_OUTER}:{port}",
-                    "--ca", str(sec / "server.crt"), "--server-name", "l2tunnel.local",
-                ]
-
-            return measure_cell(
-                trial, tmp, srv_args, cli_args, name=name, topology="p2p", layer=layer,
-                carrier=carrier, engine="common-swift", fec=fec, duration_secs=duration_secs,
-                dl_mbit=dl_mbit, ul_mbit=ul_mbit,
-            )
 
 
 def main() -> int:
@@ -462,27 +136,15 @@ def main() -> int:
         print("Run with sudo for isolated netns creation.", file=sys.stderr)
         return 2
 
+    tun = ("quic-like", "media-like", "tls-like", "openvpn-like", "raw-packet", "quic", "tcp")
+    tap = ("quic-like", "quic", "tcp")
     cells = [
-        # Hub v2 L3 TUN (all 7 carriers)
-        dict(kind="hub", name="hub-l3-quic-like", layer="tun", carrier="quic-like", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-media-like", layer="tun", carrier="media-like", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-tls-like", layer="tun", carrier="tls-like", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-openvpn-like", layer="tun", carrier="openvpn-like", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-raw-packet", layer="tun", carrier="raw-packet", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-quic", layer="tun", carrier="quic", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l3-tcp", layer="tun", carrier="tcp", engine="swift-fec", fec="1/4"),
-        # Hub v2 L2 TAP
-        dict(kind="hub", name="hub-l2-quic-like", layer="tap", carrier="quic-like", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l2-quic", layer="tap", carrier="quic", engine="swift-fec", fec="1/4"),
-        dict(kind="hub", name="hub-l2-tcp", layer="tap", carrier="tcp", engine="swift-fec", fec="1/4"),
-        # P2P Common L3 TUN (all 7 carriers)
-        dict(kind="p2p", name="p2p-l3-quic-like", layer="tun", carrier="quic-like", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-media-like", layer="tun", carrier="media-like", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-tls-like", layer="tun", carrier="tls-like", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-openvpn-like", layer="tun", carrier="openvpn-like", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-raw-packet", layer="tun", carrier="raw-packet", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-quic", layer="tun", carrier="quic", fec="1/4"),
-        dict(kind="p2p", name="p2p-l3-tcp", layer="tun", carrier="tcp", fec="1/4"),
+        dict(kind=kind, name=f"{kind}-{level}-{carrier}", layer=layer, carrier=carrier,
+             engine="swift-fec" if kind == "hub" else "common-swift", fec="1/4")
+        for kind, level, layer, carriers in (
+            ("hub", "l3", "tun", tun), ("hub", "l2", "tap", tap), ("p2p", "l3", "tun", tun),
+        )
+        for carrier in carriers
     ]
     if args.filter:
         cells = [c for c in cells if args.filter in c["name"]]
@@ -498,16 +160,8 @@ def main() -> int:
 
     results = []
     for spec in cells:
-        kind = spec["kind"]
-        kw = {k: v for k, v in spec.items() if k != "kind"}
-        kw.update(
-            duration_secs=args.duration,
-            dl_mbit=args.dl_mbit,
-            ul_mbit=args.ul_mbit,
-            loss_pct=args.loss_pct,
-            one_way_delay_ms=args.delay_ms, netem_seed=args.netem_seed,
-        )
-        res = run_hub_cell(**kw) if kind == "hub" else run_p2p_cell(**kw)
+        res = run_cell(**spec, duration_secs=args.duration, dl_mbit=args.dl_mbit, ul_mbit=args.ul_mbit,
+                       loss_pct=args.loss_pct, one_way_delay_ms=args.delay_ms, netem_seed=args.netem_seed)
         results.append(res)
         rtt_s = f"{res['avg_ping_ms']:.1f}" if res.get("avg_ping_ms") is not None else "-"
         status = "PASS" if res["ok"] else f"FAIL ({res.get('error', '')[:45]})"
