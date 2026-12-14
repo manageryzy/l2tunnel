@@ -33,16 +33,31 @@ pub enum Carrier {
     /// Common records on actual maintained QUIC DATAGRAM lanes.
     CommonQuic,
 }
-/// Explicit UDP appearance, or its absence on retained TCP/TLS lanes.
+/// Inner Common appearance, independent of the retained outer carrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UdpCover {
-    /// No UDP carrier is selected.
+    /// This composition has no Common inner cover.
     NotApplicable,
-    /// Selected QUIC-like framing on the original Common UDP socket.
+    /// Selected QUIC-like inner framing.
     QuicLike,
-    /// Selected media-like framing on the original Common UDP socket.
+    /// Selected media-like inner framing.
     MediaLike,
+    /// Selected TLS-like inner framing.
+    TlsLike,
+    /// Selected STUN-like inner framing.
+    StunLike,
+}
+impl From<crate::local::ProxyCommonCover> for UdpCover {
+    fn from(value: crate::local::ProxyCommonCover) -> Self {
+        use crate::local::ProxyCommonCover;
+        match value {
+            ProxyCommonCover::QuicLike => Self::QuicLike,
+            ProxyCommonCover::MediaLike => Self::MediaLike,
+            ProxyCommonCover::TlsLike => Self::TlsLike,
+            ProxyCommonCover::StunLike => Self::StunLike,
+        }
+    }
 }
 /// Capabilities of the selected explicit measured composition, not native evidence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -236,12 +251,8 @@ impl LocalSnapshot {
         maintained: Option<l2tunnel_runtime::secure_udp::maintained::Request>,
         maintained_installed: bool,
     ) -> Self {
-        let cover = |value| match value {
-            l2tunnel_cover::Appearance::QuicLike => UdpCover::QuicLike,
-            l2tunnel_cover::Appearance::MediaLike => UdpCover::MediaLike,
-            l2tunnel_cover::Appearance::TlsLike | l2tunnel_cover::Appearance::StunLike => {
-                UdpCover::NotApplicable
-            }
+        let cover = |value: l2tunnel_cover::Appearance| {
+            UdpCover::from(crate::local::ProxyCommonCover::from(value))
         };
         let mut value = Self::observed(lanes, snapshot);
         let carrier = maintained.map_or(Carrier::CommonUdp, |request| match request.kind {

@@ -3587,3 +3587,117 @@ workspace changes. The previous binaries were `387a91370225` and
 Local inputs, diffs, binaries, trial logs, checksums and validation
 scripts are under `work/common-hub-migration-20261214/common-proxy/`.
 Performance qualification remains open. No release was cut.
+
+#### Common proxy cover status, 2026-12-14
+
+**FIX-07, phase 4.** The [API 1 conversion](../crates/l2tunnel-client-core/src/local/schema/proxy_common.rs)
+now covers every inner appearance. The [service](../crates/l2tunnel-client-core/src/service/proxy_backend.rs)
+preserves the whole Common observation even if the two cover selections
+differ. The [measured projection](../crates/l2tunnel-client-core/src/proxy_measured/status.rs)
+and [CLI](../crates/l2tunnel-client-core/src/secure_udp/common_proxy_cli.rs)
+share one conversion. Existing strings retain their spelling. TLS-like and
+STUN-like extend the strict status enums. Older readers can reject these
+values. The service still requires a runtime observation before reporting
+an effective cover. Session negotiation, packet formats and deadlines
+are unchanged.
+
+**Regression tests.** Both [new tests](../crates/l2tunnel-client-core/src/secure_udp/common_proxy_cli_tests.rs)
+failed before the change. They check pending selections, all 16 requested
+and effective pairs, strict decoding, round trips and the measured sample
+requirement. The client-core filter `proxy_common proxy_measured::status`
+passed 24/24 locally and on an archive of `ec7e1f2` plus only this source
+change. All-feature client-core checks passed there for Windows GNU x64
+and Android arm64. These were compile checks.
+
+**Isolated Linux proxy trials.** Each pair used its own loopback namespace,
+two pre-provisioned TUN links, temporary credentials and retained TLS.
+The eight combinations covered fixed and measured TLS-like in both
+duplexes, both STUN-like profiles in full duplex, fixed QUIC-like and
+measured media-like in full duplex. On both test leases all 32 new peer
+processes published the expected requested and effective selections
+through API 1 and CLI readiness and terminal events. Two prior-build
+TLS-like pairs still omitted Common status. Each pair accepted one
+drain. There were no user TCP flows.
+
+The [original fixture](#common-proxy-setup-and-observation-2026-12-14)
+gave the entire session 120 seconds. [Retirement](modules/proxy-native.md#common-migration)
+takes its own 120 seconds beginning at drain. With the original lease,
+8/8 new pairs reported failure and exited 1. Changing only
+`runtime.lifetime.lease_micros` to `300000000` let all eight pairs
+and both prior-build controls report closed and exit 0. This accounts
+for the earlier idle failure. The transfer
+runs below used the longer lease.
+
+**Linux TCP transfers.** A separate smoke test connected the two
+endpoints through a private veth pair with independent network namespaces,
+TLS-like inner covers and a 300-second lease. The first attempt reused
+the loopback policy and stopped at tuple validation. Binding the policy
+to the veth endpoints enabled fixed and measured, full and paired-half
+duplex. Each combination ran four times. The first two runs used a
+1,600-byte TUN MTU. Native frames in the second run exceeded the historical
+1,500-byte capture limit. The third run used MTU 1500. Both fixed
+cases passed the capture audit. IPv6 multicast listener reports on
+veth startup prevented complete parsing in the two measured cases.
+The fourth run configured the private underlay as IPv4-only before
+link startup and retained dual-stack TUN operation.
+
+All sixteen pairs completed the [native probes](../tools/proxy_native_smoke.py)
+for IPv4 and IPv6 on the proxy-owned port, a port outside the policy and
+a reverse connection. Each client sent 65,537 bytes and received 32,771.
+Both endpoints checked SHA-256 and EOF. Both daemons in each pair
+reported closed with two clean split flows, zero stopped flows, no queued
+bytes or records and matching cross-peer counts. The Common proxy report
+counted zero legacy TLS lanes. Outer carrier installation was checked
+separately. The three captured series also passed twelve ICMP exchanges
+per pair before TCP.
+
+In the final four pairs the same capture parser checked 16 TUN and
+veth captures with zero kernel drops. A local copy of the audit
+required the exact configured Common address and port tuples in place
+of the old frame lab's fixed port. It found independent split handshakes,
+byte-identical bypass SYNs, FIN in both directions, no resets, one or
+two expected outer lanes and no direct native addresses on the veth
+links. Maximum IP sizes were 1,500 bytes inside and 1,314 outside.
+These were local Linux trials with a direct veth pair. The repository's
+frame-only harnesses, router and journal integration, independent
+audit and sustained pressure qualification still need migration.
+
+**Checks and labs.** The first `python3 tools/check.py` stopped after the
+workspace Rust suite. Measured UDP pressure timed out with "Common final
+ARQ debt at original cap". Ten alternating trials per revision passed
+with the original deadlines. The failure condition encompasses several
+retirement checks. Its cause remains open. A second run
+passed Rust and failed the two-flow Python loopback test because both
+probes rejected the shared measurement clock. Ten independent reruns
+of the one/two/four-flow test passed. The full third run passed 3,308
+Rust tests (six ignored), 693 Python unit tests (five skipped) and 1,895
+simulator tests plus two subtests. The UDP echo self-test emitted
+unclosed socket resource warnings.
+
+`cargo build --release --offline --locked -p l2tunneld -p l2tunnelctl`
+produced `bbca11bf584f` and `bc110baf78f8`. These local builds include
+the seven pre-existing runtime and Swift edits, verified unchanged.
+The isolated Linux labs left no namespaces behind.
+
+* `tools/opengfw_lab.py --run-matrix` covered 288 distinct cells across
+  `work/lmc14[0-5]`. All verdicts matched both prior matrices, with 229
+  survived, 59 blocked and no cell errors. All 120 Hub samples included
+  queue telemetry and recorded zero full-queue drops.
+* `tools/benchmark_protocol_matrix.py` passed 13/13 and
+  `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248` passed
+  16/16. The median per-case changes were −3.7% for Common four-stream
+  and −8.3% for Common TCP, −5.9% for Hub download and −6.7% for Hub
+  upload. Two alternating repeats per build had overlapping rate ranges
+  on Common QUIC-like ARQ, OpenVPN-like ARQ and MTU 1500 over 1280,
+  Hub QUIC-like at 70 ms and 10% loss, and Hub legacy TAP QUIC at 10% loss.
+* `tools/benchmark_100_10_single_stream.py --duration 6 --netem-seed 31248`
+  passed 16/17. Common OpenVPN-like download missed the 50 Mbit/s target
+  at 40.75 Mbit/s. The first alternating repeats reached 62.49 and 66.46
+  on this build and 70.50 and 71.54 on the prior build. Reversing the
+  order gave 65.24 and 65.89 here versus 67.14 and 60.42 previously.
+  All repeats passed. This non-proxy profile still has variable results
+  and the first failure remains in the record.
+
+Local scripts, non-secret fixtures, logs, comparison receipts, hashes
+and patches are under `work/common-hub-migration-20261214/proxy-cover/`.
+No production timeout was relaxed. No release was cut.

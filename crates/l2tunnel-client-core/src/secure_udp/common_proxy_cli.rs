@@ -279,10 +279,7 @@ pub(crate) fn event(
                     .measured
                     .as_ref()
                     .ok_or_else(|| input("actual measured Common observation absent"))?;
-                let expected = match common.requested_cover {
-                    crate::local::ProxyCommonCover::QuicLike => UdpCover::QuicLike,
-                    crate::local::ProxyCommonCover::MediaLike => UdpCover::MediaLike,
-                };
+                let expected = UdpCover::from(common.requested_cover);
                 let expected_carrier = common.maintained_carrier.as_ref().map_or(
                     MeasuredCarrier::CommonUdp,
                     |value| {

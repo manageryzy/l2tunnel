@@ -128,16 +128,6 @@ impl ProxyFrame {
     #[cfg(unix)]
     pub fn common_status(&self) -> Option<local::ProxyCommonStatus> {
         let frame = self.common?;
-        let cover = |appearance| match appearance {
-            l2tunnel_cover::Appearance::QuicLike => Some(local::ProxyCommonCover::QuicLike),
-            l2tunnel_cover::Appearance::MediaLike => Some(local::ProxyCommonCover::MediaLike),
-            l2tunnel_cover::Appearance::TlsLike | l2tunnel_cover::Appearance::StunLike => None,
-        };
-        let requested_cover = cover(frame.requested_cover)?;
-        let effective_cover = match frame.effective_cover {
-            Some(value) => Some(cover(value)?),
-            None => None,
-        };
         Some(local::ProxyCommonStatus {
             requested_proxy_digest: self.requested_digest.0,
             effective_proxy_digest: self.effective_digest.0,
@@ -145,8 +135,8 @@ impl ProxyFrame {
             effective_configuration: frame.effective_configuration.0,
             requested_carrier: frame.requested_carrier,
             effective_carrier: frame.effective_carrier,
-            requested_cover,
-            effective_cover,
+            requested_cover: frame.requested_cover.into(),
+            effective_cover: frame.effective_cover.map(Into::into),
             compact_wire: frame.compact_wire,
             maintained_carrier: frame.maintained_request.and_then(|request| {
                 crate::secure_udp::common_status::MaintainedCarrier::from_observation(

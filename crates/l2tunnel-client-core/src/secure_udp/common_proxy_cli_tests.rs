@@ -302,3 +302,66 @@ fn proxy_common_projection_preserves_actual_distinctions_and_legacy_omission_byt
 
 #[path = "common_proxy_measured_cli_tests.rs"]
 mod measured;
+
+#[test]
+fn proxy_common_cover_status_preserves_pending_and_distinct_observations() -> io::Result<()> {
+    use l2tunnel_cover::Appearance;
+    let cases = [
+        (Appearance::QuicLike, "quic-like"),
+        (Appearance::MediaLike, "media-like"),
+        (Appearance::TlsLike, "tls-like"),
+        (Appearance::StunLike, "stun-like"),
+    ];
+    for (requested, name) in cases {
+        let mut frame = frame()?;
+        let Some(common) = frame.common.as_mut() else {
+            return Err(input("missing fixture"));
+        };
+        common.requested_cover = requested;
+        let pending = json!(frame.status());
+        assert_eq!(pending["common"]["requested_cover"], name);
+        assert!(pending["common"]["effective_cover"].is_null());
+        for (actual, expected) in cases {
+            let Some(common) = frame.common.as_mut() else {
+                return Err(input("missing fixture"));
+            };
+            common.effective_cover = Some(actual);
+            let status = frame.status();
+            let mut wire = json!(status);
+            assert_eq!(wire["common"]["requested_cover"], name);
+            assert_eq!(wire["common"]["effective_cover"], expected);
+            assert_eq!(
+                serde_json::from_value::<crate::local::ProxySnapshot>(wire.clone())?,
+                status
+            );
+            wire["common"]["effective_cover"] = json!("unknown");
+            assert!(serde_json::from_value::<crate::local::ProxySnapshot>(wire).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn proxy_common_measured_cover_requires_a_driver_sample() {
+    use crate::proxy_measured::LocalSnapshot;
+    use l2tunnel_cover::Appearance;
+    for (appearance, name) in [
+        (Appearance::QuicLike, "quic_like"),
+        (Appearance::MediaLike, "media_like"),
+        (Appearance::TlsLike, "tls_like"),
+        (Appearance::StunLike, "stun_like"),
+    ] {
+        let pending = LocalSnapshot::observed_common(
+            l2tunnel_core::Duplex::Full,
+            None,
+            appearance,
+            Some(appearance),
+            None,
+            false,
+        );
+        assert_eq!(json!(pending.capabilities.requested_udp_cover), name);
+        assert!(pending.capabilities.effective_udp_cover.is_none());
+        assert!(pending.capabilities.effective_carrier.is_none());
+    }
+}

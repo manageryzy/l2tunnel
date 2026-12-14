@@ -9,8 +9,10 @@ Use a matching historical binary and build receipt to reproduce those runs.
 
 Current Common proxy coverage includes [service tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
 and [retained TLS and QUIC tests](../../crates/l2tunnel-client-core/src/service/tests/proxy_common_maintained.rs).
-Native TUN qualification of these CLI paths remains open. Migrate the labs
-in the following order.
+[Local Linux trials](../common-hub-migration-evidence.md#common-proxy-cover-status-2026-12-14)
+verified IPv4 and IPv6 TCP transfers, both FINs and retained closure
+over a private veth pair. The original frame harnesses still need
+Common support and independent qualification. Migrate them in this order.
 
 1. Build one immutable descriptor matching the connection duplex.
    Both directions require split TCP ownership on TUN. The [record
@@ -28,10 +30,21 @@ in the following order.
    Keep fixed and measured proxy policies distinct. Select retained close
    for retirement checks. The [measured selector](../../crates/l2tunnel-client-core/src/secure_udp/common_proxy_cli.rs)
    requires `--proxy-close retained`.
+   Budget `runtime.lifetime.lease_micros` for startup, traffic and the
+   entire retained shutdown interval. The [default shutdown interval](../../crates/l2tunnel-runtime/src/proxy/config.rs)
+   is 120 seconds. The [actor](../../crates/l2tunnel-runtime/src/proxy/actor.rs)
+   starts that clock at drain. The [driver](../../crates/l2tunnel-runtime/src/secure_udp/transport/common/proxy_records.rs)
+   checks the retirement deadline against the original session lease.
+   A 120-second lease cannot cover both startup and a 120-second drain.
 3. Check both roles and both duplex modes against the built CLI before
    provisioning a lab. Verify the offline plan digest separately from the
    authenticated configuration and require actual carrier installation
-   on both peers. Retain the current namespace journal and cleanup checks.
+   on both peers. In API 1, compare `proxy.common.requested_cover` and
+   `effective_cover` using `quic-like`, `media-like`, `tls-like` or
+   `stun-like`. The measured capabilities use underscores for the same
+   selections. Check the outer carrier separately. Older strict clients
+   may reject the two newly reported TLS-like and STUN-like values.
+   Retain the current namespace journal and cleanup checks.
 4. Repeat the clean fixed and measured transfers, native FIN and peer
    closure checks. Record new receipts against the exact binary. Evaluate
    measured pressure separately and preserve the historical receipts.

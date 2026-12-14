@@ -5,12 +5,29 @@ use std::net::SocketAddr;
 /// Exact selected inner appearance; no dissector/interoperability claim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ProxyCommonCover {
-    /// Requested QUIC-shaped inner appearance.
+    /// QUIC-shaped inner appearance.
     #[serde(rename = "quic-like")]
     QuicLike,
-    /// Requested RTP/media-shaped inner appearance.
+    /// RTP/media-shaped inner appearance.
     #[serde(rename = "media-like")]
     MediaLike,
+    /// TLS-shaped inner appearance.
+    #[serde(rename = "tls-like")]
+    TlsLike,
+    /// STUN-shaped inner appearance.
+    #[serde(rename = "stun-like")]
+    StunLike,
+}
+impl From<l2tunnel_cover::Appearance> for ProxyCommonCover {
+    fn from(value: l2tunnel_cover::Appearance) -> Self {
+        use l2tunnel_cover::Appearance;
+        match value {
+            Appearance::QuicLike => Self::QuicLike,
+            Appearance::MediaLike => Self::MediaLike,
+            Appearance::TlsLike => Self::TlsLike,
+            Appearance::StunLike => Self::StunLike,
+        }
+    }
 }
 /// Actual typed Proxy backend facts, never a native-Common API4 authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
