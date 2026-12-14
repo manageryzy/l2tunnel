@@ -108,3 +108,54 @@ fn busy_device_can_use_idle_shares() -> io::Result<()> {
     assert_eq!(reads.load(Ordering::Relaxed), 513);
     Ok(())
 }
+
+#[test]
+fn isolated_device_writes_count_only_accepted_packets() -> io::Result<()> {
+    for mode in [HubFabricMode::L2PerPeerTap, HubFabricMode::L3PerPeerTun] {
+        let mut fabric = HubFabric::new(mode)?;
+        let layer = mode.packet_layer();
+        let (full, queue) = virtual_port_pair(layer, 16)?;
+        let (closed, released) = virtual_port_pair(layer, 16)?;
+        drop(released);
+        fabric.attach_per_peer_device(HubPeerId(1), Box::new(full))?;
+        fabric.attach_per_peer_device(HubPeerId(2), Box::new(closed))?;
+        for tag in 0..17 {
+            fabric.handle_client_packet(HubPeerId(1), &[tag; 64]);
+        }
+        fabric.handle_client_packet(HubPeerId(2), &[22; 64]);
+        fabric.handle_client_packet(HubPeerId(3), &[23; 64]);
+        assert_eq!(queue.stats().dropped_ingress_full, 1);
+        assert_eq!(
+            fabric.stats_snapshot().host_device,
+            HostDeviceStats {
+                attached: 2,
+                written_packets: 16,
+                backpressure_drops: 1,
+                write_errors: 1,
+                unattached_drops: 1,
+                ..Default::default()
+            }
+        );
+        // A failed source ends its turn. An idle source contributes no error.
+        assert_eq!(fabric.poll_host_uplinks(2), 0);
+        assert_eq!(fabric.stats_snapshot().host_device.read_errors, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn tap_delivery_counts_each_replica_and_saturates() -> io::Result<()> {
+    let mut fabric = HubFabric::new(HubFabricMode::L2Switch)?;
+    let domain = DomainId(4);
+    let (tap, _) = source(PacketLayer::Ethernet, 4);
+    fabric.host_taps.insert(domain, tap);
+    fabric.host_device.written_packets = u64::MAX - 1;
+    for _ in 0..2 {
+        fabric.emit_l2_delivery(SwitchPort::HostTap(domain), None, vec![1; 60]);
+    }
+    assert_eq!(
+        fabric.stats_snapshot().host_device.written_packets,
+        u64::MAX
+    );
+    Ok(())
+}

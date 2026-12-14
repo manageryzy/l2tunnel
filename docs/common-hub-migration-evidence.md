@@ -2264,3 +2264,39 @@ result is available. Local logs under `work/common-hub-migration-20261213/`
 include `isolated22a.log`, `stack22.log`, `quic22.log`, `debug22.log`,
 `isolated22b.log`, `check-swift22.log`, `check-swift22b.log`,
 `release-swift22.log` and `labs-swift22.log`.
+
+#### Hub host device accounting, 2026-12-14
+
+Phases 1, 4 and 5, FIX-07 and MCSR-11. The [Hub fabric](../crates/l2tunnel-runtime/src/hub/fabric.rs)
+previously ignored four native write results. Shared and per-peer TAP/TUN
+paths now count device acceptance separately from routing, virtual-port
+admission and session drops. Each delivery still has one nonblocking attempt.
+Idle reads are distinct from failed reads. VXLAN sockets remain separate.
+[Standalone status](../crates/l2tunnel-client-core/src/hub_config/diagnostics.rs)
+and [local listener meters](modules/meter-csr.md#hub-measurements) expose the
+outcomes. The peer protocol and the v5 response schema are unchanged.
+
+The [two-peer UDP test](../crates/l2tunnel-runtime/src/hub/tests/pressure.rs)
+used a mock shared TUN. In each of Aligned, Packed, Swift ARQ and Swift FEC,
+72 host reads yielded four packets for the saturated client, 60 port drops
+and eight packets for its neighbor. In the other direction the router
+selected two packets for the host. The TUN returned WouldBlock on one and
+accepted the other. Both peers answered meter queries. Twenty consecutive
+runs passed. Dedicated TAP/TUN tests distinguish full, closed and missing
+devices. This covers bounded software behavior. Native slow-peer performance
+and physical delivery remain open.
+
+Linux checks under `work/common-hub-migration-20261214/` include
+`pressure1.log`, `repeat-device.log` and `check-device.log`. Offline Windows
+GNU GUI and Android ARM64 compiler checks passed. `python3 tools/check.py`
+passed formatting, Clippy, 3,294 Rust tests (six ignored), 653 Python
+tests (five skipped) and 1,895 simulator tests plus two subtests. The
+Rust suite ran serially at opt-level 1 with debug assertions and overflow
+checks, including the seven existing local patches.
+
+`cargo build --offline --locked --release -j 6 -p l2tunneld -p l2tunnelctl`
+passed and both hashes verified. The isolated OpenGFW matrix (lm14d1) and
+speed regression both exited 1 before any cells ran. The execution process
+had NoNewPrivs set and sudo refused elevation. Namespace inventories were
+empty before and after. See `release-device.log` and `labs-device.log`.
+No classification or throughput result was obtained.

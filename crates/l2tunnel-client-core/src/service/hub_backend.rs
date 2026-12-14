@@ -617,9 +617,7 @@ impl HubServerBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sample);
     }
 
-    fn aggregate_metrics(&self) -> Option<(Instant, HubPeerMetrics)> {
-        let sample = self.sample()?;
-        let snap = &sample.snapshot;
+    fn aggregate_metrics(snap: &HubSnapshot) -> HubPeerMetrics {
         let mut agg = HubPeerMetrics::default();
         for m in snap.peer_metrics.values() {
             agg.mux_admitted_packets = agg
@@ -641,7 +639,7 @@ impl HubServerBackend {
             agg.swift_recovered = agg.swift_recovered.saturating_add(m.swift_recovered);
             agg.swift_duplicates = agg.swift_duplicates.saturating_add(m.swift_duplicates);
         }
-        Some((sample.at, agg))
+        agg
     }
 
     pub(crate) fn hub_status(&self) -> HubStatusSnapshot {
@@ -697,10 +695,15 @@ impl HubServerBackend {
     }
 
     fn listener_table(&self) -> Option<(Instant, MeterTable)> {
-        let (at, agg) = self.aggregate_metrics()?;
+        let sample = self.sample()?;
+        let at = sample.at;
+        let agg = Self::aggregate_metrics(&sample.snapshot);
         let elapsed = u64::try_from(at.saturating_duration_since(self.started).as_micros())
             .unwrap_or(u64::MAX);
-        Some((at, super::hub_metrics::listener_table(&agg, elapsed)?))
+        Some((
+            at,
+            super::hub_metrics::listener_table(&agg, elapsed, sample.snapshot.fabric.host_device)?,
+        ))
     }
 
     pub(crate) fn meters(&self) -> Option<(Instant, Arc<MeterTable>)> {

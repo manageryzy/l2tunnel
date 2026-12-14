@@ -2,7 +2,12 @@ use super::*;
 
 #[tokio::test]
 async fn slow_port_drops_are_isolated_and_reported_by_both_meter_paths() -> io::Result<()> {
-    for mode in [HubDataPlaneMode::Aligned, HubDataPlaneMode::Packed] {
+    for mode in [
+        HubDataPlaneMode::Aligned,
+        HubDataPlaneMode::Packed,
+        HubDataPlaneMode::SwiftArq,
+        HubDataPlaneMode::SwiftFec,
+    ] {
         exercise_pressure(mode).await?;
     }
     Ok(())
@@ -24,7 +29,13 @@ async fn exercise_pressure(mode: HubDataPlaneMode) -> io::Result<()> {
     cfg.registry = registry;
     let (host, input, output) = MockDevice::new(PacketLayer::Ip);
     let mut fabric = HubFabric::new(cfg.mode)?;
-    fabric.attach_host_tun(0, Box::new(host))?;
+    fabric.attach_host_tun(
+        0,
+        Box::new(PressuredTun {
+            host,
+            blocked: fx.ip_a,
+        }),
+    )?;
     let server = HubServer::start(cfg, fabric).await?;
     let addr = server
         .udp_addr()
@@ -73,6 +84,9 @@ async fn exercise_pressure(mode: HubDataPlaneMode) -> io::Result<()> {
         assert_eq!(packet.len(), 1000);
         assert_eq!(packet[999], tag);
     }
+    // Alice's device write fails independently of the downlink port drops.
+    // Control must still progress, and Bob must reach the same TUN.
+    assert!(alice.send_packet(ipv4_pkt(fx.ip_a, fx.host_ip, 17, 64, 4999)));
     let up = ipv4_pkt(fx.ip_b, fx.host_ip, 17, 64, 5000);
     assert!(bob.send_packet(up.clone()));
     assert_eq!(recv_mock_packet(&output, timeout).await?, up);
@@ -86,10 +100,11 @@ async fn exercise_pressure(mode: HubDataPlaneMode) -> io::Result<()> {
     let snapshot = tokio::time::timeout(timeout, async {
         loop {
             let snapshot = server.snapshot().await?;
-            if snapshot
-                .peer_metrics
-                .get(&HubPeerId(1))
-                .is_some_and(|m| m.tx_drops > 0)
+            if snapshot.fabric.host_device.backpressure_drops > 0
+                && snapshot
+                    .peer_metrics
+                    .get(&HubPeerId(1))
+                    .is_some_and(|m| m.tx_drops > 0)
                 && snapshot
                     .peer_metrics
                     .get(&HubPeerId(2))
@@ -101,10 +116,52 @@ async fn exercise_pressure(mode: HubDataPlaneMode) -> io::Result<()> {
         }
     })
     .await??;
+    assert_eq!(
+        snapshot.fabric.host_device,
+        fabric::HostDeviceStats {
+            attached: 1,
+            read_packets: 72,
+            written_packets: 1,
+            backpressure_drops: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        snapshot
+            .fabric
+            .l3
+            .ok_or_else(|| io::Error::other("router"))?
+            .forwarded_to_host,
+        2
+    );
     assert_eq!(snapshot.peer_metrics[&HubPeerId(1)].tx_drops, 60);
     assert_eq!(snapshot.peer_metrics[&HubPeerId(2)].tx_drops, 0);
     alice.close().await;
     bob.close().await;
     server.shutdown().await;
     Ok(())
+}
+
+struct PressuredTun {
+    host: MockDevice,
+    blocked: Ipv4Addr,
+}
+
+impl PacketDevice for PressuredTun {
+    type Error = io::Error;
+
+    fn layer(&self) -> PacketLayer {
+        PacketLayer::Ip
+    }
+
+    fn receive(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        self.host.receive(buffer)
+    }
+
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+        if packet.get(12..16) == Some(self.blocked.octets().as_slice()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.host.transmit(packet)
+    }
 }

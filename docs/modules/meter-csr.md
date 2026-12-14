@@ -242,13 +242,22 @@ will see gaps. For individual values read the accompanying register page.
 | `runtime.wire.hub.received_packets`, `received_bytes` | Pipeline frames and bytes entering inbound dispatch |
 | `hub.tx.drops`, `hub.rx.drops` | Outbound and inbound pipeline drops, which can include queue pressure |
 | `swift.fec.duplicates` | Duplicate Swift symbols. The Hub payload has no replay rejection counter. |
-| `runtime.device.read_packets`, `written_packets` | Actual attachment reads and successful writes, only for a locally attached client |
+| `runtime.device.read_packets`, `written_packets` | Actual attachment reads and successful writes for a locally attached client or listener |
+| `runtime.device.backpressure_drops` | Listener TAP/TUN writes dropped on `WouldBlock` |
+| `hub.device.attached`, `hub.device.unattached_drops` | Current TAP/TUN count and deliveries lacking a device at the selected destination |
+| `hub.device.read_errors`, `write_errors` | Listener read errors including invalid lengths, and packets lost to other write errors |
 
 A paired client sums both lanes. Neither lane is assigned that sum.
 The server sums the peers in its latest snapshot. The population can
 change between reads. These totals do not track a stable set of tenants.
 The server omits peer-specific MTU, rate, RTT, MUX width and epoch.
-Device queue depth, oversize and backpressure counts are unknown.
+Listener device counters cover the lifetime of the fabric across peer
+replacements. They exclude VXLAN sockets and virtual ports. The device
+count and missing-destination drops are available even without an attachment.
+An idle read contributes no error. Each routed delivery or TAP replica gets
+one nonblocking write attempt when attached. The standalone Hub control
+socket reports these totals in `status.host_device`. Routing decisions can
+exceed successful writes. Queue depth and oversize counts remain unknown.
 
 Remote Hub requests query the control lane's peer through
 `MetersRequest` and `MetersResponse`. The client validates the prefix,

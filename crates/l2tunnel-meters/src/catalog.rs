@@ -990,6 +990,18 @@ pub const ROOTS: &[Root] = &[
         ])]
     ),
     root!(
+        "hub.device",
+        [],
+        "MCSR-11",
+        Carrier,
+        &[Block::Counters(&[
+            gauge("attached", Unit::Count),
+            counter("read_errors", Unit::Count),
+            counter("write_errors", Unit::Packets),
+            counter("unattached_drops", Unit::Packets),
+        ])]
+    ),
+    root!(
         "hub.rate_budget",
         [],
         "MCSR-11",
@@ -1315,6 +1327,10 @@ mod tests {
                 "bits_per_second",
             ),
             ("hub.rx.drops", Kind::Counter, "packets"),
+            ("hub.device.attached", Kind::Gauge, "count"),
+            ("hub.device.read_errors", Kind::Counter, "count"),
+            ("hub.device.write_errors", Kind::Counter, "packets"),
+            ("hub.device.unattached_drops", Kind::Counter, "packets"),
             ("hub.tx.bytes", Kind::Counter, "bytes"),
             ("hub.mux.tx_channels", Kind::Gauge, "count"),
             ("hub.mux.admitted_packets", Kind::Counter, "packets"),

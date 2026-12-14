@@ -49,6 +49,57 @@ impl HubFabricMode {
     }
 }
 
+type HostDevice = Box<dyn PacketDevice<Error = io::Error> + Send>;
+
+/// Listener-lifetime TAP/TUN outcomes across shared and dedicated devices.
+/// Routing decisions and virtual-port admission are counted separately.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostDeviceStats {
+    /// Current number of TAP/TUN attachments, excluding VXLAN sockets.
+    pub attached: u64,
+    /// Complete packets returned before routing or filtering.
+    pub read_packets: u64,
+    /// Failed reads or invalid lengths, excluding idle polls.
+    pub read_errors: u64,
+    /// Complete packets accepted by a device.
+    pub written_packets: u64,
+    /// Nonblocking device writes refused due to queue pressure.
+    pub backpressure_drops: u64,
+    /// Other device write failures.
+    pub write_errors: u64,
+    /// Deliveries with no device attached at the selected destination.
+    pub unattached_drops: u64,
+}
+
+impl HostDeviceStats {
+    fn read<'a>(&mut self, device: &mut HostDevice, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+        match device.receive(buffer) {
+            Ok(Some(n)) if n > 0 && n <= buffer.len() => {
+                self.read_packets = self.read_packets.saturating_add(1);
+                Some(&buffer[..n])
+            }
+            Ok(None) => None,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            _ => {
+                self.read_errors = self.read_errors.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    // One nonblocking attempt per delivery. A slow device must not hold up
+    // the next peer or retain bytes across a change of attachment.
+    fn write(&mut self, device: Option<&mut HostDevice>, packet: &[u8]) {
+        let counter = match device.map(|d| d.transmit(packet)) {
+            Some(Ok(())) => &mut self.written_packets,
+            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => &mut self.backpressure_drops,
+            Some(Err(_)) => &mut self.write_errors,
+            None => &mut self.unattached_drops,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
 /// Snapshot of fabric statistics for CLI/API observability.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FabricStatsSnapshot {
@@ -58,6 +109,8 @@ pub struct FabricStatsSnapshot {
     pub l3: Option<RouterStats>,
     /// Routing control-plane packets observed (BGP/OSPF/Babel/BFD/ICMPv6 ND).
     pub routing_control_packets: u64,
+    /// Host TAP and TUN traffic and failed deliveries.
+    pub host_device: HostDeviceStats,
     /// Current L2 FDB entries (empty in L3 modes).
     pub fdb: Vec<SwitchFdbSnapshot>,
 }
@@ -83,14 +136,15 @@ pub struct HubFabric {
     vxlan_host: Option<MultiVniVtepHost>,
     l3_router: Option<Router>,
     /// Per-domain host TAP devices (`L2Switch` / `L2Vxlan`).
-    host_taps: BTreeMap<DomainId, Box<dyn PacketDevice<Error = io::Error> + Send>>,
+    host_taps: BTreeMap<DomainId, HostDevice>,
     /// Per-VRF host TUN devices (`L3SharedTun`).
-    host_tuns: BTreeMap<u32, Box<dyn PacketDevice<Error = io::Error> + Send>>,
+    host_tuns: BTreeMap<u32, HostDevice>,
     /// Dedicated per-peer TAP/TUN devices (`L2PerPeerTap` / `L3PerPeerTun`).
-    per_peer_devices: BTreeMap<HubPeerId, Box<dyn PacketDevice<Error = io::Error> + Send>>,
+    per_peer_devices: BTreeMap<HubPeerId, HostDevice>,
     /// Per-peer `routing_link_local_allow` cache for `L3PerPeerTun`.
     peer_link_local: BTreeMap<HubPeerId, bool>,
     routing_control_packets: u64,
+    host_device: HostDeviceStats,
     io_buf: Vec<u8>,
     // Device replacement keeps its original slot. The server owns these
     // attachments independently of virtual port reconnects.
@@ -129,6 +183,7 @@ impl HubFabric {
             per_peer_devices: BTreeMap::new(),
             peer_link_local: BTreeMap::new(),
             routing_control_packets: 0,
+            host_device: HostDeviceStats::default(),
             io_buf: vec![0u8; l2tunnel_device::READ_BUFFER_BYTES],
             uplinks: Vec::new(),
             next_uplink: 0,
@@ -424,11 +479,6 @@ impl HubFabric {
                 let dec = sw.forward_from_client(peer_id.0, packet, now);
                 self.emit_l2(dec);
             }
-            HubFabricMode::L2PerPeerTap => {
-                if let Some(dev) = self.per_peer_devices.get_mut(&peer_id) {
-                    let _ = dev.transmit(packet);
-                }
-            }
             HubFabricMode::L3SharedTun(_) => {
                 if classify_ip_routing_control(packet).is_some() {
                     self.routing_control_packets = self.routing_control_packets.saturating_add(1);
@@ -438,9 +488,8 @@ impl HubFabric {
                 };
                 match router.route_from_peer(peer_id, packet) {
                     IngressRouteAction::ToHostTun { vrf_id } => {
-                        if let Some(dev) = self.host_tuns.get_mut(&vrf_id) {
-                            let _ = dev.transmit(packet);
-                        }
+                        self.host_device
+                            .write(self.host_tuns.get_mut(&vrf_id), packet);
                     }
                     IngressRouteAction::ToPeer { peer } => {
                         if let Some(tx) = self.clients.get(&peer) {
@@ -450,13 +499,14 @@ impl HubFabric {
                     IngressRouteAction::Drop(_) => {}
                 }
             }
-            HubFabricMode::L3PerPeerTun => {
-                if classify_ip_routing_control(packet).is_some() {
+            HubFabricMode::L2PerPeerTap | HubFabricMode::L3PerPeerTun => {
+                if self.mode == HubFabricMode::L3PerPeerTun
+                    && classify_ip_routing_control(packet).is_some()
+                {
                     self.routing_control_packets = self.routing_control_packets.saturating_add(1);
                 }
-                if let Some(dev) = self.per_peer_devices.get_mut(&peer_id) {
-                    let _ = dev.transmit(packet);
-                }
+                self.host_device
+                    .write(self.per_peer_devices.get_mut(&peer_id), packet);
             }
         }
     }
@@ -528,11 +578,11 @@ impl HubFabric {
             }
             HostUplink::Tap(domain) => {
                 let device = self.host_taps.get_mut(&domain)?;
-                let n = device.receive(&mut self.io_buf).ok()??;
+                let packet = self.host_device.read(device, &mut self.io_buf)?;
                 let decision = self.l2_switch.as_mut()?.forward_in_domain(
                     domain,
                     SwitchPort::HostTap(domain),
-                    self.io_buf.get(..n)?,
+                    packet,
                     now,
                 );
                 self.emit_l2(decision);
@@ -540,8 +590,7 @@ impl HubFabric {
             }
             HostUplink::Tun(vrf) => {
                 let device = self.host_tuns.get_mut(&vrf)?;
-                let n = device.receive(&mut self.io_buf).ok()??;
-                let packet = self.io_buf.get(..n)?;
+                let packet = self.host_device.read(device, &mut self.io_buf)?;
                 if classify_ip_routing_control(packet).is_some() {
                     self.routing_control_packets = self.routing_control_packets.saturating_add(1);
                 }
@@ -554,8 +603,7 @@ impl HubFabric {
             }
             HostUplink::Peer(id) => {
                 let device = self.per_peer_devices.get_mut(&id)?;
-                let n = device.receive(&mut self.io_buf).ok()??;
-                let packet = self.io_buf.get(..n)?;
+                let packet = self.host_device.read(device, &mut self.io_buf)?;
                 if self.mode == HubFabricMode::L3PerPeerTun
                     && classify_ip_routing_control(packet).is_some()
                 {
@@ -584,9 +632,8 @@ impl HubFabric {
                 }
             }
             SwitchPort::HostTap(domain) => {
-                if let Some(dev) = self.host_taps.get_mut(&domain) {
-                    let _ = dev.transmit(&frame);
-                }
+                self.host_device
+                    .write(self.host_taps.get_mut(&domain), &frame);
             }
             SwitchPort::RemoteVtep(vtep_peer) => {
                 if let (Some(v), Some(host)) = (vni, self.vxlan_host.as_mut()) {
@@ -602,6 +649,12 @@ impl HubFabric {
             l2: self.l2_switch.as_ref().map(|s| s.stats()),
             l3: self.l3_router.as_ref().map(|r| r.stats()),
             routing_control_packets: self.routing_control_packets,
+            host_device: HostDeviceStats {
+                attached: (self.host_taps.len()
+                    + self.host_tuns.len()
+                    + self.per_peer_devices.len()) as u64,
+                ..self.host_device
+            },
             fdb: self
                 .l2_switch
                 .as_ref()

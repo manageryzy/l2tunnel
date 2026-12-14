@@ -6,7 +6,7 @@ use crate::carriers::Carrier;
 use crate::hub_config::HubPacketCounts;
 use crate::local::{LaneMetrics, METER_PAGE_LIMIT, MeterPage, MeterSide, Metrics, check_request};
 use l2tunnel_meters::{Limits, Table};
-use l2tunnel_runtime::hub::{HubClientControl, HubPeerMetrics};
+use l2tunnel_runtime::hub::{HubClientControl, HubPeerMetrics, fabric::HostDeviceStats};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -18,6 +18,7 @@ enum Scope {
     },
     Server {
         elapsed_us: u64,
+        device: HostDeviceStats,
     },
     Remote,
 }
@@ -25,7 +26,7 @@ enum Scope {
 fn registers(m: &HubPeerMetrics, scope: Scope) -> Option<Table> {
     let mut table = Table::new(Limits::for_entries(48, 48)).ok()?;
     let mut put = |name, value| table.put_str(name, value).ok();
-    if let Scope::Client { elapsed_us, .. } | Scope::Server { elapsed_us } = scope {
+    if let Scope::Client { elapsed_us, .. } | Scope::Server { elapsed_us, .. } = scope {
         put("meta.version", l2tunnel_meters::catalog::VERSION)?;
         put("meta.sampled_us", elapsed_us)?;
     }
@@ -36,6 +37,20 @@ fn registers(m: &HubPeerMetrics, scope: Scope) -> Option<Table> {
     {
         put("runtime.device.read_packets", read)?;
         put("runtime.device.written_packets", written)?;
+    }
+    if let Scope::Server { device, .. } = scope {
+        put("hub.device.attached", device.attached)?;
+        put("hub.device.unattached_drops", device.unattached_drops)?;
+        if device.attached > 0 {
+            put("runtime.device.read_packets", device.read_packets)?;
+            put("runtime.device.written_packets", device.written_packets)?;
+            put(
+                "runtime.device.backpressure_drops",
+                device.backpressure_drops,
+            )?;
+            put("hub.device.read_errors", device.read_errors)?;
+            put("hub.device.write_errors", device.write_errors)?;
+        }
     }
     put("runtime.wire.hub.sent_packets", m.wire_tx_packets)?;
     put("runtime.wire.hub.sent_bytes", m.wire_tx_bytes)?;
@@ -266,8 +281,12 @@ impl HubMeasurements {
     }
 }
 
-pub(super) fn listener_table(m: &HubPeerMetrics, elapsed_us: u64) -> Option<Table> {
-    registers(m, Scope::Server { elapsed_us })
+pub(super) fn listener_table(
+    m: &HubPeerMetrics,
+    elapsed_us: u64,
+    device: HostDeviceStats,
+) -> Option<Table> {
+    registers(m, Scope::Server { elapsed_us, device })
 }
 
 pub(super) fn listener_metrics(
@@ -301,13 +320,39 @@ mod tests {
             ..Default::default()
         };
         let local = build_hub_meter_table(&m, 0, 2, 51);
-        let server = listener_table(&m, 64).ok_or("server")?;
+        let server = listener_table(&m, 64, HostDeviceStats::default()).ok_or("server")?;
+        assert_eq!(server.get("hub.device.attached"), Some(0));
+        assert_eq!(server.get("hub.device.unattached_drops"), Some(0));
+        let attached = listener_table(
+            &m,
+            64,
+            HostDeviceStats {
+                attached: 2,
+                read_packets: 14,
+                written_packets: 0,
+                backpressure_drops: 3,
+                read_errors: 1,
+                write_errors: 4,
+                unattached_drops: 9,
+            },
+        )
+        .ok_or("attached")?;
+        assert_eq!(attached.get("runtime.device.read_packets"), Some(14));
+        assert_eq!(attached.get("runtime.device.written_packets"), Some(0));
+        assert_eq!(attached.get("runtime.device.backpressure_drops"), Some(3));
+        assert_eq!(attached.get("hub.device.read_errors"), Some(1));
+        assert_eq!(attached.get("hub.device.write_errors"), Some(4));
+        assert_eq!(attached.get("hub.device.unattached_drops"), Some(9));
+        assert_eq!(attached.get("hub.rx.drops"), Some(2));
         let remote = registers(&m, Scope::Remote).ok_or("remote")?;
         assert_eq!(local.get("runtime.device.read_packets"), Some(0));
         assert_eq!(local.get("runtime.device.written_packets"), Some(2));
         assert_eq!(remote.get("meta.sampled_us"), None);
         assert_eq!(remote.get("hub.record.epoch"), Some(4));
         assert_eq!(server.get("hub.record.epoch"), None);
+        for t in [&remote, &local] {
+            assert!(t.matching("hub.device", None).next().is_none());
+        }
         for t in [&remote, &server] {
             assert!(t.matching("runtime.device", None).next().is_none());
         }
