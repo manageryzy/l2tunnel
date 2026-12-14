@@ -4701,3 +4701,92 @@ pytest passed 1,895 plus two subtests. Two UDP echo test socket
 warnings remain. Local logs and captures are under
 `work/common-hub-migration-20261214/receipt-bound`. This change is
 confined to the Python harness, tests and documentation.
+
+#### Common initial membership across carriers, 2026-12-14
+
+**FIX-07 phase 4.** Starting at `c269333`, the service had three
+identical 83-line sequences after substituting the concrete carrier
+module, endpoint variants and admission type. The [shared implementation](../crates/l2tunnel-client-core/src/service/owner/common/initial.rs)
+generates a private typed function for each of
+[OpenVPN](../crates/l2tunnel-client-core/src/service/owner/common/carrier.rs),
+[maintained streams](../crates/l2tunnel-client-core/src/service/owner/common/maintained.rs)
+and [raw packets](../crates/l2tunnel-client-core/src/service/owner/common/raw.rs).
+The original outer proof is still bound by each caller. No transport
+conversion, replacement socket or fallback was added.
+
+The client presents its original membership key. The responder uses
+the effective plan's member allowlist. Each path retains the same Noise
+configuration, entropy, observation, role, tuning proposal or judgment
+and original deadline. A responder holds its proof-specific admission
+guard through Noise acceptance and releases it before member proof.
+The authenticated session's identity and live catalog must pass the
+existing contract check before returning its concrete I/O parts. The
+UDP-only establishment, Hub, wire formats, carrier setup, driver
+construction and platform-specific device ordering are unchanged.
+Production code shrank by 112 lines.
+
+**Cancellation and release.** All 51 original tests selected by
+`service::owner::common::` and
+`service::tests::secure_udp::transaction::common_service::` passed
+before and after. The [additional cancellation test](../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_carrier.rs)
+holds the server's admission slot while the actual outer handshake
+completes, cancels both pending operations, checks both results and
+setup observations, and verifies that neither device opened. The
+first test version tried to bind both ports immediately. It lost that
+race in 12 of 20 trials. The [carrier drop](../crates/l2tunnel-openvpn/src/wire_carrier/common.rs)
+requests asynchronous task cancellation. Three existing tests already
+polled for release. All four now share the one-second limit and retry
+only `AddrInUse`. The new test requires both ports to be free while
+the service actors are still live. The final 52 tests passed, including
+20 further standalone repetitions of the cancellation case.
+
+**Local regressions.** Rebuilt `l2tunneld` and `l2tunnelctl` with
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+All 1,435 inputs were stable. The test-only follow-up produced the same
+executable hashes (`357fd7ce5ac4` and `caad51225148`). Ran
+`tools/opengfw_lab.py --run-matrix` in nine disjoint groups. All
+288 verdicts matched the reference on the first attempt, 229 survived
+and 59 blocked, including 36 observation passes. All 120 Hub counter
+sets were complete with zero UDP worker queue drops.
+
+`tools/benchmark_protocol_matrix.py --output …` passed 13/13 Common
+cases. Four-stream download and TCP over TUN medians were 458.40
+and 395.22 Mbps, respectively. Against the preceding build, median
+per-case changes were +1.7% and +5.0%. The QUIC case fell from 102.94
+to 84.40 Mbps on four streams and 89.45 to 81.30 Mbps over TUN.
+Alternating preserved and new executables for four QUIC pairs yielded
+8/8 functional passes. The four-stream medians were 104.60 and 92.38
+Mbps (−11.7%). The corresponding TCP medians were 83.11 and 81.79
+Mbps (−1.6%). The samples overlap. Keep the lower four-stream rate
+open. These measurements alone cannot assign a cause to setup.
+
+For the shaped single-stream comparison, ran
+`tools/benchmark_100_10_single_stream.py` with a 100/10 Mbps link,
+70 ms RTT, six seconds per direction, 0%, 1% and 10% independent
+loss per direction and seed 31248 for lossy trials. Verified all 102
+directional byte counts and timing intervals. The 50/5 Mbps floor
+passed in 17/17, 17/17 and 15/17 cells. At 10% loss, Common TUN
+raw-packet and QUIC downloads measured 49.17 and 46.23 Mbps.
+
+Repeated both below-target cases on four seeds with alternating builds.
+QUIC passed 2/4 before and 3/4 after. Raw passed 4/4 before and 1/4
+after. One new-build raw ping command timed out before any stream ran.
+Two new-build raw downloads missed the floor. In a further raw-only
+round with order reversed on each seed, both builds passed 3/4.
+Median download was 67.88 Mbps before and 67.38 after. An old-build
+upload and a new-build download missed the floor. Keep these misses
+and the initial timeout open.
+
+The three loss profiles ran concurrently in separate network and
+mount namespaces. They characterize local Linux under injected
+conditions. Private and host namespace lists ended empty. This is
+independent of measurements on a public route. No remote CI, native
+device qualification or 304-cell release run is claimed.
+
+After the test adjustment, offline `python3 tools/check.py` passed
+with three Rust test threads, optimization level 1, debug assertions
+and overflow checks. Rust passed 3,323 with six ignored. Python
+unittest ran 716 including five skips. Simulator pytest passed 1,895
+plus two subtests. The two UDP echo test socket warnings remain.
+Local evidence is under `work/common-hub-migration-20261214/common-member`
+and `work/zna14*`.

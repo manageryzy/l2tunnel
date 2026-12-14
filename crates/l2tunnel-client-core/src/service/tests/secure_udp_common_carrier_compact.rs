@@ -411,15 +411,7 @@ async fn exercise(kcp: Option<aligned::NativePolicy>) -> Result {
                 );
                 assert_eq!(hosts[side].live.load(Ordering::SeqCst), 0);
             }
-            timeout(Duration::from_secs(1), async {
-                loop {
-                    if support::assert_ports_free(addresses).is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await?;
+            wait_for_carrier_ports(addresses).await?;
             for task in api_tasks {
                 task.abort();
                 let _ = task.await;

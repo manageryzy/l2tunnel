@@ -26,6 +26,17 @@ data and Second carries server-to-client bulk data. Bounded bootstrap, feedback
 and management output can use either original lane. No second data socket,
 replacement identity or reconstructed connection is created at the handoff.
 
+The [shared Common service handshake](../../crates/l2tunnel-client-core/src/service/owner/common/initial.rs)
+starts after the carrier owner binds its proof to the effective plan.
+OpenVPN, maintained streams and raw packets share the sequence for
+Noise admission, live tuning, membership and final contract checks.
+Each retains its own admission type and original I/O parts. The
+responder holds the proof-specific admission lock through Noise
+acceptance and releases it before membership. Cancellation while waiting
+for that lock cannot publish a ready generation. The
+[Linux service tests](../common-hub-migration-evidence.md#common-initial-membership-across-carriers-2026-12-14)
+cover this boundary with a real OpenVPN outer handshake.
+
 The request binding is acyclic. Before outer authentication, the maintained
 request commits the carrier kind, duplex, exact framing limits, queue/timer
 policy, conservative admission charges, complete Common catalog, both role

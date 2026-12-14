@@ -480,15 +480,7 @@ async fn exercise_carrier_local(hosts: [Arc<Host>; 2], plans: Box<CarrierPlans>)
             *effective.envelope().as_bytes()
         );
     }
-    timeout(Duration::from_secs(1), async {
-        loop {
-            if support::assert_ports_free(addresses).is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await?;
+    wait_for_carrier_ports(addresses).await?;
     for task in api_tasks {
         task.abort();
         let _ = task.await;

@@ -6,6 +6,26 @@ use l2tunnel_openvpn::{WireBudget, wire_carrier::common as opaque};
 #[path = "secure_udp_common_carrier_local.rs"]
 mod local_api;
 
+// Dropping the outer carrier asks its task to abort. Give it a bounded
+// opportunity to release both original UDP ports, including on cancellation.
+async fn wait_for_carrier_ports(addresses: [std::net::SocketAddr; 2]) -> Result {
+    timeout(Duration::from_secs(1), async {
+        loop {
+            match support::assert_ports_free(addresses) {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|cause| cause.kind() == io::ErrorKind::AddrInUse) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await?
+}
+
 struct CarrierPlans {
     plans: [Prepared; 2],
     addresses: [std::net::SocketAddr; 2],
@@ -513,16 +533,7 @@ async fn exercise_carrier_wire(
                     );
                     assert_eq!(hosts[side].live.load(Ordering::SeqCst), 0);
                 }
-                // The sole actor abort is asynchronous on drop; wait only for owned ports.
-                timeout(Duration::from_secs(1), async {
-                    loop {
-                        if support::assert_ports_free(addresses).is_ok() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                })
-                .await?;
+                wait_for_carrier_ports(addresses).await?;
                 task.abort();
                 peer_task.abort();
                 let _ = task.await;
@@ -532,6 +543,76 @@ async fn exercise_carrier_wire(
         }),
     )
     .await?
+}
+
+#[tokio::test]
+async fn cancel_after_outer_proof_while_waiting_for_admission_releases_both_ports() -> Result {
+    use crate::service::{SetupOutcome, SetupStage};
+
+    let hosts = support::hosts();
+    let CarrierPlans {
+        plans: [a, b],
+        addresses,
+        ..
+    } = carrier_plans(l2tunnel_cover::Appearance::QuicLike, &hosts, false)?;
+    let prepared::Endpoint::CommonCarrierServer(owner) = &b.data.endpoint else {
+        return Err("missing carrier server".into());
+    };
+    // Block only the inner handshake. The real outer TLS proof must complete
+    // before the service can report AdmissionOwner.
+    let slot = owner.admission.lock().await;
+    let (client, run) = channel();
+    let (server, peer) = channel();
+    let mut changes = server.subscribe();
+    let s = server
+        .connect(b.clone(), server.next_key().map_err(submit)?)
+        .map_err(submit)?;
+    let c = client
+        .connect(a, client.next_key().map_err(submit)?)
+        .map_err(submit)?;
+    let cancel = async {
+        loop {
+            let status = server
+                .setup_observation(s.operation)
+                .map_err(submit)?
+                .ok_or("missing setup")?;
+            assert_eq!(status.outcome, SetupOutcome::Pending);
+            if status.stage == SetupStage::AdmissionOwner {
+                break;
+            }
+            changes.changed().await?;
+        }
+        server.cancel(s.operation).map_err(submit)?;
+        client.cancel(c.operation).map_err(submit)?;
+        for (handle, accepted) in [(&server, s), (&client, c)] {
+            assert_eq!(
+                handle.wait(accepted.operation).await.map_err(submit)?,
+                Completed::Cancelled
+            );
+            let status = handle
+                .setup_observation(accepted.operation)
+                .map_err(submit)?
+                .ok_or("missing cancelled setup")?;
+            assert_eq!(status.outcome, SetupOutcome::Cancelled);
+        }
+        // Require port release while the service actors are still live.
+        wait_for_carrier_ports(addresses).await
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = cancel => result,
+            _ = run => Err("client owner stopped during setup".into()),
+            _ = peer => Err("server owner stopped during setup".into()),
+        }
+    })
+    .await??;
+    assert!(slot.is_none());
+    assert!(
+        hosts
+            .iter()
+            .all(|host| host.opened.load(Ordering::SeqCst) == 0)
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
