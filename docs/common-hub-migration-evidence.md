@@ -4790,3 +4790,44 @@ unittest ran 716 including five skips. Simulator pytest passed 1,895
 plus two subtests. The two UDP echo test socket warnings remain.
 Local evidence is under `work/common-hub-migration-20261214/common-member`
 and `work/zna14*`.
+
+#### Public route throughput, 2026-12-14
+
+**FIX-07 phase 4, external measurement of `6a1c40d`.** The deployment
+controller verified the same daemon and CLI hashes as the
+[Common membership checkpoint](#common-initial-membership-across-carriers-2026-12-14).
+One client and one remote peer completed all three modes across a
+public route. Packet header samples on both hosts matched the route
+and translated source. SSH was used for management. Data traveled via
+direct TCP or Linux TUN (MTU 1400) over the native TCP/TLS carrier
+with raw capsule off. Hub had one member.
+
+Each mode used one stream per direction sequentially with a ten-second
+sender target, a 100 Mbps sender cap and no injected loss. Rates below
+use application bytes from first received payload through EOF. The
+final controller report distinguishes sender and receiver durations.
+An interim display had used sender time for uploads. Rechecked all six
+sender and receiver totals against the receiver bins, the reported
+elapsed time and the rounding precision.
+
+| Mode | Client download Mbps | Client upload Mbps | Download / direct | Upload / direct |
+| --- | ---: | ---: | ---: | ---: |
+| Direct TCP | 97.013 | 97.881 | 100% | 100% |
+| Common P2P | 81.746 | 62.679 | 84.3% | 64.0% |
+| Hub | 39.149 | 89.946 | 40.4% | 91.9% |
+
+Hub download delivered 54,181,888 bytes over 11.0719 receiver
+seconds. Even over just the 10.0062 sender seconds the same bytes
+correspond to 43.32 Mbps. The receive tail alone cannot account for
+the gap to direct TCP. One sample per mode and direction cannot
+establish peak throughput, a stable ranking or the cause of the gap.
+
+Two other client paths failed to produce usable rates. On one,
+direct and tunneled uploads stalled and the QUIC handshakes timed
+out. The other did not complete TCP setup. No missing measurement
+counts as zero throughput. The controller reported all four hosts
+free of temporary listeners, TUN devices and test directories, with
+unchanged main IPv4 route digests. The sanitized measurement and
+validation records are in
+`work/common-hub-migration-20261214/common-member/peer-results.json`
+and `internet/verified.txt` beneath that same directory.
