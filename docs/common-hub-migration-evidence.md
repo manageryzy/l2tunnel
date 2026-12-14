@@ -4285,3 +4285,79 @@ carrier or release qualification is claimed.
 Local evidence is in `work/common-hub-migration-20261214/retirement-barrier/`
 including `red.log`, `debug2.patch`, `green-build.log`, the per-trial
 logs, `verify.py` and `verified.log`.
+
+#### Common proxy retirement errors, 2026-12-14
+
+**FIX-07 phase 4 and PCOM-09.** Four regressions failed on `b236f79`.
+The measured UDP test found a generic startup/drain error when the
+native TCP owner was still active. Three bridge tests received the
+same final ARQ error before EOF admission, with an acknowledged but
+physically retained retry, and with outstanding control work after
+the data barrier. The [previous traces](#native-tcp-retirement-before-common-drain-2026-12-14)
+show why the original message could wrongly suggest packet loss.
+
+The [actor](../crates/l2tunnel-runtime/src/proxy/actor.rs) shares its
+deadline check across fixed and measured drains. It can distinguish
+unsettled native flows, local fence creation, peer fence exchange
+and actor close. The [bridge](../crates/l2tunnel-runtime/src/proxy/common_bridge.rs)
+now uses one data check for driver retirement and for the read-only
+maintained peer close decision. It checks admission and source binding,
+physical completion, source retirement, a pre-deadline observation,
+peer EOF, child joins and record custody. Control work must still finish.
+The driver still rejects mismatched sources. A maintained peer close
+still requires no pending bridge output and remains subject to its
+carrier, lease and control checks. No timer, wire format, protocol
+selection or local API field changed.
+
+[Paused-clock tests](../crates/l2tunnel-runtime/src/proxy/common_retirement_tests.rs)
+cover each missing fact, the original cap, a held retry, successful
+recovery, waiter notification and preservation of the first failure.
+The [actual measured UDP service](../crates/l2tunnel-client-core/src/service/tests/proxy_common_measured.rs)
+also requests drain while a TCP leg remains in TIME-WAIT. In 48/48
+isolated repetitions the initiating actor reported a pending native flow
+and the peer was waiting for the fence exchange. Of 96 driver reports,
+85 also recorded that the bridge had not admitted a final EOF.
+All portable terminal results remained `TimedOut`. Both attachments
+and original socket addresses were released. With the same FIN order,
+waiting for clean native retirement passed 24/24 on the same test binary.
+The two-second drain policy was identical. This finite coverage leaves
+end-to-end final-record and feedback loss qualification open.
+
+Local evidence under `work/common-hub-migration-20261214/retirement-errors/`:
+
+- 32 focused tests passed. Offline `python3 tools/check.py` passed with
+  three Rust test threads, test optimization 1, assertions and overflow
+  checks enabled. Rust passed 3,320 with six ignored. Python unittest
+  ran 708 with five skipped. Simulator pytest passed 1,895 and two
+  subtests. Two unclosed UDP socket warnings appeared in the echo test.
+- Rebuilt both release executables with locked offline Cargo.
+  SHA-256 prefixes for daemon and CLI were `1b311e270a99` and
+  `15400810001c`. Compared against the preserved credit-growth build
+  (`1b7b85a3ac4c`, `388f30b58223`).
+- `tools/benchmark_protocol_matrix.py --output` passed 12/13 first.
+  Stopping tcpdump on the jumbo case exceeded three seconds.
+  The complete repeat passed 13/13 including a 1,397-byte maximum
+  against 1,400. `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+  passed 16/16. Independently checked all 32 Hub directions.
+- Alternating the builds on four Common and five Hub cases gave 51
+  complete pairs out of 52. One new Common media-like run exhausted
+  management delivery retries at source 20 during the download test.
+  It passed 7/8 versus 8/8 on the reference. Completed pairs had
+  median four-stream rates of 509.64 versus 434.66 Mbps. Keep this
+  control failure open separately from proxy EOF retirement.
+- All 32 Hub pairs completed. With 10% loss, L2 legacy QUIC downloads
+  fell in 8/8 pairs (median 578.06 to 548.67 Mbps) and L3 QUIC-like v2
+  fell in 7/8 (542.14 to 509.58). Each used two CPU sets and four
+  seeds. Ranges overlapped. The size and cause of any regression
+  remain open. See `allpairs.txt` and original receipts.
+- The first isolated `tools/opengfw_lab.py --run-matrix` run
+  (`work/lmk140` through `work/lmk145`) returned zero throughout
+  despite six FAILED verdicts. Five had ping command timeouts, one
+  received three replies, and a separate BLOCKED cell had a ping
+  timeout too. Kept all receipts. The full repeat (`work/lml140`
+  through `work/lml145`) matched all 288 reference verdicts but had
+  two BLOCKED cells with timeout errors. Repeating those two alone
+  (`work/lmn142`, `work/lmn144`) confirmed both blocks without errors.
+  The combined set has 229 survivors, 59 blocks, 36/36 observation
+  successes, 120 complete Hub snapshots and zero failed cells.
+  No namespaces remained. These are local Linux checks only.

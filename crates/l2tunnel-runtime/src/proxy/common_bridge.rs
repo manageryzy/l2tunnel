@@ -87,6 +87,36 @@ struct Retirement {
     retired: bool,
     waiter: Option<Waker>,
 }
+impl Retirement {
+    /// The driver and the maintained carrier must prove the same data barrier.
+    /// Report the first missing fact, without inferring loss or the peer's result.
+    fn data_blocker(&self, source_retired: bool, custody_drained: bool) -> Option<&'static str> {
+        if self.source.is_none() {
+            return Some(if self.identity.is_none() {
+                "Common proxy drain expired before final EOF admission"
+            } else {
+                "Common final EOF source not bound at original cap"
+            });
+        }
+        if !self.physical {
+            return Some("Common final EOF physical write pending at original cap");
+        }
+        if !source_retired {
+            return Some("Common final EOF source not retired at original cap");
+        }
+        if !self.confirmed {
+            return Some("Common final EOF retirement not witnessed before original cap");
+        }
+        if !self.peer_eof {
+            return Some("Common peer EOF missing at original cap");
+        }
+        if !self.actor_joined {
+            return Some("Common proxy actor not joined at original cap");
+        }
+        (!custody_drained).then_some("Common proxy record custody still pending at original cap")
+    }
+}
+
 struct Receipts {
     prepared_user: Option<u64>,
     written_users: u64,
@@ -450,30 +480,27 @@ impl Bridge {
         if before_cap && source.is_some() && source_retired && retirement.physical {
             retirement.confirmed = true;
         }
-        let proved = retirement.confirmed
-            && source_retired
-            && retirement.physical
-            && retirement.peer_eof
-            && retirement.actor_joined
-            && custody_drained;
+        let blocker = retirement.data_blocker(source_retired, custody_drained);
         // Latch only the existing complete data barrier. A later duplicate ACK
         // must not restart periodic probes while original control debt drains.
-        retirement.liveness_quiesced |= proved;
+        retirement.liveness_quiesced |= blocker.is_none();
         if before_cap {
             return Ok(());
         }
-        if proved && control_drained {
-            retirement.retired = true;
-            if let Some(waker) = retirement.waiter.take() {
-                waker.wake();
-            }
-            Ok(())
-        } else {
-            Err(state.fail(
-                io::ErrorKind::TimedOut,
-                "Common final ARQ debt at original cap",
-            ))
+        if let Some(reason) = blocker {
+            return Err(state.fail(io::ErrorKind::TimedOut, reason));
         }
+        if !control_drained {
+            return Err(state.fail(
+                io::ErrorKind::TimedOut,
+                "Common proxy control still pending at original cap",
+            ));
+        }
+        retirement.retired = true;
+        if let Some(waker) = retirement.waiter.take() {
+            waker.wake();
+        }
+        Ok(())
     }
     /// Only the complete authenticated data/EOF/join barrier stops fresh probes.
     /// Existing challenges and control custody retain their original deadlines.
@@ -500,15 +527,11 @@ impl Bridge {
         let Some(retirement) = state.retirement.as_ref() else {
             return Ok(None);
         };
-        if source.is_none()
-            || source != retirement.source
-            || !retirement.confirmed
-            || !source_retired
-            || !retirement.physical
-            || !retirement.peer_eof
-            || !retirement.actor_joined
-            || !custody_drained
+        if source != retirement.source
             || state.pending.is_some()
+            || retirement
+                .data_blocker(source_retired, custody_drained)
+                .is_some()
         {
             return Ok(None);
         }

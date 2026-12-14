@@ -343,6 +343,14 @@ async fn acknowledged_but_physically_retained_final_retry_fails_without_false_pe
         matches!(poll_once(b_wait.as_mut()), Poll::Ready(Ok(()))),
         "do not invent the peer's unobserved result"
     );
+    assert_eq!(
+        a.bridge
+            .retired()
+            .err()
+            .ok_or("failed source remains terminal")?
+            .to_string(),
+        "Common final EOF source not retired at original cap"
+    );
     assert_eq!(a.owner.pending_data_output(), Some(retry_token));
     assert!(
         a.bridge
@@ -366,6 +374,24 @@ async fn acknowledged_but_physically_retained_final_retry_fails_without_false_pe
 
 #[tokio::test(start_paused = true)]
 async fn completed_data_barrier_keeps_control_debt_at_original_cap() -> TestResult {
+    for (custody, control, expected) in [
+        (
+            true,
+            false,
+            "Common proxy control still pending at original cap",
+        ),
+        (
+            false,
+            true,
+            "Common proxy record custody still pending at original cap",
+        ),
+    ] {
+        check_remaining_debt(custody, control, expected).await?;
+    }
+    Ok(())
+}
+
+async fn check_remaining_debt(custody: bool, control: bool, expected: &str) -> TestResult {
     let cap = Instant::now() + ms(100);
     let mut a = endpoint(EndpointRole::Initiator, 37, cap).await?;
     let mut b = endpoint(EndpointRole::Responder, 91, cap).await?;
@@ -388,20 +414,77 @@ async fn completed_data_barrier_keeps_control_debt_at_original_cap() -> TestResu
         .advance_retirement(Some(a.source), true, true, false)?;
     assert!(a.bridge.liveness_quiesced()?);
     assert!(!a.bridge.retired()?);
-    // This component supplies the independent control predicate. Real service
-    // tests obtain it from the original message/recovery/challenge owners.
+    // Hold one independent driver condition past the same data barrier.
     tokio::time::advance(ms(100)).await;
     let failure = a
         .bridge
-        .advance_retirement(Some(a.source), true, true, false)
+        .advance_retirement(Some(a.source), true, custody, control)
         .err()
-        .ok_or("unsettled control debt must fail at the unchanged cap")?;
+        .ok_or("unsettled custody must fail at the unchanged cap")?;
     assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
-    assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
+    assert_eq!(failure.to_string(), expected);
     assert!(
+        matches!(poll_once(wait.as_mut()), Poll::Ready(Err(err)) if err.to_string() == expected)
+    );
+    assert_eq!(
         a.bridge
             .advance_retirement(Some(a.source), true, true, true)
-            .is_err()
+            .err()
+            .ok_or("late completion cannot replace the first failure")?
+            .to_string(),
+        expected
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn original_cap_reports_the_missing_eof_step() -> TestResult {
+    for (step, expected) in [
+        (0, "Common proxy drain expired before final EOF admission"),
+        (1, "Common final EOF source not bound at original cap"),
+        (2, "Common final EOF physical write pending at original cap"),
+        (
+            3,
+            "Common final EOF retirement not witnessed before original cap",
+        ),
+        (4, "Common peer EOF missing at original cap"),
+        (5, "Common proxy actor not joined at original cap"),
+    ] {
+        let cap = Instant::now() + ms(100);
+        let (mut port, mut stream, bridge) = pair_retained(64, ms(100))?;
+        bridge.set_drain_cap(cap)?;
+        let identity = RecordIdentity {
+            channel: ChannelId(0),
+            record: RecordId(37),
+        };
+        if step >= 1 {
+            stream.socket.writable().await?;
+            assert!(poll_shutdown(&mut stream).is_pending());
+            assert_eq!(port.receive(&mut [0; 64])?, Some(1));
+            bridge.admitted(identity)?;
+        }
+        if step >= 2 {
+            bridge.bind_final_source(identity, SourceId(2))?;
+        }
+        if step >= 3 {
+            bridge.complete(identity, Instant::now(), Instant::now())?;
+            assert!(matches!(poll_shutdown(&mut stream), Poll::Ready(Ok(()))));
+        }
+        let source = bridge.final_source()?;
+        if step >= 4 {
+            bridge.advance_retirement(source, true, true, true)?;
+        }
+        if step >= 5 {
+            port.transmit(&[0])?;
+        }
+        assert_eq!(bridge.proved_peer_close_cap(source, true, true)?, None);
+        tokio::time::advance(ms(100)).await;
+        let error = bridge
+            .advance_retirement(source, true, true, true)
+            .err()
+            .ok_or("incomplete EOF must not retire")?;
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), expected);
+    }
     Ok(())
 }

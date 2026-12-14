@@ -222,10 +222,20 @@ impl Actor {
     }
     fn check_shutdown_deadline(&self, now: Instant) -> io::Result<()> {
         if self.deadline.is_some_and(|end| now >= end) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "proxy original shutdown deadline",
-            ));
+            // Only the actor can see whether a native TCP owner still blocks
+            // the fence. An absent Common EOF source alone cannot tell us why.
+            let reason = if self.retirement.is_none() {
+                "proxy original shutdown deadline"
+            } else if !self.settled() {
+                "Common proxy drain expired with native flows pending"
+            } else if self.local_fence.is_none() {
+                "Common proxy drain expired before local fence"
+            } else if !self.closing {
+                "Common proxy drain expired before fence exchange completed"
+            } else {
+                "Common proxy drain expired during actor close"
+            };
+            return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         }
         Ok(())
     }
@@ -629,13 +639,13 @@ impl Actor {
             .start
             .checked_add(self.config.timeouts.startup)
             .ok_or_else(|| invalid("measured startup deadline overflow"))?;
-        if (!self.started && now >= startup) || self.deadline.is_some_and(|end| now >= end) {
+        if !self.started && now >= startup {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "measured original startup/drain deadline",
+                "measured original startup deadline",
             ));
         }
-        Ok(())
+        self.check_shutdown_deadline(now)
     }
     async fn join_original(
         &self,

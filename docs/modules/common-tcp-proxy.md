@@ -123,17 +123,33 @@ CLI default or periodic key exchange is selected. The [Batch14 receipt](../../wo
 records two actual protocol/Bridge cases and the protected-UDP shared-service case;
 full PCOM-09 acceptance remains open.
 
-The existing actor passes its original minimum drain cap to the same bounded
-Bridge. Its single-byte EOF uses the same Pipeline and Aligned/direct ARQ. The
-maintained Reliable parser identifies the actual EOF `SourceId`; the code never
-converts a native record or physical packet ID into that source. A real peer ACK
-must retire the final source, including any exact physically held retry. Actual
-peer EOF, actor native/fence completion and child joins remain separate mandatory
-conditions. The same Driver retains duplicate-triggered feedback until the cap,
-then checks relevant user/record custody before waking the actor. Only afterward
-may the actor publish Closed or complete its administrative drain waiter.
-`Engine::drained()` is one local custody conjunct, never a peer-close proof, and
-unrelated periodic management/liveness output need not become globally empty.
+The actor passes its original minimum drain cap to the bounded
+[bridge](../../crates/l2tunnel-runtime/src/proxy/common_bridge.rs). The
+single-byte EOF travels through the existing Pipeline and Aligned/direct
+ARQ. The Reliable parser identifies the actual EOF `SourceId`. A native
+record ID or physical packet ID cannot substitute for it.
+
+Both driver retirement and maintained carrier close check the same data
+conditions. The final source must have a physical write and be retired
+by its original owner before the cap. An acknowledged retry still held
+for sending prevents retirement. Peer EOF, completed actor fences and
+child joins, and empty local record queues are also required.
+`Engine::drained()` proves only part of local completion.
+
+Once these conditions hold, the driver stops issuing new periodic probes.
+It still handles duplicate-triggered feedback and retains outstanding
+control work under its original deadlines. The
+[driver](../../crates/l2tunnel-runtime/src/secure_udp/transport/common/proxy_records.rs)
+checks challenges, pongs, retained control messages, transactions and
+pending requests before releasing the actor. An eligible maintained
+carrier close can stop I/O earlier, but still waits for the local cap.
+
+The actor reports a pending native flow or an incomplete fence from its
+own state. The bridge reports the first missing EOF, source, write,
+retirement, join or record condition, then checks control work. These
+local diagnostics identify an unmet condition without inferring packet
+loss. The portable terminal error remains `TimedOut`. See the
+[timeout regressions](../common-hub-migration-evidence.md#common-proxy-retirement-errors-2026-12-14).
 
 At the original cap, incomplete relevant output fails. Physical acceptance alone,
 ACK receipt with a still-held retry, local timeout, or cancelling ciphertext

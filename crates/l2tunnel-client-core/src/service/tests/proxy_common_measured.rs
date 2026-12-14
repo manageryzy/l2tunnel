@@ -205,6 +205,7 @@ impl Evidence {
 enum CloseOrder {
     Both,
     DestinationFirst,
+    DrainDuringTimeWait,
 }
 
 async fn measured_pressure(
@@ -315,7 +316,8 @@ async fn measured_pressure(
                 evidence.cleared = true;
                 evidence.cleared_target = aggregates[1].applied.clone();
             }
-            if eof == [true; 2] && closed == [true; 2] && native_flow_retired(handles)? {
+            if eof == [true; 2] && closed == [true; 2]
+                && (finish == CloseOrder::DrainDuringTimeWait || native_flow_retired(handles)?) {
                 return Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -348,6 +350,13 @@ async fn measured_common_destination_fin_before_source_close() -> Result {
     // Keep the source open for writes until it reads EOF. Its proxy must
     // actively close that TCP leg and observe the maintained TIME-WAIT timer.
     retained_close(CloseOrder::DestinationFirst).await
+}
+
+#[tokio::test]
+async fn measured_common_early_drain_reports_native_flow_at_original_cap() -> Result {
+    // Same destination-first FIN as the clean case, but deliberately request
+    // the two-second session drain while the proxy still owns the TCP leg.
+    retained_close(CloseOrder::DrainDuringTimeWait).await
 }
 
 async fn retained_close(finish: CloseOrder) -> Result {
@@ -387,6 +396,17 @@ async fn retained_close(finish: CloseOrder) -> Result {
         for (side, handle) in handles.iter().enumerate() {
             let frame = proxy_frame(handle)?;
             assert!(frame.released && !frame.releasing);
+            if finish == CloseOrder::DrainDuringTimeWait {
+                assert!(matches!(frame.terminal, Some(local::ProxyTerminal::Failed { ref error }) if error == "TimedOut"),
+                    "early drain must fail: {frame:?}");
+                let status = frame.runtime.ok_or("missing actor failure")?;
+                assert_eq!(status.phase, l2tunnel_runtime::proxy::Phase::Failed);
+                if side == 0 {
+                    assert_eq!(status.active, 1);
+                    assert_eq!(status.failure.as_deref(), Some("Common proxy drain expired with native flows pending"));
+                }
+                continue;
+            }
             assert_eq!(frame.service_terminal, Some(Terminal::Closed));
             let Some(local::ProxyTerminal::Closed { report }) = frame.terminal.clone() else {
                 return Err(format!("measured retained close failed: {frame:?}; {evidence:?}").into());

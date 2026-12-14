@@ -156,7 +156,7 @@ every carrier setup future. Authentication and serialized policy remain exact.
 The [fixed](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
 and [measured](../../crates/l2tunnel-client-core/src/service/tests/proxy_common_measured.rs)
 fixtures drive the same native TCP peers. Application EOF can arrive while
-the proxy that sent the first FIN is still in TIME-WAIT. Each fixture
+the proxy that sent the first FIN is still in TIME-WAIT. Each clean-close fixture
 continues processing packets within its original 15-second transfer limit
 until both applications have closed and read EOF and both actors report
 one retired flow, zero active flows and zero stopped flows.
@@ -165,9 +165,11 @@ The measured UDP fixture then requests `DrainProxy` with the original
 two-second shutdown policy. It still verifies the actual terminal reports,
 callback counts and release of both owners. The
 [destination-first regression](../common-hub-migration-evidence.md#native-tcp-retirement-before-common-drain-2026-12-14)
-covers the longer native close order. This is a test sequence for a
-completed transfer. The service continues to accept drain requests
-during active flows and enforces their original deadlines.
+covers the longer native close order. A companion test requests drain
+during TIME-WAIT after the same application EOF. It requires a native
+flow timeout on the initiating actor, a failed terminal result on each
+peer and release of the original attachments and sockets. Both tests use
+the same two-second policy.
 
 ## Retained complete requirements
 
