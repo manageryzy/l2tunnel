@@ -9,6 +9,7 @@ use std::{fmt, mem::size_of, sync::Arc};
 mod model;
 use model::{Model, Report};
 
+const MAX_RATE_BINS: u8 = 16;
 const MAX_MICROS: u64 = 120_000_000;
 /// Fixed observation timers; each configured duration is 1ms..=120s.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +76,7 @@ impl MeasuredConfig {
         ]
         .into_iter()
         .any(|n| !(1_000..=MAX_MICROS).contains(&n))
-            || !(1..=16).contains(&o.rate_bins)
+            || !(1..=MAX_RATE_BINS).contains(&o.rate_bins)
             || o.sample_ttl_micros < o.report_interval_micros
             || o.sample_ttl_micros < self.ownership.probe_timeout_micros
             || o.sample_ttl_micros < 2 * o.rate_interval_micros
@@ -377,7 +378,14 @@ impl Controller {
                 .and_then(|v| usize::try_from(v).ok())
                 .filter(|i| *i < self.scratch.flows.len())
                 .ok_or(ControllerError::Record(owner::Error::Flow))?;
-            self.scratch.flows[index].report = Some(Report { value, at: now });
+            let received = table
+                .credit_status(record.header.scope.flow)
+                .map_or(0, |c| c.received.bytes);
+            self.scratch.flows[index].record_report(
+                Report { value, at: now },
+                received,
+                self.config.observation.sample_ttl_micros,
+            );
             self.scratch.refresh(table, self.config.observation, now)?;
             self.scratch.view(table, self.config.observation, now)?;
         }
@@ -447,9 +455,13 @@ impl Controller {
             ecn: false,
             loss: false,
         };
-        let plan =
-            self.planner
-                .prepare(table, feedback, &view.demanding[..view.demand_count], now)?;
+        let plan = self.planner.prepare_with_delivery(
+            table,
+            feedback,
+            &view.demanding[..view.demand_count],
+            now,
+            view.delivered_bytes,
+        )?;
         self.commit_shadow(revision, now);
         Ok(MeasuredPlan {
             identity: self.identity.clone(),
@@ -473,6 +485,11 @@ impl Controller {
             return Err(ControllerError::StalePlan);
         }
         let result = self.planner.apply(table, plan.plan, now)?;
+        // Only a committed plan may consume the measured interval. Do not
+        // carry evidence through pressure, idle or missing measurements.
+        if result.state != adaptive::TargetState::Steady {
+            self.model.reset_delivery();
+        }
         self.commit_clock(revision, now);
         Ok(result)
     }

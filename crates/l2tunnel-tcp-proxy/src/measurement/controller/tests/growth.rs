@@ -407,3 +407,125 @@ fn ack_catchup_starts_idle_only_at_first_successful_observe_or_prepare() -> Test
     }
     Ok(())
 }
+
+fn backlogged_intervals(
+    lab: &mut Lab,
+    controller: &mut Controller,
+    peer: &mut Owner,
+) -> TestResult {
+    for _ in 0..2 {
+        exhaust(lab)?;
+        let at = lab.at();
+        let bytes = report(peer, &lab.a, 1, at)?;
+        controller.receive_authenticated(&lab.b, &bytes, at)?;
+        advance(lab, Micros(at.0 + 10_000))?;
+        controller.observe_table(&lab.b, lab.at())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn backlogged_delivery_between_plans_qualifies_once_without_current_exhaustion() -> TestResult {
+    let mut lab = Lab::new(1)?;
+    let (mut c, mut peer) = bootstrap(&mut lab)?;
+    backlogged_intervals(&mut lab, &mut c, &mut peer)?;
+    let at = echo(&mut c, &mut peer, &lab)?;
+    let status = c.observations(&lab.b, at)?;
+    assert!(!status.grant_exhausted);
+    assert_eq!(status.in_flight, Window::default());
+    assert!(status.ack_rate.is_some_and(|r| r.bytes > 0));
+    let stale = c.prepare(&lab.b, LocalPressure::default(), at)?;
+    let plan = c.prepare(&lab.b, LocalPressure::default(), at)?;
+    assert_eq!(stale.allocation(), plan.allocation());
+    assert_eq!(plan.allocation().candidate.bytes, 1024);
+    assert_eq!(
+        c.apply(&mut lab.b, stale, at),
+        Err(ControllerError::StalePlan)
+    );
+    c.apply(&mut lab.b, plan, at)?;
+    let next = c.prepare(&lab.b, LocalPressure::default(), Micros(at.0 + 2000))?;
+    assert_eq!(next.allocation().candidate.bytes, 1024);
+    Ok(())
+}
+
+#[test]
+fn receiver_pressure_discards_backlogged_delivery_before_recovery() -> TestResult {
+    let mut lab = Lab::new(1)?;
+    let (mut c, mut peer) = bootstrap(&mut lab)?;
+    backlogged_intervals(&mut lab, &mut c, &mut peer)?;
+    let at = echo(&mut c, &mut peer, &lab)?;
+    let pressure = LocalPressure {
+        receiver_pressure: true,
+        ..Default::default()
+    };
+    let plan = c.prepare(&lab.b, pressure, at)?;
+    assert_eq!(plan.allocation().candidate.bytes, 256);
+    c.apply(&mut lab.b, plan, at)?;
+    let plan = c.prepare(&lab.b, LocalPressure::default(), Micros(at.0 + 6000))?;
+    assert_eq!(plan.allocation().state, adaptive::TargetState::Steady);
+    assert_eq!(plan.allocation().candidate.bytes, 256);
+    Ok(())
+}
+
+#[test]
+fn delivery_needs_two_fresh_backlogged_reports_and_local_ack_progress() -> TestResult {
+    let mut lab = Lab::new(1)?;
+    let (mut c, mut peer) = bootstrap(&mut lab)?;
+    backlogged_intervals(&mut lab, &mut c, &mut peer)?;
+    let at = lab.at();
+    let observed = |c: &Controller, time| {
+        c.model
+            .view(&lab.b, config().observation, time)
+            .map(|v| v.delivered_bytes)
+    };
+    assert_eq!(observed(&c, at)?, 1024);
+    let latest = c.model.flows[0].report.ok_or("second report")?;
+    // Only the latest completed bins are eligible.
+    let later = Micros(at.0 + config().observation.sample_ttl_micros);
+    assert_eq!(c.observations(&lab.b, later)?.unknown_flows, 1);
+    assert_eq!(observed(&c, later)?, 0);
+    let cleared = wire::Demand {
+        native_unread_bytes: 0,
+        byte_blocked: false,
+        record_blocked: false,
+        ..latest.value
+    };
+    c.receive_authenticated(&lab.b, &demand(&lab.b, 3, cleared)?, at)?;
+    assert_eq!(observed(&c, at)?, 0);
+    let new = demand(&lab.b, 4, latest.value)?;
+    c.receive_authenticated(&lab.b, &new, at)?;
+    assert_eq!(observed(&c, at)?, 0);
+    assert_eq!(
+        c.receive_authenticated(&lab.b, &new, Micros(at.0 + 1000))?,
+        Ingress::Duplicate
+    );
+    assert_eq!(observed(&c, Micros(at.0 + 1000))?, 0);
+    Ok(())
+}
+
+#[test]
+fn delivery_excludes_overwritten_bins_and_bytes_from_another_flow() -> TestResult {
+    let mut lab = Lab::new(2)?;
+    let mut cfg = config();
+    cfg.observation.rate_bins = 1;
+    let mut c = Controller::new(cfg, &lab.b, lab.at())?;
+    c.observe_table(&lab.b, lab.at())?;
+    let mut peer = Owner::new(cfg.ownership, &lab.a, lab.at())?;
+    backlogged_intervals(&mut lab, &mut c, &mut peer)?;
+    let delivered = |c: &Controller, lab: &Lab| {
+        c.model
+            .view(&lab.b, cfg.observation, lab.at())
+            .map(|v| v.delivered_bytes)
+    };
+    // Each round delivers 1024 bytes. Only the second completed bin is
+    // fresh, and its last 512 were not yet in the producer's report.
+    assert_eq!(delivered(&c, &lab)?, 512);
+    let start = lab.at();
+    lab.transfer(&[0, 256])?;
+    advance(&mut lab, Micros(start.0 + 10_000))?;
+    c.observe_table(&lab.b, lab.at())?;
+    let status = c.observations(&lab.b, lab.at())?;
+    assert_eq!(status.ack_rate.ok_or("second flow delivery")?.bytes, 256);
+    assert_eq!(delivered(&c, &lab)?, 0);
+    Ok(())
+}

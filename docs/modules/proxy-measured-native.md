@@ -2,11 +2,13 @@
 
 This harness uses the [shared Common runner](proxy-native.md#common-migration)
 with retained TLS, a measured proxy policy and independent pressure checks.
-[Linux evidence](../common-hub-migration-evidence.md#common-native-proxy-harnesses-2026-12-14)
-covers clean transfers. After the [direct ACK fix](../common-hub-migration-evidence.md#common-direct-ack-custody-2026-12-14),
-all four clean cases passed. In ten pressure trials the TCP windows reopened
-after reader release, but the relay target never grew above its initial
-value on both peers in the same trial. The pressure gate remains open.
+The [Common Linux trials](../common-hub-migration-evidence.md#measured-proxy-delivery-between-plans-2026-12-14)
+passed clean and pressure cases in both duplex modes. Both peers grew
+above 32 KiB in all 12 pressure trials. Two trials passed the entire
+harness. Ten exhausted the status RPC deadline during shutdown.
+The [previous ACK fix](../common-hub-migration-evidence.md#common-direct-ack-custody-2026-12-14)
+had demonstrated reopening without consistent growth. The controller
+now measures [delivery between plans](proxy-observation.md#delivery-between-decisions).
 
 ## Historical frame results
 
@@ -208,7 +210,7 @@ pressure endpoints.
 - [x] [MOD-PROXY-MEASURED-NATIVE-02] Implement strict aggregate/measurement, exact pressure probe, first-reopen causality, timestamp/scaling and safe ownership validators; pass finite unprivileged tests and independent review. Evidence: [focused tests](../../tools/test_proxy_measured_native_smoke.py) and [receipt](../../work/proxy-measured-native-harness/validation.json). Real TUN captures remain a separate gate.
 - [x] [MOD-PROXY-MEASURED-NATIVE-03] Freeze a source-stable qualified binary/helpers and pass one actual clean full-duplex case with exact IPv4/IPv6 split/bypass/FIN/native fences/TLS closure and cleanup. Evidence: [native-proxy-measured-full15 receipt](../../work/native-proxy-measured-full15/receipt.json), [native-proxy-measured-full15-audit3.json](../../work/native-proxy-measured-full15-audit3.json). The original immutable Linux full-duplex TUN case independently passed exact IPv4/IPv6 split payload, bypass, FIN, native completion fences, TLS closure and cleanup.
 - [x] [MOD-PROXY-MEASURED-NATIVE-04] Pass the same actual clean paired-half case, preserving both original authenticated lanes and reverse service. Evidence: [original paired-half receipt](../../work/native-proxy-measured-half15/receipt.json) and [independent audit3](../../work/native-proxy-measured-half15-audit3.json), on the same immutable binary/helpers.
-- [ ] [MOD-PROXY-MEASURED-NATIVE-05] After clean cases pass, independently audit full/half pressure captures, mapped first reopen/new ACK, measured few-flow growth, two-flow demand/completion and all final fences.
+- [x] [MOD-PROXY-MEASURED-NATIVE-05] After clean cases pass, independently audit full/half pressure captures, mapped first reopen/new ACK, measured few-flow growth, two-flow demand/completion and all final fences. Evidence: the [Common Linux audit](../common-hub-migration-evidence.md#measured-proxy-delivery-between-plans-2026-12-14) covers clean t2, pressure t7 and the separate status timeout failures.
 - [ ] [MOD-PROXY-MEASURED-NATIVE-06] Design and qualify separate weighted/many-flow fairness and impaired comparisons against unchanged fixed-credit baselines. Do not infer a speedup or broad native capability from this finite harness.
 
 

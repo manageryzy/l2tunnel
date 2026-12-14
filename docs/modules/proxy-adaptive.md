@@ -424,7 +424,9 @@ multiple catch-up increases. With 1..`few_flow_threshold` demanding flows (maxim
 threshold 4), the aggregate candidate can double. With more flows it grows by the
 configured additive step. Require fresh positive rate, fresh service RTT, actual
 utilized/credit-exhausted demand, quiet recovery and hard reservation room.
-No measured estimate means bounded bootstrap, not speculative growth. Candidate
+Measured utilization also includes a [full target delivered under sustained
+demand](proxy-observation.md#delivery-between-decisions) across fresh ACK bins.
+A missing estimate keeps the controller in bounded bootstrap. Candidate
 caps include session/per-flow memory, operator policy and measured rate × RTT
 plus bounded queue allowance. Fixed opening reserves can make the usable target
 smaller than the candidate; expose the limiting reason.

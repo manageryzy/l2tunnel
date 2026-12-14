@@ -4004,3 +4004,136 @@ found no leftover namespaces. No release or 304-case qualification
 is claimed. Logs, build hashes, replay scripts, patches and comparison
 receipts are under `work/common-hub-migration-20261214/aligned-ack/`.
 The six OpenGFW groups are in `work/lmw140` through `work/lmw145`.
+
+#### Measured proxy delivery between plans, 2026-12-14
+
+**FIX-07 phase 4 and MOD-PROXY-OBS-04.** A sender can consume and
+regain relay credit between two decisions. At the next decision there
+may be no grant stall or outstanding bytes left to observe. In the
+[new TCP regression](../crates/l2tunnel-tcp-proxy/src/measurement/controller/tests/growth.rs)
+the previous controller stayed at 512 bytes after two backlogged
+intervals. With a fresh authenticated echo and actual native delivery,
+the candidate now grows once to 1,024 bytes. Replanning cannot reuse
+those bytes after the increase.
+
+The [measured controller](../crates/l2tunnel-tcp-proxy/src/measurement/controller.rs)
+reuses the existing ACK-rate intervals. [Each flow](../crates/l2tunnel-tcp-proxy/src/measurement/controller/model.rs)
+retains its starting ACK prefixes for at most 16 bins. Count only new
+bytes covered by both an authenticated producer report and a completed
+fresh native ACK interval while that flow has sustained backlog. The
+[measurement contract](modules/proxy-observation.md#delivery-between-decisions)
+defines the exact bounds. This adds a way to demonstrate use of one
+full byte target. It leaves instantaneous flight, current-grant
+exhaustion, service latency and native advertised windows separate.
+The [shared policy](../crates/l2tunnel-flow-control/src/target.rs)
+keeps the existing timing, pressure and cap checks. Other callers
+supply zero additional delivery evidence.
+
+The live and scratch banks include the new fixed metadata in their
+checked size accounting. No additional payload or unbounded history
+is retained. Tests cover stale and discarded proposals, consumption
+on successful apply, receiver pressure and recovery, expired and empty
+reports, duplicate serials, single-bin wrap and excluding an unrelated
+flow's ACKs. One test initially sent an empty report that moved counters
+backwards. The existing owner rejected it. The fixture now preserves
+both cumulative prefixes.
+
+**Diagnostic sequence.** In a disposable source archive both unoptimized
+trials exceeded the receipt bound. Both optimized traces failed the
+unchanged growth gate. Between-plan flight peaks were often below the
+target even with positive demand. A first candidate restarted delivery
+accounting when its first report aged out, independently of completed
+ACK bins. Both modes failed. Only one peer in each reached 64 KiB.
+On full-duplex peer A, 67 of 73 steady or probing samples at 32 KiB
+already had at least that much actual ACK progress in fresh bins.
+Aligning the per-flow prefixes with those intervals gave both peers
+64 KiB in both modes. Both uninstrumented optimized development cases
+passed the complete harness. A separate raw PCAP decoder confirmed
+first reopen and ACK progress on all eight maintained legs. All earlier
+failures remain recorded. The release build below includes the final
+test and shared bin limit constant.
+
+**Build verification.** The two affected crate suites passed 141
+tests. An isolated archive of `c6ea1f0` plus the patch passed 40
+focused tests across flow control, the proxy and the runtime. Offline
+all-feature checks of `l2tunnel-client-core` passed on Windows GNU x64
+and Android ARM64 cross targets. No native result for either is claimed.
+
+`python3 tools/check.py` passed 3,317 Rust tests (six ignored),
+698 Python unit tests (five skipped) and 1,895 simulator tests plus two
+subtests. The existing UDP echo test emitted unclosed socket warnings.
+The release build used
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`. All 1,434 recorded inputs matched across
+the build. Only the five Rust files in this patch differed from the
+previous receipt. The daemon and CLI hashes start with `1b7b85a3ac4c`
+and `388f30b58223` respectively.
+
+**Routed Linux TUN over retained Common TLS.** Ran
+`tools/proxy_native_smoke.py` and `tools/proxy_measured_native_smoke.py`
+with `--apply --only-case` in private network and mount namespaces.
+The flows, policy, lanes and capture limits matched the previous
+release-build trials. No lab helper, timeout or workload changed.
+
+| Local run | Verified result |
+| --- | --- |
+| t1 | All six reached drain and exhausted the status RPC bound. |
+| t2 | Fixed and measured, full and paired half all passed clean. |
+| t3 through t6 | Eight pressure cases reached drain and exhausted the status RPC bound. |
+| t7 | Both pressure cases passed the complete harness and independent audits. |
+
+All 12 pressure cases completed the transfers and demonstrated growth
+on both peers. Only two passed shutdown. In t7 both peers reached
+65,536 bytes. Full duplex recorded 72 and 74 qualified growth samples,
+paired half 69 and 70. Both peers showed two demanding flows and fresh
+receiver pressure inside the actual overlapping reader pauses.
+Each case had 12 ICMP results, 12 TCP endpoint results and six captured
+flows, including IPv4 and IPv6 split connections, denied-port bypass
+and reverse-originator bypass. The two split flows each transferred
+786,433 bytes per direction.
+
+The independent decoder checked the raw TUN PCAPs, SYN scaling,
+reader clock brackets, zero windows, the first subsequent positive
+window and new original-byte ACK progress before FIN. Across eight
+native legs the first reopen followed the conservative release bound
+by 9.789–24.734 ms. Payload hashes, EOF, cross-peer user and native
+completion counts, two clean flows per peer and release of the original
+Common carrier all matched. The separate harness replay verified build
+and helper hashes, capture counters, all four capture paths and both
+authenticated terminal reports. This closes the finite
+MOD-PROXY-MEASURED-NATIVE-05 test. A trace of every issued relay grant,
+many-flow fairness, impairment qualification and native cwnd remain
+outside that result.
+
+**Status reliability remains open.** The six t1 receipts finished
+within 0.33 seconds of each other. Two clients exhausted the two-second
+RPC budget before connecting. The eight t3–t6 failures clustered
+within 0.47 seconds after different trial durations (63–104 seconds).
+A separate timer sleeping for 10 ms on CPU 54 recorded a 3.676-second
+gap overlapping this second cluster. A timer on CPU 231 showed no
+corresponding gap. A private Unix socket loop on CPU 226 completed
+16,720 iterations without a 100 ms pause. Both t7 cases used CPUs
+224–245. This association does not identify the cause of all timeouts.
+All trials reported successful cleanup, including failures.
+
+**Carrier and speed regressions.** The six
+`tools/opengfw_lab.py --run-matrix` groups matched all 288 prior verdicts (229 survived,
+59 blocked, zero cell errors, all 36 observation cases passed).
+All 120 Hub UDP samples were complete with no full-queue drops.
+`tools/benchmark_protocol_matrix.py` passed 13/13 and
+`tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248` passed
+16/16. Median per-case changes were −5.2% for Common four-stream,
++8.0% for Common TCP, +9.7% for Hub download and +7.6% for Hub upload.
+
+All 40 additional matched trials passed. The two largest Common FEC
+drops and the Hub QUIC v2 download drop did not recur in the repeat
+medians. Legacy Hub QUIC at 70 ms and 10% loss had lower median
+downloads in both orders (4.03 versus 5.74 Mbps and 3.74 versus
+4.55 Mbps). The ranges overlap. This non-proxy result remains open
+for performance investigation. No release or 304-case qualification
+is claimed. No namespaces remained.
+
+Local evidence is in `work/common-hub-migration-20261214/credit-growth/`
+including `raw-summary.txt`, `independent-final.py`, `t7-independent.log`,
+`validate.py`, the replay logs, original receipts and
+`medians-final.txt`. OpenGFW outputs are in `work/lmg140` through
+`work/lmg145`.

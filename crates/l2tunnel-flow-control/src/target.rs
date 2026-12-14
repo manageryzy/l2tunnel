@@ -263,6 +263,21 @@ impl TargetController {
         feedback: Feedback,
         demanding_flows: &[FlowId],
     ) -> Result<TargetPlan, TargetError> {
+        self.update_with_delivery(now, feedback, demanding_flows, 0)
+    }
+
+    /// Also account for unique original bytes delivered under sustained demand
+    /// within a fresh observation interval. Supply zero without that evidence.
+    /// A successful increase consumes the evidence. The caller must then start
+    /// a new interval. Delivery is separate from instantaneous flight and does
+    /// not imply that an outstanding sender grant was exhausted.
+    pub fn update_with_delivery(
+        &mut self,
+        now: Micros,
+        feedback: Feedback,
+        demanding_flows: &[FlowId],
+        delivered_bytes: u64,
+    ) -> Result<TargetPlan, TargetError> {
         if now < self.last_update {
             return Err(TargetError::NonMonotonicTime);
         }
@@ -278,7 +293,7 @@ impl TargetController {
             return Err(TargetError::DuplicateFlow);
         }
         let mut next = self.clone();
-        let plan = next.update_validated(now, feedback, &flows)?;
+        let plan = next.update_validated(now, feedback, &flows, delivered_bytes)?;
         *self = next;
         Ok(plan)
     }
@@ -288,6 +303,7 @@ impl TargetController {
         now: Micros,
         feedback: Feedback,
         flows: &[FlowId],
+        delivered_bytes: u64,
     ) -> Result<TargetPlan, TargetError> {
         let rtt = feedback
             .rtt_micros
@@ -346,7 +362,8 @@ impl TargetController {
             feedback.rtt_micros.is_some() && feedback.delivery_bytes_per_second.is_some();
         let utilized = feedback.in_flight.bytes >= self.current.bytes
             || feedback.in_flight.records >= self.current.records
-            || feedback.sender_credit_exhausted;
+            || feedback.sender_credit_exhausted
+            || delivered_bytes >= self.current.bytes;
         let mut grew = false;
         if pressure {
             if !self.was_pressure || self.last_reduction.is_none_or(|last| now.0 - last.0 >= rtt) {

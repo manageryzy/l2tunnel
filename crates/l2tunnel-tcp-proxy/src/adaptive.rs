@@ -240,6 +240,16 @@ impl Planner {
         demanding: &[u64],
         now: Micros,
     ) -> Result<Plan, Error> {
+        self.prepare_with_delivery(table, feedback, demanding, now, 0)
+    }
+    pub(crate) fn prepare_with_delivery(
+        &self,
+        table: &session::Table,
+        feedback: Feedback,
+        demanding: &[u64],
+        now: Micros,
+        delivered_bytes: u64,
+    ) -> Result<Plan, Error> {
         let snapshot = self.snapshot(table)?;
         self.check_time(&snapshot, now)?;
         if demanding.len() > self.policy.max_flows {
@@ -271,10 +281,11 @@ impl Planner {
             .checked_add(1)
             .ok_or(Error::Exhausted)?;
         let mut controller = self.controller.clone();
-        let candidate = controller.update(
+        let candidate = controller.update_with_delivery(
             now,
             feedback,
             &demand.iter().copied().map(FlowId).collect::<Vec<_>>(),
+            delivered_bytes,
         )?;
         let mut cursor = self.status.remainder_cursor;
         let mut rotation_at = self.rotation_at;

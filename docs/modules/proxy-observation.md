@@ -147,6 +147,40 @@ that equality at prepare time, because a locally issued grant can change after
 report reception. A new serial with an obsolete grant cannot renew exhaustion.
 Neither a pure ACK nor an idle probe creates payload demand.
 
+### Delivery between decisions
+
+The sender can consume credit and receive a replenishment between two
+plans. The [observation model](../../crates/l2tunnel-tcp-proxy/src/measurement/controller/model.rs)
+checks for a full target of delivered bytes under sustained demand, in
+addition to the existing instantaneous flight and current-grant tests.
+
+For each active flow, the first authenticated report with native bytes
+waiting records the larger of the local received prefix and the reported
+produced prefix. A later accepted report must still have unread bytes.
+An empty native queue or a gap of at least one sample TTL breaks the
+sequence. Duplicates and stale serials cannot extend it.
+
+Intersect the following three ranges of original bytes for each such flow.
+
+1. Bytes beyond the recorded starting prefix.
+2. Bytes through the latest fresh reported produced prefix.
+3. Bytes actually acknowledged locally during the same completed, fresh
+   intervals used for the aggregate ACK rate.
+
+Sum these intersections across active flows with checked arithmetic. A
+total covering the current candidate byte target can qualify one policy
+step. An open bin, an expired bin or delivery by an idle or terminal
+flow contributes nothing. The reported in-flight count still measures
+only received bytes awaiting native ACKs. Grant exhaustion still requires
+an exact current grant. Fresh rate, fresh service latency, known demand,
+quiet recovery, RTT pacing and all allocation limits still apply.
+
+Applying a plan in any phase other than Steady clears the starting
+prefixes. This consumes the evidence after growth and prevents reuse
+across pressure or a measurement restart. A gap that resets ACK history
+also clears the prefixes. Inspecting a proposal, rejecting a stale plan
+or reading status cannot consume evidence. See the [controller tests](../../crates/l2tunnel-tcp-proxy/src/measurement/controller/tests/growth.rs).
+
 The existing owner retains a probe's original creation deadline, single admission
 timestamp, exact nonce and early reply candidate. Add only a private completion
 seam: when both the original request's complete write/flush callback and matching
@@ -247,7 +281,10 @@ the adapter's responsibility.
 ## Storage, runtime seam and acceptance
 
 In addition to B's separately recorded buffers, retain N flow baselines/demand
-rows, at most16 aggregate bins, one service-latency estimator and fixed counters.
+rows, at most 16 aggregate bins, one service-latency estimator and fixed counters.
+Each row includes a backlog starting point, one completed ACK prefix and
+16 starting prefixes indexed by the existing aggregate bin cursor. The
+configured bin count determines which slots can contribute to growth.
 Report concrete checked `size_of` storage and bounded scratch separately; no
 payload copy belongs to the observation model. A pass scans at most N flows and
 16 bins. Caller-held plans retain their already documented bounded snapshots and

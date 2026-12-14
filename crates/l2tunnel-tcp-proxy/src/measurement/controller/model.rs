@@ -11,8 +11,40 @@ pub(super) struct Flow {
     pub baseline: Option<Window>,
     pub report: Option<Report>,
     pub weight: Option<u16>,
+    backlog: Option<(Micros, u64)>,
+    // Aligned with the controller's completed ACK bins. Each entry holds
+    // this flow's acknowledged prefix at the start of that bin.
+    bin_starts: [u64; super::MAX_RATE_BINS as usize],
+    completed_ack: u64,
     empty_since: Option<Micros>,
     demanding: bool,
+}
+impl Flow {
+    // A second fresh report and actual local ACK progress must agree on
+    // the same new bytes. Exclude anything already received or produced
+    // when the backlogged interval started.
+    pub fn record_report(&mut self, report: Report, received: u64, ttl: u64) {
+        let previous = self.report.replace(report);
+        if report.value.native_unread_bytes == 0 {
+            self.backlog = None;
+        } else if self.backlog.is_none()
+            || previous.is_none_or(|old| !fresh(old.at, report.at, ttl))
+        {
+            self.backlog = Some((report.at, received.max(report.value.produced.bytes)));
+        }
+    }
+
+    fn delivered(&self, report: Report, oldest: usize) -> u64 {
+        let Some((start, prefix)) = self.backlog else {
+            return 0;
+        };
+        if report.at <= start {
+            return 0;
+        }
+        self.completed_ack
+            .min(report.value.produced.bytes)
+            .saturating_sub(prefix.max(self.bin_starts[oldest]))
+    }
 }
 impl Default for Flow {
     fn default() -> Self {
@@ -20,6 +52,9 @@ impl Default for Flow {
             baseline: None,
             report: None,
             weight: None,
+            backlog: None,
+            bin_starts: [0; super::MAX_RATE_BINS as usize],
+            completed_ack: 0,
             empty_since: None,
             demanding: true,
         }
@@ -46,6 +81,7 @@ pub(super) struct View {
     pub unknown: usize,
     pub exhausted: bool,
     pub in_flight: Window,
+    pub delivered_bytes: u64,
     pub demanding: [u64; 64],
     pub demand_count: usize,
     pub rate: Option<AckRate>,
@@ -71,6 +107,11 @@ impl Model {
         self.latest_bin = other.latest_bin;
         self.completed = other.completed;
     }
+    pub fn reset_delivery(&mut self) {
+        for row in &mut self.flows {
+            row.backlog = None;
+        }
+    }
     pub fn observe(
         &mut self,
         table: &session::Table,
@@ -92,6 +133,14 @@ impl Model {
                     delta = delta
                         .checked_add(u128::from(current.acknowledged.bytes - previous.bytes))
                         .ok_or(Error::Accounting)?;
+                } else {
+                    // A first observation never contributes historical bytes.
+                    row.completed_ack = current.acknowledged.bytes;
+                    row.bin_starts.fill(row.completed_ack);
+                }
+                if elapsed >= config.rate_interval_micros {
+                    row.bin_starts[self.cursor] = row.completed_ack;
+                    row.completed_ack = current.acknowledged.bytes;
                 }
                 row.baseline = Some(current.acknowledged);
             } else if row.baseline.is_some() {
@@ -99,6 +148,7 @@ impl Model {
             }
         }
         if elapsed > 2 * config.rate_interval_micros {
+            self.reset_delivery();
             self.bins.fill(None);
             self.cursor = 0;
             self.accumulated = 0;
@@ -165,6 +215,7 @@ impl Model {
             unknown: 0,
             exhausted: false,
             in_flight: Window::default(),
+            delivered_bytes: 0,
             demanding: [0; 64],
             demand_count: 0,
             rate: self.rate(config, now)?,
@@ -172,6 +223,11 @@ impl Model {
         if table.status().flows > self.flows.len() {
             return Err(Error::Accounting);
         }
+        // Fresh bins form a contiguous suffix of the ring ending just
+        // before the next write position. Ignore the open interval.
+        let oldest = value
+            .rate
+            .map(|r| (self.cursor + self.bins.len() - usize::from(r.bins)) % self.bins.len());
         for (index, row) in self.flows.iter().take(table.status().flows).enumerate() {
             let id = index as u64 + 1;
             if table.flow_status(id).ok_or(Error::Accounting)?.phase != session::FlowPhase::Active {
@@ -197,6 +253,12 @@ impl Model {
                 .report
                 .filter(|r| fresh(r.at, now, config.sample_ttl_micros))
             {
+                if let Some(index) = oldest {
+                    value.delivered_bytes = value
+                        .delivered_bytes
+                        .checked_add(row.delivered(report, index))
+                        .ok_or(Error::Accounting)?;
+                }
                 let d = report.value;
                 value.exhausted |= d.native_unread_bytes > 0
                     && ((d.byte_blocked && d.observed_grant.bytes == current.granted.bytes)
