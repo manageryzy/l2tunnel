@@ -4361,3 +4361,69 @@ Local evidence under `work/common-hub-migration-20261214/retirement-errors/`:
   The combined set has 229 survivors, 59 blocks, 36/36 observation
   successes, 120 complete Hub snapshots and zero failed cells.
   No namespaces remained. These are local Linux checks only.
+
+#### OpenGFW matrix exit status, 2026-12-14
+
+**FIX-07.** The [proxy regression](#common-proxy-retirement-errors-2026-12-14)
+exposed an independent lab problem. The matrix command always returned
+zero after writing reports. A recorded block could also hide an
+exception in that cell. A failing probe affected the exit status
+only when run separately.
+
+The [CLI](../tools/opengfw_lab.py) now returns 1 for a short matrix,
+a failed or unknown verdict, or a recorded cell error. Exceptions take
+priority over blocks, including exceptions without a message. A clean
+block remains a valid observation. A requested probe suite must be
+nonempty and pass in either invocation. The report retains both the
+error and the underlying observation. No carrier behavior or lab
+timeouts changed. See the [command contract](modules/opengfw-lab.md#command-exit-status).
+
+Seven failing assertions reproduced before the fix. All 17 focused
+[unit tests](../tools/test_opengfw_lab.py) then passed, including the
+empty-message case. Replayed 20 saved receipts through the CLI
+with the matrix runner mocked. All six first-run groups and the two
+repeat groups containing hidden errors returned 1. All 12 clean
+receipts returned 0. The replay left original receipts unchanged.
+The probe exit checks used synthetic results.
+
+A fresh isolated Linux `tools/opengfw_lab.py --run-matrix` with
+the corrected command and the same two release binaries completed
+all six groups (`work/lmo140` through `work/lmo145`) with status 0.
+Every verdict matched the reference. Across 288 distinct cells there
+were 229 survivors, 59 blocks, zero failures and no cell errors.
+All 36 observation checks succeeded and all 120 Hub snapshots were
+complete. No namespaces leaked. Local logs, source hashes and replay
+are under `work/common-hub-migration-20261214/lab-status/`.
+
+Offline `python3 tools/check.py` passed with the same build and test
+settings as the preceding proxy checks. Rust passed 3,320 with six
+ignored. Python unittest ran 712 with five skipped. Simulator pytest
+passed 1,895 and two subtests. The UDP echo test again emitted two
+unclosed socket warnings.
+
+#### Hub download follow-up, 2026-12-14
+
+The [four-second measurements](#common-proxy-retirement-errors-2026-12-14)
+showed higher combined daemon CPU seconds per received GB on 15/16
+pairs for the two slower Hub cases. Repeated with
+`tools/benchmark_hub_speed.py --duration 12`, four fresh loss seeds
+per case, alternating old and new builds on the same CPUs. All 16
+trials completed. Verified byte counts, times, seeds, process identities
+and CPU counters from the receipts.
+
+| Hub download at 10% loss | Median Mbps, old to new | Median CPU seconds per GB, old to new |
+| --- | --- | --- |
+| L2 QUIC legacy | 598.20 to 582.46 | 49.77 to 50.83 |
+| L3 QUIC-like v2 | 583.49 to 577.75 | 38.28 to 39.25 |
+
+Rates fell in three of four pairs for each case. The median differences
+narrowed to 2.6% and 1.0%. Median server egress drop fractions stayed
+within 0.02 percentage points of 10%. No namespaces remained. See
+`retirement-errors/detail.txt` and `retirement-errors/long-hub/detail.txt`
+under the same dated work directory.
+
+The two release manifests each tracked 1,434 inputs. The seven changed
+paths match `92356f2` and `c8cecf4`. They cover the Common actor and
+bridge, three Rust test files and two native proxy lab files. No Hub
+source or speed runner changed. This does not establish why CPU cost
+differed. Keep the performance question open.

@@ -1565,7 +1565,7 @@ def run_single_cell(
         netns_lab.apply(spec, state_dir)
         created = True
 
-        # Clean 2 ms RTT, 0% loss so every drop/block comes exclusively from OpenGFW.
+        # Use 2 ms RTT with no injected loss. A missing reply alone cannot establish a block.
         for side, tun_ip in (("a", f"{TUN_CLIENT_IP}/30"), ("b", f"{TUN_SERVER_IP}/30")):
             ep = ns[f"endpoint_{side}"]
             run_cmd(
@@ -1853,7 +1853,7 @@ def run_single_cell(
         nft_counters = nft_res.stdout
 
     except Exception as exc:
-        cell_error = str(exc)
+        cell_error = str(exc) or type(exc).__name__
     finally:
         for proc in reversed(processes):
             stop_process(proc)
@@ -1869,7 +1869,7 @@ def run_single_cell(
     survived = ping_ok and tcp_ok and not cell_error
     if survived:
         verdict = "SURVIVED"
-    elif parsed_ogfw["blocked_by_opengfw"]:
+    elif not cell_error and parsed_ogfw["blocked_by_opengfw"]:
         verdict = "BLOCKED"
     else:
         verdict = "FAILED"
@@ -2828,6 +2828,10 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def probes_passed(results: list[dict[str, Any]]) -> bool:
+    return bool(results) and all(p.get("passed") is True for p in results)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     carriers = select_items(args.carriers, CARRIER_CASES, CARRIER_BY_ID, "carrier")
@@ -2845,7 +2849,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.run_matrix:
         out = args.output_dir or (ROOT / "work" / time.strftime("opengfw-%Y%m%d-%H%M%S"))
-        run_matrix(
+        receipt = run_matrix(
             carriers=carriers,
             rulesets=rulesets,
             lab_prefix=args.lab_prefix,
@@ -2857,6 +2861,14 @@ def main(argv: list[str] | None = None) -> int:
             handshake_timeout=args.handshake_timeout,
             include_active_probes=args.run_active_probes,
         )
+        # A recorded block is a valid observation only if the lab itself ran cleanly.
+        cells = receipt["cells"]
+        if len(cells) != len(carriers) * len(rulesets) or any(
+            cell["cell_error"] or cell["verdict"] not in ("SURVIVED", "BLOCKED") for cell in cells
+        ):
+            return 1
+        if args.run_active_probes and not probes_passed(receipt["active_probes"]):
+            return 1
         return 0
 
     if args.run_active_probes:
@@ -2872,7 +2884,7 @@ def main(argv: list[str] | None = None) -> int:
         (out / "active-probes.json").write_text(json.dumps(probe_results, indent=2) + "\n")
         if args.json:
             print(json.dumps(probe_results, indent=2))
-        return 0 if all(p.get("passed") for p in probe_results) else 1
+        return 0 if probes_passed(probe_results) else 1
 
     doc = plan_document(
         carriers=carriers,

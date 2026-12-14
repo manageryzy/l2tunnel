@@ -274,6 +274,65 @@ class OpenGfwLabTests(unittest.TestCase):
         self.assertIn("**PASS**", md)
         self.assertIn("1/1 (100%)", md)
 
+    def test_matrix_exit_checks_every_cell_including_blocked_errors(self) -> None:
+        first = {"verdict": "SURVIVED", "cell_error": ""}
+        for verdict, error, expected in (
+            ("SURVIVED", "", 0),
+            ("BLOCKED", "", 0),
+            ("FAILED", "", 1),
+            ("BLOCKED", "ping command timed out", 1),
+            ("SURVIVED", "cleanup failed", 1),
+        ):
+            with self.subTest(verdict=verdict, error=error):
+                receipt = {"cells": [first, {"verdict": verdict, "cell_error": error}], "active_probes": []}
+                with mock.patch.object(opengfw_lab, "run_matrix", return_value=receipt):
+                    rc = opengfw_lab.main(["--run-matrix", "--carriers", "quic", "--rulesets", "observe-all,block-quic"])
+                self.assertEqual(rc, expected)
+
+    def test_probe_exit_agrees_with_and_without_matrix(self) -> None:
+        for probes, expected in (([{"passed": True}], 0), ([{"passed": True}, {"passed": False}], 1), ([], 1)):
+            with self.subTest(probes=probes), tempfile.TemporaryDirectory() as tmp:
+                args = ["--run-active-probes", "--output-dir", tmp]
+                with mock.patch.object(opengfw_lab, "run_active_probes", return_value=probes):
+                    self.assertEqual(opengfw_lab.main(args), expected)
+                receipt = {"cells": [{"verdict": "SURVIVED", "cell_error": ""}], "active_probes": probes}
+                with mock.patch.object(opengfw_lab, "run_matrix", return_value=receipt) as run:
+                    rc = opengfw_lab.main([*args, "--run-matrix", "--carriers", "quic", "--rulesets", "observe-all"])
+                self.assertTrue(run.call_args.kwargs["include_active_probes"])
+                self.assertEqual(rc, expected)
+
+    def test_lab_timeout_takes_priority_over_logged_block(self) -> None:
+        for detail in ("ping command timed out", ""):
+            with self.subTest(detail=detail), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                action = {"msg": "TCP stream action", "id": 101, "action": "block", "noMatch": False}
+                (root / "opengfw.jsonl").write_text(json.dumps(action) + "\n")
+                with (
+                    mock.patch.object(opengfw_lab.netns_lab, "apply"),
+                    mock.patch.object(opengfw_lab.netns_lab, "cleanup") as cleanup,
+                    mock.patch.object(opengfw_lab, "run_cmd", side_effect=TimeoutError(detail)),
+                ):
+                    cell = opengfw_lab.run_single_cell(
+                        case=opengfw_lab.CARRIER_BY_ID["tcp-blocked"],
+                        ruleset=opengfw_lab.RULESET_BY_ID["block-sni-blocklist"],
+                        lab_id="lab-001",
+                        cell_dir=root,
+                        bundle={},
+                        opengfw_bin=root / "unused",
+                        daemon_bin=root / "unused",
+                        state_dir=root,
+                    )
+                cleanup.assert_called_once()
+                self.assertTrue(cell["opengfw"]["blocked_by_opengfw"])
+                self.assertEqual(cell["cell_error"], detail or "TimeoutError")
+                self.assertEqual(cell["verdict"], "FAILED")
+
+    def test_incomplete_matrix_fails(self) -> None:
+        receipt = {"cells": [{"verdict": "SURVIVED", "cell_error": ""}], "active_probes": []}
+        with mock.patch.object(opengfw_lab, "run_matrix", return_value=receipt):
+            rc = opengfw_lab.main(["--run-matrix", "--carriers", "quic", "--rulesets", "observe-all,block-quic"])
+        self.assertEqual(rc, 1)
+
     def test_run_matrix_requires_root(self) -> None:
         with mock.patch("os.geteuid", return_value=1000):
             with self.assertRaises(PermissionError):

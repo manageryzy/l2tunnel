@@ -227,7 +227,7 @@ migration for end-to-end delivery. All existing full acceptance gates remain.
 | `apps/l2tunnel-windows` | Windows multi-profile service (`daemon --state-dir`), foreground host, and GUI | Wintun L3, TAP-Windows6 L2, driverless VXLAN L2, all cross-platform Common carriers, DPAPI, one-click UAC auto-install, `scripts/build-windows-bundle.sh`; live x64 Wintun test passed, formal suite open |
 | `apps/l2tunnel-android`, `clients/android` | Android Rust FD-broker service binary + Jetpack Compose Material 3 `VpnService` app | `l2tunnel-android-service` (`arm64-v8a`/`x86_64`, `ScmRights` TUN + `protect`) + adaptive Compose UI, `AndroidKeyStore` AES-256-GCM sealing, Redirect Rules, Share URIs; live-verified on Android 12 & 15 emulators; physical device runs open |
 | `simulator/` | Reference Python algorithms, experiments and golden oracle | Preserved Python simulator |
-| `tools/` | Local checks, isolated namespace labs and native campaign runners | Source-hashed checks, `common_native_campaign.py`, `opengfw_lab.py` (80-cell DPI lab), `hub_netns_lab.py` (4-scenario multi-client hub lab), `verify_android_real_ui_e2e.py`, `local_real_pair.py`, `fake_local_service.py`, golden generators |
+| `tools/` | Local checks, isolated namespace labs and native campaign runners | Source-hashed checks, `common_native_campaign.py`, [`opengfw_lab.py`](modules/opengfw-lab.md#carrier-profiles) (isolated Common and Hub DPI matrix), `hub_netns_lab.py` (4-scenario multi-client hub lab), `verify_android_real_ui_e2e.py`, `local_real_pair.py`, `fake_local_service.py`, golden generators |
 | `config/` | Mode requirement catalog (49 entries) | Inventory validated by `tools/check.py` |
 
 ### Embedding compatibility

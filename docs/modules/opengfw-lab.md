@@ -20,7 +20,7 @@ It answers two concrete questions with real Linux kernel packets and live `l2tun
 
 - **Dry-run by default:** Running `python3 tools/opengfw_lab.py` prints the execution plan without calling `sudo`, creating namespaces, compiling binaries, or touching the network.
 - **Zero host network/firewall changes:** OpenGFW runs strictly inside the ephemeral router namespace `l2t-<lab>-wan` with `io.local: false` and `io.rst: true`. Its `inet opengfw` nftables table exists only inside that namespace and disappears automatically on teardown.
-- **Ownership-tracked teardown:** Every cell creates a fresh namespace set via `netns_lab.apply` (zero loss, 2 ms RTT so failures come exclusively from OpenGFW), runs OpenGFW + `l2tunneld` server/client, collects logs and probe receipts, terminates all child processes, and removes owned namespaces via `netns_lab.cleanup` inside `finally`.
+- **Ownership-tracked teardown:** Every cell creates a fresh namespace set via `netns_lab.apply` (zero injected loss and 2 ms RTT), runs OpenGFW + `l2tunneld` server/client, collects logs and probe receipts, terminates all child processes, and removes owned namespaces via `netns_lab.cleanup` inside `finally`.
 - **Isolated OpenGFW cache:** Source and compiled binary live under `target/opengfw-cache/` (gitignored), pinned to `HyNetworks/OpenGFW@581518071fbe72519887fc92250df31d86b4386c`.
 
 ```text
@@ -30,7 +30,12 @@ endpoint_a (l2t-<id>-ea)         router (l2t-<id>-wan)            endpoint_b (l2
   wan0: 192.0.2.2/30  <-------->  a0: 192.0.2.1/30 | b0: .5/30 <--> wan0: 192.0.2.6/30
 ```
 
-## Carrier Profiles Under Test (17 Variants Across Common & Hub Runtimes)
+## Carrier profiles
+
+Run `python3 tools/opengfw_lab.py --json` for the full list of selected
+profiles and rulesets before launching the lab. The default plan on
+2026-12-14 contained 36 profiles and eight rulesets (288 cells).
+The following table describes the earlier 17-profile subset.
 
 | Profile ID | Runtime | Carrier | Outer Transport / Cover | ClientHello SNI | Provisioning / Fault Injection |
 | --- | --- | --- | --- | --- | --- |
@@ -72,10 +77,26 @@ OpenGFW only activates analyzers explicitly referenced in rule expressions (`rul
 Each `(carrier, ruleset)` cell passes ("SURVIVED") only when all three checks succeed within bounded timeouts:
 
 1. **Tunnel readiness:** Both `l2tunneld serve` and `l2tunneld connect` reach active tunnel state (or remain live while forwarding).
-2. **ICMP liveness over TUN:** `ping -c 5 -i 0.1 -W 2 10.231.0.1` from `endpoint_a` receives all 5 replies (100% delivery).
+2. **ICMP liveness over TUN:** `ping -n -c 5 -i 0.1 -W 1 10.231.0.1` from `endpoint_a` receives all 5 replies (100% delivery).
 3. **TCP data transfer over TUN:** A 64 KiB SHA-256-verified TCP payload transfer from `endpoint_a` (`10.231.0.2`) to `endpoint_b` (`10.231.0.1:24555`) completes with exact byte match.
 
-Cells that fail handshake, ICMP, or TCP transfer are classified as **BLOCKED** (when OpenGFW logged a `block`/`drop` action on the underlay flow) or **FAILED** (if no OpenGFW block occurred, flagging a genuine transport/harness issue).
+If connectivity fails and OpenGFW logged a block or drop, the cell
+is **BLOCKED**. Without that evidence the cell is **FAILED**. An
+exception or failed lab assertion sets `cell_error` and takes priority
+over a block. The receipt retains the OpenGFW observation in either case.
+
+## Command exit status
+
+After saving the matrix report and receipt, the command exits 1 for
+a missing cell, a failed verdict or a recorded lab error. A clean
+**BLOCKED** observation is a valid measurement. When active probes
+are requested, an empty result or any failed probe also produces
+exit 1, both standalone and with the matrix. Exit 0 alone does not
+establish that individual verdicts match a prior run. Compare cells
+by carrier and ruleset and check the executable hashes.
+
+Older versions could exit 0 despite failures. Check both `verdict`
+and `cell_error` on historical receipts. See the [migration evidence](../common-hub-migration-evidence.md#opengfw-matrix-exit-status-2026-12-14).
 
 ## Usage
 
@@ -91,7 +112,7 @@ python3 tools/opengfw_lab.py --build-opengfw
 python3 -m unittest tools.test_opengfw_lab -v
 
 # 4. Run full isolated Linux netns OpenGFW matrix (requires root + compiled l2tunneld/l2tunnelctl)
-sudo python3 tools/opengfw_lab.py --run-matrix --output-dir work/opengfw-20261127
+sudo python3 tools/opengfw_lab.py --run-matrix
 
 # 5. Run a targeted subset (e.g. only observe-all and gfw-composite)
 sudo python3 tools/opengfw_lab.py --run-matrix --rulesets observe-all,gfw-composite --output-dir work/opengfw-sample
