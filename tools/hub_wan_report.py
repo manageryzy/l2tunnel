@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+from statistics import median
 
 if __package__:
     from . import native_throughput_analysis as audit
@@ -269,9 +270,54 @@ def report(doc, ready, *, client, peer, carriers, rates, seconds, directions=DIR
     return rows
 
 
+def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
+    """Check one cyclic rotation on a single route using the sender's clock."""
+    n = len(carriers)
+    audit.require(n >= 2 and n * n <= audit.MAX_CASES and len(set(carriers)) == n
+                  and len(rates) == 1 and list(directions) == ["download"],
+                  "rotation requires distinct carriers, one rate and download only")
+    profiles = {}
+    baseline = None
+    rows = []
+    end = 0
+    schedule = ((i, j, carriers[(i + j) % n]) for i in range(n) for j in range(n))
+    for (i, j, carrier), doc in zip(schedule, documents, strict=True):
+        row, = report(doc, ready, client=client, peer=peer, carriers=[carrier], rates=rates,
+                      seconds=seconds, directions=directions)
+        current = doc["cleanup"]["baseline_sha256"]
+        audit.require(baseline is None or current == baseline, "host baseline changed between transfers")
+        baseline = current
+        summary = doc["summary"][0]
+        profile = (summary["negotiated"], summary["requested_client_mss"])
+        audit.require(profiles.setdefault(carrier, profile) == profile, "carrier profile changed")
+        tx = doc["runs"][0]["endpoints"][peer]["meter"]
+        start = audit.number(tx["start_monotonic"], "sender start")
+        drain = audit.number(tx["drain_seconds"], "sender drain")
+        audit.same_number(summary["drain_seconds"], drain, "sender drain")
+        audit.require(start >= end, "overlapping or reordered transfers")
+        end = start + tx["sender_seconds"] + drain
+        audit.require(math.isfinite(end) and end > start, "invalid sender interval")
+        rows.append(dict(row, round=i + 1, position=j + 1, sender_seconds=tx["sender_seconds"],
+                         drain_seconds=drain))
+
+    comparisons = []
+    for carrier in carriers:
+        legs = [r for r in rows if r["carrier"] == carrier]
+        speeds = [r["receiver_mbps"] for r in legs]
+        comparisons.append(dict(
+            carrier=carrier, mode=legs[0]["mode"], transfers=n, full=sum(r["full"] for r in legs),
+            minimum_mbps=min(speeds), median_mbps=median(speeds), maximum_mbps=max(speeds),
+            seconds_below_half_rate=sum(r["seconds_below_half_rate"] for r in legs),
+            full_receiver_seconds=sum(r["full_receiver_seconds"] for r in legs)))
+    return dict(client=client, peer=peer, offered_mbps=rates[0], planned_sender_seconds=seconds,
+                comparisons=comparisons, transfers=rows)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("receipt", type=Path)
+    parser.add_argument("receipt", type=Path, nargs="+")
+    parser.add_argument("--rotation", action="store_true",
+                        help="One download receipt per leg in order, rotating the first carrier each round")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
     parser.add_argument("--client", required=True)
     parser.add_argument("--peer", required=True)
@@ -283,7 +329,14 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     inputs = audit.Inputs()
     try:
-        rows = report(inputs.json(args.pop("receipt")), inputs.json(args.pop("ready")), **args)
+        paths = args.pop("receipt")
+        ready = inputs.json(args.pop("ready"))
+        if args.pop("rotation"):
+            audit.require(len(paths) == len(args["carriers"]) ** 2, "expected one complete rotation")
+            rows = rotation((inputs.json(path) for path in paths), ready, **args)
+        else:
+            audit.require(len(paths) == 1, "multiple receipts require --rotation")
+            rows = report(inputs.json(paths[0]), ready, **args)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         parser.error(f"invalid WAN evidence: {exc}")
     print(json.dumps(rows, indent=2, allow_nan=False))

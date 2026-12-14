@@ -5529,8 +5529,9 @@ authenticated receipts, sender and receiver bytes, receiver bins and
 elapsed rates. Both hosts reported zero TUN drops, sampled kernel
 socket drops and sampled inner TCP retransmissions. The earlier
 4.381 Mbps download and this full transfer illustrate variation
-across runs. The test was rate limited and shared the build host
-with isolated tests. It cannot attribute the difference to this
+across runs. The rate-limited test overlapped with isolated tests.
+The [subsequent client check](#public-hub-carrier-rotation-2026-12-14)
+leaves host co-location unverified. The test cannot attribute the difference to this
 change or identify a provider policy or filtering system.
 
 The controller confirmed identical before and after route, MTU and
@@ -5687,8 +5688,9 @@ and 1,068,933. These are cumulative socket observations. Dividing
 the counts by transferred application bytes would not give a
 packet loss probability. No TUN drops were observed.
 
-**Scope and checks.** Measurements were sequential and shared the
-build machine with local project checks. They show rates during
+**Scope and checks.** Measurements were sequential and overlapped
+with local project checks. [Client identity](#public-hub-carrier-rotation-2026-12-14)
+limits conclusions about shared CPU load. They show rates during
 short windows. A different time or direction can change the result.
 The data cannot distinguish provider QoS, filtering, competing
 traffic and other path conditions. Keep automatic carrier choice
@@ -6533,3 +6535,70 @@ includes `wan.txt`, `public.json`, `cli.jsonl`, `release-complete.txt`,
 `variant.patch`, `variant.sha256`, `micro_report.txt`, `proof.txt`,
 `lab-report.txt`, the raw per-session JSONL files, `focused.log` and
 `check.log`.
+
+#### Public Hub carrier rotation, 2026-12-14
+
+**FIX-07, JP2 to Hong Kong.** Reused the exact binary pair from
+the [sustained transfers](#swift-recovery-during-recurring-loss-2026-12-14)
+and the earlier 80 Mbps, ten-second offer. Between 19:27 and
+19:30 UTC the deployment controller ran four fresh, sequential,
+single-stream downloads, reversing the order in the second round.
+Both native TCP/TLS and HTTPS negotiated Direct with no compression,
+device and path MTUs 1400, one channel each way and a 100 Mbps peer
+budget. Both used default MSS. JP2 reported route MTU 1500, HK 1200
+and the sender observed MSS 1148 in every session. No native QUIC
+rate is available for this HK path.
+
+| Round | Order | Hub carrier | Receiver Mbps | Lowest full second Mbps | Drain ms | JP2 sampled outer TCP retransmissions |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | TCP/TLS | 80.150 | 64.230 | 58.6 | 2 |
+| 1 | 2 | HTTPS | 80.216 | 62.515 | 58.2 | 4 |
+| 2 | 1 | HTTPS | 80.152 | 63.400 | 60.9 | 0 |
+| 2 | 2 | TCP/TLS | 80.154 | 64.349 | 58.1 | 0 |
+
+Each sender wrote 99,999,744 of 100,000,000 scheduled bytes.
+The four authenticated receivers verified 399,998,976 bytes in
+total. All four results are partial under the exact byte criterion.
+The 256-byte shortfall per leg occurred at the sender. Receiver time
+from first payload through EOF was 9.973 to 9.981 seconds, explaining
+rates slightly above the offer. All minima were in the first second.
+The remaining complete seconds delivered at least 79.79 Mbps.
+Neither carrier had a complete second below half the offered rate
+in 18 complete seconds apiece. The faster carrier changed with
+order. Two rounds at this offer establish neither a durable advantage
+nor a capacity ceiling. The receipts do not identify provider QoS or
+GFW filtering.
+
+**Client identity.** The planned nine VM3925 downloads did not run.
+Preflight found a new DHCP host route on the controller's VM3925 SSH
+target. The controller established that this entry did not affect
+its route to JP2. The VM3925 target used `eth0` and its boot identity
+differed from that of the current Linux build environment, whose
+default route uses `enp6s18`. Treat VM3925 as the historical SSH
+target label. Its earlier results cannot establish the speed of this
+build environment. Keep the two clients separate until the intended
+local endpoint is confirmed. No host routes were modified.
+
+**Verification.** The [rotation checker](modules/multi-client-hub.md#checking-a-carrier-rotation)
+reuses single-transfer receipt checks. It verified all four HK legs
+against a single release manifest, matching baseline digests and
+the expected order on the server clock. Each status summary and
+cleanup record matched its receipt. The JP2 and HK host baselines
+also matched the earlier sustained run. No sampled TUN drops or Hub
+deadlines. The controller confirmed cleanup of temporary processes,
+listeners, control sockets, TUN devices and files, unchanged routing,
+MTUs and qdiscs, and unchanged JP2 production process and activation.
+Offline negative checks rejected a missing leg, a duplicate, a swap
+of the two HTTPS receipts and an incorrect carrier order.
+
+Ran `python3 -B -m unittest tools.test_hub_wan_report` (20 passed)
+and `python3 tools/check.py` (3,329 Rust tests passed, six ignored,
+756 Python tests run with five skips, 1,895 simulator tests and two
+subtests passed). Two existing UDP echo socket warnings remain.
+The local namespace inventory was empty. Only the offline checker,
+tests and documentation changed. No new runtime build was deployed.
+
+Local evidence in `work/common-hub-migration-20261214/wan-rotation/`
+includes `preflight.json`, `identity.json`, `ready.json`, `status.json`,
+the individual `results.json` receipts for legs 4, 5, 9 and 10,
+`HK.json`, `HK.txt`, `negative.json`, `check.log` and `evidence.sha256`.

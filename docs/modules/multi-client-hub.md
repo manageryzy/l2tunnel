@@ -607,6 +607,37 @@ Inspect the individual results to see which targets were met.
 An unverified result, inconsistent total or missing scheduled leg
 causes the command to fail.
 
+### Checking a carrier rotation
+
+For a fixed-rate download comparison, collect one fresh session per
+receipt. Give each carrier one turn in every position. Start with
+the order supplied to `--carriers` and move the first carrier to the
+end after every round. Supply the files in actual measurement order.
+For example, two carriers use TCP/TLS, HTTPS, HTTPS, TCP/TLS.
+
+```sh
+python3 -B tools/hub_wan_report.py \
+  "$b/leg-4/results.json" "$b/leg-5/results.json" \
+  "$b/leg-9/results.json" "$b/leg-10/results.json" \
+  --rotation --ready "$b/ready.json" --client HK --peer JP2 \
+  --carriers tcp https --directions download --rates 80 --seconds 10
+```
+
+The checker requires one complete rotation per client, server and
+offer. For three carriers that means nine receipts. It checks every
+leg with the ordinary WAN rules, requires matching host baselines
+across legs and compares the negotiated profile and requested MSS
+within each carrier. The sender's monotonic start, send time and drain
+must describe sequential transfers on the same clock. Run separate
+comparisons across host restarts or changes in the host baseline.
+
+`comparisons` reports minimum, median and maximum receiver Mbps by
+carrier, including verified partial transfers. Inspect `full` alongside
+those rates. The counts of complete and below-half seconds are summed
+across transfers. `transfers` preserves individual results, round,
+position and drain. Rotating order reduces position bias. It cannot
+hold Internet conditions constant or identify traffic classification.
+
 ### Comparing Hub queue limits
 
 Use the same cell and seed for both queue sizes. The following commands

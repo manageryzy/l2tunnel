@@ -71,7 +71,71 @@ def recovery_download():
     return run
 
 
+def rotating_legs():
+    docs = []
+    for i, carrier in enumerate(("tcp", "quic", "quic", "tcp")):
+        run = leg("download", 1, count=50_000 if i == 3 else 125_000)
+        info = run["endpoints"]["a"]["info"]
+        info["carrier"] = carrier
+        if carrier == "tcp":
+            info["negotiated"]["mode"] = "Direct"
+        run["summary"].update(active_carrier=carrier, requested_client_mss=None, drain_seconds=0.25)
+        run["endpoints"]["b"]["meter"].update(start_monotonic=i * 2, drain_seconds=0.25)
+        docs.append(receipt(run))
+    return docs
+
+
+def compare(docs, **changes):
+    options = dict(client="a", peer="b", carriers=["tcp", "quic"], rates=[1],
+                   seconds=1, directions=["download"])
+    return wan.rotation(iter(docs), READY, **(options | changes))
+
+
 class HubWanReportTests(unittest.TestCase):
+    def test_rotation_preserves_verified_partial_and_position(self):
+        result = compare(rotating_legs())
+        self.assertEqual([(r["round"], r["position"], r["carrier"]) for r in result["transfers"]],
+                         [(1, 1, "tcp"), (1, 2, "quic"), (2, 1, "quic"), (2, 2, "tcp")])
+        tcp, quic = result["comparisons"]
+        self.assertEqual((tcp["full"], tcp["seconds_below_half_rate"], tcp["full_receiver_seconds"]),
+                         (1, 1, 2))
+        self.assertAlmostEqual(tcp["median_mbps"], 0.7)
+        self.assertEqual(quic["full"], 2)
+
+    def test_rotation_rejects_unbalanced_overlapping_and_reordered_runs(self):
+        a, b, c, d = rotating_legs()
+        for docs in ([a, b, c], [a, b, c, d, a], [a, b, d, c], [a, b, b, d], [a, c, b, d]):
+            with self.assertRaises(ValueError):
+                compare(docs)
+        c["runs"][0]["endpoints"]["b"]["meter"]["start_monotonic"] = 3.1
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            compare([a, b, c, d])
+        c["runs"][0]["endpoints"]["b"]["meter"]["start_monotonic"] = 1e300
+        with self.assertRaisesRegex(ValueError, "sender interval"):
+            compare([a, b, c, d])
+
+    def test_rotation_rejects_schedule_or_profile_changes(self):
+        for options in (dict(carriers=["tcp", "tcp"]), dict(carriers=["tcp"]), dict(rates=[1, 2]),
+                        dict(directions=["upload"]), dict(carriers=list(range(12)))):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "rotation"):
+                compare(rotating_legs(), **options)
+        for field, value in (("requested_client_mss", 1400), ("negotiated", {"mode": "Legacy"})):
+            docs = rotating_legs()
+            docs[-1]["summary"][0][field] = value
+            if field == "negotiated":
+                docs[-1]["runs"][0]["endpoints"]["a"]["info"]["negotiated"] = value
+            with self.assertRaisesRegex(ValueError, "profile changed"):
+                compare(docs)
+        docs = rotating_legs()
+        docs[2]["cleanup"]["test_listener_absent"] = False
+        with self.assertRaisesRegex(ValueError, "cleanup"):
+            compare(docs)
+        docs = rotating_legs()
+        for field in ("baseline_sha256", "after_sha256"):
+            docs[2]["cleanup"][field]["a"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "baseline changed"):
+            compare(docs)
+
     def test_flat_source_span_uses_lane_clock_and_separates_ack_progress(self):
         run = recovery_download()
         _, row = check(receipt(leg("upload", 1), run))
