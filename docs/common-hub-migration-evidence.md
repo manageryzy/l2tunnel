@@ -7530,3 +7530,143 @@ ignored, 781 Python tests including five skips, and 1,895 simulator
 tests plus two subtests passed. The UDP echo test emitted socket
 resource warnings. The changes cover offline reporting, tests and
 documentation only. No shipping runtime or carrier defaults changed.
+
+#### Build-host upload repeat and TCP progress, 2026-12-14
+
+**FIX-07, real Hub traffic.** Repeated the [six build-host uploads
+to JP2](#paired-hub-uploads-to-jp2-2026-12-14) on `ubuntu-dev` with
+workspace checks held until controller cleanup. Retained the verified
+diagnostic daemon, meter, worker, server observer, controller, route
+through Mihomo, one-lane profiles and reverse order. All six sessions
+used new connections. Each offered 15 Mbps for 30 seconds with up to
+16 seconds for drain. The machine remained shared. CPU busy time was
+10–23% across the six sessions, compared with 73–77% in the first two
+sessions of the earlier run.
+
+The rates are verified payload from first byte through EOF. The prior
+column gives the earlier upload in the same position. All other columns
+describe the repeat. MB are decimal. Final RTT and gap are sample
+medians over seconds 25–30 of the sender's window. The [progress
+report](modules/multi-client-hub.md#comparing-inner-tcp-progress)
+compares positions on the inner TCP connection. Each endpoint measures
+elapsed time independently. A gap of zero means the samples did not
+show extra delay at the median. The widest interval between receiver
+samples across all 26 matched transfers was 498 ms.
+
+| Leg | Carrier | Prior Mbps | Repeat Mbps | Confirmed MB | CPU busy | Final inner RTT, ms | Final gap, ms | Drain, ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 6.34 | 15.00 | 56.25 | 17.7% | 277 | 0 | 407 |
+| 2 | HTTPS | 11.73 | 14.95 | 56.25 | 18.0% | 582 | 22 | 614 |
+| 3 | QUIC | 15.00 | 15.00 | 56.25 | 10.3% | 284 | 0 | 285 |
+| 4 | QUIC | 15.00 | 14.68 | 55.16 | 17.1% | 642 | 121 | 356 |
+| 5 | HTTPS | 12.71 | 3.45 | 15.54 | 18.4% | 4,781 | 6,328 | 6,322 |
+| 6 | TCP/TLS | 12.52 | 15.00 | 56.25 | 22.8% | 281 | 0 | 308 |
+
+JP2 confirmed all 295,700,320 bytes accepted by the senders out of
+337,500,000 offered. Legs 4 and 5 reached EOF with fewer bytes than
+planned. In leg 5 all 18 middle seconds were below 7.5 Mbps. In leg
+6 the first three seconds averaged just 1.31 Mbps but later delivery
+caught up. No Hub deadline was recorded.
+
+Across both upload campaigns, QUIC filled three of four targets and
+averaged 14.92 Mbps. TCP/TLS filled two and averaged 12.22 Mbps.
+HTTPS filled one and averaged 10.71 Mbps. These are arithmetic means
+of receiver rates at one offer. The earlier HK uploads held 15 Mbps
+on both Direct carriers and had zero median closing gap. HK remains
+a separate route and profile with no native QUIC result at MTU 1200.
+
+**Where the HTTPS delay appeared.** The two HTTPS repeats had similar
+aggregate CPU use and markedly different rates. At the end of leg 5
+the inner sender had a median of 736 bytes unsent. The receiver
+kernel still trailed the sender's unique byte count by a median of
+6.33 seconds using relative elapsed times. Delays in reading already
+delivered data from the inner socket cannot explain this observation.
+There were no inner retries. The local outer socket reported 134
+retransmissions covering 77,402 bytes. JP2 reported zero.
+
+Checked the outer TCP stream separately. The worker timing
+note in
+`wan-owned-quiet/timing.json` matches the two local campaigns' meter
+and worker hashes. The worker records each wall timestamp after a
+synchronous socket poll. For each local ACK observation in seconds
+25–30, subtract 65,536 bytes from the cumulative ACK counter and
+find the last JP2 receive observation still below this value. Use
+the **previous** JP2 poll's completion as the earlier time boundary
+for that observation. Measure from sender start locally and from first
+payload on JP2. This avoids cross-host clock offsets and discounts
+the initial wait and one receiver polling interval. The two socket
+counters finished within 89 bytes in all eight Direct uploads. Local
+wall and monotonic elapsed times in the meter samples agreed within
+0.13 ms. The 64 KiB allowance is a sensitivity check.
+
+All eight late ACK samples in leg 5 still led the corresponding JP2
+observations by 4.76–6.51 seconds, with median 5.88 seconds. Peak
+sampled client send and JP2 receive queues were only 13,039 and 4,164
+bytes. The other three Direct repeats had median zero. In the earlier
+four Direct uploads the medians ranged from 0.11 to 1.33 seconds.
+These are separate socket views on a mediated path. If the stream
+bytes correspond, some delay is between local acknowledgment and
+arrival at JP2. The counters cannot identify the intermediary's
+buffer, the physical path, the policy of a provider or a GFW effect.
+
+**Local QUIC drop evidence.** Leg 3 delivered the full target but
+the client TUN counted 259 transmit drops. Every other TUN drop
+delta across these 26 transfers was zero. Inner TCP retransmissions
+in this leg rose from zero at 15.45 seconds to 52 at 15.76 seconds
+and 259 at 16.07 seconds, totaling 348,484 bytes. The client's TUN
+reported `fq_codel` and transmit queue length 500. Between 14.87
+and 15.16 seconds the sender wrote only 4,096 more bytes while
+its inner unsent count fell from 1,011,700 to 52. The device counters
+cover the full session. They cannot time individual drops or establish
+a match to individual retries.
+
+Leg 4 had zero inner retries and zero TUN drops but missed the
+application target by 1,093,632 bytes. The two runs used 1.48 and
+1.85 received UDP payload bytes per delivered application byte,
+respectively. Swift reported 391 and 350 recoveries. Neither run
+showed a sampled server socket or peer receive drop.
+
+The [standalone Hub client](../crates/l2tunnel-client-core/src/hub_config/connect.rs#L100)
+currently discards the [attachment counts](../crates/l2tunnel-client-core/src/hub_config/attachment.rs#L138)
+that the [service owner](../crates/l2tunnel-client-core/src/service/owner/hub.rs#L202)
+records. The diagnostic copy matched the checkout for the client
+connection and attachment code. Before tuning queues, retain these
+counts per session and correlate TUN drop increments with read batches,
+client admission refusals and sender bursts. Keep TUN, Hub and outer
+socket drops separate. No runtime setting changed.
+
+**Reproduction.** The raw receipts, worker timing note and private
+audit scripts are under `work/common-hub-migration-20261214`. Run
+from the repository root with the original files available.
+
+```bash
+q=work/common-hub-migration-20261214/wan-owned-quiet
+t=work/common-hub-migration-20261214/wan-quiet-audit
+sha256sum --quiet -c "$t/evidence.sha256"
+python3 -B tools/hub_wan_report.py "$q"/leg-{1..6}/results.json \
+  --ready "$q/ready.json" --client ubuntu-dev --peer JP2 --carriers tcp https quic \
+  --rates 15 --seconds 30 --directions upload --reverse-pairs --progress-gaps
+python3 -B "$q/verify.py" ubuntu-dev
+python3 -B "$q/negative.py" ubuntu-dev
+python3 -B "$t/audit.py"
+python3 -B "$t/outer.py"
+python3 -B "$t/cli.py"
+```
+
+Each controller cleanup matched its host baselines. The independent
+local preflight and final network snapshots matched and the namespace
+list remained empty. The verifier rejected 18 altered sequences.
+All five paired reports retained every prior field. A separate linear
+scan reconstructed the new results from application writes, unsent
+counts and terminal receive totals. The command line also rejected
+seven altered copies of leg 3, including removal of the transmit drops,
+and an unpaired request. Default output for the repeat was identical
+byte for byte. All 49 focused report tests passed.
+
+Local `python3 tools/check.py` passed after the public transfers.
+Rust reported 3,329 passed and six ignored. The Python suites ran
+785 tests including five skips. The simulator passed 1,895 tests and
+two subtests. The existing UDP echo test emitted socket resource
+warnings. See `wan-quiet-audit/check.log`. These changes affect the
+offline reader, its tests and documentation. Public measurements
+remain separate from release qualification and CI.

@@ -274,6 +274,88 @@ class HubWanReverseTests(unittest.TestCase):
         self.assertIsNone(early["seconds_below_half_rate"])
 
 
+class HubWanProgressTests(unittest.TestCase):
+    def pair(self, direction="upload"):
+        docs, args = isolated_series([("tcp", 1), ("https", 1), ("https", 1), ("tcp", 1)], direction=direction)
+        args.update(reverse_pairs=True, progress_gaps=True, carriers=["tcp", "https"])
+        for doc in docs:
+            run, = doc["runs"]
+            tx, rx = (run["endpoints"][run["summary"][key]]["meter"] for key in ("sender", "receiver"))
+            tx["start_monotonic"] += 1
+            run["summary"]["outer"] = {}
+            for host, ep in run["endpoints"].items():
+                drops = 2 if ep["meter"]["sender"] else 0
+                ep["info"].update(initial=dict(tx_dropped=4, rx_dropped=5),
+                                  final=dict(tx_dropped=4 + drops, rx_dropped=5))
+                run["summary"]["outer"][host] = dict(tun_drop_delta=dict(tx_dropped=drops, rx_dropped=0))
+            # Seven bytes of authentication, three retransmitted, five queued.
+            tx["samples"] = [
+                dict(monotonic=tx["start_monotonic"] + t, phase=phase, application_bytes=n,
+                     bytes_sent=n + 10 - queued, bytes_retrans=3, total_retrans=1, notsent_bytes=queued, rtt_us=12345)
+                for t, phase, n, queued in [(-0.2, "connect", 0, 0), (-0.1, "auth", 0, 0),
+                                          (0.05, "write", 15, 5), (0.10, "write", 15, 5),
+                                          (0.15, "write", 15, 5), (0.85, "write", 90_000, 0),
+                                          (0.90, "write", 95_000, 0), (0.95, "write", 99_000, 0),
+                                          (1.1, "final", 125_000, 0)]]
+            # The kernel already has ten payload bytes when the application has read five.
+            rx["samples"] = [
+                dict(monotonic=rx["first_byte_monotonic"] + t, phase=phase,
+                     application_bytes=n, bytes_received=count)
+                for t, phase, n, count in [(-0.5, "connect", 0, 0), (-0.3, "auth", 0, 7),
+                                          (0.3, "receive", 2, 16), (0.5, "receive", 5, 17),
+                                          (0.8, "receive", 90_000, 100_007), (1, "final", 125_000, 125_008)]]
+        return docs, args
+
+    def test_matching_mark_excludes_queued_bytes_retries_and_unread_data(self):
+        for direction in ("upload", "download"):
+            docs, args = self.pair(direction)
+            for doc in docs:
+                run, = doc["runs"]
+                rx = run["endpoints"][run["summary"]["receiver"]]["meter"]
+                for key in ("first_byte_monotonic", "start_monotonic", "eof_monotonic"):
+                    rx[key] += 80000
+                for sample in rx["samples"]:
+                    sample["monotonic"] += 80000
+            for row in wan.rotation(iter(docs), READY, **args)["transfers"]:
+                result = row["inner_progress"]
+                self.assertEqual(row["tun_drops"]["sender"]["tx_dropped"], 2)
+                self.assertEqual(row["tun_drops"]["receiver"]["tx_dropped"], 0)
+                self.assertEqual(result["retransmits_after_auth"], 0)
+                self.assertEqual(result["retransmitted_bytes_after_auth"], 0)
+                self.assertAlmostEqual(result["max_receiver_interval_ms"], 600)
+                self.assertAlmostEqual(result["opening"]["median_gap_ms"], 200)
+                self.assertEqual(result["opening"]["median_unsent_bytes"], 5)
+                self.assertEqual(result["closing"]["median_gap_ms"], 0)
+                self.assertEqual(result["closing"]["median_rtt_ms"], 12.345)
+
+    def test_reject_inconsistent_progress(self):
+        for host, index, field, value in [
+                ("a", 2, "bytes_retrans", 4), ("a", 3, "notsent_bytes", 6), ("a", -1, "bytes_sent", 125_011),
+                ("a", 2, "monotonic", 0), ("a", 2, "rtt_us", True), ("a", 2, "phase", "drain"),
+                ("b", 2, "phase", "final"), ("b", 2, "bytes_received", 18), ("b", 2, "application_bytes", 12),
+                ("b", -1, "bytes_received", 125_007), ("b", -1, "phase", "receive")]:
+            docs, args = self.pair()
+            docs[0]["runs"][0]["endpoints"][host]["meter"]["samples"][index][field] = value
+            with self.subTest(host=host, field=field), self.assertRaises(ValueError):
+                wan.rotation(iter(docs), READY, **args)
+
+    def test_device_drops_must_match_raw_counts(self):
+        for value in (3, 7, False):
+            docs, args = self.pair()
+            docs[0]["runs"][0]["endpoints"]["a"]["info"]["final"]["tx_dropped"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                wan.rotation(iter(docs), READY, **args)
+
+    def test_progress_is_opt_in_for_pairs_only(self):
+        docs, args = self.pair()
+        del docs[0]["runs"][0]["endpoints"]["a"]["meter"]["samples"]
+        args["progress_gaps"] = False
+        self.assertNotIn("inner_progress", wan.rotation(iter(docs), READY, **args)["transfers"][0])
+        args.update(reverse_pairs=False, progress_gaps=True)
+        with self.assertRaisesRegex(ValueError, "reverse pairs"):
+            wan.rotation(iter(docs), READY, **args)
+
+
 class HubWanStepTests(unittest.TestCase):
     def test_full_but_slow_may_advance_without_meeting_rate(self):
         docs, args = stepped_downloads()

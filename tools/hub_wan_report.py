@@ -10,9 +10,11 @@ from statistics import median
 
 if __package__:
     from . import hub_wan_pacing as pacing
+    from . import hub_wan_progress as progress
     from . import native_throughput_analysis as audit
 else:
     import hub_wan_pacing as pacing
+    import hub_wan_progress as progress
     import native_throughput_analysis as audit
 
 
@@ -414,6 +416,11 @@ def verify_meter(doc, rows, seconds):
         data.update(meter_sha256=source["meter_sha256"], worker_sha256=source["worker_sha256"])
 
 
+def transfer_meter(doc, role):
+    endpoint = doc["summary"][0][role]
+    return doc["runs"][0]["endpoints"][endpoint]["meter"]
+
+
 def transfer_series(documents, ready, schedule, *, client, peer, seconds, directions, stepped=False):
     """Verify a sequence of fresh sessions on one sender clock and host baseline."""
     meters = set()
@@ -428,7 +435,7 @@ def transfer_series(documents, ready, schedule, *, client, peer, seconds, direct
         meters.add(tuple(row.get("pacing", {}).get(k) for k in METER_HASHES))
         audit.require(len(meters) == 1, "sender pacing profile changed")
         summary = doc["summary"][0]
-        tx = doc["runs"][0]["endpoints"][summary["sender"]]["meter"]
+        tx = transfer_meter(doc, "sender")
         start = audit.number(tx["start_monotonic"], "sender start")
         drain = audit.number(tx["drain_seconds"], "sender drain")
         audit.same_number(summary["drain_seconds"], drain, "sender drain")
@@ -477,7 +484,7 @@ def timed_transfer(row, doc):
     audit.require("pacing" in row and (row["carrier"] != "quic" or field in row),
                   "missing pacing or QUIC observations")
     endpoints = doc["runs"][0]["endpoints"]
-    rx = endpoints[doc["summary"][0]["receiver"]]["meter"]
+    rx = transfer_meter(doc, "receiver")
     timing = receiver_timing(rx, row)
     if row["carrier"] == "quic":
         # The server observes its own meter. Client and server clocks are independent.
@@ -527,9 +534,11 @@ def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, dire
                 stopped_at_mbps=stopped, transfers=rows)
 
 
-def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions, reverse_pairs=False):
+def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions,
+             reverse_pairs=False, progress_gaps=False):
     """Check cyclic rounds or a forward and reverse pair on one route."""
     n = len(carriers)
+    audit.require(not progress_gaps or reverse_pairs, "progress gaps require reverse pairs")
     rounds = 2 if reverse_pairs else n
     audit.require(n >= 2 and n * rounds <= audit.MAX_CASES and len(set(carriers)) == n
                   and len(rates) == 1 and (list(directions) == ["download"]
@@ -546,6 +555,10 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
         if reverse_pairs:
             rx, receiver = timed_transfer(row, doc)
             timing.update(receiver, middle_window=middle_window(rx, row, seconds))
+            if progress_gaps:
+                tx = transfer_meter(doc, "sender")
+                timing["inner_progress"] = progress.inner_progress(tx, rx, seconds)
+                timing["tun_drops"] = progress.device_drops(doc["runs"][0])
         i, j = divmod(index, n)
         rows.append(dict(row, round=i + 1, position=j + 1, **timing))
 
@@ -641,6 +654,8 @@ def main(argv=None):
                       help="Paced transfers in one direction in carrier order, then reverse order")
     mode.add_argument("--rate-steps", action="store_true",
                       help="Rotate carriers at each download rate, stopping each below 75%% of target bytes")
+    parser.add_argument("--progress-gaps", action="store_true",
+                        help="Compare inner TCP progress in the first and last fifth of each paired transfer")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
     parser.add_argument("--client", required=True)
     parser.add_argument("--peer", required=True)
@@ -657,6 +672,8 @@ def main(argv=None):
         mtus = args.pop("mtu_pairs")
         rotate = args.pop("rotation")
         reverse = args.pop("reverse_pairs")
+        gaps = args.pop("progress_gaps")
+        audit.require(not gaps or reverse, "--progress-gaps requires --reverse-pairs")
         if args.pop("rate_steps"):
             rows = rate_steps((inputs.json(path) for path in paths), ready, **args)
         elif mtus:
@@ -665,7 +682,8 @@ def main(argv=None):
         elif rotate or reverse:
             n = len(args["carriers"])
             audit.require(len(paths) == n * (2 if reverse else n), "expected one complete rotation")
-            rows = rotation((inputs.json(path) for path in paths), ready, reverse_pairs=reverse, **args)
+            rows = rotation((inputs.json(path) for path in paths), ready, reverse_pairs=reverse,
+                            progress_gaps=gaps, **args)
         else:
             audit.require(len(paths) == 1, "multiple receipts require a comparison mode")
             rows = report(inputs.json(paths[0]), ready, **args)

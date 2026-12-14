@@ -671,6 +671,36 @@ EOF on upload. Only `--reverse-pairs` accepts a series of upload receipts.
 The measurements cannot establish that the two endpoint sockets
 share a single transport connection through an intermediary.
 
+### Comparing inner TCP progress
+
+Add `--progress-gaps` to `--reverse-pairs` for sessions with complete
+Linux TCP_INFO traces and endpoint TUN statistics. The optional `inner_progress` result reports
+the sender's first and last fifth of the planned window. Each needs
+at least three active write samples. The result includes sample count,
+median unsent bytes, median smoothed RTT and median observed gap in
+milliseconds. Retransmission totals exclude authentication. The separate
+`tun_drops` field checks each endpoint's before and after device counters
+against the summary. A transfer can deliver the full application payload
+despite device drops and retries. Older receipts can still use the default
+paired report.
+
+At each write sample, subtract retransmitted bytes from TCP bytes
+sent. Check the resulting position against authentication traffic
+plus bytes written minus unsent bytes. Find the last receiver sample
+whose kernel byte count is strictly below that position. Kernel counts
+include unread data. The terminal counts must reconcile with the
+authenticated payload, including one FIN at the receiver.
+
+Measure elapsed time at the sender from meter start and at the receiver
+from first payload. Subtract sender elapsed time from receiver elapsed
+time at that last lagging sample and clamp negative values to zero.
+This removes the initial delivery wait and avoids comparing absolute
+timestamps across machines. The result records extra delay visible in
+the forward stream. A zero can hide a stall between samples. Check
+`max_receiver_interval_ms` for the widest interval from authentication
+through final receipt. These are sampled values. They cannot locate a
+specific queue or measure one-way latency.
+
 ### Reading an isolated TUN result
 
 The [Linux build-host experiment](../common-hub-migration-evidence.md#linux-build-host-and-jp2-route-2026-12-14)
