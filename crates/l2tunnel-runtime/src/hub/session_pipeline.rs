@@ -119,13 +119,18 @@ pub fn tune_udp_socket_buffers<S: std::os::windows::io::AsSocket>(
     let _ = sock_ref.set_send_buffer_size(sndbuf);
 }
 
-/// Apply low-latency TCP options (`TCP_NODELAY` and enlarged kernel send/recv buffers)
-/// to a Hub TCP/TLS stream. (`TCP_NOTSENT_LOWAT` is applied on `l2tunnel_auth::TlsIo`.)
+/// Keep Linux TCP buffer autotuning active on both accepted and connected Hub streams.
+/// The TLS and HTTPS owners apply `TCP_NOTSENT_LOWAT` separately.
 pub fn tune_tcp_stream(stream: &tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
-    let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    // Explicit SO_RCVBUF/SO_SNDBUF disable Linux autotuning even when the
+    // kernel clamps the request below the path's bandwidth-delay product.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sock_ref = socket2::SockRef::from(stream);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    }
 }
 
 /// Security metadata used by Hub data & management channels (identical to legacy v0.3.0).
@@ -2253,6 +2258,26 @@ fn build_epoch_state(
 mod tests {
     use super::*;
     use l2tunnel_hub::{ActiveCarrier, HubClientOffer, HubServerTransportPolicy};
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_tuning_preserves_linux_buffer_policy() -> io::Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (server, _) = listener.accept().await?;
+        for stream in [&client, &server] {
+            let socket = socket2::SockRef::from(stream);
+            let recv = socket.recv_buffer_size()?;
+            let send = socket.send_buffer_size()?;
+
+            tune_tcp_stream(stream);
+
+            assert!(stream.nodelay()?);
+            assert_eq!(socket.recv_buffer_size()?, recv);
+            assert_eq!(socket.send_buffer_size()?, send);
+        }
+        Ok(())
+    }
 
     #[test]
     fn swift_fec_pipeline_recovers_15_percent_loss_and_jumbo_mtu() -> io::Result<()> {

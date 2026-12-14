@@ -4831,3 +4831,130 @@ unchanged main IPv4 route digests. The sanitized measurement and
 validation records are in
 `work/common-hub-migration-20261214/common-member/peer-results.json`
 and `internet/verified.txt` beneath that same directory.
+
+#### Linux Hub TCP buffers and public paths, 2026-12-14
+
+**FIX-07 phase 4, CH-26 follow-up.** A controlled repeat of the
+[public test](#public-route-throughput-2026-12-14) identified a send
+buffer limit on JP2. Linux Hub had requested 4 MiB each for
+`SO_SNDBUF` and `SO_RCVBUF` on both accepted and connected TCP
+sockets. These requests
+[disable TCP autotuning](https://docs.kernel.org/networking/ip-sysctl.html)
+and are subject to the host's
+[socket buffer ceilings](https://man7.org/linux/man-pages/man7/socket.7.html).
+[Hub TCP tuning](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+now leaves both sizes to Linux. TCP_NODELAY, the unsent byte threshold,
+bounded stream queues, UDP buffers, Common and other platforms are
+unchanged. No host settings or installed services were changed.
+
+**JP2 and Hong Kong.** The deployment controller checked both builds on
+both hosts. One TCP stream at a time, ten seconds sending at up to
+100 Mbps, one new inner connection per direction, one outer connection
+per tunnel pair, TUN MTU 1400, native TCP/TLS with raw capsule off.
+Hub used one shared-TUN peer, Swift FEC, one MUX channel per direction
+and a 100 Mbps budget. No injected loss. Both builds used the same Hub
+profile. Downloads run from JP2 to Hong Kong. Rates count application
+bytes from first payload to EOF on the receiver.
+
+| Run in time order | First direction | Download Mbps | Upload Mbps |
+| --- | --- | ---: | ---: |
+| Direct | Upload | 97.68 | 97.80 |
+| Hub before | Upload | 43.73 | 90.02 |
+| Hub after | Upload | 83.39 | 11.23 |
+| Common | Upload | 79.10 | 66.07 |
+| Hub after | Download | 87.45 | 90.03 |
+| Hub before | Download | 43.14 | 90.05 |
+
+During the two reference downloads JP2 reported 425,984 bytes of send
+buffer and spent 9.224 and 9.004 seconds limited by it. The new sockets
+grew to 16,312,320 and 14,598,144 bytes with no observed send-buffer
+limitation. Hong Kong had granted the old requests 8,388,608 bytes in
+each direction. This host difference helps explain the earlier asymmetry.
+
+**Upload stability remains open.** The slow new upload had 36 outer TCP
+retransmissions and a median congestion window of 89 segments. The
+other new upload had zero and 1,511 respectively. Neither showed a
+send-buffer stall or TUN drops. The old uploads both reached 90 Mbps.
+Two samples per build cannot distinguish route variation from a
+regression. Common recorded 211 Hong Kong TUN transmit drops across the
+pair and 211 inner upload retransmissions before drain.
+
+Recomputed all 12 rates, verified sender totals, receiver bins and
+1,152,188,416 application bytes. The controller confirmed removal of
+test instances, directories, listeners and TUN devices, unchanged main
+IPv4 route digests and unchanged JP2 production process and activation.
+
+**JP2 and VM3925.** In the first seven trials each direction used a
+fresh connection. None completed the sender and receiver protocol.
+On the direct download JP2 handed 180,224 application bytes to TCP
+but its socket samples showed at most 64 bytes acknowledged, a 1,440
+byte MSS, four retransmissions and a final 4.704 second retransmission
+timeout. The VM received no application payload. Both Hub versions
+completed tunnel setup but the download meter timed out.
+
+At a 100 Mbps sender target the receiver saw 1.03 Mbps direct, 0.57
+on the old Hub and 0.90 on the new one before the failed transfer
+protocols ended. The 2 Mbps new Hub retry yielded 0.81 Mbps.
+These four partial receiver rates are excluded from completed speeds.
+Verified all 6,209,536 bytes accepted by senders across the seven
+trials, including bytes still queued when downloads failed.
+Cleanup checks passed on both hosts. See `verified-local.txt`.
+
+**Linux isolation.** Replayed a ten-second paced sender, native TCP/TLS
+and MTU 1400 in private network namespaces, with delay only and both
+direction orders. At 70 ms RTT the Hub direct engine averaged 33.07
+down and 30.35 up before, and 100.01 and 100.00 Mbps after. Swift FEC
+moved from 30.87 and 31.57 to 100.01 and 100.00. Receiver timing can
+slightly exceed the sender cap. The host's manual buffer ceilings were
+212,992 bytes, yielding 425,984 on readback. Requesting only the send
+buffer on plain TCP also reduced 100 Mbps to about 36 Mbps. With one
+old Hub endpoint, rates were 34–42 Mbps. With both endpoints updated
+the same test reached the cap. Host policies differ, so the mixed-build
+result applies to this lab.
+
+A separate **Common diagnostic** varied the negotiated Swift source
+limit in both directions in temporary plans. The local test used four
+channels, a 1,000-packet TUN queue, 1/4 repair and device/path plan
+MTUs 1400/1480. At 70 ms RTT, 256, 512 and 1,024 outstanding sources
+per channel yielded 38.13, 74.29 and 100.00 Mbps download, and
+38.23, 75.22 and 100.00 Mbps upload. At 35 ms the 512-source plan
+already reached the cap. Enlarging just the TUN queue removed drops
+without raising the ceiling. Turning repair off alone also left rates
+near 75 Mbps. Qualify memory, loss recovery and public behavior before
+changing any default. The Hong Kong Common plan reported 1500/1500,
+so these measurements cannot establish its negotiated source limit.
+
+**Verification.** The Linux socket test failed against the original
+implementation and passed after the change. Ran `cargo fmt -p l2tunnel-runtime`,
+`python3 tools/check.py` (3,324 Rust tests passed, six ignored, 716
+Python tests including five skips, 1,895 simulator tests and two
+subtests passed, two UDP echo socket warnings), and
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`
+with 1,435 stable inputs. Daemon and CLI hash prefixes changed from
+`357fd7ce5ac4` and `caad51225148` to `82f29c2aacaf` and `bbcbc1d64250`.
+
+- `sudo python3 tools/opengfw_lab.py --run-matrix` in nine isolated
+  groups produced 229 survived and 59 blocked, matching all 288
+  previous decisions with no cell errors.
+- `python3 tools/benchmark_protocol_matrix.py --output …` passed 13/13.
+  Four-stream and inner TCP medians were 440.58 and 383.47 Mbps
+  versus 458.40 and 395.22. Individual Common cells varied, including
+  a 14.3% lower OpenVPN-like four-stream rate. No Common path changed.
+- `sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+  passed 16/16. An initial clean TCP upload was 10.8% lower than the
+  older speed suite. Alternating four trials per build on the same CPUs
+  gave median 1,247.70 before and 1,242.92 Mbps after, with downloads
+  1,447.91 and 1,462.83. Lossy QUIC rates still varied.
+- `sudo python3 tools/benchmark_lossy_matrix.py --run --runtime hub`
+  with separate `--carrier tcp` and `--carrier https` filters passed
+  32/32 and three contracts on each build without retries. At 15%
+  independent loss and 70 ms RTT the native stream TCP medians were
+  only 0.246 and 0.311 Mbps after the change. Passing the stream floor
+  does not qualify high-loss speed. This was a targeted regression.
+  No release was cut.
+
+The private labs left no namespaces. Local receipts and scripts are
+in `work/common-hub-migration-20261214/native-tcp/`, including
+`verified-hk.txt`, `summary.txt`, `flight.py`, `match.jsonl`,
+`loss-compare.txt`, `gfw-report.txt`, `common-compare.txt` and
+`hub-compare.txt`. Public reports contain sanitized socket samples.
