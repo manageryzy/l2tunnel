@@ -3,7 +3,10 @@
 This harness uses the [shared Common runner](proxy-native.md#common-migration)
 with retained TLS, a measured proxy policy and independent pressure checks.
 [Linux evidence](../common-hub-migration-evidence.md#common-native-proxy-harnesses-2026-12-14)
-covers clean transfers. The pressure gate remains open.
+covers clean transfers. After the [direct ACK fix](../common-hub-migration-evidence.md#common-direct-ack-custody-2026-12-14),
+all four clean cases passed. In ten pressure trials the TCP windows reopened
+after reader release, but the relay target never grew above its initial
+value on both peers in the same trial. The pressure gate remains open.
 
 ## Historical frame results
 
@@ -183,8 +186,11 @@ Retain the fixed harness's original 300-second case, 30-second transfer,
 5-second probe inactivity, 40-second startup, 120-second runtime drain,
 127-second drain observation and five-second local-only post-result grace.
 No request, later phase or reader release renews them. Each local RPC remains
-at most two seconds/8192 bytes. Retain 8192 packets/32 MiB per capture,
-4-MiB logs/atomic receipts and the separate 30-second namespace-cleanup bound.
+at most two seconds/8192 bytes. The [capture limits](../../tools/proxy_measured_native_smoke.py)
+are 8,192 packets per native capture and per clean WAN capture, and
+32,768 packets per pressure WAN capture. Retain the 32 MiB per-file
+capture limit, 4 MiB logs and atomic receipts, and the separate
+30-second namespace cleanup bound.
 The measured harness retains at most 512 status samples, polling at 20 ms while
 workloads run and 100 ms during terminal observation. Unpublished
 startup replies do not count as measurements. During drain every reply

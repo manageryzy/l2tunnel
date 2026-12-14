@@ -686,3 +686,80 @@ fn continuously_due_retries_cannot_starve_first_sends_or_renew_original_deadline
     }
     Ok(())
 }
+
+#[test]
+fn pending_first_ack_requires_exact_custody_and_validates_all_covered_sources() -> TestResult {
+    for wide in [false, true] {
+        for diagnostics in [false, true] {
+            let cfg = if wide {
+                ArqConfig {
+                    send_records: 128,
+                    receive_records: 128,
+                    send_bytes: 2048,
+                    receive_bytes: 2048,
+                    ..config()
+                }
+            } else {
+                config()
+            };
+            let mut sender = SelectiveRepeat::new(cfg, context(EndpointRole::Initiator))?;
+            sender.enable_physical_send_confirmation()?;
+            sender.submit(b"accepted", ms(0))?;
+            sender.submit(b"pending", ms(0))?;
+            sender.submit(b"queued", ms(0))?;
+            emit_source(&mut sender, ms(0))?;
+            let old = token(&sender, 0)?;
+            sender.confirm_transmission(ms(0), old)?;
+            emit_source(&mut sender, ms(1))?;
+            let current = token(&sender, 1)?;
+            let mut foreign = make(EndpointRole::Initiator, false, true)?;
+            for _ in 0..2 {
+                foreign.submit(b"other", ms(0))?;
+                emit_source(&mut foreign, ms(0))?;
+            }
+            let other = token(&foreign, 1)?;
+            let before = (sender.retained(), sender.statistics());
+            let mut observed = None;
+            // Prefix 2 includes a completed source and the pending one.
+            // Neither may retire before the entire ACK is admissible.
+            for (prefix, bitmap, pending, error) in [
+                (2, 0, None, RecoveryError::UnsentAcknowledgement),
+                (2, 0, Some(old), RecoveryError::UnsentAcknowledgement),
+                (2, 0, Some(other), RecoveryError::UnsentAcknowledgement),
+                (4, 0, Some(current), RecoveryError::UnsentAcknowledgement),
+                (2, 2, Some(current), RecoveryError::UnsentAcknowledgement),
+                (3, 0, Some(current), RecoveryError::UnsentAcknowledgement),
+                (0, 6, Some(current), RecoveryError::UnsentAcknowledgement),
+                (0, 2, Some(current), RecoveryError::FeedbackAwaitingPhysical),
+                (2, 0, Some(current), RecoveryError::FeedbackAwaitingPhysical),
+            ] {
+                let bits = [bitmap];
+                let view = if wide {
+                    PacketView::WideAck {
+                        prefix,
+                        bitmap: if bitmap == 0 { &[] } else { &bits },
+                    }
+                } else {
+                    PacketView::Ack {
+                        prefix,
+                        bitmap: u64::from(bitmap),
+                    }
+                };
+                assert_eq!(
+                    sender.receive_view_with_custody(
+                        view,
+                        ms(2),
+                        pending,
+                        diagnostics.then_some(&mut observed)
+                    ),
+                    Err(error)
+                );
+                assert_eq!(sender.0.last_now, ms(1));
+                assert_eq!(sender.pending_transmission(SourceId(1)), Some(current));
+                assert_eq!((sender.retained(), sender.statistics()), before);
+                assert_eq!(observed, None);
+            }
+        }
+    }
+    Ok(())
+}

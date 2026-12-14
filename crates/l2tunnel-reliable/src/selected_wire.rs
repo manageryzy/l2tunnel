@@ -266,15 +266,29 @@ impl Reliable {
                 self.enrich_retry(body, observed)
             }
             RecordKind::Feedback => {
-                self.arq
-                    .receive_body_diagnosed(
-                        body,
-                        true,
-                        received,
-                        observed,
-                        self.diagnostics.first_mut(),
-                    )
-                    .or_else(|error| self.fail(error.into()))?;
+                // A peer may return feedback while the local write receipt
+                // is in flight. Only a direct body prepared by arrival time
+                // can be its dependency. Keep queued FEC sources strict.
+                let pending = self
+                    .pending_data_output()
+                    .filter(|output| {
+                        output.kind == RecordKind::Source && output.prepared_at <= received
+                    })
+                    .and_then(|output| output.transmission);
+                match self.arq.receive_body_diagnosed(
+                    body,
+                    true,
+                    received,
+                    observed,
+                    pending,
+                    self.diagnostics.first_mut(),
+                ) {
+                    Ok(()) => {}
+                    Err(error @ RecoveryError::FeedbackAwaitingPhysical) => {
+                        return Err(error.into());
+                    }
+                    Err(error) => return self.fail(error.into()),
+                }
                 self.advance(observed)
             }
             RecordKind::Systematic | RecordKind::Repair => {

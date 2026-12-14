@@ -3921,3 +3921,86 @@ debug cases exhausted the status sample budget. The four diagnostic
 runs cleaned up successfully. These remain failures. Keep validation
 intact while investigating how to retain feedback until the matching
 carrier completion. See `work/common-hub-migration-20261214/proxy-ack/`.
+
+#### Common direct ACK custody, 2026-12-14
+
+**FIX-07 phase 4.** The new [real UDP test](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/compact_feedback_input.rs)
+lets the peer return authenticated feedback before the local sender
+observes its completed write. Before this change Aligned retired with
+`UnsentAcknowledgement`. Ordinary and wide Aligned now pass the same
+retention test as CompactARQ. The existing single feedback slot keeps
+the bytes, original arrival and deadline. Management can still proceed.
+
+[Selected feedback](../crates/l2tunnel-reliable/src/selected_wire.rs)
+supplies the direct source transmission only if it was prepared by
+arrival. [ARQ validation](../crates/l2tunnel-recovery/src/arq.rs)
+checks the entire covered range before deferring a pending first attempt.
+A matching receipt must arrive before the ACK can release that source or
+publish diagnostics. Unattempted data, mismatched tokens and invalid bits
+still fail. This leaves wire encoding, retry policy and queue bounds intact.
+The isolated patch on `cd2108a` passed seven focused tests. Both real UDP
+tests passed 25 more times each. Offline all-feature client-core checks
+passed for Windows GNU x64 and Android ARM64. Both were cross-compiles.
+
+**Native Linux TUN and retained TLS.** Ran the fixed and measured
+runners with `--apply --only-case` in separate private namespaces.
+All four clean cases passed, including full duplex and paired half.
+Independent replay verified each copied build, 12 ICMP results, 12 TCP
+endpoint results, six captured flows and authenticated peer closure.
+The previous intermittent status RPC timeout did not occur in this set.
+Its cause remains open.
+
+All ten measured pressure cases failed across five rounds
+per duplex, including two rounds with tracing off. All 120 endpoint
+results passed length, hash and EOF checks. All 40 native legs passed
+the separate first-reopen audit. Paused readers overlapped for
+1.787–1.871 seconds. Every case showed two demanding flows and fresh
+pressure inside that overlap on both peers. No daemon log showed
+`UnsentAcknowledgement`.
+
+Only peer A in the fifth paired-half run had a qualified sample above
+32 KiB (64 KiB). No run met the growth requirement on both peers.
+[The controller](../crates/l2tunnel-flow-control/src/target.rs)
+reduces credit under pressure. Most steady samples with fresh measurements
+showed unused credit. Investigate how demand and utilization are sampled
+after pressure clears. These polls cannot establish every controller
+decision. The failed gate precedes drain and final capture audit, so
+no pressure case qualifies for MOD-PROXY-MEASURED-NATIVE-05. Neither
+the workload nor any timeout or acceptance criterion changed.
+
+All 40 pressure capture counters were below their packet limits with
+zero kernel drops. Only five sets passed the complete offline capture
+audit. In both second-round cases, the third paired-half case and
+both fourth-round cases, at least one FIN was absent. The third
+paired-half capture also lacked one handshake. The early stops limit
+what these captures establish about closure.
+
+**Regression checks.** `python3 tools/check.py` passed 3,313 Rust tests
+(six ignored), 698 Python unit tests (five skipped) and 1,895 simulator
+tests plus two subtests. The existing UDP echo test emitted unclosed
+socket warnings. The locked offline release build produced
+`l2tunneld` (`ea4a53ce9911`) and `l2tunnelctl` (`882922517243`).
+
+* `tools/opengfw_lab.py --run-matrix` matched the previous verdicts
+  across all 288 cases (229 survived, 59 blocked, zero cell errors,
+  all 36 observation cases passed). None of 120 Hub samples showed
+  a full receive queue.
+* `python3 tools/benchmark_protocol_matrix.py` passed 13/13.
+  `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`
+  passed 16/16. Median per-case changes against the preceding run
+  were −0.8% for Common four-stream, −4.3% for Common TCP,
+  −3.1% for Hub download and −7.0% for Hub upload.
+* Repeated three Common and four Hub cases four times per binary,
+  alternating order on matched CPUs. The clean Hub comparison initially
+  rejected a loss-only seed flag before execution. Repeated it without
+  that flag. All 56 measurements passed with overlapping rate ranges.
+  Hub QUIC-like at 70 ms and 10% loss initially uploaded at 26.61
+  versus 49.76 Mbps. Its repeat medians were 45.60 versus 40.34 Mbps.
+  Its median download was still 12.4% lower and Hub QUIC v2 upload
+  at that impairment was 11.6% lower. Variability remains unresolved.
+
+Each privileged test used isolated Linux namespaces. Cleanup checks
+found no leftover namespaces. No release or 304-case qualification
+is claimed. Logs, build hashes, replay scripts, patches and comparison
+receipts are under `work/common-hub-migration-20261214/aligned-ack/`.
+The six OpenGFW groups are in `work/lmw140` through `work/lmw145`.

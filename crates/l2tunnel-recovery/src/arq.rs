@@ -1350,7 +1350,7 @@ impl Engine {
     }
 
     fn receive_view(&mut self, view: PacketView<'_>, now: Duration) -> Result<(), RecoveryError> {
-        self.receive_view_observed(view, now, None)
+        self.receive_view_observed(view, now, None, None)
     }
 
     fn receive_view_observed(
@@ -1358,6 +1358,7 @@ impl Engine {
         view: PacketView<'_>,
         now: Duration,
         observation: Option<&mut Option<AckObservation>>,
+        pending: Option<PhysicalTransmission>,
     ) -> Result<(), RecoveryError> {
         self.check_time(now)?;
         view.body_encoded_len()?;
@@ -1372,7 +1373,7 @@ impl Engine {
                 if self.config.wide_feedback() {
                     return Err(RecoveryError::MalformedPacket);
                 }
-                self.receive_ack(prefix, AckBits::Legacy(bitmap), observation, now)?
+                self.receive_ack(prefix, AckBits::Legacy(bitmap), observation, pending, now)?
             }
             PacketView::WideAck { prefix, bitmap } => {
                 if !self.config.wide_feedback()
@@ -1380,7 +1381,7 @@ impl Engine {
                 {
                     return Err(RecoveryError::MalformedPacket);
                 }
-                self.receive_ack(prefix, AckBits::Wide(bitmap), observation, now)?
+                self.receive_ack(prefix, AckBits::Wide(bitmap), observation, pending, now)?
             }
         }
         self.last_now = now;
@@ -1453,11 +1454,32 @@ impl Engine {
         }
     }
 
+    // Keep checking every covered source after finding a pending first
+    // attempt. A later invalid bit must still reject the entire ACK.
+    fn ack_needs_receipt(
+        &self,
+        source: SourceId,
+        flight: &Flight,
+        pending: Option<PhysicalTransmission>,
+    ) -> Result<bool, RecoveryError> {
+        if flight.attempts == 0 {
+            return Err(RecoveryError::UnsentAcknowledgement);
+        }
+        if self.physical_confirmation && flight.attempts == 1 && flight.retry_at.is_none() {
+            if pending.is_some() && self.pending_transmission(source) == pending {
+                return Ok(true);
+            }
+            return Err(RecoveryError::UnsentAcknowledgement);
+        }
+        Ok(false)
+    }
+
     fn receive_ack(
         &mut self,
         prefix: u64,
         bitmap: AckBits<'_>,
         observation: Option<&mut Option<AckObservation>>,
+        pending: Option<PhysicalTransmission>,
         now: Duration,
     ) -> Result<(), RecoveryError> {
         if prefix > self.next_source {
@@ -1472,24 +1494,22 @@ impl Engine {
             }
         }
         if observation.is_none() && self.wide_active() {
-            return self.receive_ack_wide(prefix, bitmap, now);
+            return self.receive_ack_wide(prefix, bitmap, pending, now);
         }
         let mut before = observation
             .as_ref()
             .map(|_| AckRetained::new(self.sent.len(), self.send_bytes));
-        if self.sent.iter().any(|(source, flight)| {
-            // Reuse the existing validation pass. An invalid ACK never publishes
-            // this partial observation, and no lookup/second scan is introduced.
+        let mut waiting = false;
+        for (source, flight) in self.sent.iter() {
             if let Some(before) = before.as_mut() {
                 before.visit(*source, flight, self.physical_confirmation);
             }
-            acknowledged_bits(*source, prefix, bitmap)
-                && (flight.attempts == 0
-                    || (self.physical_confirmation
-                        && flight.attempts == 1
-                        && flight.retry_at.is_none()))
-        }) {
-            return Err(RecoveryError::UnsentAcknowledgement);
+            if acknowledged_bits(*source, prefix, bitmap) {
+                waiting |= self.ack_needs_receipt(*source, flight, pending)?;
+            }
+        }
+        if waiting {
+            return Err(RecoveryError::FeedbackAwaitingPhysical);
         }
         let mut released_bytes = 0;
         let mut after = observation.as_ref().map(|_| AckRetained::new(0, 0));
@@ -1551,6 +1571,7 @@ impl Engine {
         &mut self,
         prefix: u64,
         bitmap: AckBits<'_>,
+        pending: Option<PhysicalTransmission>,
         now: Duration,
     ) -> Result<(), RecoveryError> {
         // No retained source lies below `oldest`; the caller bounded `prefix`
@@ -1559,15 +1580,15 @@ impl Engine {
             .wide_oldest()
             .map_or(prefix, |source| source.0.min(prefix));
         let covered = || (low..prefix).chain(bitmap.offsets().map(move |offset| prefix + offset));
+        let mut waiting = false;
         for id in covered() {
-            if let Some(flight) = self.sent.get(&SourceId(id))
-                && (flight.attempts == 0
-                    || (self.physical_confirmation
-                        && flight.attempts == 1
-                        && flight.retry_at.is_none()))
-            {
-                return Err(RecoveryError::UnsentAcknowledgement);
+            let source = SourceId(id);
+            if let Some(flight) = self.sent.get(&source) {
+                waiting |= self.ack_needs_receipt(source, flight, pending)?;
             }
+        }
+        if waiting {
+            return Err(RecoveryError::FeedbackAwaitingPhysical);
         }
         let mut released_bytes = 0;
         let mut acknowledged_serial = 0;

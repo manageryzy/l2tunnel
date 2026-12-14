@@ -938,13 +938,7 @@ impl Endpoint {
     /// Admit complete recovery bytes only after carrier integrity/replay checks.
     /// Retryable pressure leaves ownership of the exact input with the caller.
     pub fn receive_authenticated(&mut self, packet: &[u8], now: Duration) -> Result<(), Error> {
-        if self.receive_config.compact {
-            return self.receive_authenticated_at(packet, now, now);
-        }
-        self.advance(now)?;
-        let result = self.recovery.receive(packet, now).map_err(Error::Recovery);
-        self.recovery_result(result)?;
-        self.pump_receive()
+        self.receive_authenticated_at(packet, now, now)
     }
     /// Bounded receiver work selected by the caller's common channel scheduler.
     pub fn prepare(

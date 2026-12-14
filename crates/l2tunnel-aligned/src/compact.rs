@@ -381,36 +381,43 @@ impl Endpoint {
         received: Duration,
         observed: Duration,
     ) -> Result<(), Error> {
-        if !self.receive_config.compact {
+        let compact = self.receive_config.compact;
+        if compact {
+            if let Some(error) = self.failure {
+                return Err(error);
+            }
+            if received > observed || observed < self.now {
+                return Err(Error::Time);
+            }
+            ticks(observed)?;
+            if self.packing.is_some() {
+                packed::micros(observed)?;
+            }
+        } else {
             if received > observed {
                 return Err(Error::Time);
             }
-            return self.receive_authenticated(packet, observed);
-        }
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
-        if received > observed || observed < self.now {
-            return Err(Error::Time);
-        }
-        ticks(observed)?;
-        if self.packing.is_some() {
-            packed::micros(observed)?;
+            // Legacy endpoints enforce receiver expiry before recovery input.
+            self.advance(observed)?;
         }
         let result = self
             .recovery
             .receive_at(packet, received, observed)
             .map_err(|error| match error {
+                l2tunnel_reliable::Error::Arq(RecoveryError::FeedbackAwaitingPhysical) => {
+                    Error::RecoveryPressure(error)
+                }
                 l2tunnel_reliable::Error::Arq(
-                    RecoveryError::FeedbackAwaitingPhysical
-                    | RecoveryError::HistoryCapacity
+                    RecoveryError::HistoryCapacity
                     | RecoveryError::Capacity(_)
                     | RecoveryError::SequenceWindow,
-                ) => Error::RecoveryPressure(error),
+                ) if compact => Error::RecoveryPressure(error),
                 _ => Error::Recovery(error),
             });
         self.recovery_result(result)?;
-        self.advance(observed)?;
+        if compact {
+            self.advance(observed)?;
+        }
         self.pump_receive()
     }
 }

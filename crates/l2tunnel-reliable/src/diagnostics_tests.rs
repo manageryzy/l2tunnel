@@ -534,3 +534,56 @@ fn selected_ack_diagnostics_keep_stale_valid_and_reject_invalid_feedback() -> Te
 
 #[path = "restored_diagnostics_tests.rs"]
 mod restored;
+
+#[test]
+fn selected_early_ack_preserves_arrival_and_publishes_only_after_confirmation() -> TestResult {
+    for predates_source in [false, true] {
+        let mut sender = direct_observed(EndpointRole::Initiator)?;
+        let mut peer = direct_observed(EndpointRole::Responder)?;
+        let mut source = vec![0; sender.max_packet_bytes()];
+        sender.submit(b"pending", time(1))?;
+        let n = sender
+            .poll_data(time(2), &mut source, &mut budget())?
+            .ok_or("missing source")?;
+        let token = sender.pending_data_output().ok_or("missing custody")?;
+        peer.receive(&source[..n], time(3))?;
+        let feedback = actual_feedback(&mut peer, 4)?;
+        let before = sender.storage().arq;
+        if predates_source {
+            assert_eq!(
+                sender.receive_at(&feedback, time(1), time(5)),
+                Err(Error::Arq(RecoveryError::UnsentAcknowledgement))
+            );
+            assert!(sender.failure().is_some());
+            continue;
+        }
+        for t in [5, 6] {
+            assert_eq!(
+                sender.receive_at(&feedback, time(4), time(t)),
+                Err(Error::Arq(RecoveryError::FeedbackAwaitingPhysical))
+            );
+            assert_eq!(sender.failure(), None);
+            assert_eq!(sender.pending_data_output(), Some(token));
+            assert_eq!(sender.storage().arq, before);
+            assert!(
+                sender
+                    .output_wait_snapshot(time(t))
+                    .ok_or("observer")?
+                    .staged
+                    .last_ack
+                    .is_none()
+            );
+        }
+        sender.confirm_output_at(time(7), time(3), token)?;
+        sender.receive_at(&feedback, time(4), time(8))?;
+        let ack = sender
+            .output_wait_snapshot(time(8))
+            .ok_or("observer")?
+            .staged
+            .last_ack
+            .ok_or("applied ACK")?;
+        assert_eq!((ack.received, ack.observed), (time(4), time(8)));
+        assert_eq!((ack.serial, ack.released_records), (1, 1));
+    }
+    Ok(())
+}

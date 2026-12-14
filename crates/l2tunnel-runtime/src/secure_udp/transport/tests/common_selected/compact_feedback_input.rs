@@ -292,6 +292,53 @@ async fn actual_early_compact_feedback_keeps_original_input_until_delayed_whole_
 -> Result {
     let kind = cover::Appearance::QuicLike;
     let (contracts, _) = super::compact::selected_compact(kind)?;
+    exercise_early_feedback(kind, contracts).await
+}
+
+#[tokio::test]
+async fn actual_early_aligned_feedback_waits_for_the_original_direct_source() -> Result {
+    use l2tunnel::record_configuration as c;
+
+    let kind = cover::Appearance::QuicLike;
+    let values = udp_values(kind)?;
+    let original = values[1].descriptor();
+    let c::Profile::Aligned {
+        mut forward,
+        mut reverse,
+    } = *original.profile()
+    else {
+        return Err("missing Aligned configuration".into());
+    };
+    for wide in [false, true] {
+        for config in [&mut forward, &mut reverse] {
+            let recovery = &mut config.recovery;
+            recovery.repair_symbols = 0;
+            if wide {
+                recovery.arq.send_records = 128;
+                recovery.arq.receive_records = 128;
+                recovery.max_restored_packets = 130;
+                recovery.max_restored_bytes = 130 * recovery.fec.block.max_source_bytes;
+                config.receiver.source_window = 512;
+            }
+            assert_eq!(recovery.arq.wide_feedback(), wide);
+        }
+        let descriptor = c::Descriptor::new(
+            original.path_mtu(),
+            original.duplex(),
+            *original.direction(mg::Role::Client).common(),
+            *original.direction(mg::Role::Server).common(),
+            c::Profile::Aligned { forward, reverse },
+        )?;
+        let catalog = Catalog::new(descriptor, &[descriptor])?;
+        exercise_early_feedback(kind, contracts_with_catalog(kind, catalog, 16)?).await?;
+    }
+    Ok(())
+}
+
+async fn exercise_early_feedback(
+    kind: cover::Appearance,
+    contracts: [CommonTransactionContract; 2],
+) -> Result {
     let fixture = Fixture::from_contracts_with_tail(kind, contracts, false).await?;
     let [mut a, mut b] = fixture.endpoints;
     // No simulated fixture turns have run: use the sole real clock origin for

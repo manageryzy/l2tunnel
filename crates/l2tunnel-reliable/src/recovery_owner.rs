@@ -222,7 +222,7 @@ impl Owner {
         feedback: bool,
         now: Duration,
     ) -> Result<(), RecoveryError> {
-        self.receive_body_diagnosed(bytes, feedback, now, now, None)
+        self.receive_body_diagnosed(bytes, feedback, now, now, None, None)
     }
     pub fn receive_body_diagnosed(
         &mut self,
@@ -230,6 +230,7 @@ impl Owner {
         feedback: bool,
         received: Duration,
         observed: Duration,
+        pending: Option<PhysicalTransmission>,
         diagnostics: Option<&mut diagnostics::Snapshot>,
     ) -> Result<(), RecoveryError> {
         match self {
@@ -238,24 +239,24 @@ impl Owner {
                 // Reuse the existing canonical view. Only a successfully applied
                 // ACK can reach the optional observer; malformed/unsent ACKs keep
                 // their original error and cannot replace a prior valid event.
-                if let Some(state) = diagnostics.filter(|_| feedback) {
-                    let mut observation = None;
-                    let result = owner.receive_view_observed(view, observed, &mut observation);
-                    if result.is_ok()
-                        && let Some(observation) = observation
-                    {
-                        state.source_ack(
-                            view,
-                            Some(observation.before),
-                            Some(observation.after),
-                            received,
-                            observed,
-                        );
-                    }
-                    result
-                } else {
-                    owner.receive_view(view, observed)
+                let diagnostics = diagnostics.filter(|_| feedback);
+                let mut observation = None;
+                owner.receive_view_with_custody(
+                    view,
+                    observed,
+                    pending,
+                    diagnostics.as_ref().map(|_| &mut observation),
+                )?;
+                if let (Some(state), Some(observation)) = (diagnostics, observation) {
+                    state.source_ack(
+                        view,
+                        Some(observation.before),
+                        Some(observation.after),
+                        received,
+                        observed,
+                    );
                 }
+                Ok(())
             }
             Self::Compact(_) => Err(RecoveryError::InvalidConfig),
         }

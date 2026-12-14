@@ -193,7 +193,22 @@ impl SelectiveRepeat {
         now: Duration,
         observation: &mut Option<AckObservation>,
     ) -> Result<(), RecoveryError> {
-        self.0.receive_view_observed(view, now, Some(observation))
+        self.0
+            .receive_view_observed(view, now, Some(observation), None)
+    }
+    /// Apply a selected body with optional caller-held direct source custody.
+    /// Only an ACK covering the exact outstanding first transmission can
+    /// return `FeedbackAwaitingPhysical`. No ACK, diagnostic or clock change
+    /// occurs on that path. Retry the original input after confirmation.
+    pub fn receive_view_with_custody(
+        &mut self,
+        view: PacketView<'_>,
+        now: Duration,
+        pending: Option<PhysicalTransmission>,
+        observation: Option<&mut Option<AckObservation>>,
+    ) -> Result<(), RecoveryError> {
+        self.0
+            .receive_view_observed(view, now, observation, pending)
     }
     /// Exact currently due body size; does not consume output or renew deadlines.
     pub fn body_packet_bytes(
