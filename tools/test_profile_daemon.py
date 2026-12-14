@@ -6,6 +6,7 @@ host network state is touched: the TUN devices named in the profiles do not
 need to exist, and the one connect attempt has no peer and fails admission."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,49 @@ def binaries() -> Path:
 
 
 class StandaloneHubTest(unittest.TestCase):
+    @contextmanager
+    def running_hub(self, args):
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0], 'missing Hub startup event')
+                yield process, json.loads(process.stdout.readline())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_client_signals_report_one_session_with_optional_attachment(self):
+        target = binaries()
+        with tempfile.TemporaryDirectory(prefix='l2thub-', dir='/tmp') as tmp:
+            hub = [target / 'l2tunnelctl', 'hub']
+            subprocess.run([*hub, 'init', '--mode', 'l2-switch', '--output', tmp, '--domain', '1',
+                            '--tcp-bind', '127.0.0.1:0'], check=True, capture_output=True, timeout=10)
+            subprocess.run([*hub, 'add-peer', '--hub-dir', tmp, '--name', 'session', '--carrier', 'tcp',
+                            '--remote', '127.0.0.1:1', '--domain-id', '1'], check=True, capture_output=True, timeout=10)
+            path = Path(tmp) / 'client-session.json'
+            config = json.loads(path.read_text())
+            serve = [target / 'l2tunneld', 'hub-serve', '--config', Path(tmp) / 'hub-server.json']
+            connect = [target / 'l2tunneld', 'hub-connect', '--config', path]
+            for sig, attached in ((signal.SIGINT, False), (signal.SIGTERM, True)):
+                with self.subTest(sig=sig), self.running_hub(serve) as (_, ready):
+                    self.assertEqual(ready['event'], 'hub_ready')
+                    client_config = dict(config, remote=ready['tcp_addr'])
+                    if attached:
+                        client_config.update(vxlan_bind='127.0.0.1:0', vxlan_peer='127.0.0.1:4789', vni=1)
+                    path.write_text(json.dumps(client_config))
+                    with self.running_hub(connect) as (client, assignment):
+                        self.assertIn('assigned_cid', assignment)
+                        client.send_signal(sig)
+                        _, log = client.communicate(timeout=5)
+                        self.assertEqual(client.returncode, 0, log)
+                    events = [json.loads(line) for line in log.splitlines() if line.startswith(b'{')]
+                    self.assertEqual([e['event'] for e in events], ['hub_connecting', 'hub_disconnected'])
+                    self.assertEqual(events[-1]['reason'], 'shutdown')
+                    if attached:
+                        self.assertEqual(events[-1]['attachment']['device_read'], 0)
+                        self.assertEqual(events[-1]['attachment']['device_written'], 0)
+                    else:
+                        self.assertNotIn('attachment', events[-1])
+
     def test_signals_release_listener_and_partial_control_client(self):
         target = binaries()
         with tempfile.TemporaryDirectory(prefix='l2thub-', dir='/tmp') as tmp:
@@ -42,29 +86,22 @@ class StandaloneHubTest(unittest.TestCase):
             for sig, control in ((signal.SIGTERM, True), (signal.SIGINT, True), (signal.SIGTERM, False)):
                 with self.subTest(sig=sig, control=control):
                     options = ['--control-socket', path] if control else []
-                    with subprocess.Popen(args + options, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE) as server, socket.socket(socket.AF_UNIX) as stalled:
-                        try:
-                            self.assertTrue(select.select([server.stdout], [], [], 10)[0], 'missing hub_ready')
-                            event = json.loads(server.stdout.readline())
-                            self.assertEqual(event['event'], 'hub_ready')
-                            if control:
-                                stalled.settimeout(5)
-                                stalled.connect(str(path))
-                                stalled.sendall(b'{"cmd":')
-                                status = subprocess.run([target / 'l2tunnelctl', 'hub', 'status',
-                                                         *options, '--json'], capture_output=True,
-                                                        check=True, timeout=10)
-                                self.assertTrue(json.loads(status.stdout)['ok'])
-                            server.send_signal(sig)
-                            self.assertEqual(server.wait(timeout=5), 0)
-                            self.assertFalse(path.exists())
-                            host, port = event['udp_addr'].rsplit(':', 1)
-                            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                                probe.bind((host, int(port)))
-                        finally:
-                            if server.poll() is None:
-                                server.kill()
+                    with self.running_hub(args + options) as (server, event), socket.socket(socket.AF_UNIX) as stalled:
+                        self.assertEqual(event['event'], 'hub_ready')
+                        if control:
+                            stalled.settimeout(5)
+                            stalled.connect(str(path))
+                            stalled.sendall(b'{"cmd":')
+                            status = subprocess.run([target / 'l2tunnelctl', 'hub', 'status',
+                                                     *options, '--json'], capture_output=True,
+                                                    check=True, timeout=10)
+                            self.assertTrue(json.loads(status.stdout)['ok'])
+                        server.send_signal(sig)
+                        self.assertEqual(server.wait(timeout=5), 0)
+                        self.assertFalse(path.exists())
+                        host, port = event['udp_addr'].rsplit(':', 1)
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                            probe.bind((host, int(port)))
 
 
 class ProfileDaemonTest(unittest.TestCase):

@@ -7670,3 +7670,150 @@ two subtests. The existing UDP echo test emitted socket resource
 warnings. See `wan-quiet-audit/check.log`. These changes affect the
 offline reader, its tests and documentation. Public measurements
 remain separate from release qualification and CI.
+
+#### Standalone Hub attachment counts, 2026-12-14
+
+**FIX-07 and HUB-PAR-06.** The [JP2 build-host repeat](#build-host-upload-repeat-and-tcp-progress-2026-12-14)
+found 259 client TUN transmit drops during an upload that reached its
+full byte target. The [standalone Linux client](../crates/l2tunnel-client-core/src/hub_config/connect.rs)
+discarded its per-turn observations and created a shutdown channel
+with no signal sender. The previous release ended on SIGTERM and
+SIGINT with zero disconnect events after successful TCP/TLS and QUIC
+pings respectively.
+
+The updated client routes both signals through the existing session
+owner. It retains a fixed set of counters in the forwarding callback,
+then serializes them once in the [terminal event](modules/multi-client-hub.md#standalone-linux-hub-client-shutdown).
+No polling task, queue size, carrier setting, wire format or service
+API changed. Headless sessions keep the original event. Unit tests
+cover failed writes, refusals, saturation, exit reason preservation and
+the distinction between idle and absent devices. The [unprivileged
+process test](../tools/test_profile_daemon.py) uses TCP/TLS on loopback
+to exercise both signals with a headless and an idle VXLAN client.
+
+**Private Linux namespaces.** The debug and release builds passed the
+same five scenarios. Each signal ended the process successfully with
+one shutdown event for the active session. Restarting the server caused
+a peer closure followed by a fresh authenticated session. That run
+recorded six reads before reconnect and two after, with eight TUN TX
+packets total. Additional TCP/TLS and HTTPS release checks using
+SIGTERM matched six device reads and five successful writes apiece,
+from a zero baseline through client exit with the server still running.
+
+In the controlled QUIC test, we paused only the test reader process,
+sent 1,024 datagrams of 1,200 bytes into the client's private TUN
+and resumed it. The link used MTU 1400 and transmit queue length
+500. All 530 TX drops occurred during the pause. The release client
+read 502 packets over the full session including setup and pings,
+admitted all 502 and reported zero refusals. The largest turn read
+256 packets. The client recorded 13 successful writes to the device.
+The test reproduces a way to lose packets before admission. It
+cannot establish why the previous public session lost packets.
+
+**HK to JP2 with the rebuilt release.** Tested TCP/TLS then HTTPS,
+one fresh ten-second Hub upload apiece. Each offered 80 Mbps with a
+100,000,000-byte target and a maximum 16-second drain. Used Direct,
+one channel each way, 1400-byte device and path MTUs, no client MSS
+override and a 100 Mbps peer budget. Route MTUs remained 1200 on HK
+and 1500 on JP2. Both sockets reported MSS 1148. The controller pinned
+daemon `08b6fb238e53` and control binary `dfc93d873c25` and stopped the
+isolated HK client before the JP2 server.
+
+| Carrier | Receiver Mbps | Meter Mbps | Drain ms | HK reads | Admitted IP bytes | HK writes | Peak batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| TCP/TLS | 80.05 | 80.00 | 59.45 | 74,260 | 103,861,549 | 34,695 | 94 |
+| HTTPS | 80.07 | 80.00 | 59.06 | 74,257 | 103,861,393 | 26,552 | 131 |
+
+JP2 confirmed both full payloads and digests. Receiver Mbps starts at
+first payload and ends at EOF. Meter Mbps includes the initial wait
+after authentication. The fixed offer and single trials cannot
+establish either carrier's maximum. Neither leg reported inner or
+outer TCP retransmissions, device drops, failed writes, refused
+packets or Hub deadlines. Each client emitted one intentional shutdown
+event with exit status zero. The reader reached EOF and was joined.
+The controller confirmed host and production service baselines after
+each transfer.
+
+The pre-attachment TUN counters started at zero. Successful reads,
+admitted bytes and writes in each event exactly matched full-session
+TX packets, TX bytes and RX packets respectively. Both initial meter
+snapshots already had one TX packet of 48 bytes. The TCP/TLS final
+meter snapshot also preceded one TX packet of 48 bytes. Using only
+the meter samples would incorrectly show two extra reads for TCP/TLS
+and one for HTTPS. The last pre-stop and stable post-exit snapshots
+agreed. The verifier rejected 13 altered copies, including swapped
+sampling boundaries, a fabricated refusal and a second exit event.
+The build-host TUN drop observation still needs a live time series
+on that route.
+
+**Regression checks.** Rebuilt with
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+The isolated `sudo python3 tools/opengfw_lab.py --run-matrix`
+runs covered 288 cases in nine private namespace groups. Verdicts
+matched the previous release with 229 surviving and 59 expected
+blocks. All 36 observation cases passed and all 120 Hub snapshots
+were populated. No case errors or leaked namespaces appeared.
+The isolated speed runs passed 13/13 Common cases with
+`python3 tools/benchmark_protocol_matrix.py --output …` and 16/16 Hub
+cases with `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output …`.
+Compared with the last complete [Swift observation
+repeat](#swift-feedback-and-idle-probes-on-hub-quic-2026-12-14),
+median changes across matched cases were −0.2% for Common four-stream,
++2.5% for Common TCP over TUN, +3.9% for Hub download and +4.4% for
+Hub upload. The passing criteria include positive throughput and do
+not rule out an individual regression.
+
+**Open legacy QUIC finding.** The four-second Hub matrix case
+`l3-quic-legacy-70ms-10pct` fell from 14.50 to 3.48 Mbps download
+and from 6.78 to 6.65 Mbps upload. Repeated this isolated case with
+TUN MTU 1500, FEC off, 35 ms delay and 10% independent loss per
+direction. Used the previous release daemon `1319975ff2e8` (A) and
+the updated release (B), each with its own control binary. For seeds
+31248 and 48761, the four-second orders were ABBA and BAAB. The
+twelve-second orders were BAAB and ABBA. Adjacent runs form a pair.
+Rates below are medians in Mbps across pairs that completed the
+specified direction.
+
+| Duration | Direction | Complete pairs | Previous | Updated | Updated faster |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 s | Download | 4/4 | 9.04 | 4.31 | 1/4 |
+| 4 s | Upload | 4/4 | 6.325 | 5.695 | 1/4 |
+| 12 s | Download | 3/4 | 16.45 | 16.93 | 2/3 |
+| 12 s | Upload | 4/4 | 13.035 | 18.105 | 3/4 |
+
+The last B download at seed 31248 timed out at 27 seconds including
+the 15-second drain allowance. The sender recorded 53,000,872 bytes
+and the receiver recorded 50,457,176. The driver saved the failed
+receipt before stopping. Its A partner reached 14.77 Mbps. Both
+remain outside the completed download pairs above. Finished the four
+planned runs at seed 48761 and ran one extra AB pair at seed 31248.
+The extra downloads reached 20.25 and 16.05 Mbps and uploads reached
+23.45 and 17.46 Mbps. The extra pair leaves the timeout on record.
+All private namespace lists were empty after cleanup.
+
+Short downloads show a possible regression. The longer runs give
+mixed results and one completion failure. Capture stream progress
+and loss recovery around the drain deadline before assigning a cause.
+This case uses legacy QUIC. The build-host WAN measurements used
+Swift. These local loss tests cannot identify a provider policy or
+explain the build-host TUN drops.
+
+**Local verification.** `python3 tools/check.py` passed on Linux
+including the signal test. It reported 3,332 Rust passes, six ignored,
+786 Python unittest cases including five skips, and 1,895 simulator
+passes plus two subtests. The UDP echo self-test still produced
+unclosed-socket warnings. No release was cut. Private evidence remains
+under `work/common-hub-migration-20261214/`. The manifest covers 93
+files including both WAN legs and the failed local transfer. Its
+SHA-256 is `e8f8c971076a0d9257f4e61eb6f0f99ee1ffee28f6d75931dcf8285c47c42e25`.
+The speed verifier checks the timeout separately from completed
+transfers. Run these checks from the repository root.
+
+```sh
+b=work/common-hub-migration-20261214/hub-session-counts
+sha256sum --quiet -c "$b/evidence.sha256"
+python3 -B "$b/verify.py"
+python3 -B "$b/verify-hk.py"
+python3 -B "$b/reject-hk.py"
+python3 -B "$b/check-speed.py"
+```

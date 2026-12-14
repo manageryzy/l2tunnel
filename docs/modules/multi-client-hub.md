@@ -423,6 +423,36 @@ On connect, `l2tunneld hub-connect` attaches its local TAP/TUN device and prints
 the verified read-only server assignment JSON (including `forced_vni`,
 `domain_id`, `vrf_id`, `assigned_ipv4/v6`, and `isolated`).
 
+### Standalone Linux Hub client shutdown
+
+For an authenticated `hub-connect` session, SIGINT and SIGTERM request
+a clean stop. The client closes its lanes and writes one newline-delimited
+`hub_disconnected` JSON event to stderr. Keep reading stderr through
+process exit. A stop while connecting or waiting to reconnect has no
+active session to report. Forced process death cannot guarantee a report.
+
+A TAP, TUN or VXLAN client adds an `attachment` object to that event.
+An idle attachment reports zeros. A headless client omits the object.
+Each authenticated reconnect starts fresh counters even when the device
+stays open.
+
+| Field | Unit and boundary |
+| --- | --- |
+| `device_read` | Packets read from the local attachment |
+| `admitted`, `admitted_bytes` | Packets and inner bytes accepted by the Hub virtual port |
+| `admission_refused` | Read packets the virtual port declined |
+| `received` | Packets the client read from the virtual port |
+| `device_written`, `write_failed` | Successful and unsuccessful writes to the attachment, in packets |
+| `peak_read_batch` | Largest number of packets read in one forwarding turn |
+
+These counters saturate at the maximum unsigned 64-bit value. They
+include inner traffic such as TCP acknowledgments. Admission alone
+cannot prove delivery. The kernel can drop packets before the client
+reads them. For an isolated Linux TUN, compare `device_read` to the
+device TX packet delta and `device_written` to its RX packet delta
+over the same lifetime. Collect kernel drops separately. A snapshot
+taken after setup can already include traffic.
+
 ### Linux Hub client QUIC route MTU
 
 For `quic`, the Linux client checks the IPv4 route MTU before
@@ -1050,6 +1080,6 @@ for the exact Linux checks.
 - [x] [HUB-PAR-03] Support per-direction logical MUX channels (`1..=16`, distinct from outer connections in config and status) and live authenticated epoch/digest/drain-barrier record-profile switches across `Direct`, `SwiftArq`, `SwiftFec`, `Aligned`, and `Packed` with payload delivery verified after every transition. Evidence: [pipeline transition unit test](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs) (`asymmetric_rate_budget_and_record_family_transitions_with_directional_mux`), [live record-switch loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_directional_logical_mux_and_live_record_profile_transitions`).
 - [x] [HUB-PAR-04] Forward independent `send_rate` and `receive_rate` budgets in Local API v5 `RateBudgetSet` for Hub, enforce independent wire pacers on both peers when `ASYMMETRIC_RATE_BUDGET` is negotiated, and fail closed (`Unsupported`) for unequal budgets against legacy peers. Evidence: [asymmetric budget loopback test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_asymmetric_rate_budget_and_legacy_peer_refusal`), [Local API v5 asymmetric budget test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`daemon_local_api_v5_asymmetric_rate_budget_directional_mux_and_paired_bindings`).
 - [x] [HUB-PAR-05] Implement bounded same-flow bare-UDP transient send-error recovery retaining the exact immutable sealed+cover datagram and original deadline without repolling/resealing/recharging, pausing admission until fresh authenticated inbound traffic arrives. Evidence: [transient UDP send-error recovery test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_udp_same_flow_recovery_after_transient_send_error`).
-- [x] [HUB-PAR-06] Propagate typed `HubSessionExitReason` / `HubSessionTermination` from all Hub runners into daemon status/recovery and `hub-connect`, emitting one terminal `hub_disconnected` JSON event and returning non-zero errors for non-intentional exits when `auto_reconnect = false`. Evidence: [runtime exit-reason test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_client_observable_exit_reasons_idle_peer_and_shutdown`), [CLI/driver exit-reason test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`drive_hub_client_session_exit_reasons_and_proxy_scope_validation`).
+- [x] [HUB-PAR-06] Propagate typed `HubSessionExitReason` / `HubSessionTermination` from all Hub runners into daemon status/recovery and `hub-connect`, emitting one terminal `hub_disconnected` JSON event and returning non-zero errors for non-intentional exits when `auto_reconnect = false`. Evidence: [runtime exit-reason test](../../crates/l2tunnel-runtime/src/hub/tests.rs) (`hub_client_observable_exit_reasons_idle_peer_and_shutdown`), [CLI/driver exit-reason test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`drive_hub_client_session_exit_reasons_and_proxy_scope_validation`), [signal handling and device totals](../common-hub-migration-evidence.md#standalone-hub-attachment-counts-2026-12-14).
 - [x] [HUB-PAR-07] Document the Common-to-Hub capability matrix, explicitly recording that Common fixed/measured TCP-proxy record profiles (`new_proxy*`) are intentionally out of scope for Multi-Client Hub and rejected explicitly in Hub config validation. Evidence: [Common-to-Hub capability matrix](multi-client-hub.md#common-to-hub-capability-matrix--scope-decisions), [config scope rejection test](../../crates/l2tunnel-client-core/src/hub_config.rs) (`drive_hub_client_session_exit_reasons_and_proxy_scope_validation`).
 
