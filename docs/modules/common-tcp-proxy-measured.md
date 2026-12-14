@@ -151,6 +151,24 @@ uses this same shared API1 presenter; no default changes. The optional measured
 configuration is boxed in the shared Profile so its absence does not enlarge
 every carrier setup future. Authentication and serialized policy remain exact.
 
+### Native TCP completion in service tests
+
+The [fixed](../../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
+and [measured](../../crates/l2tunnel-client-core/src/service/tests/proxy_common_measured.rs)
+fixtures drive the same native TCP peers. Application EOF can arrive while
+the proxy that sent the first FIN is still in TIME-WAIT. Each fixture
+continues processing packets within its original 15-second transfer limit
+until both applications have closed and read EOF and both actors report
+one retired flow, zero active flows and zero stopped flows.
+
+The measured UDP fixture then requests `DrainProxy` with the original
+two-second shutdown policy. It still verifies the actual terminal reports,
+callback counts and release of both owners. The
+[destination-first regression](../common-hub-migration-evidence.md#native-tcp-retirement-before-common-drain-2026-12-14)
+covers the longer native close order. This is a test sequence for a
+completed transfer. The service continues to accept drain requests
+during active flows and enforces their original deadlines.
+
 ## Retained complete requirements
 
 PCOM-02a is only the finite installed composition above. It does not reduce

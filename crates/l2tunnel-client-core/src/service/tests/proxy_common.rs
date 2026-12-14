@@ -1,6 +1,8 @@
 //! Explicit shared service composition using actual authenticated original UDP.
 //! These unprivileged packet devices prove lifecycle/bytes, not native rwnd.
 use super::*;
+use l2tunnel_raw_tcp::TcpEngine;
+use l2tunnel_tcp_proxy::{Millis, Role as TcpRole, TcpIpConfig};
 
 fn fixture(hosts: &[Arc<Host>; 2]) -> Result<([Prepared; 2], common_transaction_profile::Profile)> {
     fixture_selected(hosts, false)
@@ -394,16 +396,7 @@ async fn actual_common_proxy_shared_service_retains_bytes_liveness_and_release()
 
 // Independent maintained native endpoints drive the real packet attachment.
 // This is test orchestration only; production still owns exactly one proxy Table.
-pub(super) async fn exchange_native_tcp(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Result {
-    exchange_native_tcp_mtu(hosts, handles, 1280).await
-}
-pub(super) async fn exchange_native_tcp_mtu(
-    hosts: &[Arc<Host>; 2],
-    handles: &[Handle; 2],
-    mtu: usize,
-) -> Result {
-    use l2tunnel_raw_tcp::{Error as TcpError, ReadOutcome, TcpEngine};
-    use l2tunnel_tcp_proxy::{Millis, Role as TcpRole, TcpIpConfig};
+fn native_peers(mtu: usize) -> Result<[TcpEngine; 2]> {
     let local: std::net::SocketAddr = ([10, 112, 0, 1], 32001).into();
     let peer: std::net::SocketAddr = ([10, 112, 0, 2], 443).into();
     let make = |server| -> Result<TcpEngine> {
@@ -428,7 +421,61 @@ pub(super) async fn exchange_native_tcp_mtu(
             Millis(0),
         )?)
     };
-    let mut engines = [make(false)?, make(true)?];
+    Ok([make(false)?, make(true)?])
+}
+fn pump_native(engine: &mut TcpEngine, host: &Host, start: Instant) -> Result {
+    engine.poll(Millis(start.elapsed().as_millis().try_into()?), 16)?;
+    while let Some(packet) = engine.pop_packet() {
+        host.send(&packet)?;
+    }
+    let mut packet = [0; 2048];
+    let application = host
+        .application
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let socket = application.as_ref().ok_or("actual native attachment")?;
+    for _ in 0..4 {
+        match socket.recv(&mut packet) {
+            Ok(bytes) => engine.ingest(&packet[..bytes])?,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+// Application EOF can precede a proxy leg's TIME-WAIT expiry. Keep both
+// native peers running inside the original transfer bound until the actors
+// retire the flow. DrainProxy has its own, much shorter, deadline.
+fn native_flow_retired(handles: &[Handle; 2]) -> Result<bool> {
+    let mut retired = true;
+    for handle in handles {
+        let frame = proxy_frame(handle)?;
+        if frame.released || frame.releasing || frame.terminal.is_some() {
+            return Err(format!("proxy ended during native exchange: {frame:?}").into());
+        }
+        let Some(status) = frame.runtime else {
+            retired = false;
+            continue;
+        };
+        if status.phase == l2tunnel_runtime::proxy::Phase::Failed || status.stopped != 0 {
+            return Err(format!("native proxy flow failed: {status:?}").into());
+        }
+        retired &= status.flows == 1 && status.active == 0 && status.retired == 1;
+    }
+    Ok(retired)
+}
+
+pub(super) async fn exchange_native_tcp(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Result {
+    exchange_native_tcp_mtu(hosts, handles, 1280).await
+}
+pub(super) async fn exchange_native_tcp_mtu(
+    hosts: &[Arc<Host>; 2],
+    handles: &[Handle; 2],
+    mtu: usize,
+) -> Result {
+    use l2tunnel_raw_tcp::{Error as TcpError, ReadOutcome};
+    let mut engines = native_peers(mtu)?;
     let inputs = [
         (0..7001).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
         (0..4099).map(|i| (i % 239) as u8).collect::<Vec<_>>(),
@@ -459,36 +506,10 @@ pub(super) async fn exchange_native_tcp_mtu(
                     ReadOutcome::Eof => eof[side] = true,
                     ReadOutcome::Pending => {}
                 }
-                engine.poll(Millis(start.elapsed().as_millis().try_into()?), 16)?;
-                while let Some(packet) = engine.pop_packet() {
-                    hosts[side].send(&packet)?;
-                }
-                let mut packet = [0; 2048];
-                let application = hosts[side]
-                    .application
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let socket = application.as_ref().ok_or("native attachment not open")?;
-                for _ in 0..4 {
-                    match socket.recv(&mut packet) {
-                        Ok(bytes) => engine.ingest(&packet[..bytes])?,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                pump_native(engine, &hosts[side], start)?;
             }
-            if eof == [true, true] {
+            if native_flow_retired(handles)? && closed == [true; 2] && eof == [true; 2] {
                 return Ok::<_, Error>(());
-            }
-            for handle in handles {
-                let frame = proxy_frame(handle)?;
-                if frame
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|status| status.phase == l2tunnel_runtime::proxy::Phase::Failed)
-                {
-                    return Err(format!("actual Common proxy failed: {frame:?}").into());
-                }
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

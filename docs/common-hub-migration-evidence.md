@@ -4219,3 +4219,69 @@ Local evidence is in `work/common-hub-migration-20261214/status-rpc/`
 including `red.log`, `focused.log`, `summary.txt`, `overlap.txt`, original
 receipts, helper copies, independent capture audits and replay logs.
 The UDP repetitions are in the sibling `udp-retirement/` directory.
+
+#### Native TCP retirement before Common drain, 2026-12-14
+
+**FIX-07 phase 4 and PCOM-09.** The [fixed and measured service tests](../crates/l2tunnel-client-core/src/service/tests/proxy_common.rs)
+had separate native peer constructors and packet pumps. Both could
+return at application EOF with an active proxy flow. In the reproduced
+measured UDP failure, the initiating proxy was in TCP TIME-WAIT while
+the other proxy had retired its flow. Both finished their user writes.
+The first proxy could not send its final fence or bind a Common EOF
+source. The generic final ARQ timeout did not prove a lost ACK.
+
+The [maintained TCP endpoint](../crates/l2tunnel-raw-tcp/src/lib.rs)
+can report application EOF while its TIME-WAIT timer is still running.
+In this build that takes ten seconds. [Clean retirement](../crates/l2tunnel-tcp-proxy/src/session.rs)
+also requires terminal TCP state, both FINs and empty queues. Starting
+the fixture's two-second session drain immediately at EOF could exhaust
+the deadline before the proxy could retire the flow.
+
+Shared the configured peer pair, bounded packet pump and retirement
+check. Keep servicing both native peers during the original 15-second
+transfer until both local closes, both EOFs and one clean retirement on
+each actor. Fail on a stopped flow or premature release. Only then start
+the original drain. The 35-second outer timeout, authenticated two-second
+shutdown policy, terminal checks, exact bytes, pressure and growth
+requirements are unchanged. The [destination-first test](../crates/l2tunnel-client-core/src/service/tests/proxy_common_measured.rs)
+keeps the source application open until peer FIN. It failed with the
+old exit condition in 2.43 seconds before the fixture change.
+
+**Linux repetitions.** The initial 240 runs produced three drain timeouts
+and two independent address collisions. Subsequent workers used separate
+network namespaces with only loopback enabled and dropped privileges
+before starting the tests. A first diagnostic build showed one active
+flow and one retired flow in each of three failures in 320 trials.
+A second temporary build captured the TCP state on failure. All 11
+failures in the two diagnostic rows below had the same TIME-WAIT state,
+no pending native or record bytes and no terminal TCP close reason on
+the active proxy. Ten of the eleven failing trials logged final ARQ
+debt. All 17 associated driver failure traces had `source=false`,
+`confirmed=false` and `physical=false` on the EOF bridge. No temporary
+instrumentation remains.
+
+| Measured UDP service test | Ordinary close | Destination closes first |
+| --- | --- | --- |
+| Earlier completion rule with TCP state diagnostics | 381/384 passed | 0/8 passed |
+| Shared native completion rule | 384/384 passed | 8/8 passed |
+
+Two ordinary passing runs after the change took over ten seconds.
+The eight destination-first runs took 12.43–12.48 seconds. These
+observations resolve the reproduced fixture failure. A live drain
+requested with active TCP legs can still expire. This does not qualify
+kernel endpoints or all PCOM-09 cases, or explain the separate local
+RPC stalls or constrained half-duplex growth result.
+
+All 23 tests selected by
+`cargo test --workspace --all-features --lib --locked --offline -- proxy_common`
+passed. The offline `python3 tools/check.py` run with three Rust test
+threads, test optimization level one, debug assertions and overflow
+checks passed 3,318 Rust tests (six ignored), 703 Python unit tests
+(five skipped), 1,895 simulator tests and two subtests. The UDP echo
+self-test emitted two unclosed-socket warnings. No network namespaces
+remained. Only client-core test code and documentation changed. The
+release daemon and CLI hashes match the preceding checkpoint. No new
+carrier or release qualification is claimed.
+Local evidence is in `work/common-hub-migration-20261214/retirement-barrier/`
+including `red.log`, `debug2.patch`, `green-build.log`, the per-trial
+logs, `verify.py` and `verified.log`.

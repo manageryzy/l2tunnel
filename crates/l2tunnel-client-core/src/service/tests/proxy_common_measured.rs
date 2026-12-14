@@ -7,7 +7,7 @@ use crate::proxy_measured::{
 };
 use l2tunnel_flow_control::Credit;
 use l2tunnel_raw_tcp::{Error as TcpError, ReadOutcome, TcpEngine};
-use l2tunnel_tcp_proxy::{Millis, Role as TcpRole, TcpIpConfig, Window, adaptive, measurement};
+use l2tunnel_tcp_proxy::{Window, adaptive, measurement};
 
 pub(super) fn config(
     fixed: l2tunnel_runtime::proxy::Config,
@@ -201,56 +201,18 @@ impl Evidence {
     }
 }
 
-fn native_peers() -> Result<[TcpEngine; 2]> {
-    let local: std::net::SocketAddr = ([10, 112, 0, 1], 32001).into();
-    let peer: std::net::SocketAddr = ([10, 112, 0, 2], 443).into();
-    let make = |server| -> Result<TcpEngine> {
-        Ok(TcpEngine::new_ip(
-            TcpIpConfig {
-                local: if server { peer } else { local },
-                peer: if server { local } else { peer },
-                mtu: 1280,
-                send_bytes: 4096,
-                receive_bytes: 4096,
-                packet_slots: 8,
-                random_seed: if server { 59 } else { 37 },
-                ack_delay_millis: 0,
-                keepalive_millis: 1000,
-                idle_timeout_millis: 30000,
-            },
-            if server {
-                TcpRole::Server
-            } else {
-                TcpRole::Client
-            },
-            Millis(0),
-        )?)
-    };
-    Ok([make(false)?, make(true)?])
-}
-fn pump(engine: &mut TcpEngine, host: &Host, start: Instant) -> Result {
-    engine.poll(Millis(start.elapsed().as_millis().try_into()?), 16)?;
-    while let Some(packet) = engine.pop_packet() {
-        host.send(&packet)?;
-    }
-    let mut packet = [0; 2048];
-    let application = host
-        .application
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let socket = application.as_ref().ok_or("actual native attachment")?;
-    for _ in 0..4 {
-        match socket.recv(&mut packet) {
-            Ok(bytes) => engine.ingest(&packet[..bytes])?,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseOrder {
+    Both,
+    DestinationFirst,
 }
 
-async fn measured_pressure(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Result<Evidence> {
-    let mut engines = native_peers()?;
+async fn measured_pressure(
+    hosts: &[Arc<Host>; 2],
+    handles: &[Handle; 2],
+    finish: CloseOrder,
+) -> Result<Evidence> {
+    let mut engines = native_peers(1280)?;
     let inputs = [
         (0..32769).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
         (0..16387).map(|i| (i % 239) as u8).collect::<Vec<_>>(),
@@ -309,11 +271,12 @@ async fn measured_pressure(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Res
                 if evidence.cleared && evidence.growth_after_pressure.is_some() && evidence.measurements()
                     && got[0].len() == inputs[1].len() && got[1].len() == inputs[0].len()
                     && !closed[side]
+                    && (finish == CloseOrder::Both || side == 1 || eof[side])
                 {
                     engine.close();
                     closed[side] = true;
                 }
-                pump(engine, &hosts[side], start)?;
+                pump_native(engine, &hosts[side], start)?;
             }
             let aggregates = evidence.observe(handles)?;
             if !resume && aggregates[1].receiver_pressure {
@@ -352,7 +315,7 @@ async fn measured_pressure(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Res
                 evidence.cleared = true;
                 evidence.cleared_target = aggregates[1].applied.clone();
             }
-            if eof == [true; 2] {
+            if eof == [true; 2] && closed == [true; 2] && native_flow_retired(handles)? {
                 return Ok::<_, Error>(());
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -377,6 +340,17 @@ async fn measured_pressure(hosts: &[Arc<Host>; 2], handles: &[Handle; 2]) -> Res
 
 #[tokio::test]
 async fn measured_common_real_udp_native_pressure_measurements_and_retained_close() -> Result {
+    retained_close(CloseOrder::Both).await
+}
+
+#[tokio::test]
+async fn measured_common_destination_fin_before_source_close() -> Result {
+    // Keep the source open for writes until it reads EOF. Its proxy must
+    // actively close that TCP leg and observe the maintained TIME-WAIT timer.
+    retained_close(CloseOrder::DestinationFirst).await
+}
+
+async fn retained_close(finish: CloseOrder) -> Result {
     timeout(Duration::from_secs(35), async {
         let hosts = support::hosts();
         let ([a, b], profile) = fixture_profile(&hosts, true, true)?;
@@ -391,7 +365,7 @@ async fn measured_common_real_udp_native_pressure_measurements_and_retained_clos
         tokio::try_join!(connected(&client, accepted[0]), connected(&server, accepted[1]))?;
         let handles = [client, server];
         let generations = handles.each_ref().map(|handle| handle.snapshot().generation);
-        let evidence = measured_pressure(&hosts, &handles).await?;
+        let evidence = measured_pressure(&hosts, &handles, finish).await?;
         let begin = Instant::now();
         let accepted = handles[0].apply(
             local::Request { version: local::VERSION, action: local::Action::DrainProxy {} },
