@@ -1,5 +1,6 @@
 """Compare TCP_INFO byte progress on the two independent inner socket clocks."""
 from bisect import bisect_left
+from itertools import pairwise
 from statistics import median
 
 if __package__:
@@ -41,6 +42,23 @@ def samples(meter, fields):
     return data
 
 
+def largest_unsent_decrease(writes, start):
+    """Find the largest net release between adjacent validated write samples."""
+    # These observations bracket a change. They do not time individual packets.
+    best = None
+    for a, b in pairwise(writes):
+        decrease = a["notsent_bytes"] - b["notsent_bytes"]
+        if decrease <= 0 or (best is not None and decrease <= best["decrease_bytes"]):
+            continue
+        written = b["application_bytes"] - a["application_bytes"]
+        best = dict(start_seconds=a["monotonic"] - start, end_seconds=b["monotonic"] - start,
+                    unsent_before=a["notsent_bytes"], unsent_after=b["notsent_bytes"],
+                    decrease_bytes=decrease, written_bytes=written, unique_sent_bytes=written + decrease,
+                    retransmits=b["total_retrans"] - a["total_retrans"],
+                    retransmitted_bytes=b["bytes_retrans"] - a["bytes_retrans"])
+    return best
+
+
 def inner_progress(tx, rx, seconds):
     """Report observed gaps after removing the initial wait. Never subtract host timestamps."""
     sent = samples(tx, ("bytes_sent", "bytes_retrans", "total_retrans"))
@@ -63,6 +81,7 @@ def inner_progress(tx, rx, seconds):
         audit.require(p["bytes_received"] >= prefix + p["application_bytes"], "receiver ahead of TCP_INFO")
 
     points = []
+    writes = []
     previous = prefix
     for p in sent[2:-1]:
         elapsed = p["monotonic"] - start
@@ -77,6 +96,7 @@ def inner_progress(tx, rx, seconds):
         unsent = audit.integer(p["notsent_bytes"], "unsent bytes")
         rtt = audit.integer(p["rtt_us"], "inner RTT")
         audit.require(rtt and mark + unsent == prefix + p["application_bytes"], "invalid TCP write sample")
+        writes.append(p)
         # A receiver sample strictly below the mark shows the stream was
         # still behind then. Never interpolate to the first sample above it.
         index = bisect_left(counts, mark)
@@ -93,4 +113,5 @@ def inner_progress(tx, rx, seconds):
     return dict(window_seconds=seconds / 5, max_receiver_interval_ms=interval * 1000,
                 retransmits_after_auth=sent[-1]["total_retrans"] - sent[1]["total_retrans"],
                 retransmitted_bytes_after_auth=sent[-1]["bytes_retrans"] - sent[1]["bytes_retrans"],
+                largest_unsent_decrease=largest_unsent_decrease(writes, start),
                 opening=window(0, seconds / 5), closing=window(4 * seconds / 5, seconds))

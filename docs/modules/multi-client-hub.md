@@ -721,6 +721,15 @@ whose kernel byte count is strictly below that position. Kernel counts
 include unread data. The terminal counts must reconcile with the
 authenticated payload, including one FIN at the receiver.
 
+Within the planned window, `largest_unsent_decrease` identifies the
+adjacent write samples with the largest fall in unsent bytes. Ties
+use the earlier interval. If the queue never shrinks between write
+samples, the field is null. Times are seconds from sender start.
+Newly sent TCP bytes equal the application's writes during that
+interval plus the fall in unsent bytes. Retransmission counts and
+bytes appear separately. The interval bounds a net change. It
+cannot establish an instantaneous rate or the time of a TUN drop.
+
 Measure elapsed time at the sender from meter start and at the receiver
 from first payload. Subtract sender elapsed time from receiver elapsed
 time at that last lagging sample and clamp negative values to zero.

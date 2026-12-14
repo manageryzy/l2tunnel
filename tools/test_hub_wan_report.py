@@ -328,6 +328,43 @@ class HubWanProgressTests(unittest.TestCase):
                 self.assertEqual(result["closing"]["median_gap_ms"], 0)
                 self.assertEqual(result["closing"]["median_rtt_ms"], 12.345)
 
+    def test_largest_unsent_decrease_separates_new_writes_and_retries(self):
+        docs, args = self.pair()
+        for doc in docs:
+            samples = doc["runs"][0]["endpoints"]["a"]["meter"]["samples"]
+            for p in samples[5:]:
+                p["bytes_sent"] += 3
+                p["bytes_retrans"] += 3
+                p["total_retrans"] += 1
+        for row in wan.rotation(iter(docs), READY, **args)["transfers"]:
+            peak = row["inner_progress"]["largest_unsent_decrease"]
+            self.assertAlmostEqual(peak["start_seconds"], 0.15)
+            self.assertAlmostEqual(peak["end_seconds"], 0.85)
+            self.assertEqual((peak["unsent_before"], peak["unsent_after"], peak["decrease_bytes"]), (5, 0, 5))
+            self.assertEqual((peak["written_bytes"], peak["unique_sent_bytes"]), (89985, 89990))
+            self.assertEqual((peak["retransmits"], peak["retransmitted_bytes"]), (1, 3))
+
+    def test_equal_decreases_keep_the_earlier_interval(self):
+        docs, args = self.pair()
+        for doc in docs:
+            samples = doc["runs"][0]["endpoints"]["a"]["meter"]["samples"]
+            samples[6]["notsent_bytes"] = 5
+            samples[6]["bytes_sent"] -= 5
+        for row in wan.rotation(iter(docs), READY, **args)["transfers"]:
+            peak = row["inner_progress"]["largest_unsent_decrease"]
+            self.assertAlmostEqual(peak["start_seconds"], 0.15)
+
+    def test_unsent_decrease_excludes_drain_and_final_samples(self):
+        docs, args = self.pair()
+        for doc in docs:
+            samples = doc["runs"][0]["endpoints"]["a"]["meter"]["samples"]
+            for p in samples[5:-1]:
+                p["notsent_bytes"] = 10
+                p["bytes_sent"] -= 10
+            samples.insert(-1, dict(samples[-1], phase="drain", monotonic=samples[-1]["monotonic"] - 0.05))
+        for row in wan.rotation(iter(docs), READY, **args)["transfers"]:
+            self.assertIsNone(row["inner_progress"]["largest_unsent_decrease"])
+
     def test_reject_inconsistent_progress(self):
         for host, index, field, value in [
                 ("a", 2, "bytes_retrans", 4), ("a", 3, "notsent_bytes", 6), ("a", -1, "bytes_sent", 125_011),

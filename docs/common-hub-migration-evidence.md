@@ -7817,3 +7817,193 @@ python3 -B "$b/verify-hk.py"
 python3 -B "$b/reject-hk.py"
 python3 -B "$b/check-speed.py"
 ```
+
+#### Sender queue changes and Hub reader timing, 2026-12-14
+
+**FIX-07.** Added the [largest observed fall in unsent TCP bytes](modules/multi-client-hub.md#comparing-inner-tcp-progress)
+to the optional paired progress report. The [reporter](../tools/hub_wan_progress.py)
+uses adjacent write samples inside the planned window. It reports
+elapsed times, unsent bytes at both ends, new writes, unique bytes
+sent and retries. The default paired output is unchanged. Recomputed
+all 26 transfers from the five earlier 30-second campaigns. Removing
+only the new field reproduced all five previous progress reports.
+An independent calculation selected each interval using the change in
+TCP bytes sent minus retries and new writes.
+
+**Historical public measurements.** The earlier [build-host upload
+with 259 TUN drops](#build-host-upload-repeat-and-tcp-progress-2026-12-14)
+had its largest decrease between 14.871 and 15.162 seconds. The
+sender wrote 4,096 bytes as unsent data fell by 1,011,648 bytes.
+The inner TCP stream advanced by 1,015,744 unique bytes. The sampled
+retry count stayed flat in this interval and increased later. The
+TUN counters covered the session as a whole.
+
+| Historical 15 Mbps upload | Largest observed decreases across four sessions, bytes | Sessions with TUN TX drops |
+| --- | ---: | ---: |
+| HK TCP/TLS and HTTPS combined | 95,608–116,192 | 0 |
+| Build host TCP/TLS | 522,692–808,420 | 0 |
+| Build host HTTPS | 204,108–1,051,584 | 0 |
+| Build host Swift QUIC | 136,956–1,011,648 | 1 |
+
+The earlier HTTPS session with a larger decrease had no drops. A net
+decrease over a sampling interval cannot resolve the delivery pattern
+within it. These measurements alone do not identify QoS or filtering.
+
+**Matching the two endpoints by byte position.** Used the positions
+in the TCP stream independently of absolute time on either host.
+Across all 16 uploads, the sender's final ACK count was one byte above
+the receiver's final TCP count. All ten downloads had zero offset.
+The affected upload had 33 bytes of authentication before its payload.
+Subtracting the observed one-byte offset from its ACK counts gives
+these positions, which still include authentication.
+
+| Observation | TCP bytes |
+| --- | ---: |
+| Unique bytes sent at client second 14.871, also observed at JP2 | 18,665,149 |
+| ACK count at client second 15.162, adjusted | 18,665,149 |
+| Unique bytes sent at client second 15.162 | 19,680,893 |
+| Adjusted ACK count at both 15.758 and 16.066 seconds | 19,332,409 |
+| JP2 receive count at receiver second 15.661 | 19,332,409 |
+
+The initial ACK advance was 1,442,360 bytes, exactly 1,070 full
+segments at MSS 1,348. The sender had 1,070 unacknowledged segments
+at the first sample. Its congestion window grew from 1,072 to 1,327
+segments. The ending sample showed 754 outstanding segments.
+
+JP2's intermediate position was 667,260 bytes into that send interval,
+or 495 full segments. The remaining **348,484 bytes** equal the
+entire subsequent retransmission count in bytes, consistent with 258
+full segments and 700 bytes. At both samples with the same ACK
+position the sender reported 259 lost segments. It had retried 52 at
+the first sample and 259 at the second. The client TUN recorded 259
+TX drops over the complete session.
+
+This was the only transfer with retries after authentication among
+26 sessions covering 2,915 adjacent write sample pairs. The equality
+also holds using application writes minus unsent bytes on the sender
+and application reads at JP2. Altering the intermediate receive count,
+ACK count, retry bytes or loss count broke the match. This retrospective
+comparison identifies a candidate interval for further tracing.
+The observations lack packet identities, exact per-packet sequence
+ranges and drop times. Other loss patterns could produce the same
+counters. No provider policy can be inferred from the match.
+
+**Private timing probe.** Started from `22df16b`. Checked 1,437
+archived Git objects after reversing the recorded patches. Only the
+[private Linux TUN adapter](#linux-build-host-and-jp2-route-2026-12-14)
+and standalone client timing code differed. Built with
+`cargo build --release --locked --offline --jobs 14 -p l2tunneld`.
+The adapter left two named-device helpers unused. The diagnostic
+daemon `bc546e9943f2` retains up to 3,200 nonempty 20 ms bins in
+memory and emits them once at disconnect. Each row records the last
+callback time and cumulative counts, the peak read batch in the bin
+and the last read batch. These changes are private to the experiment.
+
+The isolated launcher passed three invalid-descriptor checks and
+unprivileged 7.5 MB uploads over TCP/TLS, HTTPS and Swift QUIC with
+matching reverse digests. The controller verified both endpoint
+preflights, the Linux build host identity and the existing Mihomo
+route at MTU 1500. Automatic approval review rejected the forwarded
+authorization for public transfers. That attempt ended before the
+first transfer with zero application bytes and verified cleanup on
+both hosts. Independent local network snapshots matched.
+
+**Controlled timing check.** Sent 768 numbered 1,348-byte UDP
+payloads per trial through Swift QUIC FEC 1/4 using two private inner
+namespaces and isolated outer loopback. In the pause case, we verified the test client
+had stopped before sending. TUN MTU was 1400 and TX
+queue length 500. These payloads exercise the device reader without
+the inner TCP stream's retransmission behavior. All trials had one
+48-byte packet before the measured burst.
+
+| Test | Sender interval, ms | Distinct datagrams received | TUN TX drops | Peak read batch | Hub refusals |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paced at 15 Mbps | 551.58 | 768 | 0 | 11 | 0 |
+| Unpaced | 16.59 | 768 | 0 | 256 | 0 |
+| Unpaced with reader paused | 5.44 | 499 | 269 | 256 | 0 |
+
+The paused trial recorded 269 drops between polls bracketing
+2.10–27.90 ms after sender start. No successful TUN TX packets or
+callback reads appeared in that interval. The snapshot immediately
+after the send already contained all 269 drops. The launcher sent the resume signal
+at 131.04 ms. All 499 successful reads and admissions followed the
+resume. A peak batch of 256 also occurred in the lossless burst, so
+that counter alone cannot diagnose a stall. The trial establishes
+the order of events locally. It cannot establish a cause for the
+earlier public loss.
+
+The first harness expected at least three bins and stopped on a short
+burst. Corrected it to accept the probe's documented 1–3,200 bins and
+reran the three cases. Periodic polls were at most 28.32 ms apart.
+After stopping the sampler, joining the receiver delayed the terminal
+snapshot by up to 109.40 ms. Checked that no TX packets or drops
+appeared during that gap. The verifier rejected 22 altered copies.
+
+Repeated the pause with three client TX queue lengths. Verified
+the effective length, MTU 1400 and `fq_codel` in each private client
+namespace. The server retained length 500. Each launcher waited at
+least 125 ms after sending before resuming the reader.
+
+| Queue length | Distinct datagrams received | TUN TX drops | Peak read batch |
+| ---: | ---: | ---: | ---: |
+| 128 | 127 | 641 | 127 |
+| 500 | 499 | 269 | 256 |
+| 1,000 | 768 | 0 | 256 |
+
+In all three cases the snapshot before resume had already counted
+all drops and zero successful TX packets beyond the setup packet.
+Every successful burst read followed the resume. The largest queue
+held the burst through the entire pause. This trades loss for waiting
+in this test. It does not establish an optimal queue for TCP or the
+public route. No host queue or shipping setting changed.
+
+**Separate legacy QUIC check.** Repeated the [12-second isolated
+loss test](#standalone-hub-attachment-counts-2026-12-14) at seed 31248
+in updated, previous, previous, updated order. Kept the original
+15-second drain allowance. A private sampling thread used the existing
+[TCP_INFO decoder](../tools/throughput_probe.py) about every 100 ms
+on each endpoint. The times below measure receiver EOF relative to
+the planned end of sending using the common local monotonic clock.
+
+| Build | Upload Mbps | Download Mbps | Download EOF after planned end, ms | Download TCP retries by sender shutdown |
+| --- | ---: | ---: | ---: | ---: |
+| Updated | 15.38 | 25.87 | 360 | 11 |
+| Previous | 14.04 | 15.10 | 473 | 0 |
+| Previous | 15.56 | 28.43 | 608 | 260 |
+| Updated | 16.12 | 15.02 | 555 | 0 |
+
+All eight streams completed with matching counts and no leaked
+namespaces. The earlier timeout had a 2,543,696-byte sender/receiver
+difference at the deadline. Successful downloads still had roughly
+2.00–2.57 MB unacknowledged at sender shutdown, a different sampling
+boundary. The outstanding volume alone cannot distinguish ordinary
+drain from a prolonged stall. The previous failure remains open.
+
+**Reproduction.** Private records remain under
+`work/common-hub-migration-20261214`. Run from the repository root.
+The evidence manifest covers 117 files including the 26 historical
+inputs, the zero-traffic preflight and the raw local traces. The
+review manifest binds that list, the CLI output, the later
+byte-position analysis script and the local workspace test log.
+
+```sh
+base=work/common-hub-migration-20261214
+b="$base/wan-counts-build"
+sha256sum --quiet -c "$b/review.sha256"
+sha256sum --quiet -c "$b/evidence.sha256"
+python3 -B "$b/history.py"
+python3 -B "$b/positions.py"
+python3 -B "$b/verify_udp.py"
+python3 -B "$b/negative_udp.py"
+python3 -B "$b/queue.py"
+python3 -B "$base/legacy-drain-trace/verify.py"
+```
+
+All 52 focused WAN report tests passed. CLI replay confirmed identical
+default output bytes and preserved all prior optional fields across
+the five campaigns. Local `python3 tools/check.py` passed with 3,332
+Rust passes and six ignored, 789 Python unittest cases with five skips,
+and 1,895 simulator tests plus two subtests. The UDP echo self-test
+emitted two existing unclosed-socket warnings. These changes affect
+offline reporting, tests and documentation only. The private diagnostic
+build is separate from the release binaries.
