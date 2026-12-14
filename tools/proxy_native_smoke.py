@@ -41,6 +41,9 @@ def common_lab():
 ROOT = Path(__file__).resolve().parents[1]
 CAPTURE_LIMIT = 32 * 1024 * 1024
 LOG_LIMIT = RECEIPT_LIMIT = 4 * 1024 * 1024
+# Reserve two escaped error strings plus RPC timing and socket cleanup.
+ERROR_JSON_LIMIT = 8192
+CASE_RESULT_RESERVE = 2 * ERROR_JSON_LIMIT + 8192
 PACKET_LIMIT = 8192
 MAX_CAPTURE_PACKET_LIMIT = 32768
 REPLY_LIMIT = 8192
@@ -50,7 +53,11 @@ BOUNDS = {'case': 300, 'command': 15, 'startup': 40, 'transfer': 30, 'ping': 5,
           'probe_inactivity': 5, 'namespace_cleanup': 30}
 
 
-class CaptureBound(ValueError):
+class EvidenceBound(ValueError):
+    """A finite evidence allocation was reached. The case cannot pass."""
+
+
+class CaptureBound(EvidenceBound):
     """A finite capture allocation was reached; this cannot qualify evidence."""
 
 
@@ -159,6 +166,14 @@ def verified_build_receipt(path: Path, binary: Path) -> dict:
     return value
 
 
+def receipt_error(error: Exception) -> str:
+    """Keep the existing character cap and also bound the escaped JSON size."""
+    text = str(error)[:4096]
+    while len(json.dumps(text)) > ERROR_JSON_LIMIT:
+        text = text[:len(text) // 2]
+    return text
+
+
 class Receipt:
     """Exclusive initial publication and bounded atomic updates, including failures."""
     def __init__(self, path: Path, value: dict):
@@ -167,11 +182,12 @@ class Receipt:
         self.path, self.value = path, {}
         self.update(**value)
 
-    def update(self, **fields):
+    def update(self, *, stage_evidence=False, **fields):
         value = {**self.value, **fields}
         encoded = (json.dumps(value, separators=(',', ':'), sort_keys=True) + '\n').encode()
-        if len(encoded) > RECEIPT_LIMIT:
-            raise ValueError('receipt exceeds fixed bound')
+        limit = RECEIPT_LIMIT - CASE_RESULT_RESERVE if stage_evidence else RECEIPT_LIMIT
+        if len(encoded) > limit:
+            raise EvidenceBound(f'receipt exceeds fixed bound ({len(encoded)} > {limit} bytes)')
         with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix='.receipt-', delete=False) as stream:
             temporary = Path(stream.name)
             try:
@@ -825,10 +841,10 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
     def nsrun(side, *argv): return ['ip', 'netns', 'exec', ns[f'endpoint_{side}'], *argv]
     def stage(name, **fields):
         if len(events) >= 32:
-            raise RuntimeError('stage evidence bound exhausted')
+            raise EvidenceBound('stage evidence bound exhausted')
         events.append({'stage': name, 'elapsed_seconds': time.monotonic() - start,
                        'details': strict_json(json.dumps(fields))})
-        receipt.update(stage=name, elapsed_seconds=time.monotonic() - start,
+        receipt.update(stage_evidence=True, stage=name, elapsed_seconds=time.monotonic() - start,
                        events=events, status_samples=samples)
     def snapshots(deadline):
         if len(samples) >= 512:
@@ -1025,10 +1041,10 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
               capture_sha256={name: file_hash(path) for name, path in capture_paths.items()})
     except Exception as error:
         failure = error
-        status = ('bound_exhausted' if isinstance(error, (TimeoutError, subprocess.TimeoutExpired, CaptureBound)) else
+        status = ('bound_exhausted' if isinstance(error, (TimeoutError, subprocess.TimeoutExpired, EvidenceBound)) else
                   'unsupported' if isinstance(error, Unsupported) else 'tool_failure' if isinstance(error, OSError) else 'failed')
         extra = {'rpc_timeout': error.details} if isinstance(error, RpcTimeout) else {}
-        receipt.update(status=status, error=str(error)[:4096], **extra)
+        receipt.update(status=status, error=receipt_error(error), **extra)
     finally:
         child_errors = []
         for process in reversed(processes):
@@ -1055,7 +1071,7 @@ def run_case(plan: dict, binary: Path, harness: Path, output: Path, secrets: Pat
                            elapsed_seconds=time.monotonic() - start)
         except Exception as error:
             failure = error
-            receipt.update(cleanup='failed', status='failed', cleanup_error=str(error)[:4096])
+            receipt.update(cleanup='failed', status='failed', cleanup_error=receipt_error(error))
     if failure is not None:
         raise RuntimeError(f'{plan["case"]} failed; inspect {receipt.path}') from failure
     return receipt.value
@@ -1188,7 +1204,7 @@ def main(argv: list[str] | None = None, measured=None) -> int:
         verified_build_receipt(output / 'build-receipt.json', binary)
         receipt.update(status='passed', cleanup='passed', executed_helpers_unchanged=True)
     except Exception as error:
-        receipt.update(status='failed', error=str(error)[:4096], cleanup='inspect_case_receipt')
+        receipt.update(status='failed', error=receipt_error(error), cleanup='inspect_case_receipt')
         raise
     return 0
 

@@ -396,6 +396,48 @@ class ProxyHarnessTests(unittest.TestCase):
                         text.replace('7 packets', '0 packets'), text.replace('7 packets', '8192 packets'), text[:-10]]:
             with self.assertRaises(ValueError): h.capture_counts(changed)
 
+    def test_case_receipt_limit_is_a_bounded_failure_for_both_profiles(self):
+        from . import proxy_measured_native_smoke as measured
+        for suite in (None, measured):
+            with self.subTest(measured=bool(suite)), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                plan = (suite or h).case_plan('unit', 'half')
+                # Fail at the first publication after setup, before applying the topology.
+                with (patch.object(h.common_lab(), 'inspect_roles', return_value={'result': 'x' * h.RECEIPT_LIMIT}),
+                      patch.object(h, 'bounded_lab') as lab,
+                      patch.object(h.netns_lab, 'NETNS_DIRECTORY', root / 'netns'),
+                      self.assertRaises(RuntimeError)):
+                    h.run_case(plan, root / 'unused', root / 'unused', root, root, root, measured=suite)
+                lab.assert_not_called()
+                path = root / plan['case'] / 'receipt.json'
+                receipt = json.loads(path.read_bytes())
+                self.assertEqual(receipt['status'], 'bound_exhausted')
+                self.assertEqual(receipt['stage'], 'setup')
+                self.assertEqual(receipt['cleanup'], 'passed')
+                self.assertIn('receipt exceeds fixed bound', receipt['error'])
+                self.assertNotIn('events', receipt)
+                self.assertLessEqual(path.stat().st_size, h.RECEIPT_LIMIT)
+
+    def test_full_stage_leaves_room_for_failure_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'receipt.json'
+            receipt = h.Receipt(path, {'status': 'running', 'events': [], 'cleanup': 'pending'})
+            room = h.RECEIPT_LIMIT - h.CASE_RESULT_RESERVE - path.stat().st_size - 2
+            receipt.update(stage_evidence=True, events=['x' * room])
+            self.assertEqual(path.stat().st_size, h.RECEIPT_LIMIT - h.CASE_RESULT_RESERVE)
+            with self.assertRaises(h.EvidenceBound):
+                receipt.update(stage_evidence=True, events=['x' * (room + 1)])
+            self.assertEqual(h.receipt_error(ValueError('x' * 4097)), 'x' * 4096)
+            message = h.receipt_error(ValueError(chr(0x10000) * 4096))
+            self.assertTrue(message)
+            self.assertLessEqual(len(json.dumps(message)), h.ERROR_JSON_LIMIT)
+            receipt.update(status='bound_exhausted', error=message)
+            receipt.update(status='failed', cleanup='failed', cleanup_error=message)
+            saved = json.loads(path.read_bytes())
+            self.assertEqual(saved['events'], ['x' * room])
+            self.assertEqual((saved['error'], saved['cleanup_error']), (message, message))
+            self.assertLessEqual(path.stat().st_size, h.RECEIPT_LIMIT)
+
     def test_receipt_is_exclusive_atomic_and_failed_oversize_preserves_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'receipt.json'
@@ -403,7 +445,7 @@ class ProxyHarnessTests(unittest.TestCase):
             receipt.update(status='failed', error='injected')
             prior = path.read_bytes()
             with self.assertRaises(FileExistsError): h.Receipt(path, {'status': 'passed'})
-            with patch.object(h, 'RECEIPT_LIMIT', 32), self.assertRaises(ValueError): receipt.update(error='x' * 100)
+            with patch.object(h, 'RECEIPT_LIMIT', 32), self.assertRaises(h.EvidenceBound): receipt.update(error='x' * 100)
             self.assertEqual(path.read_bytes(), prior)
             self.assertEqual(list(Path(directory).glob('.receipt-*')), [])
             nested = {'items': []}; receipt.update(extra=nested); nested['items'].append(1)

@@ -214,8 +214,11 @@ drain transition invalidates the sequence. For a pressure failure the
 runner names the first failing peer and the missing growth, two-flow
 demand or local pressure observations.
 
-Outcomes distinguish passed, failed, bound_exhausted, unsupported and
- tool_failure in the case receipt. Preserve all failures, original timestamps,
+Case outcomes distinguish `passed`, `failed`, `bound_exhausted`,
+`unsupported` and `tool_failure`. The [shared receipt limit](../common-hub-migration-evidence.md#native-proxy-receipt-limits-2026-12-14)
+reserves 24 KiB for final status and cleanup within the 4 MiB cap.
+A stage rejected for size cannot supply evidence of completed transfers,
+growth, drain or closure. Preserve all failures, original timestamps,
 helper/policy/binary/source hashes and cleanup status. No privileged run is
 performed by ordinary `tools/check.py`; its new module only exercises validators,
 dry-run/safe-ownership failure paths and ordinary kernel IPv4/IPv6 loopback

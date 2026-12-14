@@ -256,6 +256,14 @@ native tuple on wan0. TLS payloads remain opaque; no keys are logged or exported
 
 Receipts distinguish `passed`, `failed`, `bound_exhausted`, `unsupported`, and
 `tool_failure`, along with the last completed stage and original timestamps.
+The shared [case runner](../../tools/proxy_native_smoke.py) reserves
+24 KiB of each 4 MiB case receipt for the final outcome and cleanup.
+Each error string is limited to 4,096 characters and 8 KiB after JSON
+escaping. An oversized stage or exhausted event budget leaves the last
+published stage intact and reports `bound_exhausted`. A cleanup error
+still fails the case and retains the earlier error. The enclosing run
+fails whenever a case fails.
+
 Preserve failed artifacts and exact binary/source digests. Stop only retained
 child process objects, confirm owned namespaces have no remaining PIDs, and use
 the existing device/inode manifest cleanup. Verify all owned namespaces and

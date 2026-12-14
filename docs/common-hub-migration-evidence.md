@@ -4640,3 +4640,64 @@ lists and the host namespace list ended empty. Local receipts are under
 `work/common-hub-migration-20261214/decision-trace`, with OpenGFW
 outputs under `work/zm[d-h]14*`. No remote CI, device qualification
 or 304-cell release run is claimed.
+
+#### Native proxy receipt limits, 2026-12-14
+
+**FIX-07 phase 4.** The [shared runner](../tools/proxy_native_smoke.py)
+reported a full case receipt as `failed` under both fixed and measured
+profiles. With a synthetic stage exactly 4 MiB long, the old writer
+could publish neither the failure nor cleanup. Its on-disk status
+remained `running` with cleanup `pending`.
+
+The writer reserves 24 KiB for two escaped errors, RPC timing and
+cleanup. The total cap stays at 4 MiB. The maximum stage publication
+is now 4,169,728 bytes. Receipt, stage-count and capture bounds share
+one failure classification. An oversized stage leaves the previous
+events and samples intact. The case reports `bound_exhausted` with
+the attempted and allowed sizes for a receipt overflow. The enclosing
+run fails. A cleanup failure takes precedence and retains both errors.
+
+[Tests](../tools/test_proxy_native_smoke.py) cover both profiles before
+topology setup, exact fit, one-byte overflow and worst-case Unicode
+expansion. Independently replayed seven saved partial receipts from
+`d2` and `v1` into temporary files. All seven saved stages fit. Each
+synthetic oversized update preserved the prior file and left space for
+the failure and cleanup fields. Original hashes were unchanged. These
+offline checks do not recover missing evidence.
+
+**Linux pressure repeat.** Rebuilt `l2tunneld` and `l2tunnelctl` with
+`cargo build --release --locked --offline -p l2tunneld -p l2tunnelctl`.
+All 1,434 input hashes were stable. The two executables matched the
+[earlier release build](#measured-handoff-timeouts-and-credit-decisions-2026-12-14)
+byte for byte. The copied helpers matched the updated build manifest.
+
+Ran `tools/proxy_measured_native_smoke.py --apply --profile pressure`
+for full and paired-half in separate private network and mount
+namespaces, with eight CPUs each. The socket and accept4 entry and
+exit tracepoints ran under `perf record --clockid mono` on the two lab
+process trees. Both passed. The longest of 5,532 runner socket calls
+took 0.221 ms. The longest of 11,063 daemon accept4 calls took 0.354 ms.
+No calls were left unmatched. No drain stall was observed under tracing.
+
+Independent replay verified all 12 TCP endpoints and six flow captures
+per case, payload digests, EOF, closure reports and carrier release.
+All four peers reached 65,536 bytes. The eight split endpoints first
+reopened 16.197–25.283 ms after release, each with subsequent ACK
+progress. Full and paired-half observed 1,160 and 1,161 drain polls.
+
+Both cases passed again without tracing on the same CPU sets. Each
+had 12 verified TCP endpoints, six flow captures, 1,162 drain polls
+and valid peer terminal reports. Both peers in each case reached
+65,536 bytes. All eight split endpoints reopened after release and
+advanced ACKs. All four cases passed cleanup. Private namespace and
+host namespace lists ended empty. These runs do not explain the prior
+status waits or qualify shared-CPU pressure.
+
+**Checks.** The fixed and measured proxy modules passed all 58 tests.
+Offline `python3 tools/check.py` passed with the same optimized test
+settings as the preceding checkpoint. Rust passed 3,322 with six
+ignored. Python unittest ran 716 including five skips. Simulator
+pytest passed 1,895 plus two subtests. Two UDP echo test socket
+warnings remain. Local logs and captures are under
+`work/common-hub-migration-20261214/receipt-bound`. This change is
+confined to the Python harness, tests and documentation.
