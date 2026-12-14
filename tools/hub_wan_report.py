@@ -316,19 +316,12 @@ def verify_meter(doc, rows, seconds):
         data.update(meter_sha256=source["meter_sha256"], worker_sha256=source["worker_sha256"])
 
 
-def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
-    """Check one cyclic rotation on a single route using the sender's clock."""
-    n = len(carriers)
-    audit.require(n >= 2 and n * n <= audit.MAX_CASES and len(set(carriers)) == n
-                  and len(rates) == 1 and list(directions) == ["download"],
-                  "rotation requires distinct carriers, one rate and download only")
-    profiles = {}
+def download_series(documents, ready, schedule, *, client, peer, rates, seconds, directions):
+    """Verify a sequence of fresh sessions on one sender clock and host baseline."""
     meters = set()
     baseline = None
-    rows = []
     end = 0
-    schedule = ((i, j, carriers[(i + j) % n]) for i in range(n) for j in range(n))
-    for (i, j, carrier), doc in zip(schedule, documents, strict=True):
+    for carrier, doc in zip(schedule, documents, strict=True):
         row, = report(doc, ready, client=client, peer=peer, carriers=[carrier], rates=rates,
                       seconds=seconds, directions=directions)
         current = doc["cleanup"]["baseline_sha256"]
@@ -337,8 +330,6 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
         meters.add(tuple(row.get("pacing", {}).get(k) for k in METER_HASHES))
         audit.require(len(meters) == 1, "sender pacing profile changed")
         summary = doc["summary"][0]
-        profile = (summary["negotiated"], summary["requested_client_mss"])
-        audit.require(profiles.setdefault(carrier, profile) == profile, "carrier profile changed")
         tx = doc["runs"][0]["endpoints"][peer]["meter"]
         start = audit.number(tx["start_monotonic"], "sender start")
         drain = audit.number(tx["drain_seconds"], "sender drain")
@@ -346,8 +337,26 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
         audit.require(start >= end, "overlapping or reordered transfers")
         end = start + tx["sender_seconds"] + drain
         audit.require(math.isfinite(end) and end > start, "invalid sender interval")
-        rows.append(dict(row, round=i + 1, position=j + 1, sender_seconds=tx["sender_seconds"],
-                         drain_seconds=drain))
+        yield row, doc, dict(sender_seconds=tx["sender_seconds"], drain_seconds=drain)
+
+
+def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions):
+    """Check one cyclic rotation on a single route using the sender's clock."""
+    n = len(carriers)
+    audit.require(n >= 2 and n * n <= audit.MAX_CASES and len(set(carriers)) == n
+                  and len(rates) == 1 and list(directions) == ["download"],
+                  "rotation requires distinct carriers, one rate and download only")
+    profiles = {}
+    rows = []
+    schedule = (carriers[(i + j) % n] for i in range(n) for j in range(n))
+    series = download_series(documents, ready, schedule, client=client, peer=peer, rates=rates,
+                             seconds=seconds, directions=directions)
+    for index, (row, doc, timing) in enumerate(series):
+        summary = doc["summary"][0]
+        profile = (summary["negotiated"], summary["requested_client_mss"])
+        audit.require(profiles.setdefault(row["carrier"], profile) == profile, "carrier profile changed")
+        i, j = divmod(index, n)
+        rows.append(dict(row, round=i + 1, position=j + 1, **timing))
 
     comparisons = []
     for carrier in carriers:
@@ -362,11 +371,81 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
                 comparisons=comparisons, transfers=rows)
 
 
+def direct_profile(doc, mtu, peer):
+    """Check the actual TUN sizes, returning the other settings for equality checks."""
+    run, = doc["runs"]
+    s = run["summary"]
+    audit.require(isinstance(doc.get("profile"), dict) and isinstance(s.get("negotiated"), dict),
+                  "missing Direct profile")
+    configured = doc["profile"].copy()
+    negotiated = s["negotiated"].copy()
+    for settings in (configured, negotiated):
+        audit.require(audit.integer(settings.pop("device_mtu"), "device MTU", 65535) == mtu
+                      and audit.integer(settings["path_mtu"], "path MTU", 65535) > 0,
+                      "unexpected Direct MTU profile")
+    audit.require(configured["path_mtu"] == negotiated["path_mtu"]
+                  and configured["peer_limit_bps"] == negotiated["rate_budget_bps"]
+                  and configured["client_tcp_mss"] == s["requested_client_mss"]
+                  and negotiated["mode"] == "Direct" and s["profile_match"] is True
+                  and s["temporary_tun_verified"] is True, "unexpected Direct MTU profile")
+    meter = run["endpoints"][peer]["meter"]
+    audit.require(s.get("pacing_verified") is True and "pacing" in meter and s["pacing"] == meter["pacing"]
+                  and doc["cleanup"]["control_sockets_removed"] is True, "missing paced session evidence")
+    routes = run["routes_before"]
+    audit.require(isinstance(routes, dict) and routes == s["routes_before"]
+                  and set(routes) == {doc["client"], peer},
+                  "inconsistent route observations")
+    for host in routes:
+        info = run["endpoints"][host]["info"]
+        outer = s["outer"][host]
+        sizes = (info["initial"]["mtu"], info["final"]["mtu"],
+                 outer["temporary_tun_mtu_before"], outer["temporary_tun_mtu_after"])
+        audit.require(all(audit.integer(size, "observed MTU", 65535) == mtu for size in sizes),
+                      "temporary TUN MTU changed")
+    return configured, negotiated
+
+
+def mtu_pairs(documents, ready, *, client, peer, carriers, rates, seconds, directions, mtus):
+    """Pair adjacent Direct downloads, reversing both carrier and MTU order on round two."""
+    audit.require(0 < len(carriers) == len(set(carriers)) <= audit.MAX_CASES // 4
+                  and len(rates) == 1 and list(directions) == ["download"]
+                  and len(mtus) == 2 and all(audit.integer(m, "MTU", 65535) for m in mtus)
+                  and mtus[0] < mtus[1], "expected unique carriers, one download rate and two increasing MTUs")
+    schedule = [(c, m) for c in carriers for m in mtus]
+    schedule += schedule[::-1]
+    series = download_series(documents, ready, (c for c, _ in schedule), client=client, peer=peer,
+                             rates=rates, seconds=seconds, directions=directions)
+    profiles = {}
+    route_mtus = None
+    rows = []
+    pairs = []
+    for i, (row, doc, timing) in enumerate(series):
+        carrier, mtu = schedule[i]
+        profile = direct_profile(doc, mtu, peer)
+        audit.require(profiles.setdefault(carrier, profile) == profile, "Direct settings changed between legs")
+        routes = {host: audit.integer(v["route_mtu"], "route MTU", 65535)
+                  for host, v in doc["runs"][0]["routes_before"].items()}
+        audit.require(all(routes.values()) and (route_mtus is None or routes == route_mtus), "route MTU changed")
+        route_mtus = routes
+        round_number = 1 + i // (2 * len(carriers))
+        rows.append(dict(row, round=round_number, device_mtu=mtu, **timing))
+        if i % 2:
+            small, large = sorted(rows[-2:], key=lambda r: r["device_mtu"])
+            pairs.append(dict(carrier=carrier, round=round_number, first_mtu=rows[-2]["device_mtu"],
+                              delta_mbps=small["receiver_mbps"] - large["receiver_mbps"],
+                              delta_drain_ms=1000 * (small["drain_seconds"] - large["drain_seconds"])))
+    return dict(client=client, peer=peer, offered_mbps=rates[0], planned_sender_seconds=seconds,
+                route_mtus=route_mtus, device_mtus=mtus, pairs=pairs, transfers=rows)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path, nargs="+")
-    parser.add_argument("--rotation", action="store_true",
-                        help="One download receipt per leg in order, rotating the first carrier each round")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mtu-pairs", nargs=2, type=int, metavar=("SMALL", "LARGE"),
+                      help="Direct downloads at each MTU per carrier, then repeat in reverse order")
+    mode.add_argument("--rotation", action="store_true",
+                      help="One download receipt per leg in order, rotating the first carrier each round")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
     parser.add_argument("--client", required=True)
     parser.add_argument("--peer", required=True)
@@ -380,11 +459,16 @@ def main(argv=None):
     try:
         paths = args.pop("receipt")
         ready = inputs.json(args.pop("ready"))
-        if args.pop("rotation"):
+        mtus = args.pop("mtu_pairs")
+        rotate = args.pop("rotation")
+        if mtus:
+            audit.require(len(paths) == 4 * len(args["carriers"]), "expected two MTU pairs per carrier")
+            rows = mtu_pairs((inputs.json(path) for path in paths), ready, mtus=mtus, **args)
+        elif rotate:
             audit.require(len(paths) == len(args["carriers"]) ** 2, "expected one complete rotation")
             rows = rotation((inputs.json(path) for path in paths), ready, **args)
         else:
-            audit.require(len(paths) == 1, "multiple receipts require --rotation")
+            audit.require(len(paths) == 1, "multiple receipts require --rotation or --mtu-pairs")
             rows = report(inputs.json(paths[0]), ready, **args)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         parser.error(f"invalid WAN evidence: {exc}")

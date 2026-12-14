@@ -6740,3 +6740,121 @@ six ignored, 761 Python unittest cases run with five skipped, and
 1,895 simulator tests plus two subtests passed. The UDP self-test
 emitted two socket resource warnings. No runtime, carrier default
 or production configuration changed in this measurement work.
+
+#### Paired Direct MTU downloads, 2026-12-14
+
+**FIX-07, JP2 to HK.** Repeated the [single-frame size comparison](#public-hub-pacing-and-direct-frame-sizes-2026-12-14)
+using eight fresh public sessions, one sender, one worker build and
+the same two binaries and meter as before. Each application offered
+95 Mbps for ten seconds with up to 16 seconds for drain. Changed
+only the disposable TUN size within each carrier profile. The second
+round reversed the whole first round. Both hosts kept their original
+link and route MTUs. The JP2 and HK routes reported 1500 and 1200
+bytes respectively. The negotiated path MTU stayed at 1400 bytes
+and the peer budget at 100 Mbps. The outer TCP MSS was 1148 in all
+eight sessions. The inner sender MSS tracked the device MTU minus
+52 bytes.
+
+| Order | Carrier | Device MTU | Verified bytes | Receiver Mbps | Seconds 2–9 Mbps | Drain ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP/TLS | 1375 | 118,750,000 | 92.10 | 94.90 | 389 |
+| 2 | TCP/TLS | 1400 | 118,541,104 | 87.66 | 92.71 | 892 |
+| 3 | HTTPS | 1375 | 118,639,408 | 91.53 | 94.27 | 442 |
+| 4 | HTTPS | 1400 | 117,242,672 | 86.73 | 91.84 | 893 |
+| 5 | HTTPS | 1400 | 117,459,760 | 86.82 | 91.88 | 901 |
+| 6 | HTTPS | 1375 | 118,750,000 | 91.64 | 94.36 | 436 |
+| 7 | TCP/TLS | 1400 | 118,692,656 | 87.71 | 92.72 | 900 |
+| 8 | TCP/TLS | 1375 | 118,750,000 | 92.15 | 94.95 | 385 |
+
+Receiver Mbps covers first payload through EOF. The secondary
+rate uses the same eight complete receiver seconds across all
+runs. Both include application bytes only. The smaller size
+improved end-to-end delivery in all four pairs. The two-run means
+increased from 87.68 to 92.12 Mbps for TCP/TLS (+5.06%) and from
+86.78 to 91.58 for HTTPS (+5.54%). Mean drain fell by 509 and
+458 ms respectively. During seconds 2–9 the gains were smaller
+at 2.21 and 2.46 Mbps. Short-transfer results should not be
+extrapolated to sustained rates.
+
+HK verified all 946,825,600 bytes accepted by the senders. Three
+of four smaller-MTU runs reached 118,750,000 bytes. The first
+smaller HTTPS run fell short by 110,592 bytes. All four larger
+runs missed the sender target. None of 80 complete receiver seconds
+fell below half the offer. No reported TUN drops or Hub deadlines.
+
+**Stream overhead.** For each session, divide the received bytes in
+the last HK outer TCP sample by the verified application bytes.
+Mean ratios fell from 1.06116 to 1.04626 for TCP/TLS and 1.06676
+to 1.05166 for HTTPS. Subtracting the JP2 TUN transmit-byte delta
+from the same HK socket count and dividing by transmitted TUN
+packets gave 30.4 to 9.2 and 38.0 to 16.3 extra bytes per packet.
+These estimates include handshake and control traffic and exclude
+outer network headers. The endpoint socket snapshots are asynchronous.
+After subtracting retransmissions, the JP2 send counter matched
+the HK receive counter in seven runs. In leg 5 the later JP2 sample was 88 bytes higher.
+Application digests matched exactly in all eight.
+
+These observations agree with the earlier Rust fragmentation replay.
+There is no live frame trace. The test favors 1375 for these initial
+Direct sessions with no compression, a single MUX channel each way
+and default outer MSS. It does not qualify a global default, a
+different peer, upload direction or protection profile.
+
+**Historical VM3925 comparison.** Rechecked the [earlier 5 Mbps
+sessions](#public-hub-rate-steps-2026-12-14) from `ec7554f`. No new
+VM3925 or build-host traffic. Compared the outer sender's final
+`bytes_retrans` and `bytes_sent` and checked cumulative counters
+for regressions. For persistence, used adjacent socket samples
+between the same sender's inner meter authentication and final
+sample, including drain. Download samples were about 187–193 ms
+apart and upload samples about 204–222 ms apart.
+
+| Carrier | Direction from client | Outer bytes sent | Retransmitted bytes | Share | Intervals with more retransmitted bytes | Inner TCP retransmitted bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| TCP/TLS | Upload | 7,995,536 | 16,504 | 0.21% | 5/59 | 224 |
+| TCP/TLS | Download | 10,905,824 | 3,112,774 | 28.54% | 80/81 | 64 |
+| HTTPS | Upload | 8,047,086 | 37,491 | 0.47% | 10/56 | 0 |
+| HTTPS | Download | 3,808,666 | 1,068,933 | 28.07% | 69/71 | 0 |
+
+Retries persisted across the two VM3925 downloads. In the new HK
+pairs just one interval showed retransmissions, 2,296 bytes in leg 1.
+The earlier tests used a different time window, binary, offer
+and effective outer MSS of 1388. Neither these per-socket byte shares
+nor the interval counts measure packet loss probability or identify
+QoS, filtering or a failing hop. QUIC has a different accounting
+domain. The [client identity discrepancy](#public-hub-carrier-rotation-2026-12-14)
+still prevents assigning the VM3925 results to this build host.
+
+**Reproduction and checks.** The [paired report command](modules/multi-client-hub.md#comparing-two-direct-tun-sizes)
+uses the same release, cleanup, pacing, receipt and monotonic
+time checks as the carrier rotation. The earlier HK rotation JSON
+was byte-identical after the refactor. Twelve negative checks on
+copies of the new measurements rejected missing or extra legs,
+duplicate or swapped legs and changes to the settings, cleanup,
+device, worker, route MTU or sender clock. The controller finished
+without skips. Each cleanup confirmed removal of temporary units,
+listeners, TUN devices, control sockets and files. Both hosts'
+main IPv4 routes, link MTUs and qdiscs matched their baselines.
+JP2's production process and activation were unchanged.
+
+The local evidence directory is
+`work/common-hub-migration-20261214/wan-mtu-pairs/`. It contains
+`ready.json`, `meter-provenance.json`, `status.json`, eight
+`leg-*/results.json` receipts and `final-checked.json`.
+After generating `checked.json` with the documented command, run
+`python3 -B "$b/verify.py"`, `python3 -B "$b/outer.py"` and
+`python3 -B "$b/negatives.py"` from the repository root with
+`b` set to that directory. The VM3925 source is the unchanged
+`../wan-rate-steps/matched/vm-results.json` and its manifest.
+
+`python3 tools/check.py` passed with 3,329 Rust tests passed and
+six ignored, 765 Python unittest cases run with five skipped, and
+1,895 simulator tests plus two subtests passed. After the Linux
+tooling group ran, additional malformed-input checks exposed an
+exception on a null profile and an accepted floating-point size.
+Fixed both and reran all 30 WAN report tests and the enclosing
+359-test Linux group successfully. The measurements and negative
+results were unchanged. The full check emitted two existing UDP
+echo socket warnings. The local namespace list was empty.
+See `check.log`, `final-group.log` and `evidence.sha256`.
+This checkpoint changes only offline reporting, tests and documentation.

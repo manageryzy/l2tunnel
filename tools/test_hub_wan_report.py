@@ -91,6 +91,114 @@ def compare(docs, **changes):
     return wan.rotation(iter(docs), READY, **(options | changes))
 
 
+def paced_download():
+    run = leg("download", 1)
+    tx = run["endpoints"]["b"]["meter"]
+    tx.update(send_calls=31, pacing=dict(schedule="remainder_first", helper_sha256=HASH,
+                                        block_bytes=4096, first_request_bytes=2120,
+                                        last_send_start_seconds=0.97))
+    args = dict(client="a", peer="b", carriers=["quic"], rates=[1], seconds=1, directions=["download"])
+    source = dict(helper_embedded_verbatim=True, schedule="remainder_first", block_bytes=4096,
+                  window_seconds=1, helper_sha256=HASH, meter_sha256="b" * 64, worker_sha256="c" * 64)
+    doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
+    return doc, args
+
+def paired_downloads():
+    docs = []
+    for i, carrier in enumerate(("tcp", "tcp", "https", "https", "https", "https", "tcp", "tcp")):
+        mtu = (1375, 1400, 1375, 1400, 1400, 1375, 1400, 1375)[i]
+        doc, _ = paced_download()
+        doc["cleanup"]["control_sockets_removed"] = True
+        doc["profile"] = dict(device_mtu=mtu, path_mtu=1400, client_tcp_mss=None, peer_limit_bps=10**8)
+        run, = doc["runs"]
+        run["routes_before"] = {"a": dict(route_mtu=1200), "b": dict(route_mtu=1500)}
+        endpoints = run["endpoints"]
+        for ep in endpoints.values():
+            ep.setdefault("info", {}).update(initial=dict(mtu=mtu), final=dict(mtu=mtu))
+        info = endpoints["a"]["info"]
+        info["carrier"] = carrier
+        info["negotiated"].update(mode="Direct", device_mtu=mtu, path_mtu=1400, rate_budget_bps=10**8)
+        tx = endpoints["b"]["meter"]
+        # Change drain and receiver time independently of the order.
+        tx.update(start_monotonic=i * 2, drain_seconds=0.1 if mtu == 1375 else 0.25)
+        rx = endpoints["a"]["meter"]
+        rx.update(receiver_seconds=1 if mtu == 1375 else 1.25, receiver_mbps=1 if mtu == 1375 else 0.8)
+        run["summary"].update(active_carrier=carrier, requested_client_mss=None, profile_match=True,
+                              routes_before=run["routes_before"], drain_seconds=tx["drain_seconds"],
+                              pacing_verified=True, pacing=tx["pacing"], temporary_tun_verified=True,
+                              receiver_seconds=rx["receiver_seconds"], receiver_mbps=rx["receiver_mbps"],
+                              outer={h: dict(temporary_tun_mtu_before=mtu, temporary_tun_mtu_after=mtu)
+                                     for h in endpoints})
+        docs.append(doc)
+    return docs
+
+
+def paired_report(docs, **changes):
+    args = dict(carriers=["tcp", "https"], rates=[1], seconds=1, directions=["download"], mtus=[1375, 1400])
+    return wan.mtu_pairs(iter(docs), READY, client="a", peer="b", **(args | changes))
+
+
+class HubWanPairTests(unittest.TestCase):
+    def test_deltas_are_small_minus_large_in_both_orders(self):
+        result = paired_report(paired_downloads())
+        self.assertEqual([(p["carrier"], p["round"], p["first_mtu"]) for p in result["pairs"]],
+                         [("tcp", 1, 1375), ("https", 1, 1375), ("https", 2, 1400), ("tcp", 2, 1400)])
+        for pair in result["pairs"]:
+            self.assertAlmostEqual(pair["delta_mbps"], 0.2)
+            self.assertAlmostEqual(pair["delta_drain_ms"], -150)
+
+    def test_pair_requires_complete_schedule_and_unique_legs(self):
+        docs = paired_downloads()
+        for changes in (dict(mtus=[1400, 1375]), dict(mtus=[1400, 1400]), dict(directions=["upload"]),
+                        dict(carriers=["tcp", "tcp"]), dict(rates=[1, 2])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                paired_report(docs, **changes)
+        for invalid in (docs[:-1], docs + docs[:1], docs[:4] + docs[3:4] + docs[5:], docs[1:] + docs[:1]):
+            with self.assertRaises(ValueError):
+                paired_report(invalid)
+
+    def test_pair_rejects_null_profile_and_noninteger_sizes(self):
+        docs = paired_downloads()
+        profile = docs[0]["profile"]
+        for value in (None, [], profile | {"device_mtu": 1375.0}, profile | {"path_mtu": 1400.0}):
+            docs[0]["profile"] = value
+            with self.subTest(profile=value), self.assertRaises(ValueError):
+                paired_report(docs)
+        docs[0]["profile"] = profile
+        docs[0]["runs"][0]["endpoints"]["a"]["info"]["initial"]["mtu"] = 1375.0
+        with self.assertRaisesRegex(ValueError, "observed MTU"):
+            paired_report(docs)
+
+    def test_pair_requires_pacing_and_control_cleanup(self):
+        for flag in ("control_sockets_removed", "pacing_verified"):
+            docs = paired_downloads()
+            if flag == "control_sockets_removed":
+                docs[2]["cleanup"][flag] = False
+            else:
+                docs[2]["summary"][0][flag] = False
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "paced session"):
+                paired_report(docs)
+
+    def test_pair_checks_actual_devices_route_and_profile(self):
+        for host in ("a", "b"):
+            docs = paired_downloads()
+            docs[-1]["runs"][0]["endpoints"][host]["info"]["final"]["mtu"] = 1400
+            with self.assertRaisesRegex(ValueError, "temporary TUN MTU"):
+                paired_report(docs)
+        docs = paired_downloads()
+        docs[3]["summary"][0]["routes_before"]["a"]["route_mtu"] = 1300
+        with self.assertRaisesRegex(ValueError, "route MTU"):
+            paired_report(docs)
+        docs = paired_downloads()
+        docs[1]["summary"][0]["negotiated"]["compression"] = "different"
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            paired_report(docs)
+        docs = paired_downloads()
+        docs[4]["profile"]["peer_limit_bps"] = 10**7
+        with self.assertRaisesRegex(ValueError, "MTU profile"):
+            paired_report(docs)
+
+
 class HubWanPacingTests(unittest.TestCase):
     def test_actual_targets_leave_a_full_last_block(self):
         for target, first in [(7_500_000, 224), (100_000_000, 256), (118_750_000, 2864),
@@ -116,20 +224,8 @@ class HubWanPacingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pacing.write_slice(*args)
 
-    def paced_download(self):
-        run = leg("download", 1)
-        tx = run["endpoints"]["b"]["meter"]
-        tx.update(send_calls=31, pacing=dict(schedule="remainder_first", helper_sha256=HASH,
-                                            block_bytes=4096, first_request_bytes=2120,
-                                            last_send_start_seconds=0.97))
-        args = dict(client="a", peer="b", carriers=["quic"], rates=[1], seconds=1, directions=["download"])
-        source = dict(helper_embedded_verbatim=True, schedule="remainder_first", block_bytes=4096,
-                      window_seconds=1, helper_sha256=HASH, meter_sha256="b" * 64, worker_sha256="c" * 64)
-        doc = dict(receipt(run), meter_provenance=source, meter_verified_on_both_hosts=True)
-        return doc, args
-
     def test_pacing_requires_verified_matching_meter_provenance(self):
-        doc, args = self.paced_download()
+        doc, args = paced_download()
         source = doc["meter_provenance"]
         run, = doc["runs"]
         row, = wan.report(doc, READY, **args)
@@ -147,7 +243,7 @@ class HubWanPacingTests(unittest.TestCase):
                             meter_verified_on_both_hosts=True), READY, **args)
 
     def test_first_request_call_count_allowance_and_deadline(self):
-        doc, args = self.paced_download()
+        doc, args = paced_download()
         tx = doc["runs"][0]["endpoints"]["b"]["meter"]
         for key, value in [("last_send_start_seconds", 1), ("last_send_start_seconds", 0.5),
                            ("first_request_bytes", 4096), ("block_bytes", 4095),
@@ -159,7 +255,7 @@ class HubWanPacingTests(unittest.TestCase):
             wan.report(doc, READY, **args)
 
     def test_rotation_rejects_mixed_pacing_evidence(self):
-        doc, _ = self.paced_download()
+        doc, _ = paced_download()
         run, = doc["runs"]
         docs = rotating_legs()
         run["summary"].update(requested_client_mss=None, drain_seconds=0.25)

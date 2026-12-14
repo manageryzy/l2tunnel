@@ -669,6 +669,49 @@ across transfers. `transfers` preserves individual results, round,
 position and drain. Rotating order reduces position bias. It cannot
 hold Internet conditions constant or identify traffic classification.
 
+### Comparing two Direct TUN sizes
+
+For the [JP2–HK comparison](../common-hub-migration-evidence.md#paired-direct-mtu-downloads-2026-12-14),
+the faster setting was `device_mtu: 1375` with `path_mtu: 1400`
+in the [Hub client offer](../../crates/l2tunnel-client-core/src/hub_config/client.rs#L266).
+This applies to the tested Direct IPv4 TUN sessions with standard
+TCP/TLS or HTTPS, no compression, outer transport protection and the
+initial epoch. Leave the outer TCP MSS unset for this comparison.
+Use a new session and verify both temporary devices. Setting the offer
+alone does not establish that the devices use the negotiated size.
+Avoid applying this result to a physical interface, QUIC or a later
+record epoch.
+
+Use fresh sessions and a single paced meter and worker for the whole
+comparison. Choose one offered download rate. Run both device MTUs
+in increasing order on each carrier, then reverse the entire sequence
+including the carrier order. For TCP/TLS and HTTPS at 1375 and 1400
+bytes, the middle two legs are separate HTTPS sessions at 1400.
+Supply the receipts in acquisition order. In Bash, for example,
+
+```sh
+python3 -B tools/hub_wan_report.py "$b"/leg-{1..8}/results.json \
+  --mtu-pairs 1375 1400 --ready "$b/ready.json" --client HK --peer JP2 \
+  --carriers tcp https --directions download --rates 95 --seconds 10
+```
+
+The rotation and MTU checks share the release, baseline, clock and
+meter checks. The MTU comparison also checks the requested and
+negotiated sizes against the initial and final device observations
+on both hosts. It requires unchanged route MTUs across legs and
+compares the remaining configured and negotiated fields within each
+carrier. Check the resulting profile against the intended settings
+and the recorded hashes against the deployment records. Stable route
+MTUs cannot establish that the network path stayed the same.
+
+Each pair reports the smaller MTU result minus the larger one.
+A positive `delta_mbps` means faster delivery and a negative
+`delta_drain_ms` means shorter drain at the smaller size.
+Inspect each transfer's `received_bytes`, `target_bytes` and `full`
+alongside the differences. The receiver rate includes startup from
+first payload and drain through EOF. It can improve while a sender
+still falls short of its byte target.
+
 ### Comparing Hub queue limits
 
 Use the same cell and seed for both queue sizes. The following commands
