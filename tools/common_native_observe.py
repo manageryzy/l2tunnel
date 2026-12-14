@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections import Counter
 import math
-import os
 from pathlib import Path
 import re
 import socket
 import struct
 import time
+
+if __package__:
+    from . import native_process
+else:
+    import native_process
 
 CAPTURE_BYTES = 512 * 1024 * 1024
 CAPTURE_PACKETS = 2_000_000
@@ -217,13 +221,20 @@ def cpu_snapshot(children):
         if process.poll() is not None:
             continue
         try:
-            fields = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()
-            processes.append({'label': label, 'pid': process.pid, 'user_ticks': int(fields[11]),
-                'kernel_ticks': int(fields[12]), 'start_ticks': int(fields[19]), 'rss_pages': int(fields[21])})
-        except FileNotFoundError:
-            continue
-    return {'begin_ns': begin, 'end_ns': time.monotonic_ns(), 'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'),
-            'page_bytes': os.sysconf('SC_PAGE_SIZE'), 'host_proc_stat': host, 'processes': processes,
+            stat = native_process.task_stat(
+                native_process.bounded_proc_text(Path(f'/proc/{process.pid}/stat')), process.pid)
+        except (FileNotFoundError, native_process.ObservationError):
+            # Probes and captures may finish during a multi-process sample.
+            if process.poll() is not None:
+                continue
+            raise
+        if process.poll() is None:
+            processes.append({'label': label, 'pid': process.pid, 'user_ticks': stat['user_ticks'],
+                'kernel_ticks': stat['system_ticks'], 'start_ticks': stat['starttime_ticks'],
+                'rss_pages': stat['resident_pages']})
+    ticks, page_bytes = native_process.resource_units()
+    return {'begin_ns': begin, 'end_ns': time.monotonic_ns(), 'clock_ticks_per_second': ticks,
+            'page_bytes': page_bytes, 'host_proc_stat': host, 'processes': processes,
             'loadavg': Path('/proc/loadavg').read_text(),
             'scope': 'host CPU includes unrelated jobs; process kernel_ticks identify each unreaped owned child'}
 

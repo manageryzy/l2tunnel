@@ -199,8 +199,30 @@ class Trial:
         before = self.snapshot(seeds)
         sample = self.pair.measure(direction, port, duration)
         after = self.snapshot(seeds)
-        sample.update(netem_seeds=seeds, before=before, after=after)
+        sample.update(netem_seeds=seeds, before=before, after=after,
+                      cpu_seconds_per_gb=cpu_cost(before, after, sample["bytes"]))
         return sample
+
+
+def cpu_cost(before: dict, after: dict, count: int) -> dict:
+    """Both daemon lifetimes must span the same transfer, including setup and drain."""
+    ticks = before["clock_ticks_per_second"]
+    if (ticks <= 0 or after["clock_ticks_per_second"] != ticks or count <= 0
+            or after["monotonic_ns"] <= before["monotonic_ns"]):
+        raise ValueError("invalid CPU observation interval or units")
+    costs = {}
+    for start, end in zip(before["processes"], after["processes"], strict=True):
+        label = start["label"]
+        if (label in costs or any(start[k] != end[k] for k in ("label", "pid", "start_ticks"))):
+            raise ValueError("benchmark daemon identity changed")
+        user = end["user_ticks"] - start["user_ticks"]
+        kernel = end["kernel_ticks"] - start["kernel_ticks"]
+        if user < 0 or kernel < 0:
+            raise ValueError("benchmark CPU counter regressed")
+        costs[label] = {"user": user * 1e9 / (ticks * count), "kernel": kernel * 1e9 / (ticks * count)}
+    if len(costs) != 2 or len({p["pid"] for p in before["processes"]}) != 2:
+        raise ValueError("expected two distinct benchmark daemons")
+    return costs
 
 
 def verify_transfer(sent: int, received: dict) -> dict:

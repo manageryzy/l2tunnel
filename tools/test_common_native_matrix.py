@@ -51,6 +51,24 @@ def pcap(packets, link=101):
 
 
 class MatrixTests(unittest.TestCase):
+    def test_cpu_snapshot_requires_a_live_matching_child_and_keeps_receipt_units(self):
+        child = SimpleNamespace(pid=321, poll=lambda: None)
+        fields = ['S'] + ['0'] * 21
+        fields[11:13] = ['45', '12']
+        fields[19:22] = ['65', '65536', '9']
+        raw = '321 (lab ) child) ' + ' '.join(fields)
+        with patch.object(observe.native_process, 'bounded_proc_text', return_value=raw):
+            sample = observe.cpu_snapshot([('client', child)])
+        self.assertEqual(sample['processes'], [dict(label='client', pid=321, user_ticks=45,
+            kernel_ticks=12, start_ticks=65, rss_pages=9)])
+        for invalid in (raw.replace('321', '322'), raw.replace(' S ', ' Z '), raw[:20]):
+            with patch.object(observe.native_process, 'bounded_proc_text', return_value=invalid), \
+                    self.assertRaises(observe.native_process.ObservationError):
+                observe.cpu_snapshot([('client', child)])
+        child.poll = iter([None, 0]).__next__
+        with patch.object(observe.native_process, 'bounded_proc_text', side_effect=FileNotFoundError):
+            self.assertEqual(observe.cpu_snapshot([('probe', child)])['processes'], [])
+
     def test_credentials_preflight_has_no_native_layer_but_traffic_requires_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

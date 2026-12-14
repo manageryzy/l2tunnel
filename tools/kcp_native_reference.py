@@ -724,7 +724,7 @@ def run(build_dir, output, request):
                     "common_native_matrix.py",
                     "common_native_probe.py",
                     "common_native_single_flow.py",
-                    "common_native_observe.py",
+                    "common_native_observe.py", "native_process.py",
                     "common_native_netem_seed.py",
                     "netns_lab.py",
                     "secure_udp_native_probe.py",

@@ -2595,3 +2595,111 @@ suite passed 54 tests (`seed-focused2.log`). The full rerun of
 `python3 tools/check.py` passed (`check-seed.log`), including the
 previously timed-out paired UDP test. These are local checks. No
 protocol, daemon or runtime source changed in this benchmark work.
+
+#### Upload CPU and process observations, 2026-12-14
+
+FIX-07, phases 1, 4 and 5. The [shared process reader](../tools/native_process.py)
+now validates the PID, task state, CPU counters and start time before
+Common, Hub, secure UDP, path-bundle and perf observers use them. A
+finished probe may disappear during a sample. A missing live daemon
+or a mismatched task identifier invalidates the observation. The
+secure UDP and Common source inventories include the helper. The
+[seeded TCP meter](../tools/benchmark_stream.py) also rejects changes
+to the clock rate, process identity or direction of counter progress.
+It records `cpu_seconds_per_gb` keyed by endpoint, split into user and
+kernel seconds per decimal GB delivered. The raw snapshots remain
+available.
+
+**Attribution.** Recomputed the [six clean vs archived pairs](#seeded-common-and-hub-benchmarks-2026-12-14)
+for the unshaped L3 QUIC-like Swift FEC upload with 10% loss. Then
+ran six new alternating pairs at eight seconds per direction with
+the same seeds, binaries and CPU affinity. During upload only, the
+diagnostic wrapper attached `perf record -e cpu-clock -F 797` to
+the two launched daemons after checking their executable and network
+namespace. It retained per-symbol sums of sample periods. The table
+uses process counters over the upload interval for both columns.
+Each entry is the median of the per-seed percentage changes.
+
+| CPU seconds per delivered GB | Six seconds without perf | Eight seconds with perf |
+| --- | ---: | ---: |
+| Client sending | +3.02% | +4.03% |
+| Client user time | +7.17% | +7.43% |
+| Client kernel time | +0.09% | +2.56% |
+| Hub receiving | +7.13% | +7.75% |
+| Hub user time | +7.80% | +11.23% |
+| Hub kernel time | +4.86% | +3.11% |
+| Both daemons | +4.15% | +5.39% |
+
+The clean client's user cost rose in all six pairs in both runs.
+Client egress packets per delivered GB changed by −0.01% in each
+run. During profiling, time attributed to libc allocation and free
+functions on the client rose by a median 0.171 CPU seconds/GB.
+Symbols containing the Hub module and configuration paths on the
+receiver rose by 0.407 CPU seconds/GB. Both rose in all six samples.
+These are sampled instruction locations. Inlining, moved functions,
+kernel activity and profiler overhead prevent assigning those changes
+to specific source lines.
+
+The two-case receipt from
+`python3 tools/benchmark_100_10_single_stream.py --filter l3-quic-like --duration 6 --netem-seed 31248 --output <receipt>`
+on the local release recorded 73.41/6.60 Mbit/s down/up for Hub and
+71.39/7.21 for Common. Independent recomputation matched all 16
+reported user and kernel costs. Both exceeded the 50/5 Mbit/s floors.
+The workspace check ran concurrently on a different CPU set.
+
+**Empty MUX experiment.** The archived source skipped the single-channel
+Swift MUX. The committed Hub now copies a locally tagged frame into the
+MUX even when it can be consumed immediately. We tested a separate
+variant in a disposable copy of `d891655` with
+[`Mux::offer_selected`](../crates/l2tunnel-mux/src/lib.rs) on an
+empty queue. A refused handoff retained the normal tagged copy and
+retry deadline. Busy queues and test traffic kept the existing path.
+
+A preliminary offline probe compared the two policies on 16,000 inputs
+per trace, at 1, 3 and 16 channels and 64, 1,500 and 9,216 bytes.
+Admission decisions, tagged head tokens (channel, type, length and
+last byte), queue byte totals and drops matched across nine traces
+including refusals. In eight alternating million-packet trials on CPU
+73, the 1,500-byte empty-queue case saved a median 111 ns per packet.
+The synthetic consumer did no network I/O. This does not establish
+wire equivalence, application throughput or exact delivery semantics.
+
+The release variant passed all 107 tests selected by
+`cargo test --offline --locked --release --lib -p l2tunnel-runtime -- hub::`.
+We compared it with the clean release on the same Hub case used
+above, at six seconds per direction without perf. All 24 trials
+completed. The first series alternated order across all six seeds.
+The second reversed each pair. Hashes of binaries and scripts were
+identical between series. Values below are the median per-pair
+changes from clean to variant.
+
+| Metric | First six | Reversed six | All twelve |
+| --- | ---: | ---: | ---: |
+| Upload throughput | +3.45% | −3.19% | +1.19% |
+| Client user CPU/GB uploading | −10.67% | −0.17% | −2.65% |
+| Combined CPU/GB uploading | −2.19% | +0.71% | −0.35% |
+| Download throughput | +2.00% | +3.05% | +2.00% |
+| Server user CPU/GB downloading | −7.74% | −4.61% | −5.25% |
+| Combined CPU/GB downloading | −1.89% | +0.19% | −1.73% |
+
+All outliers are retained. At seed 41577 the first clean upload was
+95.47 Mbit/s and the reverse-order clean upload was 628.38 Mbit/s.
+The variant's download at that seed fell from 561.28 to 322.77 Mbit/s.
+It lowered server user cost during download in 11 pairs but combined
+upload cost in only six. Keep the current runtime. Further work should
+separate per-packet admission costs from scheduling and receiver costs
+at a fixed offered load before adding a second path. The measurement
+changes in this commit leave the deployed queue and wire logic intact.
+
+**Evidence.** Under `work/common-hub-migration-20261214/upload-profile/`
+see `split.txt`, `sampler.py`, `categories.txt`, `hub-*.json`,
+`live.json`, `verify.log`, `mux.rs`, `mux.log`, `candidate.diff`,
+`candidate-tests.log`, `variant/`, `reverse/` and `combined.txt`.
+All native trials used private mount and network namespaces with
+a private `/run`. No namespace remained. Secure UDP, generic CLI and
+Common carrier CLI loaded all 8, 9 and 11 pinned files respectively
+in separate isolated Python interpreters. The focused suite passed
+251 tests with five skips. The full `python3 tools/check.py` run
+passed 3,301 Rust tests (six
+ignored), 673 Python unit tests (five skipped) and 1,895 simulator
+tests plus two subtests. See `focused.log` and `check.log`.

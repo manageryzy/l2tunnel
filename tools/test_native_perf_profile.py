@@ -133,6 +133,9 @@ class PureHelperTests(unittest.TestCase):
         self.assertEqual(selected["10"], {"11": 2, "12": 3})
         _, everything = perf.choose_tasks(first, second, limit=8)
         self.assertEqual(set(everything["10"]), {"10", "11", "12"})
+        second["processes"]["10"]["tasks"]["11"]["stat"] = stat_line(99, 30, 5, 2)
+        with self.assertRaises(ValueError):
+            perf.choose_tasks(first, second)
 
     def test_plan_contract(self):
         plan = dict(perf.DEFAULT_PLAN_CONTRACT, initial_policy=dict(perf.DEFAULT_POLICY_CONTRACT))

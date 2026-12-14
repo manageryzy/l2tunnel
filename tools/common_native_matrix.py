@@ -1329,6 +1329,7 @@ def main(argv=None):
             result['binary_sha256'] = file_hash(binary)
             result['runner_source_sha256'] = {str(path.relative_to(ROOT)): file_hash(path) for path in
                 [Path(__file__).resolve(), ROOT / 'tools/common_native_probe.py', ROOT / 'tools/common_native_c48.py', ROOT / 'tools/common_native_observe.py',
+                 ROOT / 'tools/native_process.py',
                  ROOT / 'tools/common_native_single_flow.py', ROOT / 'tools/common_native_netem_seed.py',
                  ROOT / 'tools/common_python_reference.py', ROOT / 'tools/common_python_references.json',
                  ROOT / 'tools/netns_lab.py', ROOT / 'tools/throughput_probe.py',

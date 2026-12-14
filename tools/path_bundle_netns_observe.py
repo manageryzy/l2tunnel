@@ -10,10 +10,11 @@ import time
 
 if __package__:
     from . import common_native_matrix as matrix
-    from . import common_native_observe as observe
+    from . import common_native_observe as observe, native_process
 else:
     import common_native_matrix as matrix
     import common_native_observe as observe
+    import native_process
 
 
 PACKETS = 750_000
@@ -52,9 +53,11 @@ def start_captures(case, children):
 
 
 def task(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    runtime, wait, slices = map(int, Path(f"/proc/{pid}/schedstat").read_text().split())
-    return dict(start_ticks=int(fields[19]), cpu=int(fields[36]), state=fields[0],
+    base = Path(f"/proc/{pid}")
+    stat = native_process.task_stat(native_process.bounded_proc_text(base / "stat"),
+                                      os.getpid() if pid == "self" else pid, scheduler=True)
+    runtime, wait, slices = map(int, native_process.bounded_proc_text(base / "schedstat").split())
+    return dict(start_ticks=stat["starttime_ticks"], cpu=stat["cpu"], state=stat["state"],
                 runtime_ns=runtime, runqueue_wait_ns=wait, timeslices=slices)
 
 

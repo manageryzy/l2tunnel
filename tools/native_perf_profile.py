@@ -39,6 +39,11 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from . import native_process
+else:
+    import native_process
+
 MODES = ("kernel", "clean", "impaired")
 MIB = 1024 * 1024
 
@@ -103,15 +108,14 @@ def number(value: object) -> bool:
 
 # ---------------------------------------------------------------- pure parsers
 
-def stat_fields(value: str) -> dict[str, object]:
-    """Parse the identity and CPU fields of a ``/proc/PID[/task/TID]/stat`` line."""
-    head, delimiter, tail = value.rpartition(") ")
-    require(bool(delimiter) and "(" in head, "malformed owned task stat")
-    fields = tail.split()
-    require(len(fields) >= 22, "short owned task stat")
-    pid = int(head.split(" ", 1)[0])
-    return {"pid": pid, "state": fields[0], "user_ticks": int(fields[11]),
-            "system_ticks": int(fields[12]), "starttime_ticks": int(fields[19])}
+def stat_fields(value: str, expected_pid: int | None = None) -> dict[str, object]:
+    """Parse the identity and CPU fields of a process or thread."""
+    pid = int(value.partition(" ")[0]) if expected_pid is None else expected_pid
+    try:
+        stat = native_process.task_stat(value, pid)
+    except native_process.ObservationError as error:
+        raise ValueError(str(error)) from error
+    return {key: stat[key] for key in ("pid", "state", "user_ticks", "system_ticks", "starttime_ticks")}
 
 
 def task_status(value: str) -> dict[str, str]:
@@ -143,12 +147,12 @@ def choose_tasks(first: dict, second: dict, limit: int = 8) -> tuple[dict, dict]
         ranked = []
         all_tasks[pid] = {}
         for tid, task in process["tasks"].items():
-            current = stat_fields(task["stat"])
+            current = stat_fields(task["stat"], int(tid))
             all_tasks[pid][tid] = current["starttime_ticks"]
             previous = first["processes"][pid]["tasks"].get(tid)
             delta = 0
             if previous is not None:
-                old = stat_fields(previous["stat"])
+                old = stat_fields(previous["stat"], int(tid))
                 if old["starttime_ticks"] == current["starttime_ticks"]:
                     delta = (current["user_ticks"] + current["system_ticks"]
                              - old["user_ticks"] - old["system_ticks"])
@@ -258,7 +262,7 @@ def verify_simple_owned(lab: Path, binary_name: str, pids: list[int]) -> dict[in
         require(Path(f"/proc/{pid}/exe").resolve() == lab / binary_name, "daemon executable is not owned copy")
         require(Path(f"/proc/{pid}/ns/net").readlink() != Path("/proc/1/ns/net").readlink(),
                 "daemon in original network namespace")
-        starttimes[pid] = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[19]
+        starttimes[pid] = str(stat_fields(text(f"/proc/{pid}/stat", 8192), pid)["starttime_ticks"])
     return starttimes
 
 
@@ -296,14 +300,14 @@ def kernel_sample(pids: list[int], expected: dict[int, str], max_tasks: int) -> 
                     "processes": {}}
     for pid in pids:
         base = Path("/proc") / str(pid)
-        value = (base / "stat").read_text()
-        require(value.rpartition(") ")[2].split()[19] == expected[pid], "owned PID identity changed")
+        value = text(base / "stat", 8192)
+        require(str(stat_fields(value, pid)["starttime_ticks"]) == expected[pid], "owned PID identity changed")
         tasks = sorted((base / "task").iterdir(), key=lambda p: int(p.name))
         require(len(tasks) <= max_tasks, "owned task bound exceeded")
         observations["processes"][str(pid)] = {
             "stat": value, "status": (base / "status").read_text(), "io": (base / "io").read_text(),
             "schedstat": (base / "schedstat").read_text(),
-            "task_stats": {p.name: (p / "stat").read_text() for p in tasks}}
+            "task_stats": {p.name: text(p / "stat", 8192) for p in tasks}}
     observations["completed_monotonic_ns"] = time.monotonic_ns()
     return observations
 
@@ -449,7 +453,7 @@ def validate_case(a: argparse.Namespace) -> tuple[dict, dict, dict]:
 def verify_pid(lab: Path, binary_name: str, pid: int, expected: dict) -> tuple[Path, str]:
     base = Path("/proc") / str(pid)
     value = text(base / "stat", 8192)
-    parsed = stat_fields(value)
+    parsed = stat_fields(value, pid)
     require(parsed["starttime_ticks"] == expected["starttime_ticks"], "owned PID identity changed")
     require(parsed["state"] not in ("Z", "X"), "owned daemon exited during diagnostic")
     require((base / "exe").resolve() == lab / binary_name, "owned executable changed")
@@ -484,7 +488,7 @@ def wait_states(a: argparse.Namespace, owned: dict, selected: dict) -> dict:
         for tid, identity in selected[str(pid)].items():
             task = base / "task" / tid
             try:
-                value = stat_fields(text(task / "stat", 8192))
+                value = stat_fields(text(task / "stat", 8192), int(tid))
                 require(value["starttime_ticks"] == identity, "owned TID reused")
                 rows[tid] = {"stat": value, "wchan": text(task / "wchan", 512).strip(),
                              "status": task_status(text(task / "status", 65536))}

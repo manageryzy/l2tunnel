@@ -21,9 +21,13 @@ import tempfile
 import time
 
 try:
+    from . import native_process
+    from .native_process import ObservationError, PROC_BYTES, bounded_proc_text, daemon_stat, resource_units
     from . import netns_lab as lab, proxy_native_smoke as bounded
     from . import native_throughput as accounting, secure_udp_native_probe as probe
 except ImportError:
+    import native_process
+    from native_process import ObservationError, PROC_BYTES, bounded_proc_text, daemon_stat, resource_units
     import netns_lab as lab
     import proxy_native_smoke as bounded
     import native_throughput as accounting
@@ -31,7 +35,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS = ('secure_udp_native.py', 'secure_udp_native_probe.py', 'netns_lab.py',
-    'proxy_native_smoke.py', 'native_throughput.py', 'proxy_measured_native_smoke.py', 'throughput_probe.py')
+    'native_process.py', 'proxy_native_smoke.py', 'native_throughput.py', 'proxy_measured_native_smoke.py', 'throughput_probe.py')
 PATHS = {'clean': (1, 0), 'delay': (35, 0), 'loss1': (35, 1), 'impaired': (35, 15)}
 WAN = {'a': '192.0.2.2', 'b': '192.0.2.6'}
 HOST = {'a': '198.18.0.1', 'b': '198.18.0.2'}
@@ -55,11 +59,7 @@ STATUS_FIELDS = set(('generation carrier algorithm protection requested effectiv
 LOADED_HELPERS = {'secure_udp_native.py': Path(__file__), 'secure_udp_native_probe.py': Path(probe.__file__),
     'netns_lab.py': Path(lab.__file__), 'proxy_native_smoke.py': Path(bounded.__file__),
     'native_throughput.py': Path(accounting.__file__), 'proxy_measured_native_smoke.py': Path(accounting.measured.__file__),
-    'throughput_probe.py': Path(probe.reference.__file__)}
-
-
-class ObservationError(RuntimeError):
-    """A tool/format cannot establish the requested observation."""
+    'native_process.py': Path(native_process.__file__), 'throughput_probe.py': Path(probe.reference.__file__)}
 
 
 class BoundExhausted(TimeoutError):
@@ -415,37 +415,6 @@ def clock_anchor() -> dict:
             'offset_ns': real - (before + after) // 2, 'uncertainty_ns': (after - before + 1) // 2}
 
 
-PROC_BYTES = 16_384
-
-
-def bounded_proc_text(path: Path) -> str:
-    with path.open('rb') as stream:
-        value = stream.read(PROC_BYTES + 1)
-    if len(value) > PROC_BYTES:
-        raise ObservationError('owned process observation exceeds fixed byte limit')
-    return value.decode('utf-8', errors='strict')
-
-
-def daemon_stat(raw: str, pid: int) -> dict:
-    # comm may contain spaces and closing parentheses. Linux's remaining stat
-    # fields are whitespace-separated; the final ") " terminates that name.
-    if len(raw.encode('utf-8')) > PROC_BYTES or type(pid) is not int or pid <= 0:
-        raise ObservationError('invalid owned process stat extent/identity')
-    prefix, separator, remainder = raw.rpartition(') ')
-    fields = remainder.split()
-    if not separator or not prefix.startswith(str(pid) + ' (') or len(fields) < 22:
-        raise ObservationError('malformed or different owned process stat')
-    if fields[0] not in ('R', 'S', 'D', 'T', 't', 'I', 'P'):
-        raise ObservationError('owned daemon no longer has a live process state')
-    try:
-        values = [int(fields[index]) for index in (11, 12, 19, 20, 21)]
-    except ValueError as error:
-        raise ObservationError('nonnumeric owned process CPU/memory fields') from error
-    if any(value < 0 or value > (1 << 64) - 1 for value in values) or values[2] == 0:
-        raise ObservationError('invalid owned process CPU/memory counters')
-    return dict(zip(('user_ticks', 'system_ticks', 'starttime_ticks', 'virtual_bytes', 'resident_pages'), values))
-
-
 def daemon_memory(raw: str, pid: int, *, include_threads: bool = False) -> dict:
     if len(raw.encode('utf-8')) > PROC_BYTES:
         raise ObservationError('owned process status exceeds fixed byte limit')
@@ -481,9 +450,7 @@ def daemon_resources(child: subprocess.Popen, starttime: int | None = None, *, i
 
 
 def resource_context() -> dict:
-    ticks, page_bytes = os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE')
-    if type(ticks) is not int or not 1 <= ticks <= 1_000_000 or type(page_bytes) is not int or page_bytes <= 0:
-        raise ObservationError('unsupported process CPU tick/page units')
+    ticks, page_bytes = resource_units()
     return {'daemon_cpu_clock_ticks_per_second': ticks, 'resident_page_bytes': page_bytes,
         'memory_units': 'VmRSS/VmHWM KiB from owned process status; stat virtual_bytes and resident_pages retained',
         'daemon_cpu_measurement': 'delta(user_ticks+system_ticks)/clock_ticks per endpoint process; exclude probe usage',

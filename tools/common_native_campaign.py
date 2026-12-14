@@ -70,7 +70,7 @@ RESERVED = {"--manifest", "--binary", "--binary-sha256", "--row", "--flows", "--
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 HASHED_TOOLS = ("common_native_campaign.py", "common_native_cell.py", "common_native_matrix.py",
                 "common_native_probe.py", "common_native_single_flow.py", "common_native_c48.py",
-                "common_native_observe.py", "common_native_netem_seed.py", "common_native_switch.py",
+                "common_native_observe.py", "native_process.py", "common_native_netem_seed.py", "common_native_switch.py",
                 "common_python_reference.py", "common_python_references.json", "netns_lab.py")
 
 

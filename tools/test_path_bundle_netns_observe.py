@@ -18,6 +18,19 @@ def netem(device):
 
 
 class UnderlayObserverTests(unittest.TestCase):
+    def test_task_observation_checks_pid_and_processor_field(self):
+        fields = ["R"] + ["0"] * 36
+        fields[19] = "212"
+        fields[36] = "5"
+        raw = "47 (worker ) name) " + " ".join(fields)
+        with patch.object(observe.native_process, "bounded_proc_text", side_effect=[raw, "101 23 3"]):
+            self.assertEqual(observe.task(47), dict(start_ticks=212, cpu=5, state="R",
+                runtime_ns=101, runqueue_wait_ns=23, timeslices=3))
+        for invalid in (raw.replace("47", "48"), raw[:-2], raw[:-1] + "-1"):
+            with patch.object(observe.native_process, "bounded_proc_text", return_value=invalid), \
+                    self.assertRaises(observe.native_process.ObservationError):
+                observe.task(47)
+
     def queues(self, rows):
         with patch.object(observe.subprocess, "run", return_value=SimpleNamespace(
                 stdout=json.dumps(rows).encode())) as run:

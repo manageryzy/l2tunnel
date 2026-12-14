@@ -19,6 +19,12 @@ from tools import common_native_netem_seed as netem
 PAIR = meter.Pair("server", "client", "198.18.0.1", "198.18.0.2", "127.0.0.1", "127.0.0.2")
 
 
+def snapshot(n):
+    return dict(clock_ticks_per_second=100, monotonic_ns=n, processes=[
+        dict(label="server", pid=1, start_ticks=1, user_ticks=50*n, kernel_ticks=25*n),
+        dict(label="client", pid=2, start_ticks=3, user_ticks=30*n, kernel_ticks=10*n)])
+
+
 class StreamTest(unittest.TestCase):
     def test_seed_pair_is_the_common_schedule_and_neither_side_can_be_zero(self):
         self.assertEqual(netem.directional_seeds(31248), {"a": 31248, "b": 31248 ^ 0x9e3779b97f4a7c15})
@@ -46,12 +52,25 @@ class StreamTest(unittest.TestCase):
     def test_seeded_measurements_reset_each_stream_and_record_both_boundaries(self):
         trial = meter.Trial(PAIR, None, {}, 7, 10, 0)
         with patch.object(trial, "reset_loss", return_value={"client": 7}) as reset, \
-                patch.object(trial, "snapshot", side_effect=[1, 2, 3, 4]), \
-                patch.object(meter.Pair, "measure", side_effect=[{}, {}]):
+                patch.object(trial, "snapshot", side_effect=[snapshot(n) for n in range(1, 5)]), \
+                patch.object(meter.Pair, "measure", side_effect=[{"bytes": 500_000_000}, {"bytes": 1_000_000_000}]):
             up = trial.measure("upload", 1, 1)
             down = trial.measure("download", 2, 1)
         self.assertEqual(reset.call_count, 2)
-        self.assertEqual((up["before"], up["after"], down["before"], down["after"]), (1, 2, 3, 4))
+        self.assertEqual([s[k]["monotonic_ns"] for s in (up, down) for k in ("before", "after")], [1, 2, 3, 4])
+        self.assertEqual(up["cpu_seconds_per_gb"]["server"], {"user": 1, "kernel": 0.5})
+        self.assertEqual(down["cpu_seconds_per_gb"]["client"], {"user": 0.3, "kernel": 0.1})
+
+    def test_cpu_cost_rejects_replaced_daemons_missing_samples_and_counter_resets(self):
+        for key, value in (("pid", 3), ("start_ticks", 2), ("label", "client"),
+                           ("user_ticks", 49), ("kernel_ticks", 24)):
+            end = snapshot(2)
+            end["processes"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                meter.cpu_cost(snapshot(1), end, 10)
+        for change in (dict(monotonic_ns=1), dict(clock_ticks_per_second=250), dict(processes=[])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                meter.cpu_cost(snapshot(1), snapshot(2) | change, 10)
 
     def test_receipts_require_both_counts_and_valid_timing(self):
         self.assertEqual(meter.verify_transfer(125000, {"bytes": 125000, "elapsed_ns": 1000000})["mbps"], 1000)
