@@ -221,3 +221,51 @@ fn swift_owner_requires_explicit_header_compatibility() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn final_ack_and_next_send_in_one_tick_recover_in_both_owners() -> TestResult {
+    for mode in MODES {
+        let profile = negotiate_with(mode, HubCompression::Lz4)?;
+        let mut tx = Pair::new(profile)?;
+        let mut rx = Pair::new(profile)?;
+        let mut delivered = Vec::new();
+        let mut expected = Vec::new();
+        let mut offer = |tx: &mut Pair, id, now| -> TestResult {
+            let mut packet = frame(id, 60);
+            packet[12..14].copy_from_slice(&[0x88, 0xb5]);
+            assert!(tx.hub.enqueue_inner_packet(now, &packet));
+            assert!(matches!(
+                tx.common.offer_observed(now, &packet)?,
+                records::ObservedAdmission::Accepted { .. }
+            ));
+            expected.push(packet);
+            Ok(())
+        };
+        offer(&mut tx, 1, 0)?;
+        let first = tx.emit(1000, RecordNumber(1))?.ok_or("initial source")?;
+        rx.accept(47_000, first, &mut delivered)?;
+        let ack = rx.emit(47_000, RecordNumber(1))?.ok_or("first ACK")?;
+
+        // The second packet is due to flush when feedback retires the first.
+        offer(&mut tx, 2, 92_000)?;
+        tx.accept(93_000, ack, &mut Vec::new())?;
+        assert!(tx.emit(93_000, RecordNumber(2))?.is_some()); // lost
+        let due = tx.common.data_deadline().ok_or("missing tail probe")?;
+        assert_eq!(tx.hub.next_deadline_micros(93_000), Some(due));
+        assert!(tx.emit(due - 1, RecordNumber(3))?.is_none());
+        let probe = tx.emit(due, RecordNumber(3))?.ok_or("missing repair")?;
+        rx.accept(due + 46_000, probe, &mut delivered)?;
+        assert_eq!(delivered, expected);
+        let ack = rx.emit(due + 46_000, RecordNumber(2))?.ok_or("final ACK")?;
+        tx.accept(due + 92_000, ack, &mut Vec::new())?;
+        assert!(tx.common.send_drained());
+        assert_eq!(
+            tx.hub
+                .swift_observation()
+                .ok_or("Swift sender")?
+                .unconfirmed,
+            0
+        );
+    }
+    Ok(())
+}

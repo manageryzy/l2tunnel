@@ -756,3 +756,48 @@ fn observations_separate_head_requests_from_guarded_retry_batches() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn new_flight_at_final_ack_tick_still_probes_a_lost_source() -> TestResult {
+    for numerator in [0, 1] {
+        let cfg = Config {
+            repair_numerator: numerator,
+            repair_denominator: 4,
+            ..config()
+        };
+        for mut sender in [Sender::new(cfg)?, reserved(cfg)?] {
+            fill(&mut sender, 1)?;
+            let ack_at = 92_000;
+            let first_ack = feedback(1, 1, &[]);
+            sender.on_feedback(ack_at, &first_ack)?;
+            assert_eq!(sender.deadline(), None);
+
+            // A full symbol can leave immediately, without a flush timer.
+            let packet = vec![0x71; cfg.symbol_bytes() - FRAME_PREFIX];
+            let mut wire = Vec::with_capacity(cfg.datagram_bytes);
+            assert!(sender.push_packet(ack_at, &packet)?);
+            assert!(sender.poll(ack_at, 1, &mut wire)?);
+            assert_eq!(wire[0], KIND_SOURCE);
+            let due = ack_at + sender.rto();
+            assert_eq!(sender.deadline(), Some(due));
+
+            // Lose the entire second flight. A repeated ACK for the first
+            // cannot reveal that loss or delay the outstanding probe.
+            sender.on_feedback(ack_at + 1, &first_ack)?;
+            assert!(!sender.poll(due - 1, 2, &mut wire)?);
+            assert!(sender.poll(due, 2, &mut wire)?);
+            assert_eq!(wire[0], KIND_REPAIR);
+            let mut peer = Receiver::new(cfg)?;
+            peer.start_at(1);
+            peer.on_datagram(2, &wire)?;
+            let mut delivered = Vec::new();
+            assert!(peer.pop_packet(&mut delivered)?);
+            assert_eq!(delivered, packet);
+            assert!(peer.feedback(due, &mut wire));
+            sender.on_feedback(due + 1, &wire)?;
+            assert_eq!(sender.deadline(), None);
+            assert_eq!(sender.unconfirmed(), 0);
+        }
+    }
+    Ok(())
+}

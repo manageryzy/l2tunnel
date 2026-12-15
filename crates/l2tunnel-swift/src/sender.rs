@@ -820,6 +820,9 @@ impl Sender {
             self.probe_at = None;
             self.probe_burst = 0;
             self.repairs_due = 0;
+            // This ACK only owns the drained flight. A new source accepted
+            // in the same clock tick still needs its own recovery deadline.
+            self.last_probe_feedback = None;
         }
         let unconfirmed = self.sources.len();
         let high_pressure = unconfirmed >= self.config.flow_sources / 2;
