@@ -296,6 +296,44 @@ SIGINT and SIGTERM close pending control connections, remove the socket
 if it still belongs to this listener, and shut down the Hub. Both signals
 also stop a Hub started without a control socket.
 
+### Standalone Linux Hub client counters
+
+Pass an optional `--control-socket PATH` to `l2tunneld hub-connect` when
+collecting receiver measurements. Choose a separate path for each process.
+The client uses the [same local socket safeguards](#standalone-linux-hub-control)
+as the server. It accepts only the read-only `{"cmd":"status"}` request.
+The reply is unsuccessful during setup, before the first counter sample
+and during reconnect backoff.
+Without a socket argument the client opens no listener.
+
+```sh
+l2tunneld hub-connect --config client.json --control-socket ./run/client.sock
+```
+
+In another terminal, collect a sample before and after the transfer.
+
+```sh
+l2tunnelctl hub status --control-socket ./run/client.sock --json
+```
+
+A successful reply identifies `role` as `client`. The `peer_bindings` and
+`peer_metrics` objects use the same peer ID keys as the server. Check for
+the same active lane IDs and connection IDs (`cid`), increasing
+`session_elapsed_us`, a stable record epoch and nondecreasing counters
+before computing differences. Client bindings omit the server's generation
+and last-authenticated timestamp. Paired counters combine both lanes.
+The elapsed time is local to the current connection and does not date
+the most recent traffic.
+
+For a download, compare the server's `swift_sources`, `swift_repairs`
+and `swift_retransmits` with the client's `swift_recovered` and
+`swift_duplicates`. Each side reports its own sender's repair ratio.
+Use `wire_tx_packets` at the server and `wire_rx_packets` at the client
+as a cross-check on delivery. These observations include control traffic
+and can differ due to traffic in flight, local drops and sample timing.
+They cannot establish an ISP policy. Use receiver application bytes and
+elapsed time for throughput.
+
 ### Reading QUIC transport counters
 
 For a genuine QUIC DATAGRAM session, the local Hub `status` and

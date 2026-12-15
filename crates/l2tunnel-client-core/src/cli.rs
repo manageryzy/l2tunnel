@@ -213,7 +213,8 @@ async fn execute(command: &str, options: &BTreeMap<String, String>) -> io::Resul
     }
     if command == "hub-connect" {
         let path = Path::new(required(options, "--config")?);
-        return crate::hub_config::run_hub_connect(path).await;
+        let ctrl = options.get("--control-socket").map(Path::new);
+        return crate::hub_config::run_hub_connect_with_status(path, ctrl).await;
     }
     tls_frontend::preflight(command, options)?;
     let config = configuration(options)?;
@@ -432,9 +433,7 @@ pub fn main_entry(args: impl IntoIterator<Item = String>) -> ExitCode {
         ],
         "connect" | "serve" => run_options(command),
         #[cfg(target_os = "linux")]
-        "hub-serve" => vec!["--config", "--control-socket", "--runtime-model"],
-        #[cfg(target_os = "linux")]
-        "hub-connect" => vec!["--config", "--runtime-model"],
+        "hub-serve" | "hub-connect" => vec!["--config", "--control-socket", "--runtime-model"],
         #[cfg(target_os = "linux")]
         "daemon" => vec!["--control-socket", "--state-dir", "--runtime-model"],
         _ => {

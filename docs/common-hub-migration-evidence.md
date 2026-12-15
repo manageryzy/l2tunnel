@@ -8333,3 +8333,147 @@ Python unit tests with five skips and passed 1,895 simulator tests
 and two subtests. The existing UDP echo self-test emitted two
 unclosed-socket warnings. This checkpoint changes offline analysis
 only. No runtime settings, public deployments or host routes changed.
+
+#### Standalone Hub client status, 2026-12-15
+
+**FIX-07, service ownership.** The [Linux client](../crates/l2tunnel-client-core/src/hub_config/connect.rs)
+can expose its existing local counters through an optional
+[read-only status socket](modules/multi-client-hub.md#standalone-linux-hub-client-counters).
+It reuses the standalone listener, same-UID checks, connection bounds,
+command framing, CLI and [peer serializer](../crates/l2tunnel-client-core/src/hub_config/diagnostics.rs).
+No server update, remote meter request or change to the wire protocol
+is needed. Without the option there is no new listener. Status reads
+the session handle on demand. The handle is cleared before reaping
+the lanes and backing off. Each successful connection starts a new
+elapsed clock. The client omits server-only generation and authentication
+times. Compare both connection IDs before computing counter differences.
+
+The initial paired test exposed an empty telemetry snapshot between
+the connection banner and first pipeline update. Both single and paired
+external clients showed zero MUX counts at that point despite negotiating
+four transmit and two receive channels. Status now reports unavailable
+until a nonzero record epoch has been published. An attached but quiet
+lane may still be waiting for its first individual update. A nonzero
+merged epoch establishes that at least one lane has published.
+
+**Public evidence.** Three earlier JP2 to VM3925 downloads used paired
+RawPacket, Swift FEC, four MUX channels per direction, 1,400-byte device
+and path MTUs, and a 100 Mbps peer budget and outer shaper. VM3925
+routed to JP2 via eth0. The build host was excluded. Across the three
+iperf3 TCP runs, 470,548,480 bytes arrived in 105.556 seconds of measured
+receive time, or 35.66 Mbps. One stream delivered 35.14 and 36.19 Mbps.
+Four streams delivered 35.41 Mbps.
+
+JP2 recorded 381,130 sources, 504,951 repairs and 1,836 retransmissions
+in a shared observation bracket. Other traffic can contribute. JP2's
+queue carried 2.632 bytes per received application byte, with zero
+reported queue drops. Swift went from 1/4 before the trials to 3/2
+afterward. JP2's own recovery counters measure traffic received at JP2.
+The VM3925 Swift counters were missing. Neither the loss rate nor the
+cause of the repair increase can be recovered from those receipts.
+The subscriber reported 2,000 Mbps down and 50 Mbps up. An observation
+of loss on UDP cannot establish loss on RawPacket.
+
+**Budget sensitivity.** Reused the deployed daemon binary in private
+Linux namespaces. Each trial used a new session and one TCP stream.
+The outer shapers were 100 and 50 Mbps with 2,200-byte bursts and
+100 ms queue allowance. A separate namespace added 35 ms each way and
+2% reverse loss. Forward loss was either independent 45% or a 55 Mbps
+policer with an 8 KiB burst followed by 2% independent loss. These
+were chosen stress cases. The actual route's loss process is unknown.
+Some 100 Mbps lab runs also dropped traffic at the sender shaper.
+
+| Forward impairment | 100 Mbps budget | 70 Mbps budget | 60 Mbps budget |
+| --- | ---: | ---: | ---: |
+| Policer and random loss | 39.35 | 42.56 | 40.69 |
+| Independent loss | 36.18 | 24.80 | 21.61 |
+
+Values are median receiver Mbps over 20-second sends, rotating the order
+across netem seeds 48761, 41577 and 96621. All three pairs in each
+model agreed on the direction of the 100 to 70 Mbps change. In another
+12 runs, a 90 Mbps budget lowered median sender backlog in all six pairs,
+but mean inner TCP RTT increased in all three independent-loss pairs.
+Leave production settings unchanged pending receiver measurements.
+
+**Checking the receiver measurement.** Ran the previous server
+(`08b6fb238e53`) and rebuilt client (`12e1c7a125e5`) with the same paired
+RawPacket profile. Each row is one independent download over a private
+three-namespace route on a shared build host. The gap is one minus the
+ratio of received to sent wire packets. The queue comparison uses router
+forwarded packets and the sender's shaper packets plus drops. Both sets
+of counters bracket the test, including control packets, with 650 ms
+for drain. They are sampled at different times. The final column is
+the client's recovered count divided by the server's source count.
+
+| Forward impairment | Budget Mbps | Delivered Mbps | Hub gap % | Queue gap % | Recovered % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Delay only | 100 | 58.01 | 0.00 | 0.00 | 0.18 |
+| Independent 26% | 100 | 47.46 | 25.82 | 25.82 | 25.85 |
+| Independent 45% | 100 | 28.75 | 45.23 | 45.00 | 44.60 |
+| Independent 45% | 90 | 23.81 | 44.92 | 44.91 | 44.90 |
+| Independent 45% | 70 | 21.47 | 44.98 | 44.99 | 44.56 |
+| Policer and random loss | 70 | 33.04 | 21.07 | 21.07 | 23.07 |
+| Policer and random loss | 90 | 33.25 | 33.28 | 33.27 | 35.61 |
+| Policer and random loss | 100 | 32.58 | 37.43 | 37.42 | 39.36 |
+
+The first two sends lasted 8 and 12 seconds. The remaining six lasted
+15 seconds. Both lane IDs and connection IDs matched throughout, and
+the endpoint byte counts agreed. No observed TUN, Hub or sender TBF
+drops occurred in these eight tests. All 64,765 wire packets arrived in
+the delay-only case while the client counted 84 recoveries. A recovery
+does not imply permanent loss. Across the two budget sweeps, the gap
+stayed within 0.31 percentage points under independent loss and changed
+by 16.36 points under the policer. This demonstrates a useful diagnostic
+in the lab. It does not establish the cause on VM3925. No live endpoint
+was modified or retested in this change.
+
+The external lifecycle check started single and paired clients before
+the server, verified pending status and rejection of a mutation, compared
+lane IDs with the server after authentication, then sent SIGTERM with
+a partial request open. Both first successful samples reported epoch
+one and the negotiated 4/2 MUX counts. Both clients stopped cleanly and
+removed their sockets.
+
+**Regression checks.** Built both applications with
+`cargo build --locked --offline --release -p l2tunneld -p l2tunnelctl`.
+Ran `tools/opengfw_lab.py --run-matrix` in nine private groups.
+All 288 outcomes matched the previous binary, with 229 survivors,
+59 expected blocks and zero cell errors. All 120 Hub snapshots
+contained the expected counters. Ran `tools/benchmark_protocol_matrix.py`
+and `tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248`.
+All 13 Common and 16 Hub cases passed.
+
+Compared with the preceding day's build-host run, median per-case
+changes ranged from −64% to −71% across the four speed metrics.
+Re-ran both binaries concurrently on separate CPU sets, alternating
+assignments between cells, with the same seed and durations.
+Both builds passed all 29 cases. The following rates describe the
+shared Linux host. The last column takes the median of the per-case
+percentage changes, so it can differ from the change in median rates.
+
+| Metric | Previous median Mbps | Current median Mbps | Median paired change |
+| --- | ---: | ---: | ---: |
+| Common tunnel test | 112.00 | 126.54 | −7.4% |
+| Common inner TCP | 102.00 | 94.30 | −2.8% |
+| Hub download | 177.66 | 171.76 | +0.3% |
+| Hub upload | 144.77 | 165.31 | −2.9% |
+
+Also compared 12-second paired RawPacket downloads under independent
+45% loss at 100 Mbps, using the previous server in both arms. With
+seeds 31248, 41577 and 96621 the previous client delivered 28.28,
+28.31 and 29.11 Mbps. With the new client sampled about every
+250 ms the rates were 32.87, 26.08 and 27.76 Mbps. Both arms sampled
+the server. The runs showed no consistent direction across seeds.
+The comparison combines a binary change and polling and cannot
+exclude a smaller regression. No namespace was left behind.
+
+Ran `python3 tools/check.py` on the corrected client. It passed with
+3,334 Rust tests passed and six ignored, 797 Python tests run with
+five skips, and 1,895 simulator tests and two subtests passed.
+Two existing UDP echo socket warnings remain. Rechecked the checklist,
+formatting and release hashes. Local evidence is under
+`work/common-hub-migration-20261215/` in `wan-vm3925-hk-repeat`,
+`swift-load` and `client-status`. Main results are in `current-metrics.json`,
+`check-current.log`, `gfw-report.txt`, `matched/compare.txt` and the
+`repeat-*.jsonl` receipts in the last directory. The original binaries
+are preserved in `client-status/previous/`.

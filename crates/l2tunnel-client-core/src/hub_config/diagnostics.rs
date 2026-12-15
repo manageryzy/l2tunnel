@@ -58,20 +58,26 @@ pub fn peer_assignment_json(info: &AssignedDebugInfo) -> serde_json::Value {
     })
 }
 
-fn lane_binding_json(binding: Option<HubLaneBinding>) -> serde_json::Value {
+fn lane_binding_json(binding: Option<HubLaneBinding>, server_fields: bool) -> serde_json::Value {
     match binding {
-        Some(b) => serde_json::json!({
-            "lane_id": b.lane_id.0,
-            "role": b.role.as_str(),
-            "state": b.state.as_str(),
-            "carrier": format!("{:?}", b.carrier),
-            "channel": b.channel.as_str(),
-            "remote_addr": b.remote_addr.to_string(),
-            "generation": b.generation,
-            "cid": format!("{:016x}", b.cid.0),
-            "ssrc": format!("{:08x}", b.ssrc.0),
-            "last_authenticated_micros": b.last_authenticated_micros,
-        }),
+        Some(b) => {
+            let mut lane = serde_json::json!({
+                "lane_id": b.lane_id.0,
+                "role": b.role.as_str(),
+                "state": b.state.as_str(),
+                "carrier": format!("{:?}", b.carrier),
+                "channel": b.channel.as_str(),
+                "remote_addr": b.remote_addr.to_string(),
+                "cid": format!("{:016x}", b.cid.0),
+                "ssrc": format!("{:08x}", b.ssrc.0),
+            });
+            // Client bindings have placeholders for these server observations.
+            if server_fields {
+                lane["generation"] = b.generation.into();
+                lane["last_authenticated_micros"] = b.last_authenticated_micros.into();
+            }
+            lane
+        }
         None => serde_json::json!({
             "state": "unbound",
         }),
@@ -144,6 +150,54 @@ pub fn hub_termination_to_io_result(term: &HubSessionTermination) -> io::Result<
     }
 }
 
+pub(super) fn peer_binding_json(
+    binding: &l2tunnel_hub::HubPeerBindingSnapshot,
+    server_fields: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "peer_id": binding.peer_id.0,
+        "paired": binding.paired,
+        "active_outer_connections": binding.active_outer_connections,
+        "control_shares_data_channel": binding.control_shares_data_channel,
+        "control_lane": lane_binding_json(binding.control_lane, server_fields),
+        "uplink_data_lane": lane_binding_json(binding.uplink_data_lane, server_fields),
+        "downlink_data_lane": lane_binding_json(binding.downlink_data_lane, server_fields),
+    })
+}
+
+pub(super) fn peer_metrics_json(
+    metrics: &l2tunnel_runtime::hub::HubPeerMetrics,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tx_packets": metrics.tx_packets,
+        "tx_bytes": metrics.tx_bytes,
+        "rx_packets": metrics.rx_packets,
+        "rx_bytes": metrics.rx_bytes,
+        "wire_tx_packets": metrics.wire_tx_packets,
+        "wire_tx_bytes": metrics.wire_tx_bytes,
+        "wire_rx_packets": metrics.wire_rx_packets,
+        "wire_rx_bytes": metrics.wire_rx_bytes,
+        "tx_drops": metrics.tx_drops,
+        "rx_drops": metrics.rx_drops,
+        "rtt_micros": metrics.rtt_micros,
+        "swift_sources": metrics.swift_sources,
+        "swift_repairs": metrics.swift_repairs,
+        "swift_retransmits": metrics.swift_retransmits,
+        "swift_recovered": metrics.swift_recovered,
+        "swift_duplicates": metrics.swift_duplicates,
+        "fec_numerator": metrics.fec_numerator,
+        "fec_denominator": metrics.fec_denominator,
+        "device_mtu": metrics.device_mtu,
+        "path_mtu": metrics.path_mtu,
+        "rate_budget_bps": metrics.rate_budget_bps,
+        "receive_rate_budget_bps": metrics.receive_rate_budget_bps,
+        "tx_mux_channels": metrics.tx_mux_channels,
+        "rx_mux_channels": metrics.rx_mux_channels,
+        "record_epoch": metrics.record_epoch,
+        "mux_admitted_packets": metrics.mux_admitted_packets,
+    })
+}
+
 /// Serialize a live [`HubSnapshot`] to structured JSON for the hub control API.
 pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
     let sessions: Vec<serde_json::Value> = snap
@@ -196,20 +250,7 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
     let peer_bindings: serde_json::Map<String, serde_json::Value> = snap
         .peer_bindings
         .iter()
-        .map(|(pid, b)| {
-            (
-                pid.0.to_string(),
-                serde_json::json!({
-                    "peer_id": b.peer_id.0,
-                    "paired": b.paired,
-                    "active_outer_connections": b.active_outer_connections,
-                    "control_shares_data_channel": b.control_shares_data_channel,
-                    "control_lane": lane_binding_json(b.control_lane),
-                    "uplink_data_lane": lane_binding_json(b.uplink_data_lane),
-                    "downlink_data_lane": lane_binding_json(b.downlink_data_lane),
-                }),
-            )
-        })
+        .map(|(pid, b)| (pid.0.to_string(), peer_binding_json(b, true)))
         .collect();
     let fdb: Vec<serde_json::Value> = snap
         .fabric
@@ -268,39 +309,7 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
     let peer_metrics: serde_json::Map<String, serde_json::Value> = snap
         .peer_metrics
         .iter()
-        .map(|(pid, m)| {
-            (
-                pid.0.to_string(),
-                serde_json::json!({
-                    "tx_packets": m.tx_packets,
-                    "tx_bytes": m.tx_bytes,
-                    "rx_packets": m.rx_packets,
-                    "rx_bytes": m.rx_bytes,
-                    "wire_tx_packets": m.wire_tx_packets,
-                    "wire_tx_bytes": m.wire_tx_bytes,
-                    "wire_rx_packets": m.wire_rx_packets,
-                    "wire_rx_bytes": m.wire_rx_bytes,
-                    "tx_drops": m.tx_drops,
-                    "rx_drops": m.rx_drops,
-                    "rtt_micros": m.rtt_micros,
-                    "swift_sources": m.swift_sources,
-                    "swift_repairs": m.swift_repairs,
-                    "swift_retransmits": m.swift_retransmits,
-                    "swift_recovered": m.swift_recovered,
-                    "swift_duplicates": m.swift_duplicates,
-                    "fec_numerator": m.fec_numerator,
-                    "fec_denominator": m.fec_denominator,
-                    "device_mtu": m.device_mtu,
-                    "path_mtu": m.path_mtu,
-                    "rate_budget_bps": m.rate_budget_bps,
-                    "receive_rate_budget_bps": m.receive_rate_budget_bps,
-                    "tx_mux_channels": m.tx_mux_channels,
-                    "rx_mux_channels": m.rx_mux_channels,
-                    "record_epoch": m.record_epoch,
-                    "mux_admitted_packets": m.mux_admitted_packets,
-                }),
-            )
-        })
+        .map(|(pid, m)| (pid.0.to_string(), peer_metrics_json(m)))
         .collect();
     serde_json::json!({
         "ok": true,

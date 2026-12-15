@@ -2,11 +2,14 @@
 use super::diagnostics::{assigned_debug_json, hub_termination_json, hub_termination_to_io_result};
 use super::schema::HubClientFileConfig;
 use super::{HubAttachment, HubForwardExit, HubPacketCounts};
-use l2tunnel_runtime::hub::HubSessionTermination;
+use crate::local::Server;
+use l2tunnel_runtime::hub::{HubClientControl, HubSessionTermination};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// One authenticated session. Kernel TUN drops happen outside this accounting.
 #[derive(Default, serde::Serialize)]
@@ -58,19 +61,84 @@ fn disconnect_event(
 /// exit and returns a non-zero `Err` for idle expiry, local device closure, peer closure,
 /// or I/O errors when `auto_reconnect == false`.
 pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
+    run_hub_connect_with_status(config_path, None).await
+}
+
+struct LiveClient {
+    control: HubClientControl,
+    since: Instant,
+}
+
+fn status(request: &serde_json::Value, live: Option<&LiveClient>) -> serde_json::Value {
+    use super::diagnostics::{peer_binding_json, peer_metrics_json};
+    use serde_json::json;
+
+    if request != &json!({"cmd": "status"}) {
+        return json!({"ok": false, "error": "Hub client accepts only status"});
+    }
+    let Some(live) = live else {
+        return json!({"ok": false, "error": "Hub client is not connected"});
+    };
+    let binding = live.control.lane_binding();
+    let metrics = live.control.metrics();
+    // Telemetry starts empty. Both legacy and v2 publish epoch one or
+    // later once a lane has actually sampled its pipeline.
+    if metrics.record_epoch == 0 {
+        return json!({"ok": false, "error": "Waiting for initial Hub client counters"});
+    }
+    let peer = binding.peer_id.0.to_string();
+    json!({
+        "ok": true,
+        "role": "client",
+        "session_elapsed_us": u64::try_from(live.since.elapsed().as_micros()).unwrap_or(u64::MAX),
+        "peer_bindings": {(peer.clone()): peer_binding_json(&binding, false)},
+        "peer_metrics": {(peer): peer_metrics_json(&metrics)},
+    })
+}
+
+pub(crate) async fn run_hub_connect_with_status(
+    config_path: &Path,
+    control_socket: Option<&Path>,
+) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let session = run_hub_connect_with_shutdown(config_path, stopped);
+    let stop = async {
+        tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = terminate.recv() => (),
+        }
+    };
+    run_until(config_path, control_socket, stop).await
+}
+
+async fn run_until(
+    config_path: &Path,
+    control_socket: Option<&Path>,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let socket = control_socket.map(Server::bind_hub).transpose()?;
+    let live = socket.as_ref().map(|_| watch::Sender::new(None));
+    let (shutdown, stopped) = watch::channel(false);
+    let session = run_sessions(config_path, stopped, live.as_ref());
     tokio::pin!(session);
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut session => return result,
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-    // The session owner still has to reap both lanes and emit its final counts.
-    stop.send_replace(true);
-    session.await
+        () = stop => Ok(()),
+        result = async {
+            if let (Some(server), Some(state)) = (&socket, &live) {
+                server.serve_hub_lines(|request| {
+                    std::future::ready(status(&request, state.borrow().as_ref()))
+                }).await
+            } else {
+                std::future::pending().await
+            }
+        } => result,
+    };
+    // Stop accepting requests before reaping both lanes, even on listener failure.
+    drop(socket);
+    shutdown.send_replace(true);
+    session.await?;
+    result
 }
 
 /// Run a live multi-client hub client from `config_path` with an explicit shutdown watch.
@@ -80,7 +148,15 @@ pub async fn run_hub_connect(config_path: &Path) -> io::Result<()> {
 /// idle expiry, local device closure, peer closure, or I/O errors when `auto_reconnect == false`).
 pub async fn run_hub_connect_with_shutdown(
     config_path: &Path,
-    mut sig_rx: tokio::sync::watch::Receiver<bool>,
+    sig_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    run_sessions(config_path, sig_rx, None).await
+}
+
+async fn run_sessions(
+    config_path: &Path,
+    mut sig_rx: watch::Receiver<bool>,
+    live: Option<&watch::Sender<Option<LiveClient>>>,
 ) -> io::Result<()> {
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let file_cfg = HubClientFileConfig::load(config_path)?;
@@ -146,6 +222,12 @@ pub async fn run_hub_connect_with_shutdown(
             }
         };
 
+        if let Some(state) = live {
+            state.send_replace(Some(LiveClient {
+                control: client.control(),
+                since: Instant::now(),
+            }));
+        }
         let banner = assigned_debug_json(client.assigned_debug_info());
         println!("{banner}");
         let _ = io::stdout().flush();
@@ -156,6 +238,9 @@ pub async fn run_hub_connect_with_shutdown(
             _ = sig_rx.wait_for(|stop| *stop) => HubForwardExit::Shutdown,
             exit = local_dev.forward(&mut client, |batch| totals.record(batch)) => exit,
         };
+        if let Some(state) = live {
+            state.send_replace(None);
+        }
         let term = super::runner::finish_session(client, end).await;
         let disconnected = disconnect_event(&term, local_dev.attached().then_some(totals));
         eprintln!("{disconnected}");
@@ -179,6 +264,99 @@ pub async fn run_hub_connect_with_shutdown(
 mod tests {
     use super::*;
     use l2tunnel_runtime::hub::HubSessionExitReason;
+
+    #[test]
+    fn inactive_client_never_returns_stale_metrics() {
+        let unavailable = status(&serde_json::json!({"cmd":"status"}), None);
+        assert_eq!(unavailable["ok"], false);
+        assert!(unavailable.get("peer_metrics").is_none());
+        assert_eq!(unavailable["error"], "Hub client is not connected");
+    }
+
+    #[tokio::test]
+    async fn paired_status_is_read_only_and_closes_pending_requests() -> io::Result<()> {
+        use crate::hub_config::{HubServerFileConfig, client_fixture, hub_control_request};
+        use l2tunnel_runtime::hub::HubServer;
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let (dir, peer) = client_fixture("client-status")?;
+        let (server_config, fabric) =
+            HubServerFileConfig::load(&peer.server_config)?.build_runtime(&dir)?;
+        let server = HubServer::start(server_config, fabric).await?;
+        let mut cfg = HubClientFileConfig::load(&peer.client_config)?;
+        cfg.remote = server
+            .udp_addr()
+            .ok_or_else(|| io::Error::other("no UDP"))?;
+        cfg.paired_downlink_carrier = Some(cfg.carrier.clone());
+        // Headless sessions have no application packets to drive the first sample.
+        cfg.keepalive_secs = 1;
+        cfg.tx_mux_channels = 4;
+        cfg.rx_mux_channels = 2;
+        fs::write(&peer.client_config, serde_json::to_vec(&cfg)?)?;
+        let socket = dir.join("run/client.sock");
+        let request = |cmd: serde_json::Value| {
+            let path = socket.clone();
+            async move { tokio::task::spawn_blocking(move || hub_control_request(&path, &cmd)).await? }
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let run = run_until(&peer.client_config, Some(&socket), async {
+            let _ = stopped.await;
+        });
+        tokio::pin!(run);
+        let check = async {
+            let sample = loop {
+                if socket.exists() {
+                    let reply = request(json!({"cmd":"status"})).await?;
+                    if reply["ok"] == true {
+                        break reply;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(fs::metadata(&socket)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(sample["role"], "client");
+            let id = peer.peer_id.to_string();
+            let binding = &sample["peer_bindings"][&id];
+            assert_eq!(binding["active_outer_connections"], 2);
+            let down = &binding["downlink_data_lane"];
+            assert!(down["cid"].is_string());
+            assert_ne!(down["cid"], binding["uplink_data_lane"]["cid"]);
+            assert!(down.get("generation").is_none());
+            assert!(down.get("last_authenticated_micros").is_none());
+            let counters = &sample["peer_metrics"][&id];
+            assert_eq!(counters["record_epoch"], 1);
+            assert_eq!(counters["tx_mux_channels"], 4);
+            assert_eq!(counters["rx_mux_channels"], 2);
+            for field in ["wire_rx_packets", "swift_recovered", "swift_duplicates"] {
+                assert!(counters[field].is_u64());
+            }
+            for bad in [
+                json!({"cmd":"kick","peer_id":peer.peer_id}),
+                json!({"cmd":"status","extra":1}),
+            ] {
+                assert_eq!(request(bad).await?["ok"], false);
+            }
+            let mut pending = tokio::net::UnixStream::connect(&socket).await?;
+            let next = request(json!({"cmd":"status"})).await?;
+            assert_eq!(sample["peer_bindings"], next["peer_bindings"]);
+            assert!(sample["session_elapsed_us"].as_u64() < next["session_elapsed_us"].as_u64());
+            stop.send(())
+                .map_err(|_| io::Error::other("lost shutdown"))?;
+            let mut buf = [0; 1];
+            assert_eq!(pending.read(&mut buf).await?, 0);
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(run, check)
+        })
+        .await??;
+        assert!(!socket.exists());
+        server.shutdown().await;
+        fs::remove_dir_all(dir)
+    }
 
     fn termination() -> HubSessionTermination {
         HubSessionTermination {

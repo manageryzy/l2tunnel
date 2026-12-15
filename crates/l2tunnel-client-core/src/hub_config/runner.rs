@@ -10,7 +10,7 @@ use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
 
-/// Send one newline-delimited JSON admin command to a running `l2tunneld hub-serve --control-socket`.
+/// Send one newline-delimited JSON command to a standalone Hub socket. Clients support only `status`.
 #[cfg(unix)]
 pub fn hub_control_request(
     socket_path: &Path,

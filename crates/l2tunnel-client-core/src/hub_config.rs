@@ -40,6 +40,8 @@ pub(crate) use tests::client_fixture;
 pub use attachment::{HubAttachment, HubForwardExit, HubPacketCounts};
 pub use client::HubConnectionPlan;
 #[cfg(target_os = "linux")]
+pub(crate) use connect::run_hub_connect_with_status;
+#[cfg(target_os = "linux")]
 pub use connect::{run_hub_connect, run_hub_connect_with_shutdown};
 pub use diagnostics::{
     assigned_debug_json, hub_termination_json, hub_termination_to_io_result, negotiated_debug_json,
