@@ -306,6 +306,94 @@ class HubWanProgressTests(unittest.TestCase):
                                           (0.8, "receive", 90_000, 100_007), (1, "final", 125_000, 125_008)]]
         return docs, args
 
+    def with_outer(self, direction="upload"):
+        docs, args = self.pair(direction)
+        args["outer_progress"] = True
+        for doc in docs:
+            run, = doc["runs"]
+            sender, receiver = (run["endpoints"][run["summary"][k]] for k in ("sender", "receiver"))
+            for ep, offset in ((sender, 1000), (receiver, 80000)):
+                m = ep["meter"]
+                m["start_epoch"] = offset + m["start_monotonic"]
+                for p in m["samples"]:
+                    p["epoch"] = offset + p["monotonic"]
+            start = sender["meter"]["start_epoch"]
+            first = receiver["meter"]["first_byte_epoch"] = 80000 + receiver["meter"]["first_byte_monotonic"]
+            sender["outer"] = [dict(epoch=start - 0.2, bytes_acked=1.0)]
+            sender["outer"].extend(dict(epoch=start + i / 100, bytes_acked=100001.0) for i in range(2, 100, 4))
+            sender["outer"].append(dict(epoch=start + 1.2, bytes_acked=125001.0))
+            receiver["outer"] = [dict(epoch=first - 0.5), dict(epoch=first - 0.4, bytes_received=0)]
+            receiver["outer"].extend(dict(epoch=first + i / 100, bytes_received=10000 if i < 60 else 34465)
+                                     for i in range(0, 101, 5))
+            receiver["outer"].append(dict(epoch=first + 1.2, bytes_received=125000))
+        return docs, args
+
+    def test_outer_progress_uses_previous_poll_and_strictly_lower_count(self):
+        for direction in ("upload", "download"):
+            docs, args = self.with_outer(direction)
+            for row in wan.rotation(iter(docs), READY, **args)["transfers"]:
+                result = row["outer_progress"]
+                self.assertEqual(result["final_ack_minus_received_bytes"], 1)
+                first, _, middle, _, last = result["windows"]
+                self.assertEqual(first["samples"], 5)
+                self.assertEqual(first["median_lead_bytes"], 24465)
+                # At 0.6 s the count equals the adjusted ACK. The last lower
+                # observation at 0.55 s is bounded below by the 0.5 s poll.
+                self.assertAlmostEqual(first["median_gap_ms"], 390)
+                self.assertEqual(middle["positive_samples"], 2)
+                self.assertEqual(last["median_gap_ms"], 0)
+                self.assertEqual(last["median_lead_bytes"], 0)
+
+    def test_outer_unbracketed_ack_is_excluded(self):
+        docs, args = self.with_outer()
+        receiver = docs[0]["runs"][0]["endpoints"]["b"]
+        del receiver["outer"][-2]
+        result = wan.rotation(iter(docs), READY, **args)["transfers"][0]["outer_progress"]
+        self.assertEqual(result["windows"][-1]["unbracketed"], 1)  # sample at 0.98
+
+    def test_outer_checks_clocks_coverage_and_counters(self):
+        for case in ("clock", "first", "poll", "counter", "fraction", "missing", "range",
+                     "short", "tail", "sparse", "sparse_rx", "uncounted", "final"):
+            docs, args = self.with_outer()
+            t, r = (docs[0]["runs"][0]["endpoints"][host] for host in ("a", "b"))
+            sent, received = t["outer"], r["outer"]
+            if case == "clock":
+                t["meter"]["samples"][3]["epoch"] += 0.01
+            elif case == "first":
+                r["meter"]["first_byte_epoch"] -= 1
+            elif case == "poll":
+                received[3]["epoch"] = received[2]["epoch"]
+            elif case == "counter":
+                sent[2]["bytes_acked"] -= 1
+            elif case == "fraction":
+                sent[1]["bytes_acked"] -= 0.5
+            elif case == "missing":
+                del received[3]["bytes_received"]
+            elif case == "range":
+                sent[-1]["bytes_acked"] = 2**53
+            elif case == "short":
+                received[-1]["bytes_received"] -= 1
+            elif case == "tail":
+                sent[-1]["bytes_acked"] += 65536
+            elif case == "sparse":
+                del sent[6:10]
+            elif case == "sparse_rx":
+                del received[6:10]
+            elif case == "uncounted":
+                del sent[0]
+            elif case == "final":
+                sent[-1]["epoch"] -= 0.15
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                wan.rotation(iter(docs), READY, **args)
+
+    def test_outer_progress_is_opt_in(self):
+        docs, args = self.with_outer()
+        args["outer_progress"] = False
+        self.assertNotIn("outer_progress", wan.rotation(iter(docs), READY, **args)["transfers"][0])
+        args.update(progress_gaps=False, outer_progress=True)
+        with self.assertRaisesRegex(ValueError, "requires inner progress"):
+            wan.rotation(iter(docs), READY, **args)
+
     def test_matching_mark_excludes_queued_bytes_retries_and_unread_data(self):
         for direction in ("upload", "download"):
             docs, args = self.pair(direction)

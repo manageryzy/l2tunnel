@@ -115,3 +115,96 @@ def inner_progress(tx, rx, seconds):
                 retransmitted_bytes_after_auth=sent[-1]["bytes_retrans"] - sent[1]["bytes_retrans"],
                 largest_unsent_decrease=largest_unsent_decrease(writes, start),
                 opening=window(0, seconds / 5), closing=window(4 * seconds / 5, seconds))
+
+
+# ss reports the two absolute socket byte counts as integer-valued JSON floats.
+# Leave room for setup/teardown differences and the two local clock checks.
+OUTER_ALLOWANCE = 64 * 1024
+CLOCK_TOLERANCE = 0.005
+
+
+def outer_samples(endpoint, counter):
+    """Validate one serial ss trace on its own meter clock."""
+    meter = endpoint["meter"]
+    start = audit.number(meter["start_epoch"], "meter epoch")
+    base = audit.number(meter["start_monotonic"], "meter clock")
+
+    def check_clock(epoch, monotonic):
+        elapsed = audit.number(epoch, "sample epoch") - start
+        local = audit.number(monotonic, "sample clock") - base
+        audit.require(abs(elapsed - local) <= CLOCK_TOLERANCE, "outer meter clock disagreement")
+
+    # inner_progress already checked the monotonic sample sequence and bytes.
+    for p in meter["samples"]:
+        check_clock(p["epoch"], p["monotonic"])
+    origin = start
+    if counter == "bytes_received":
+        origin = meter["first_byte_epoch"]
+        check_clock(origin, meter["first_byte_monotonic"])
+
+    trace = []
+    last = None
+    for p in endpoint["outer"]:
+        epoch = audit.number(p["epoch"], "outer poll epoch")
+        audit.require(last is None or epoch > last, "outer poll clock regressed")
+        last = epoch
+        # Initial listener readiness may precede the first connection.
+        if counter not in p and epoch < start and not trace:
+            continue
+        value = audit.number(p.get(counter), counter)
+        audit.require(value < 2**53 and value == int(value), "inexact outer TCP byte count")
+        audit.require(not trace or value >= trace[-1][1], "outer TCP counter regressed")
+        # Compare on a common microsecond grid. Epoch subtraction can put
+        # equal polling boundaries on opposite sides of a floating point ULP.
+        trace.append((round((epoch - origin) * 1_000_000), int(value)))
+    audit.require(len(trace) >= 2 and trace[0][0] < round((start - origin) * 1_000_000)
+                  and last >= meter["samples"][-1]["epoch"],
+                  "outer trace does not bracket transfer")
+    audit.require(trace[-1][1] - trace[0][1] >= meter["bytes"], "outer trace shorter than payload")
+    return trace
+
+
+def outer_progress(run, seconds):
+    """Compare Direct socket observations after discounting startup and polling uncertainty."""
+    summary = run["summary"]
+    sent = outer_samples(run["endpoints"][summary["sender"]], "bytes_acked")
+    received = outer_samples(run["endpoints"][summary["receiver"]], "bytes_received")
+    tail = sent[-1][1] - received[-1][1]
+    audit.require(abs(tail) <= OUTER_ALLOWANCE, "outer TCP totals disagree")
+    # Each timestamp is taken after the poll. The previous poll's completion
+    # is a conservative lower time bound on the next kernel observation.
+    lower = [t for t, _ in received[:-1]]
+    counts = [n for _, n in received[1:]]
+    windows = [[] for _ in range(5)]
+    missed = [0] * len(windows)
+    duration = round(seconds * 1_000_000)
+    margin = round(2 * CLOCK_TOLERANCE * 1_000_000)
+    for elapsed, ack in sent:
+        if not 0 <= elapsed < duration:
+            continue
+        slot = elapsed * len(windows) // duration
+        cutoff = elapsed + margin
+        first = bisect_left(lower, cutoff)
+        if first == len(lower):
+            missed[slot] += 1
+            continue
+        mark = ack - OUTER_ALLOWANCE
+        # The earliest eligible receive count gives the byte difference.
+        # The last strictly lower count gives the observed delay for that ACK.
+        last = bisect_left(counts, mark) - 1
+        gap = lower[last] - cutoff if last >= first else 0
+        windows[slot].append((max(0, mark - counts[first]), gap / 1000))
+
+    results = []
+    for slot, (group, skipped) in enumerate(zip(windows, missed)):
+        start = slot * duration // len(windows)
+        stop = (slot + 1) * duration // len(windows)
+        polls = bisect_left(lower, stop) - bisect_left(lower, start)
+        audit.require(min(len(group), polls) >= 3, "sparse outer TCP window")
+        results.append(dict(samples=len(group), unbracketed=skipped, receiver_intervals=polls,
+                            positive_samples=sum(n > 0 for n, _ in group),
+                            median_lead_bytes=median(n for n, _ in group),
+                            median_gap_ms=median(ms for _, ms in group)))
+    return dict(window_seconds=seconds / len(windows), allowance_bytes=OUTER_ALLOWANCE,
+                clock_margin_ms=margin / 1000, final_ack_minus_received_bytes=tail,
+                windows=results)

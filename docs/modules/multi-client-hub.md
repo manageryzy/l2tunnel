@@ -740,6 +740,63 @@ the forward stream. A zero can hide a stall between samples. Check
 through final receipt. These are sampled values. They cannot locate a
 specific queue or measure one-way latency.
 
+### Comparing outer TCP progress
+
+For paired Direct TCP/TLS and HTTPS runs, add `--outer-progress` to
+`--reverse-pairs --progress-gaps`. The optional report reads local
+receipts only. For example, to replay a mixed carrier upload with the
+original recordings available, run
+
+```sh
+d=work/common-hub-migration-20261214/wan-owned-quiet
+python3 tools/hub_wan_report.py --ready "$d/ready.json" \
+  --client ubuntu-dev --peer JP2 --directions upload \
+  --carriers tcp https quic --rates 15 --seconds 30 \
+  --reverse-pairs --progress-gaps --outer-progress -- "$d"/leg-*/results.json
+```
+
+Each eligible transfer gains an `outer_progress` object. QUIC retains
+its own transport observations. The calculation assumes a single
+corresponding TCP stream on each side and serial socket polls stamped
+after completion. Confirm these properties in the worker that
+produced the traces. TCP byte counts include connection overhead.
+Use this comparison only if the two streams have matching byte
+positions within the allowance. Closely matching final totals alone
+cannot establish this throughout the run.
+
+1. Check that the sample clocks advance, the counters never decrease,
+   each trace brackets the meter and the counter increases cover the
+   payload. Require the final ACK and receive counts to agree within
+   65,536 bytes. Check each endpoint's wall time against elapsed
+   monotonic time at the meter samples within 5 ms.
+2. Measure sender time from meter start and receiver time from first
+   payload. This discounts the initial delivery wait. Round elapsed
+   times to microseconds. For each sender ACK poll in the planned
+   window, subtract 65,536 bytes from its acknowledged position and
+   add 10 ms to its elapsed time.
+3. Treat the previous receiver poll's completion as the earliest
+   possible observation time of the current poll. From the first
+   eligible observation at or after the adjusted sender time,
+   subtract the receiver byte count from the adjusted ACK position.
+   Clamp negative results to zero. This is the observed byte lead.
+4. For the same ACK, find the last eligible observation with a count
+   strictly below the adjusted position. The difference between its
+   earliest possible time and the adjusted sender time gives the
+   observed gap. Record zero if no such count exists. If there is no
+   eligible poll at all, count the ACK as `unbracketed` and omit it
+   from both medians.
+
+The five equal windows each require at least three matched ACK polls
+and three receiver interval starts. `positive_samples` counts positive
+byte leads. Each window reports separate medians of byte lead and
+time gap. The two medians need not describe the same sample. The
+gap can extend into the drain. Sparse polling can hide a delay.
+
+A positive lead means more bytes had been acknowledged at the sender
+than the later receiver observation could account for under these
+assumptions. It does not measure a particular queue or identify a
+network policy. See the [JP2 paired results](../common-hub-migration-evidence.md#outer-tcp-progress-on-the-jp2-routes-2026-12-14).
+
 ### Reading an isolated TUN result
 
 The [Linux build-host experiment](../common-hub-migration-evidence.md#linux-build-host-and-jp2-route-2026-12-14)

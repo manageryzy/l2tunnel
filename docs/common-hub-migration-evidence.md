@@ -8188,3 +8188,148 @@ python3 -B "$b/matrix.py"
 python3 -B "$b/compare.py" common hub
 python3 -B "$b/orders.py"
 ```
+
+#### Outer TCP progress on the JP2 routes, 2026-12-14
+
+**FIX-07.** Replayed the [30-second downloads](#longer-jp2-hub-downloads-in-both-orders-2026-12-14),
+[uploads](#paired-hub-uploads-to-jp2-2026-12-14) and
+[build-host repeat](#build-host-upload-repeat-and-tcp-progress-2026-12-14).
+All 26 public receipts matched the original SHA-256 manifests.
+This was an offline analysis of existing transfers. The subsequent
+instrumented upload attempt still had zero public sessions.
+
+The [optional report](modules/multi-client-hub.md#comparing-outer-tcp-progress)
+compares sender acknowledgments and receiver kernel byte counts for
+the outer Direct TCP/TLS and HTTPS connections. It discounts startup,
+uses the preceding receiver poll to bound observation time and allows
+65,536 bytes and 10 ms of separation. See the
+[worker timing note](#build-host-upload-repeat-and-tcp-progress-2026-12-14)
+for the two local upload campaigns. Application and kernel counters
+describe different layers. The six Swift QUIC runs have no comparable
+outer TCP connection.
+
+**Observed separation.** Each application sender offered 15 Mbps for
+30 seconds, targeting 56,250,000 bytes. An ACK poll counts as positive
+if the adjusted byte position still exceeded the first eligible
+receiver count. The closing median uses sender seconds 25–30 and
+can observe lag through drain. Polls are correlated and their spacing
+differs by host. Compare transfers individually.
+
+| Direct transfers | Full targets | Positive / matched polls | Positive closing median gap |
+| --- | ---: | ---: | ---: |
+| JP2 → HK | 4/4 | 0/636 | 0/4 |
+| HK → JP2 | 4/4 | 0/576 | 0/4 |
+| JP2 → build host | 4/4 | 0/635 | 0/4 |
+| Build host → JP2, first campaign | 0/4 | 57/126 | 4/4 |
+| Build host → JP2, repeat | 3/4 | 31/145 | 1/4 |
+
+One final JP2 → HK ACK poll could not be bracketed and was excluded.
+All five incomplete build-host Direct uploads had positive closing
+medians. Their individual results follow. First positive and first
+retry times refer to the first sender polls showing each event.
+Absence of an observed retry does not establish a lossless path.
+
+| Campaign and leg | Carrier | Receiver Mbps | First positive, s | First outer retry, s | Median closing lead, bytes | Median closing gap, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First 1 | TCP/TLS | 6.34 | 13.01 | 9.48 | 1,246,318 | 1,323 |
+| First 2 | HTTPS | 11.73 | 17.11 | None | 535,429 | 402 |
+| First 5 | HTTPS | 12.71 | 17.01 | 20.14 | 804,374 | 404 |
+| First 6 | TCP/TLS | 12.52 | 17.15 | 17.15 | 339,503 | 101 |
+| Repeat 5 | HTTPS | 3.45 | 11.00 | 15.08 | 1,766,730 | 5,872 |
+
+**Two HTTPS uploads on the same build host.** In the repeat, legs 2
+and 5 both started slowly. Leg 2 caught up. Leg 5 had an increasing
+inner smoothed RTT even though the local outer socket continued
+reporting a short RTT. Receiver rates below use complete six-second
+windows from first payload. Sender medians use six-second windows
+from local meter start. They do not assume synchronized clocks.
+
+| Elapsed seconds | Leg 2 receiver Mbps | Leg 5 receiver Mbps | Leg 5 inner RTT, ms | Leg 5 local outer RTT, ms | Leg 5 median lead, bytes | Leg 5 median gap, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–6 | 2.35 | 2.29 | 319 | 0.14 | 0 | 0 |
+| 6–12 | 7.99 | 4.62 | 442 | 0.20 | 0 | 0 |
+| 12–18 | 22.12 | 4.91 | 1,504 | 0.50 | 777,375 | 1,244 |
+| 18–24 | 22.44 | 3.75 | 3,412 | 1.47 | 1,709,574 | 3,932 |
+| 24–30 | 19.56 | 2.67 | 4,781 | 0.96 | 1,766,730 | 5,872 |
+
+Leg 2 reached 14.95 Mbps overall after catching up above the
+nominal pace. Its seven positive polls never produced a positive
+six-second median. Leg 5 had 24 consecutive positive polls through
+the final sender window. Both sessions finished without inner TCP
+retries or TUN drops. The leg 5 byte lead was already visible before
+the first sampled outer retry. Across all five incomplete uploads,
+the sequence varied. A single retransmission count cannot explain
+which event came first.
+
+With a stricter allowance of 256 KiB and 250 ms, four of the five
+incomplete uploads retained a positive closing median. With 1 MiB
+and one second, only repeat leg 5 retained one. Its eight closing
+polls still gave a median lead of 481,482 bytes and gap of 1,832 ms.
+These are sensitivity checks. The totals, timing and byte-position
+assumptions cannot identify a queue owner, a QoS policy or GFW
+classification. The current build host is
+[`ubuntu-dev` through Mihomo](#linux-build-host-and-jp2-route-2026-12-14).
+The historical VM3925 target is distinct. The build host used daemon
+`5b3e34920ebc` and HK used `9eae8b6ae647`, with different route MTUs
+and client configurations. Hold those variables fixed within a route
+when comparing carriers.
+
+**Application progress across all 26 transfers.** Bracketed each
+milestone between adjacent receiver application byte observations
+since the authenticated meter started, including the first-payload
+wait. Cross-checked every bracket against the corresponding
+one-second receiver bin. The table gives the earliest lower and
+latest upper bounds across each group, rounded outward to 0.1 s.
+These are positions in a longer transfer. A separate short request
+could behave differently.
+
+| Path | Carrier | First 1 MB, s | First 10 MB, s | Reached 50 MB | Full 56.25 MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| HK both ways | TCP/TLS and HTTPS | 0.5–0.8 | 5.2–5.6 | 8/8 | 8/8 |
+| JP2 → build host | TCP/TLS | 2.5–3.9 | 5.5–6.0 | 2/2 | 2/2 |
+| JP2 → build host | HTTPS | 3.1–3.6 | 5.6–6.5 | 2/2 | 2/2 |
+| JP2 → build host | Swift QUIC | 1.9–3.0 | 5.4–5.8 | 2/2 | 2/2 |
+| Build host → JP2 | TCP/TLS | 2.0–4.9 | 7.5–15.0 | 2/4 | 2/4 |
+| Build host → JP2 | HTTPS | 3.9–5.3 | 12.7–20.2 | 1/4 | 1/4 |
+| Build host → JP2 | Swift QUIC | 1.7–3.6 | 7.7–12.8 | 4/4 | 3/4 |
+
+All four Swift QUIC uploads reached 50 MB within 28.8 seconds.
+One run missed the full target despite zero TUN drops
+and inner retries. The [separate QUIC drop observation](#sender-queue-changes-and-hub-reader-timing-2026-12-14)
+came from a completed transfer. These data favor keeping QUIC in the
+build-host comparison and inspecting the local upload path before
+changing queue or carrier defaults. The HK route MTU excluded native
+QUIC. No cross-route QUIC comparison is available.
+
+**Reproduction.** The private directory contains the raw-input
+checksums, independent linear scan, application milestone checks
+and `jp2-delivery.png`. The standalone CLI check compares both older
+output formats against `e34937f` and checks the enhanced output
+against the saved reports. All ten mutated receipt cases and both
+invalid option combinations were rejected. From the project root,
+with the private recordings available, run
+
+```sh
+b=work/common-hub-migration-20261214/wan-outer-progress
+sha256sum --quiet -c "$b/evidence.sha256"
+python3 -B "$b/cli.py"
+python3 -B "$b/independent.py"
+python3 -B "$b/windows.py"
+python3 -B "$b/delivery.py"
+```
+
+Open `jp2-report.html` in the same directory to inspect the
+individual runs. The self-contained report embeds the chart and
+selected measurements. Checked all 26 expandable entries and 100
+Direct windows at widths of 390 and 1,230 pixels in offline Chromium.
+Only the local file was requested. The 79-file manifest covers the
+inputs, analysis code and reports. Its SHA-256 is
+`eef116812c7b545e75e3ec39f51dda0c34992c805031d8326f7495d388796386`.
+
+**Verification.** `python3 -B -m unittest tools.test_hub_wan_report`
+passed 56 tests. `python3 tools/check.py` finished on 2026-12-15 UTC
+with exit 0. It passed 3,332 Rust tests with six ignored, ran 797
+Python unit tests with five skips and passed 1,895 simulator tests
+and two subtests. The existing UDP echo self-test emitted two
+unclosed-socket warnings. This checkpoint changes offline analysis
+only. No runtime settings, public deployments or host routes changed.

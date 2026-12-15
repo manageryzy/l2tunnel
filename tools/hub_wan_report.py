@@ -535,10 +535,11 @@ def rate_steps(documents, ready, *, client, peer, carriers, rates, seconds, dire
 
 
 def rotation(documents, ready, *, client, peer, carriers, rates, seconds, directions,
-             reverse_pairs=False, progress_gaps=False):
+             reverse_pairs=False, progress_gaps=False, outer_progress=False):
     """Check cyclic rounds or a forward and reverse pair on one route."""
     n = len(carriers)
     audit.require(not progress_gaps or reverse_pairs, "progress gaps require reverse pairs")
+    audit.require(not outer_progress or progress_gaps, "outer progress requires inner progress")
     rounds = 2 if reverse_pairs else n
     audit.require(n >= 2 and n * rounds <= audit.MAX_CASES and len(set(carriers)) == n
                   and len(rates) == 1 and (list(directions) == ["download"]
@@ -558,7 +559,11 @@ def rotation(documents, ready, *, client, peer, carriers, rates, seconds, direct
             if progress_gaps:
                 tx = transfer_meter(doc, "sender")
                 timing["inner_progress"] = progress.inner_progress(tx, rx, seconds)
-                timing["tun_drops"] = progress.device_drops(doc["runs"][0])
+                run = doc["runs"][0]
+                timing["tun_drops"] = progress.device_drops(run)
+                if outer_progress and row["carrier"] in ("tcp", "https"):
+                    audit.require(row["mode"] == "Direct", "outer TCP progress requires Direct")
+                    timing["outer_progress"] = progress.outer_progress(run, seconds)
         i, j = divmod(index, n)
         rows.append(dict(row, round=i + 1, position=j + 1, **timing))
 
@@ -656,6 +661,8 @@ def main(argv=None):
                       help="Rotate carriers at each download rate, stopping each below 75%% of target bytes")
     parser.add_argument("--progress-gaps", action="store_true",
                         help="Compare inner TCP progress in the first and last fifth of each paired transfer")
+    parser.add_argument("--outer-progress", action="store_true",
+                        help="With --progress-gaps, compare Direct TCP/TLS and HTTPS socket counters")
     parser.add_argument("--ready", required=True, type=Path, help="Independent deployment hash manifest")
     parser.add_argument("--client", required=True)
     parser.add_argument("--peer", required=True)
@@ -673,6 +680,8 @@ def main(argv=None):
         rotate = args.pop("rotation")
         reverse = args.pop("reverse_pairs")
         gaps = args.pop("progress_gaps")
+        outer = args.pop("outer_progress")
+        audit.require(not outer or gaps, "--outer-progress requires --progress-gaps")
         audit.require(not gaps or reverse, "--progress-gaps requires --reverse-pairs")
         if args.pop("rate_steps"):
             rows = rate_steps((inputs.json(path) for path in paths), ready, **args)
@@ -683,7 +692,7 @@ def main(argv=None):
             n = len(args["carriers"])
             audit.require(len(paths) == n * (2 if reverse else n), "expected one complete rotation")
             rows = rotation((inputs.json(path) for path in paths), ready, reverse_pairs=reverse,
-                            progress_gaps=gaps, **args)
+                            progress_gaps=gaps, outer_progress=outer, **args)
         else:
             audit.require(len(paths) == 1, "multiple receipts require a comparison mode")
             rows = report(inputs.json(paths[0]), ready, **args)
