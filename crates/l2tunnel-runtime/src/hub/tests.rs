@@ -3099,8 +3099,7 @@ async fn hub_paired_two_connections_directional_data_and_single_reconnect_preser
 }
 
 #[tokio::test]
-async fn paired_cancellation_fences_downlink_before_caller_consumes_primary_ack() -> io::Result<()>
-{
+async fn paired_owner_finishes_after_caller_drops_and_fences_only_uncertainty() -> io::Result<()> {
     use std::task::{Context, Waker};
     let fx = ParityFixture::new()?;
     let (server, _, _) = fx
@@ -3126,6 +3125,12 @@ async fn paired_cancellation_fences_downlink_before_caller_consumes_primary_ack(
     let mut control = alice.control();
     let (tx, mut rx) = mpsc::channel(1);
     control.primary.cmd_tx = tx;
+    let (down_tx, mut down_rx) = mpsc::channel(1);
+    control
+        .secondary
+        .as_mut()
+        .ok_or_else(|| io::Error::other("downlink"))?
+        .cmd_tx = down_tx;
     for failure in [
         Some(io::ErrorKind::InvalidInput),
         Some(io::ErrorKind::ConnectionAborted),
@@ -3154,11 +3159,104 @@ async fn paired_cancellation_fences_downlink_before_caller_consumes_primary_ack(
         } else {
             assert!(reply.send(Ok((10_000_000, 10_000_000))).is_ok());
             drop(update);
+            let next = control.set_rate_budget(1, 1, Duration::from_secs(1)).await;
+            assert_eq!(
+                next.err().map(|e| e.kind()),
+                Some(io::ErrorKind::WouldBlock)
+            );
+            let Some(HubClientCommand::SetRateBudget { reply, .. }) =
+                tokio::time::timeout(Duration::from_secs(1), down_rx.recv()).await?
+            else {
+                return Err(io::Error::other("missing companion command"));
+            };
+            assert!(reply.send(Ok((10_000_000, 10_000_000))).is_ok());
+            drop(
+                tokio::time::timeout(Duration::from_secs(1), control.primary.update_lock.lock())
+                    .await?,
+            );
         }
         assert_eq!(
             *downlink.borrow(),
-            failure != Some(io::ErrorKind::InvalidInput)
+            failure == Some(io::ErrorKind::ConnectionAborted)
         );
+    }
+
+    // Full companion queue: no primary command can be admitted.
+    let held = control
+        .secondary
+        .as_ref()
+        .ok_or_else(|| io::Error::other("secondary"))?
+        .cmd_tx
+        .try_reserve()
+        .map_err(|_| io::Error::other("test reserve"))?;
+    let blocked = control
+        .set_rate_budget(1, 1, Duration::from_millis(5))
+        .await;
+    assert_eq!(
+        blocked.err().map(|e| e.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+    assert!(rx.try_recv().is_err());
+    drop(held);
+
+    for restore_exact in [true, false] {
+        let (stop, downlink) = watch::channel(false);
+        control
+            .secondary
+            .as_mut()
+            .ok_or_else(|| io::Error::other("downlink"))?
+            .shutdown_tx = stop;
+        let (a, Some(b)) = control
+            .live_tuning_lanes()
+            .ok_or_else(|| io::Error::other("missing pair"))?
+        else {
+            return Err(io::Error::other("missing downlink"));
+        };
+        let replies = async {
+            for (commands, effective) in [(&mut rx, 10_000_000), (&mut down_rx, 9_000_000)] {
+                let Some(HubClientCommand::SetRateBudget { reply, .. }) = commands.recv().await
+                else {
+                    return Err(io::Error::other("missing update"));
+                };
+                assert!(reply.send(Ok((effective, effective))).is_ok());
+            }
+            for (commands, saved) in [(&mut rx, a), (&mut down_rx, b)] {
+                let Some(HubClientCommand::SetRateBudget {
+                    send_rate_bps,
+                    receive_rate_bps,
+                    reply,
+                }) = commands.recv().await
+                else {
+                    return Err(io::Error::other("missing compensation"));
+                };
+                assert_eq!(
+                    (send_rate_bps, receive_rate_bps),
+                    (saved.rate_budget_bps, saved.receive_rate_budget_bps)
+                );
+                let rates = if restore_exact {
+                    (send_rate_bps, receive_rate_bps)
+                } else {
+                    (1, 2)
+                };
+                assert!(reply.send(Ok(rates)).is_ok());
+            }
+            Ok::<(), io::Error>(())
+        };
+        let (result, served) = tokio::join!(
+            control.set_rate_budget(10_000_000, 10_000_000, Duration::from_secs(2)),
+            tokio::time::timeout(Duration::from_secs(3), replies)
+        );
+        served??;
+        let error = result
+            .err()
+            .ok_or_else(|| io::Error::other("mismatched grants reported success"))?;
+        assert_eq!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<PartialLaneUpdate>()),
+            !restore_exact
+        );
+        assert_eq!(*downlink.borrow(), !restore_exact);
     }
     alice.close().await;
     server.shutdown().await;
@@ -3166,8 +3264,86 @@ async fn paired_cancellation_fences_downlink_before_caller_consumes_primary_ack(
 }
 
 #[tokio::test]
-async fn hub_paired_update_reports_downlink_refusal_and_retains_primary_control() -> io::Result<()>
-{
+async fn paired_tuning_restores_geometry_and_retains_directional_caps() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("UDP port"))?;
+    let lane = || {
+        fx.alice_udp_cfg(
+            udp,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        )
+    };
+    let alice = HubClient::connect_pair(lane(), lane()).await?;
+    let timeout = Duration::from_secs(3);
+    let live = alice.control();
+    live.set_rate_budget(30_000_000, 40_000_000, timeout)
+        .await?;
+    let previous = live
+        .live_tuning_lanes()
+        .ok_or_else(|| io::Error::other("missing pair"))?;
+    let before = previous.0;
+    let mut control = live.clone();
+    let (tx, mut rx) = mpsc::channel(1);
+    control
+        .secondary
+        .as_mut()
+        .ok_or_else(|| io::Error::other("missing secondary"))?
+        .cmd_tx = tx;
+    let refuse = async {
+        let Some(HubClientCommand::LiveTune { reply, .. }) = rx.recv().await else {
+            return Err(io::Error::other("missing tune command"));
+        };
+        // The primary has to have changed for this to exercise compensation.
+        let applied = live
+            .negotiated_profile()
+            .ok_or_else(|| io::Error::other("missing primary"))?;
+        assert_eq!(
+            (
+                applied.fec_numerator,
+                applied.fec_denominator,
+                applied.device_mtu
+            ),
+            (1, 8, 4096)
+        );
+        assert_ne!(before, applied);
+        let _ = reply.send(Err(io::ErrorKind::Unsupported.into()));
+        Ok::<(), io::Error>(())
+    };
+    let (result, served) = tokio::join!(
+        control.live_tune(
+            1,
+            8,
+            before.compression,
+            4096,
+            before.path_mtu,
+            before.rate_budget_bps,
+            timeout
+        ),
+        tokio::time::timeout(timeout, refuse)
+    );
+    served??;
+    assert_eq!(
+        result.err().map(|e| e.kind()),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert_eq!(live.live_tuning_lanes(), Some(previous));
+    let remote = alice.request_remote_meters(timeout).await?;
+    assert_eq!(
+        (remote.rate_budget_bps, remote.receive_rate_budget_bps),
+        (40_000_000, 30_000_000)
+    );
+    alice.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_paired_update_restores_primary_on_downlink_refusal() -> io::Result<()> {
     let fx = ParityFixture::new()?;
     let (server, _, _) = fx
         .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
@@ -3241,23 +3417,41 @@ async fn hub_paired_update_reports_downlink_refusal_and_retains_primary_control(
 
     let error = result
         .err()
-        .ok_or_else(|| io::Error::other("reported success for partial update"))?;
+        .ok_or_else(|| io::Error::other("unexpected success"))?;
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     assert!(
-        error
+        !error
             .get_ref()
             .is_some_and(|cause| cause.is::<PartialLaneUpdate>())
     );
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(control.negotiated_profile(), Some(before));
     let remote = alice.request_remote_meters(Duration::from_secs(3)).await?;
-    assert_eq!(remote.rate_budget_bps, 20_000_000);
-    assert_eq!(remote.receive_rate_budget_bps, 10_000_000);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while alice.downlink_termination().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| io::Error::other("divergent downlink still running"))?;
+    assert_eq!(remote.rate_budget_bps, before.receive_rate_budget_bps);
+    assert_eq!(remote.receive_rate_budget_bps, before.rate_budget_bps);
+    assert!(alice.downlink_termination().is_none());
+    // Prove subsequent real updates and record epochs still reach both lanes.
+    let live = alice.control();
+    let rates = live
+        .set_rate_budget(30_000_000, 40_000_000, Duration::from_secs(3))
+        .await?;
+    assert_eq!(rates, (30_000_000, 40_000_000));
+    let spec = HubRecordProfileSpec::default_catalog(&before)
+        .into_iter()
+        .find(|s| s.mode == HubDataPlaneMode::Direct)
+        .ok_or_else(|| io::Error::other("missing Direct"))?;
+    let (epoch, _) = live
+        .switch_record_profile(spec, Duration::from_secs(5))
+        .await?;
+    assert_eq!(epoch, 2);
+    let (up, Some(down)) = live
+        .live_tuning_lanes()
+        .ok_or_else(|| io::Error::other("pair missing"))?
+    else {
+        return Err(io::Error::other("downlink missing"));
+    };
+    for p in [up, down] {
+        assert_eq!(HubRecordProfileSpec::from_profile(&p), spec);
+    }
     alice.close().await;
     server.shutdown().await;
     Ok(())

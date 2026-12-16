@@ -658,6 +658,7 @@ mod admission_tests;
 #[cfg(test)]
 mod owner_parity;
 mod record_switch;
+pub use record_switch::RecordVote;
 mod tuning;
 
 // The high bit only extends Direct/Swift frames after both peers agreed to switch.

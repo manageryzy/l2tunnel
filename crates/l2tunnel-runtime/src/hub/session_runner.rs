@@ -262,6 +262,15 @@ pub enum HubClientCommand {
         /// Reply with effective `(send_rate_bps, receive_rate_bps)`.
         reply: oneshot::Sender<io::Result<(u64, u64)>>,
     },
+    /// Wait for both authenticated READY replies before committing paired epochs.
+    PairedRecordSwitch {
+        /// Target record profile.
+        spec: HubRecordProfileSpec,
+        /// One lane's non-cloneable vote.
+        vote: super::session_pipeline::RecordVote,
+        /// Reply with the committed epoch and profile.
+        reply: oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>,
+    },
     /// Execute an authenticated live record-profile / directional-MUX epoch transition.
     SwitchRecordProfile {
         /// Target cataloged record-profile specification.
@@ -1100,18 +1109,32 @@ impl ControlRpcState {
                 }
             }
             HubClientCommand::SwitchRecordProfile { spec, reply } => {
-                if reply.is_closed() {
-                    return;
-                }
-                let req_id = self.next_id();
-                match pipeline.begin_record_switch(now_us, req_id, spec) {
-                    Ok(()) => {
-                        self.pending_record_switch.insert(req_id, reply);
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
-                }
+                self.start_switch(now_us, pipeline, spec, None, reply)
+            }
+            HubClientCommand::PairedRecordSwitch { spec, vote, reply } => {
+                self.start_switch(now_us, pipeline, spec, Some(vote), reply)
+            }
+        }
+    }
+
+    fn start_switch(
+        &mut self,
+        now: u64,
+        pipeline: &mut HubSessionPipeline,
+        spec: HubRecordProfileSpec,
+        vote: Option<super::session_pipeline::RecordVote>,
+        reply: oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let req_id = self.next_id();
+        match pipeline.begin_voted_switch(now, req_id, spec, vote) {
+            Ok(()) => {
+                self.pending_record_switch.insert(req_id, reply);
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
             }
         }
     }

@@ -21,10 +21,14 @@ const VERSION: u8 = 1;
 const KIND_REQUEST: u8 = 1;
 const KIND_ACK: u8 = 2;
 const KIND_REFUSAL: u8 = 3;
+// A check never installs a policy. Older readers ignore these kinds.
+const KIND_VERIFY: u8 = 4;
+const KIND_OUTCOME: u8 = 5;
 
 const CODE_OK: u8 = 0;
 const CODE_OUT_OF_BOUNDS: u8 = 1;
 const CODE_BUSY: u8 = 2;
+const CODE_MISSING: u8 = 3;
 
 const DEADLINE_US: u64 = 2_000_000;
 const MAX_OUTGOING: usize = 4;
@@ -36,7 +40,7 @@ pub enum RateBudgetError {
     InvalidRate,
     /// Another speed-budget update is already in flight.
     Busy,
-    /// Peer did not confirm within 2 seconds (e.g. older build).
+    /// Submission timed out, or the peer could not confirm the change.
     Timeout,
     /// Peer explicitly refused the requested bounds.
     PeerRefused,
@@ -78,7 +82,10 @@ impl WireFrame {
             return None;
         }
         let kind = bytes[1];
-        if !matches!(kind, KIND_REQUEST | KIND_ACK | KIND_REFUSAL) {
+        if !matches!(
+            kind,
+            KIND_REQUEST | KIND_ACK | KIND_REFUSAL | KIND_VERIFY | KIND_OUTCOME
+        ) {
             return None;
         }
         let id = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -107,8 +114,8 @@ pub(super) type Shared = super::command_slot::Slot<(u64, u64), (u64, u64), RateB
 pub(super) struct Port {
     shared: Option<Arc<Shared>>,
     // Replay only the last exact reply. Never reinstall an old budget on retry.
-    last_reply: Option<(WireFrame, [u8; FRAME_BYTES])>,
-    exchange: Exchange<[u8; FRAME_BYTES], (u64, u64), MAX_OUTGOING>,
+    last_reply: Option<(WireFrame, u8)>,
+    exchange: Exchange<[u8; FRAME_BYTES], WireFrame, MAX_OUTGOING>,
 }
 
 impl Port {
@@ -128,14 +135,24 @@ impl Port {
     }
 
     fn expire(&mut self, now: u64) -> io::Result<()> {
-        if self.exchange.expired(now) {
-            let submitted = self.exchange.submitted();
-            self.complete_active(Err(RateBudgetError::Timeout));
-            // The other endpoint may have installed the budget before the ACK
-            // was lost. Only a fresh session can prove agreement in v1.
-            if submitted {
-                return Err(uncertain_budget());
-            }
+        let Some((&frame, deadline, submitted)) = self.exchange.expired_request(now) else {
+            return Ok(());
+        };
+        let verify_until = deadline.saturating_add(DEADLINE_US);
+        if frame.kind == KIND_REQUEST && submitted && now < verify_until {
+            // Anchor verification to the original deadline, even on a stalled loop.
+            let check = WireFrame {
+                kind: KIND_VERIFY,
+                ..frame
+            };
+            self.exchange.finish();
+            return self
+                .exchange
+                .start(check.id, check, check.encode(), verify_until);
+        }
+        self.complete_active(Err(RateBudgetError::Timeout));
+        if submitted || frame.kind == KIND_VERIFY {
+            return Err(uncertain_budget());
         }
         Ok(())
     }
@@ -242,28 +259,32 @@ impl super::Driver {
                 id,
                 initiator_send_rate: send_rate,
                 peer_send_rate: receive_rate,
-            }
-            .encode();
-            port.exchange.start(
-                id,
-                (send_rate, receive_rate),
-                frame,
-                now.saturating_add(DEADLINE_US),
-            )?;
+            };
+            port.exchange
+                .start(id, frame, frame.encode(), now.saturating_add(DEADLINE_US))?;
         }
 
-        port.exchange.drive(self, now)
+        port.exchange
+            .drive_with_custody(self, now, |bytes, deadline| {
+                // Keep the first reliable envelope alive through verification.
+                // The original ACK is still ineligible when its own window ends.
+                match bytes[1] {
+                    KIND_REQUEST | KIND_ACK | KIND_REFUSAL => deadline.saturating_add(DEADLINE_US),
+                    _ => deadline,
+                }
+            })
     }
 
     pub(super) fn receive_rate_budget(&mut self, now: u64, bytes: &[u8]) -> io::Result<()> {
         let Some(mut port) = self.rate_budget.take() else {
             return Ok(());
         };
-        port.expire(now)?;
-        let result = match WireFrame::decode(bytes) {
-            Some(frame) => self.handle_rate_frame(&mut port, now, frame),
-            None => Ok(()),
-        };
+        let result = port
+            .expire(now)
+            .and_then(|()| match WireFrame::decode(bytes) {
+                Some(frame) => self.handle_rate_frame(&mut port, now, frame),
+                None => Ok(()),
+            });
         self.rate_budget = Some(port);
         result
     }
@@ -271,67 +292,91 @@ impl super::Driver {
     fn handle_rate_frame(&mut self, port: &mut Port, now: u64, frame: WireFrame) -> io::Result<()> {
         let send = frame.initiator_send_rate;
         let receive = frame.peer_send_rate;
-        if frame.kind == KIND_REQUEST {
-            // Only this loop can enqueue a reply. Keep room for the ACK before
-            // changing the local budget, including under control backpressure.
-            if frame.code != CODE_OK || !port.exchange.can_reply() {
-                return Ok(());
-            }
-            if let Some((previous, reply)) = port.last_reply {
-                if previous == frame {
-                    port.exchange.reply(reply, now.saturating_add(DEADLINE_US));
-                    return Ok(());
-                }
-                // IDs increase modulo u32, skipping zero. A stale ID or a
-                // conflicting reuse must never commit a second mutation.
-                if frame.id.wrapping_sub(previous.id) >= 1 << 31 || frame.id == previous.id {
-                    return Ok(());
-                }
-            }
-            let (kind, code) = if !port.exchange.idle() {
-                (KIND_REFUSAL, CODE_BUSY)
-            } else if valid_rate(send) && valid_rate(receive) {
-                self.apply_rate_budget(now, receive, send)?;
-                (KIND_ACK, CODE_OK)
-            } else {
-                (KIND_REFUSAL, CODE_OUT_OF_BOUNDS)
-            };
-            let response = WireFrame {
-                kind,
-                code,
-                ..frame
-            }
-            .encode();
-            port.last_reply = Some((frame, response));
-            port.exchange
-                .reply(response, now.saturating_add(DEADLINE_US));
-            return Ok(());
+        if matches!(frame.kind, KIND_REQUEST | KIND_VERIFY) {
+            return self.answer_rate_request(port, now, frame);
         }
 
         let Some(&expected) = port.exchange.expected(now, frame.id) else {
             return Ok(());
         };
+        if (expected.kind == KIND_VERIFY) != (frame.kind == KIND_OUTCOME) {
+            return Ok(());
+        }
         match (frame.kind, frame.code) {
-            _ if (send, receive) != expected => {
+            _ if (send, receive) != (expected.initiator_send_rate, expected.peer_send_rate) => {
                 port.complete_active(Err(RateBudgetError::Malformed));
                 return Err(uncertain_budget());
             }
-            (KIND_ACK, CODE_OK) => {
+            (KIND_ACK | KIND_OUTCOME, CODE_OK) => {
                 if let Err(error) = self.apply_rate_budget(now, send, receive) {
                     port.complete_active(Err(RateBudgetError::Closed));
                     return Err(error);
                 }
-                port.complete_active(Ok(expected));
+                port.complete_active(Ok((send, receive)));
             }
-            (KIND_REFUSAL, CODE_OUT_OF_BOUNDS) => {
+            (KIND_REFUSAL | KIND_OUTCOME, CODE_OUT_OF_BOUNDS) => {
                 port.complete_active(Err(RateBudgetError::PeerRefused))
             }
-            (KIND_REFUSAL, CODE_BUSY) => port.complete_active(Err(RateBudgetError::Busy)),
+            (KIND_REFUSAL | KIND_OUTCOME, CODE_BUSY) => {
+                port.complete_active(Err(RateBudgetError::Busy))
+            }
+            (KIND_OUTCOME, CODE_MISSING) => port.complete_active(Err(RateBudgetError::Timeout)),
             _ => {
                 port.complete_active(Err(RateBudgetError::Malformed));
                 return Err(uncertain_budget());
             }
         }
+        Ok(())
+    }
+
+    fn answer_rate_request(
+        &mut self,
+        port: &mut Port,
+        now: u64,
+        frame: WireFrame,
+    ) -> io::Result<()> {
+        if frame.code != CODE_OK || !port.exchange.can_reply() {
+            return Ok(());
+        }
+        let request = WireFrame {
+            kind: KIND_REQUEST,
+            ..frame
+        };
+        let code = match port.last_reply {
+            Some((previous, code)) if previous == request => code,
+            // IDs increase modulo u32. Ignore stale or conflicting reuse.
+            Some((previous, _))
+                if !(1..=i32::MAX as u32).contains(&frame.id.wrapping_sub(previous.id)) =>
+            {
+                return Ok(());
+            }
+            // Cache a negative result before replying so a delayed original
+            // cannot install a cap after we certified it was never applied.
+            _ if frame.kind == KIND_VERIFY => CODE_MISSING,
+            _ if !port.exchange.idle() => CODE_BUSY,
+            _ if !valid_rate(frame.initiator_send_rate) || !valid_rate(frame.peer_send_rate) => {
+                CODE_OUT_OF_BOUNDS
+            }
+            _ => {
+                self.apply_rate_budget(now, frame.peer_send_rate, frame.initiator_send_rate)?;
+                CODE_OK
+            }
+        };
+        port.last_reply = Some((request, code));
+        let kind = if frame.kind == KIND_VERIFY {
+            KIND_OUTCOME
+        } else if code == CODE_OK {
+            KIND_ACK
+        } else {
+            KIND_REFUSAL
+        };
+        let reply = WireFrame {
+            kind,
+            code,
+            ..frame
+        };
+        port.exchange
+            .reply(reply.encode(), now.saturating_add(DEADLINE_US));
         Ok(())
     }
 

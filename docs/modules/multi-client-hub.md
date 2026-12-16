@@ -1211,12 +1211,28 @@ Excess frames count as receive drops. This barrier covers the pipeline.
 Completion at every physical socket and native device remains unqualified.
 
 [Paired operations](../../crates/l2tunnel-runtime/src/hub/client_operations.rs)
-share one absolute deadline. After primary confirmation a downlink failure or
-disagreement returns `PartialLaneUpdate` and interrupts that downlink.
-Use `HubClientControl::live_tune_primary` for a surviving uplink after downlink
-termination. These lane commits are sequential. A peer-wide atomic barrier
-remains open. See the [migration ledger](../implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
-for the exact Linux checks.
+reserve command space on both lanes before submitting a change. Once
+submitted, a task holds the update lock through confirmation or recovery,
+even if the caller stops waiting. One absolute deadline covers the work.
+
+Rate and live tuning changes still take effect sequentially. If a healthy
+downlink refuses the change, the client requests the previous primary
+settings. If both lanes confirm different grants, the client restores
+each changed lane to its own saved settings. Recovery requires exact
+confirmation. Successful recovery returns an error for the requested
+change and keeps the pair available. An uncertain second result or failed
+restoration returns `PartialLaneUpdate` and interrupts the downlink.
+Use `HubClientControl::live_tune_primary` for a surviving uplink after
+downlink termination.
+
+Record changes instead wait for both local pipelines to drain and
+validate their own authenticated READY for the same next epoch before
+either can send COMMIT. Before release, a refusal or lost vote aborts
+both proposals. Remote reservations expire on their original deadlines.
+After release, an unconfirmed commit interrupts the downlink. Committed
+epochs never roll back. Neither mechanism guarantees simultaneous
+application across independent peers. See the [migration ledger](../implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
+for the Linux checks.
 
 ## Common-to-Hub Parity Checklist
 

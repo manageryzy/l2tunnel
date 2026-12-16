@@ -19,7 +19,83 @@ enum Phase {
     Committing,
 }
 
+// Only the two initiating pipelines share this gate. Each still authenticates
+// and drains its own epoch and verifies its own configuration digest.
+#[derive(Default)]
+enum Decision {
+    #[default]
+    Waiting,
+    Ready(u32),
+    Released,
+    Aborted,
+}
+
+#[derive(Default)]
+pub(in crate::hub) struct PairDecision(std::sync::Mutex<Decision>);
+
+impl PairDecision {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Decision> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(in crate::hub) fn abort_before_commit(&self) -> bool {
+        let mut state = self.lock();
+        if matches!(*state, Decision::Released) {
+            return false;
+        }
+        *state = Decision::Aborted;
+        true
+    }
+}
+
+/// Single-use local vote for one lane of a paired record change.
+pub struct RecordVote {
+    decision: std::sync::Arc<PairDecision>,
+    voted: bool,
+}
+
+impl RecordVote {
+    pub(in crate::hub) fn pair() -> (std::sync::Arc<PairDecision>, Self, Self) {
+        let decision = std::sync::Arc::new(PairDecision::default());
+        let vote = || Self {
+            decision: decision.clone(),
+            voted: false,
+        };
+        (decision.clone(), vote(), vote())
+    }
+
+    fn aborted(&self) -> bool {
+        matches!(*self.decision.lock(), Decision::Aborted)
+    }
+
+    fn ready(&mut self, epoch: u32) -> bool {
+        let mut state = self.decision.lock();
+        match *state {
+            Decision::Waiting => *state = Decision::Ready(epoch),
+            Decision::Ready(other) if !self.voted => {
+                *state = if epoch == other {
+                    Decision::Released
+                } else {
+                    Decision::Aborted
+                };
+            }
+            _ => {}
+        }
+        self.voted = true;
+        matches!(*state, Decision::Released)
+    }
+}
+
+impl Drop for RecordVote {
+    fn drop(&mut self) {
+        self.decision.abort_before_commit();
+    }
+}
+
 struct Pending {
+    vote: Option<RecordVote>,
     id: Identity,
     phase: Phase,
     spec: HubRecordProfileSpec,
@@ -78,7 +154,7 @@ impl HubSessionPipeline {
     // Also called by blocked carrier runners and before processing inbound events.
     pub(crate) fn expire_switch(&mut self, now: u64) {
         if let Some(p) = &self.switch.pending
-            && now >= p.expires
+            && (now >= p.expires || p.vote.as_ref().is_some_and(RecordVote::aborted))
         {
             let (id, phase, sent) = (p.id, p.phase, p.sent);
             self.switch.pending = None;
@@ -146,6 +222,16 @@ impl HubSessionPipeline {
         req_id: u32,
         spec: HubRecordProfileSpec,
     ) -> io::Result<()> {
+        self.begin_voted_switch(now, req_id, spec, None)
+    }
+
+    pub(in crate::hub) fn begin_voted_switch(
+        &mut self,
+        now: u64,
+        req_id: u32,
+        spec: HubRecordProfileSpec,
+        vote: Option<RecordVote>,
+    ) -> io::Result<()> {
         self.expire_switch(now);
         if self.requires_reconnect() {
             return Err(io::Error::new(
@@ -179,7 +265,7 @@ impl HubSessionPipeline {
                 prof.max_datagram_payload,
             ),
         };
-        self.stage_switch(now, id, spec, prof, Phase::Preparing)
+        self.stage_switch(now, id, spec, prof, Phase::Preparing, vote)
     }
 
     fn stage_switch(
@@ -189,6 +275,7 @@ impl HubSessionPipeline {
         spec: HubRecordProfileSpec,
         prof: HubNegotiatedProfile,
         phase: Phase,
+        vote: Option<RecordVote>,
     ) -> io::Result<()> {
         let target = spec.checked_target(prof)?;
         let staged = Box::new(build_epoch_state(
@@ -198,6 +285,7 @@ impl HubSessionPipeline {
             self.is_client,
         )?);
         self.switch.pending = Some(Pending {
+            vote,
             id,
             phase,
             spec,
@@ -219,6 +307,14 @@ impl HubSessionPipeline {
             next_epoch,
             config_digest,
         } = p.id;
+        if p.phase == Phase::Committing
+            && !p.sent
+            && let Some(vote) = &mut p.vote
+            && !vote.ready(next_epoch)
+        {
+            p.retry_at = now.saturating_add(1_000);
+            return None;
+        }
         p.sent = true;
         p.retry_at = now.saturating_add(RETRY_US);
         Some(match p.phase {
@@ -330,7 +426,7 @@ impl HubSessionPipeline {
                             prof.max_datagram_payload,
                         )
                     && self
-                        .stage_switch(now, id, spec, prof, Phase::Responding)
+                        .stage_switch(now, id, spec, prof, Phase::Responding, None)
                         .is_ok()
                 {
                     self.switch.last_prepare = Some(req_id);

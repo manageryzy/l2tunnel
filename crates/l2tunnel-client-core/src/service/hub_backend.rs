@@ -199,6 +199,23 @@ pub struct HubCommands<'a> {
     control: &'a HubClientControl,
 }
 
+fn update_failure(error: &io::Error, invalid: &'static str) -> &'static str {
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<l2tunnel_runtime::hub::PartialLaneUpdate>())
+    {
+        return "partial_lane_update";
+    }
+    match error.kind() {
+        io::ErrorKind::Unsupported => "unsupported",
+        io::ErrorKind::InvalidInput => invalid,
+        io::ErrorKind::TimedOut => "peer_timeout",
+        io::ErrorKind::WouldBlock => "busy",
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => "outcome_unknown",
+        _ => "peer_refused",
+    }
+}
+
 impl<'a> HubCommands<'a> {
     /// Bind commands to one authenticated client generation.
     pub const fn new(control: &'a HubClientControl) -> Self {
@@ -245,12 +262,7 @@ impl<'a> HubCommands<'a> {
                 Duration::from_secs(5),
             )
             .await
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::TimedOut => "peer_timeout",
-                io::ErrorKind::WouldBlock => "busy",
-                io::ErrorKind::Unsupported => "unsupported",
-                _ => "peer_refused",
-            })
+            .map_err(|e| update_failure(&e, "peer_refused"))
     }
 
     /// Accept Local API byte rates and return peer-confirmed directional bit rates.
@@ -274,13 +286,7 @@ impl<'a> HubCommands<'a> {
         self.control
             .set_rate_budget(send_bps, recv_bps, Duration::from_secs(5))
             .await
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::Unsupported => "unsupported",
-                io::ErrorKind::InvalidInput => "invalid_rate",
-                io::ErrorKind::TimedOut => "peer_timeout",
-                io::ErrorKind::WouldBlock => "busy",
-                _ => "peer_refused",
-            })
+            .map_err(|e| update_failure(&e, "invalid_rate"))
     }
 }
 
@@ -785,6 +791,24 @@ mod tuning_tests {
     use l2tunnel_hub::{
         ActiveCarrier, HubClientOffer, HubDataPlaneMode, HubServerTransportPolicy, capabilities,
     };
+
+    #[test]
+    fn partial_update_is_distinct_from_a_clean_refusal() {
+        let refusal = io::Error::from(io::ErrorKind::Unsupported);
+        assert_eq!(update_failure(&refusal, "invalid_rate"), "unsupported");
+        let partial = io::Error::new(
+            refusal.kind(),
+            l2tunnel_runtime::hub::PartialLaneUpdate { downlink: refusal },
+        );
+        assert_eq!(
+            update_failure(&partial, "invalid_rate"),
+            "partial_lane_update"
+        );
+        assert_eq!(
+            update_failure(&io::ErrorKind::ConnectionAborted.into(), "invalid_rate"),
+            "outcome_unknown"
+        );
+    }
 
     #[test]
     fn live_tune_catalog_reflects_negotiated_record_support() -> io::Result<()> {

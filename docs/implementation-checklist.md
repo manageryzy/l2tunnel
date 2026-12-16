@@ -38,6 +38,11 @@ in order. The [dated evidence log](common-hub-migration-evidence.md)
 preserves the observations, commands and results for each change.
 The parent gates remain open.
 
+[Live update recovery](common-hub-migration-evidence.md#live-update-recovery-2026-12-16)
+covers Common confirmation checks, paired Hub restoration and the
+record commit barrier under FIX-07, FIX-12 and LT-06. Unconfirmed
+post-commit outcomes still require recovery.
+
 The [architecture cleanup](common-hub-migration-evidence.md#architecture-cleanup-2026-12-16)
 covers Common budget agreement, paired Hub cancellation, native attachment
 ownership, the shared client controls and ARQ and Packed encoding boundaries.

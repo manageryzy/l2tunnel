@@ -442,3 +442,39 @@ fn swift_epoch_rejects_old_data_and_feedback_before_dispatch() -> io::Result<()>
     assert_eq!(packets, vec![vec![9; 1000]]);
     Ok(())
 }
+
+#[test]
+fn paired_prepare_cannot_commit_early_or_survive_a_withdrawn_vote() -> io::Result<()> {
+    let (mut a, mut peer, spec) = pair()?;
+    let (decision, first, second) = RecordVote::pair();
+    a.begin_voted_switch(0, 1, spec, Some(first))?;
+    input(&mut peer, 0, &control(&mut a, 0)?);
+    input(&mut a, 0, &control(&mut peer, 0)?);
+    for now in [1, 1001, RETRY_US] {
+        assert!(a.poll_outbound(now).is_none());
+    }
+    drop(second);
+    a.expire_switch(RETRY_US + 1);
+    assert!(decision.abort_before_commit());
+    assert!(!a.switching());
+    assert!(!a.requires_reconnect());
+    assert_eq!(a.record_epoch(), 1);
+    assert_eq!(a.take_switch_timeout(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn paired_votes_require_matching_epochs_and_distinct_drained_lanes() {
+    let (decision, mut a, mut b) = RecordVote::pair();
+    assert!(!a.ready(2));
+    assert!(!a.ready(2));
+    assert!(!b.ready(3));
+    assert!(decision.abort_before_commit());
+    assert!(!a.ready(2));
+    let (decision, mut a, mut b) = RecordVote::pair();
+    assert!(!a.ready(2));
+    assert!(b.ready(2));
+    drop(b);
+    assert!(a.ready(2));
+    assert!(!decision.abort_before_commit());
+}

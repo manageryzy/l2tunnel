@@ -1671,9 +1671,11 @@ impl Model {
                             return next;
                         } else {
                             let reason = match reply.code.as_str() {
-                                "peer_timeout" => {
-                                    "peer did not confirm (restart the server on the latest build)"
-                                        .into()
+                                "partial_lane_update" => {
+                                    "The Hub downlink stopped because the lanes could not confirm matching budgets. Reconnect the pair.".into()
+                                }
+                                "outcome_unknown" | "peer_timeout" => {
+                                    "The budget was not confirmed. Refresh the connection and check the effective rates before retrying.".into()
                                 }
                                 "invalid_rate" => {
                                     "rate must be between 1 Mb/s and 10 Gb/s".into()

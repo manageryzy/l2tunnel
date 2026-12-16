@@ -51,14 +51,15 @@ impl<B: AsRef<[u8]>, T, const LIMIT: usize> Exchange<B, T, LIMIT> {
         self.active = None;
     }
 
-    pub(super) fn submitted(&self) -> bool {
-        self.active.as_ref().is_some_and(|active| active.submitted)
+    pub(super) fn expired_request(&self, now: u64) -> Option<(&T, u64, bool)> {
+        self.active
+            .as_ref()
+            .filter(|a| now >= a.deadline)
+            .map(|a| (&a.expected, a.deadline, a.submitted))
     }
 
     pub(super) fn expired(&self, now: u64) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| now >= active.deadline)
+        self.expired_request(now).is_some()
     }
 
     pub(super) fn expected(&self, now: u64, id: u32) -> Option<&T> {
@@ -88,6 +89,17 @@ impl<B: AsRef<[u8]>, T, const LIMIT: usize> Exchange<B, T, LIMIT> {
     }
 
     pub(super) fn drive(&mut self, driver: &mut Driver, now: u64) -> io::Result<()> {
+        self.drive_with_custody(driver, now, |_, deadline| deadline)
+    }
+
+    // A protocol with a verification phase can reserve reliable stream
+    // custody through its final deadline at the time of first submission.
+    pub(super) fn drive_with_custody(
+        &mut self,
+        driver: &mut Driver,
+        now: u64,
+        custody: impl Fn(&B, u64) -> u64,
+    ) -> io::Result<()> {
         let mut submit = |body: &B, deadline: u64| -> io::Result<bool> {
             Ok(driver
                 .submit(
@@ -97,7 +109,7 @@ impl<B: AsRef<[u8]>, T, const LIMIT: usize> Exchange<B, T, LIMIT> {
                         tag: self.tag,
                         bytes: body.as_ref(),
                     },
-                    deadline.min(driver.lease),
+                    custody(body, deadline).min(driver.lease),
                     true,
                 )?
                 .is_some())

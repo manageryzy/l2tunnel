@@ -19,18 +19,29 @@ recomputes the same bounds without carrying over an old peak.
 
 Each side refuses a crossed request as busy. An exact retry replays the
 last reply. A stale ID or conflicting reuse cannot reinstall an old cap.
-A request that times out locally before submission leaves the connection
-open. After submission a missing or inconsistent confirmation ends the
-session because the other peer may already have changed its limits.
-A fresh connection is required to restore agreement.
+A timeout before submission leaves the session open. Once submitted,
+the initiator accepts an ordinary ACK or refusal for two seconds. It
+then has up to two more seconds to verify the result on the same
+authenticated control stream. The hard deadline is four seconds from
+starting the request, even if the service loop runs late.
 
-For paired Hub clients, cancellation or a lost reply can leave the primary
-changed as soon as its command enters the queue. The client stops the
-downlink on an uncertain outcome or a failed second update. This includes
-a record commit without confirmation and an accepted acknowledgement
-whose values fail validation. An explicit primary refusal on a healthy
-session leaves both lanes available. There is no cross-lane
-rollback. A fixed VXLAN attachment omits the live device MTU capability.
+Verification uses the same 24-byte RateBudgetV1 frame. VERIFY (kind 4)
+and OUTCOME (kind 5) echo the request ID and both directional rates.
+Only an outcome matching a submitted check can resolve this phase.
+The responder replays the cached result without applying the rates
+again. For a previously unseen newer ID it records a missing result
+(code 3) before answering. A delayed original can no longer install
+those rates. Confirmed absence reports a timeout and keeps the session.
+An inconsistent reply or a still unknown result at the hard deadline
+requires reconnecting. Older peers can answer the original request but
+ignore verification.
+
+[Paired Hub updates](multi-client-hub.md#hub-v2-transition-limits)
+reserve downlink capacity before changing the primary lane. A rejected
+second update can restore the previous settings within the operation
+deadline. If the service reports `partial_lane_update`, check the
+effective primary settings and reconnect to restore the pair. A fixed
+VXLAN attachment omits the live device MTU capability.
 
 ## Client controls
 

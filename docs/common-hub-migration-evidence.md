@@ -8589,3 +8589,112 @@ runs establish neither a consistent regression nor a throughput gain.
 including both timeouts. The private namespace checks and before/after
 host lists were empty. No public link or native Windows device was
 tested. The full release-only lossy matrix was outside this checkpoint.
+
+### Live update recovery, 2026-12-16
+
+FIX-07 and FIX-12 follow-up to [architecture cleanup](#architecture-cleanup-2026-12-16).
+The original LT-06 real-device evidence remains separate. Local logs and
+comparison binaries are under `work/live-update-recovery-20261216/`.
+The control binaries were saved from the preceding local build at
+`82630914`. Both builds include the pre-existing RawPacket work in the
+working tree. See `original.sha256`, `release.sha256` and `before.patch`.
+
+- [Common](modules/live-tuning.md#live-budget-agreement) retains the
+  original two-second ACK deadline. A second phase verifies the outcome
+  without reissuing the mutation. The loopback test withheld reply service
+  until the original ACK expired, then confirmed the rates on the same
+  authenticated session. Direct dispatch tests exercise late ACKs, a
+  never-applied request arriving after verification, cached refusal,
+  mismatched rates, identity checks and the hard deadline.
+  Unresolved agreement still ends the session.
+- [Paired Hub](modules/multi-client-hub.md#hub-v2-transition-limits)
+  reserves queue space and keeps a bounded update owner alive after
+  caller cancellation. The UDP and TCP/TLS loopback test injected a
+  downlink command refusal, checked the restored primary rates through
+  remote meters and completed a directional rate change and a Direct
+  epoch switch on the same pair. A second test used two UDP lanes,
+  observed the primary FEC and device MTU change before an injected
+  refusal, and checked restoration of both profiles and retention of
+  independent rates. Controlled channel tests cover queue
+  saturation, disagreement and an inexact restoration. The service
+  distinguishes interrupted pairs from clean refusals.
+- The record pipelines each verify their own authenticated READY and
+  drain before voting. Two votes must agree on the next epoch. Tests
+  cover early COMMIT suppression, withdrawal and mismatched epochs.
+  A lost confirmation after release can still require fresh authentication.
+  This is a local commit barrier. Rollback of committed epochs and
+  simultaneous application across remote peers remain outside its scope.
+  The runtime command enum gains `PairedRecordSwitch` for the internal
+  runners. External exhaustive Rust matches must cover that variant.
+
+Local verification used Linux with the Rust test profile optimized at
+level 1, with debug assertions and overflow checks. Commands included
+`cargo test --locked --all-features -p l2tunnel-runtime --lib -- paired_ control_replies record_switch::tests`
+(31 passed in `focus5.log`). Running the four cancellation and loopback
+recovery tests 20 times gave 80 passes (`repeat5.log`). Both
+`cargo check --locked --all-features --target x86_64-pc-windows-gnu -p l2tunnel-windows`
+and `cargo check --locked --target aarch64-linux-android -p l2tunnel-android`
+passed (`cross4.log`). These were cross-compiles only.
+
+The final `python3 tools/check.py` run passed (`verify5.log`). The Rust
+suites recorded 3,367 passes and six ignored tests. Python tooling
+recorded 803 tests including five skips. The simulator recorded 1,895
+passes and two passing subtests. The UDP echo self-test still emitted
+two unclosed-socket warnings.
+
+Rebuilt `l2tunneld` and `l2tunnelctl` with `cargo build --release --locked --offline`
+using 16 codegen units and LTO disabled. The isolated speed comparison used
+`python3 tools/benchmark_protocol_matrix.py --output ...` and
+`sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output ...`.
+Both builds passed all 13 Common and 16 Hub cases in each of two CPU
+placements. Taking the geometric mean of each case's updated/control
+ratios across placements and then the median across cases gave the
+following short-run changes (`matrix-summary.txt`).
+
+| Metric | Median change |
+| --- | ---: |
+| Common in-tunnel download | −8.21% |
+| Common TUN TCP | −2.75% |
+| Hub download | −3.62% |
+| Hub upload | −5.94% |
+
+The same-core follow-ups alternated build order and used matching
+loss seeds where applicable. Common used three seconds for the in-tunnel
+download. TUN TCP and both Hub directions used five seconds. The table
+gives the median percentage change per completed pair. Each case also
+had control/control runs. For example, the two initial placements put
+Common media-like ARQ downloads 36% lower, but six of the 12 paired
+runs improved. The identical-build median was +24.30% in that case.
+
+| Case | Updated/control pairs | Download | Common TUN TCP or Hub upload |
+| --- | ---: | ---: | ---: |
+| Common media-like ARQ | 12 | −0.38% | −1.02% |
+| Common TLS-like ARQ | 12 | +7.86% | −8.73% |
+| Hub L2 QUIC v2, 10% loss | 12 | +17.80% | +1.66% |
+| Hub L3 QUIC-like, 70 ms, 10% loss | 12 | +8.81% | +8.97% |
+| Hub L3 TCP v2, clean | 12 | −2.24% | −6.99% |
+| Hub L3 legacy QUIC, clean | 9 | +8.61% | +22.74% |
+| Hub L2 legacy QUIC, 10% loss | 6 | +120.83% | +11.12% |
+| Hub L3 legacy QUIC, 70 ms, 10% loss | 6 | −0.24% | +17.59% |
+
+`supplement.txt` accounts for 238 supplemental attempts, including
+12 incomplete attempts (seven control, five updated). Two Common control
+runs lacked a download report. Six legacy Hub runs hit TCP sender
+timeouts and four hit ping timeouts. The table excludes incomplete
+pairs. The 29 control/control pairs showed considerable variation,
+including a 99% download drop in one impaired case. The lower initial
+medians deserve monitoring. No drop above 10% in both initial placements
+repeated at that magnitude in the corresponding matched median. These
+short tests cannot establish a gain or rule out smaller regressions.
+
+Ran `sudo python3 tools/opengfw_lab.py --run-matrix ...` in isolated
+networks. Two attempts concurrent with speed tests hit two and four
+ping timeouts respectively, in different cells (`work/rcv160` through
+`work/rcv168` and `work/rvl160` through `work/rvl165`). The complete
+standalone run with the same binaries (`work/rvs160` through
+`work/rvs168`) matched all 288 preceding local verdicts with 229
+survivals, 59 expected blocks, zero failures, 36 observation passes
+and 120 complete Hub telemetry snapshots. See `final/gfw-report.txt`
+and `audit.log`. The private namespace checks and host before/after
+lists were empty. No public link, native Windows or Android device,
+or release-only 304-case lossy qualification was exercised.
