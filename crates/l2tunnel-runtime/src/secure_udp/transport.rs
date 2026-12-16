@@ -389,7 +389,6 @@ struct Bucket {
     // Current refill rate in bytes/s. The configured budget stays in the
     // active policy or authenticated override and is never renegotiated here.
     rate: u64,
-    pacing: Option<l2tunnel_swift::pacing::Controller>,
     burst: usize,
     tokens: u128,
     last: u64,
@@ -401,8 +400,6 @@ impl Bucket {
         Self {
             rate,
             burst,
-            pacing: crate::swift_pacing_enabled()
-                .then(|| l2tunnel_swift::pacing::Controller::new(0, rate.saturating_mul(8))),
             tokens: burst as u128 * SCALE,
             last: 0,
             generated: 0,

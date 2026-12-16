@@ -150,14 +150,15 @@ impl super::Driver {
         receive_rate: u64,
     ) -> io::Result<()> {
         self.bucket.refill(now)?;
-        self.bucket.rate = if let Some(policy) = &mut self.bucket.pacing {
-            policy.set_ceiling(now, send_rate.saturating_mul(8));
-            (policy.observation().effective_bps / 8)
-                .max(1)
-                .min(send_rate)
-        } else {
-            send_rate
-        };
+        self.bucket.rate =
+            if let Some(policy) = self.common.as_deref_mut().and_then(|r| r.pacing.as_mut()) {
+                policy.set_ceiling(now, send_rate.saturating_mul(8));
+                (policy.observation().effective_bps / 8)
+                    .max(1)
+                    .min(send_rate)
+            } else {
+                send_rate
+            };
         // Scale burst to 10 ms of wire budget (bounded to [64 KiB, 4 MiB]) so
         // 1-2 ms event-loop wakeups never discard wire tokens at 200-1000 Mb/s.
         let scaled_burst = usize::try_from(send_rate / 100)
@@ -190,46 +191,39 @@ impl super::Driver {
         Ok(())
     }
 
-    pub(super) fn service_swift_pacing(&mut self, now: u64) -> io::Result<()> {
-        if !self.bucket.pacing.as_ref().is_some_and(|p| p.due(now)) {
-            return Ok(());
+    pub(super) fn service_rate_budget(&mut self, now: u64) -> io::Result<()> {
+        if let Some(mut port) = self.rate_budget.take() {
+            let result = self.drive_rate_budget(&mut port, now);
+            self.rate_budget = Some(port);
+            result?;
         }
-        let sample = self
-            .transaction
-            .engine(self.transaction.epoch())?
-            .swift_path_sample();
-        let Some(policy) = &mut self.bucket.pacing else {
-            return Ok(());
-        };
-        let Some(bps) = policy.update(now, sample.unwrap_or_default()) else {
-            return Ok(());
-        };
-        // Account the old interval exactly once. Keep already reserved packets
-        // and all wake deadlines on the same byte bucket as ordinary traffic.
-        self.bucket.refill(now)?;
-        self.bucket.rate = (bps / 8).max(1);
-        if let Some(runtime) = self.common.as_deref_mut() {
-            if let Some(serializer) = &mut runtime.serializer {
-                serializer.observe(now, self.bucket.rate)?;
+        // A fixed-rate session never enters the sampler or walks the engine.
+        if let Some(runtime) = self.common.as_deref_mut()
+            && let Some(policy) = &mut runtime.pacing
+            && policy.due(now)
+        {
+            let sample = self
+                .transaction
+                .engine(self.transaction.epoch())?
+                .swift_path_sample();
+            if let Some(bps) = policy.update(now, sample.unwrap_or_default()) {
+                // Settle the previous interval before installing the new rate.
+                // Keep pending packets and wake calculations on the same bucket.
+                self.bucket.refill(now)?;
+                self.bucket.rate = (bps / 8).max(1);
+                if let Some(serializer) = &mut runtime.serializer {
+                    serializer.observe(now, self.bucket.rate)?;
+                }
+                runtime.observation_dirty = true;
             }
-            runtime.observation_dirty = true;
         }
         Ok(())
-    }
-
-    pub(super) fn service_rate_budget(&mut self, now: u64) -> io::Result<()> {
-        let Some(mut port) = self.rate_budget.take() else {
-            return Ok(());
-        };
-        let result = self.drive_rate_budget(&mut port, now);
-        self.rate_budget = Some(port);
-        result
     }
 
     fn drive_rate_budget(&mut self, port: &mut Port, now: u64) -> io::Result<()> {
         port.expire(now);
         if port.exchange.idle()
-            && let Some(shared) = port.shared.clone()
+            && let Some(shared) = &port.shared
             && let Some((id, (send_rate, receive_rate))) = shared.take_queued()
         {
             let frame = WireFrame {

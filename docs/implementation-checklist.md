@@ -46,7 +46,9 @@ regression in the experimental faster reduction.
 SW-01 and FIX-07 also cover [local Swift wire pacing](modules/swift.md#adaptive-wire-pacing).
 Common and Hub now share a delay-based sender controller for finite budgets.
 It remains opt-in. The private capacity-step tests measured lower queue
-occupancy with slower whole-transfer goodput. SW-13 stays open.
+occupancy with slower whole-transfer goodput. [Guarded recovery](modules/swift.md#adaptive-wire-pacing)
+now uses larger increases after sustained clear feedback and can reverse
+them if delay returns. SW-13 stays open.
 
 | Phase | Implemented or tested | Remaining work |
 | --- | --- | --- |

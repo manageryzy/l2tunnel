@@ -193,15 +193,28 @@ history. A live budget reduction takes effect immediately.
   break consecutive evidence and hold the current rate.
 - Compare smoothed RTT with the recent minimum. Refresh the baseline after
   30 seconds. A delay increase of at least 15 ms or one third of the
-  baseline, whichever is larger, must persist for two samples.
+  baseline, whichever is larger, normally needs to persist for two samples.
 - Reduce by 1/8, or by 1/4 if excess delay reaches twice that threshold
   or retries reach 5% of new sources. Retries alone never trigger a cut.
   The reduction stops at the larger of 1 Mbps and 1/16 of the ceiling,
   always respecting lower caps.
-- After two samples at or below half the delay threshold, add 1/16 of the
-  ceiling up to the cap. A queue can grow again as the sender tests for
-  spare capacity. Delay is a signal, not proof of congestion. A change of
-  route, a congested reverse path or delayed feedback may also raise RTT.
+- After two samples at or below half the delay threshold, normally add
+  1/16 of the ceiling. Keep the first three steps small. A larger step
+  requires continuous low delay, at least 32 new sources per sample, zero
+  retries and RTT no higher than 250 ms. After eight qualifying samples
+  the step grows to 1/8 of the ceiling and after ten it grows to 1/4.
+  Each increase is capped at the current budget. A lapse in evidence
+  cancels acceleration.
+- For two seconds after the last larger step, the first fresh high-delay
+  sample rolls the rate back to its value before the accelerated steps.
+  This protects against a second burst. It counts as backoff in the
+  meters. A budget change or epoch replacement cancels the rollback.
+  Ordinary decreases still require two high-delay samples.
+
+RTT can also increase after a route change, congestion on the reverse path
+or delayed feedback. A brief delay spike during the rollback window can
+undo a larger increase. The [controller tests](../../crates/l2tunnel-swift/src/pacing.rs)
+exercise recovery, expired or sparse evidence, recurrence and live limits.
 
 Read `l2tunnelctl meters read swift.sender` locally. The Hub server also
 exposes these observations under `active_sessions[].swift_fec.pacing` in
@@ -215,7 +228,8 @@ its local status JSON. The Common channel gauges repeat the same path rate.
 | `pacing_excess_us` | Last eligible RTT above that baseline, zero while waiting |
 | `pacing_decision` | 0 waiting, 1 hold, 2 backoff, 3 recovery |
 
-**Private Linux tests, December 16, 2026.** Four rounds used real TUN
+**Initial Linux tests, December 16, 2026, before accelerated recovery.**
+Four rounds used real TUN
 transfers, a 60 Mbps budget, 40 ms injected base RTT and a seven-second
 24 Mbps forward bottleneck during a 23-second download. Each round also
 tested 15% independent forward loss without the bottleneck. All eight
@@ -233,6 +247,49 @@ Goodput covers each whole transfer, including the recovery period.
 Lower queues cost throughput in this workload. Pacing remains opt-in.
 These measurements do not qualify any Internet route or establish the
 cause of loss on a real network.
+
+**Guarded recovery, December 16, 2026.** Four more rounds compared the
+previous controller with the revised one on the same 40 ms setup. Recovery
+is the time from removing the bottleneck to first observing the 60 Mbps
+pacing target. Goodput includes the entire 23-second download. Values are
+medians from the [local runs](../../work/pacing-recovery-20261216/guarded/transitions.txt).
+
+| Mode | Recovery, previous → revised | Goodput, previous → revised | Fixed-rate goodput |
+| --- | ---: | ---: | ---: |
+| Common | 5.48 → 3.09 s | 33.22 → 33.47 Mbps | 36.98 Mbps |
+| Hub | 5.47 → 3.24 s | 26.88 → 25.69 Mbps | 25.98 Mbps |
+
+In four additional rounds the same bottleneck returned after three
+seconds of relief. Median Hub drops during that second bottleneck were
+1,307 with the previous controller and 940 with guarded recovery. Common
+had zero drops with either controller.
+
+An [eight-pair Hub follow-up](../../work/pacing-recovery-20261216/guarded/hub-repeats/paired.txt)
+on the single bottleneck gave a different goodput result. Across all 12
+Hub pairs, the target recovered faster in 12 and goodput improved in nine
+(median paired change +2.7%). At 70 ms with the returning bottleneck,
+[the six pairs per mode](../../work/pacing-recovery-20261216/guarded/combined.txt)
+showed faster median recovery in both modes, but median Common drops during
+the second bottleneck rose from 0 to 89 and Hub goodput changed by −0.9%
+on a paired basis. Neither mode cut its target under 15% independent
+forward loss alone at either RTT. Keep pacing opt-in.
+
+With pacing disabled, the Common session skips the sampler and the packet
+bucket only holds the effective refill rate and accounting state. The
+earlier 5.6% OpenVPN-like ARQ download slowdown did not repeat in
+[12 fresh pairs of the original builds](../../work/pacing-recovery-20261216/replicate.txt).
+The revised build measured +0.9% against the previous controller across
+[12 pairs](../../work/pacing-recovery-20261216/guarded/versus-control.txt).
+Identical binaries varied by −19% to +11% in that batch. These results
+cannot resolve small changes in throughput.
+
+Two other Common cases slowed in both placements of the disabled speed
+matrix. In matched-CPU repeats, [4096 over 1400](../../work/pacing-recovery-20261216/guarded/jumbo.txt)
+measured −4.4% across 12 download pairs. [TLS-like ARQ](../../work/pacing-recovery-20261216/guarded/tls_summary.txt)
+measured −9.3% across the two complete batches (16 of 24 pairs slower).
+Including six intact pairs from a batch interrupted by missing reports
+on both builds gives −7.1%. This remains an unresolved performance risk.
+The measurements do not isolate its cause.
 
 ## Why this design
 

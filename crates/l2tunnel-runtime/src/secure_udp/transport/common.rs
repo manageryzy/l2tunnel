@@ -680,6 +680,9 @@ pub(super) struct Runtime {
     pub(super) path: SameFlowRecovery,
     /// Peer-confirmed live wire speed budget override `(send_rate, receive_rate)` in B/s.
     pub(super) rate_override: Option<(u64, u64)>,
+    /// Directional policy belongs to the session. The per-packet bucket only
+    /// needs the resulting refill rate, including when pacing is disabled.
+    pub(super) pacing: Option<l2tunnel_swift::pacing::Controller>,
     /// Allocation-free per-channel and per-flow MUX counter bank (`MCSR-07`).
     pub(super) mux_counters: MuxCounters,
 }
@@ -1353,6 +1356,9 @@ impl Driver {
                 fragment_feedback_drops: 0,
                 path: SameFlowRecovery::default(),
                 rate_override: None,
+                pacing: crate::swift_pacing_enabled().then(|| {
+                    l2tunnel_swift::pacing::Controller::new(0, send_rate.saturating_mul(8))
+                }),
                 mux_counters: MuxCounters::default(),
             })?;
             // Complete ownership here. The carrier moves this same Driver into its
@@ -1573,7 +1579,7 @@ impl Driver {
             flow_metrics: runtime.mux_counters.snapshot_flows(now),
             recovery_metrics: state.engine(state.epoch())?.recovery_metrics(),
         };
-        if let Some(policy) = &self.bucket.pacing
+        if let Some(policy) = &runtime.pacing
             && let engine::RecoveryMetrics::Swift { channels } = &mut snapshot.recovery_metrics
         {
             let mut view = policy.observation();

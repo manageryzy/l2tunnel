@@ -592,7 +592,7 @@ impl Driver {
                     self.bucket.rate = runtime
                         .rate_override
                         .map_or(local.send().common().bytes_per_second(), |(s, _)| s);
-                    if let Some(pacing) = &mut self.bucket.pacing {
+                    if let Some(pacing) = &mut runtime.pacing {
                         *pacing = l2tunnel_swift::pacing::Controller::new(
                             now,
                             self.bucket.rate.saturating_mul(8),
