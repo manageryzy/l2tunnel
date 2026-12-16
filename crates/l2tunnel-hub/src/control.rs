@@ -4,7 +4,9 @@
 use crate::{HubCompression, HubDataPlaneMode, HubError, HubMuxMapping};
 
 mod metrics;
+mod paired;
 pub use metrics::HubPeerMetrics;
+pub use paired::{PairChange, PairFrame, PairPhase};
 
 /// Authenticated in-band Hub control message (`HubControlMsg`).
 pub const TAG_CONTROL: u8 = 0x06;
@@ -18,6 +20,8 @@ const MAX_TEST_PAYLOAD: usize = 1200;
 /// Authenticated in-band Hub control messages multiplexed alongside tunnel data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HubControlMsg {
+    /// Paired transaction on a negotiated, authenticated directional lane.
+    Paired(PairFrame),
     /// Keepalive & RTT measurement probe.
     KeepalivePing {
         /// Monotonic probe sequence.
@@ -232,7 +236,8 @@ impl HubControlMsg {
                 TEST_BODY_HEADER + payload.len().min(MAX_TEST_PAYLOAD)
             }
             Self::MetersResponse { .. } => 4 + metrics::METRICS_V2_BYTES,
-            _ => 49, // Largest fixed body is RecordSwitchPrepare.
+            Self::Paired(_) => 59,
+            _ => 49,
         };
         let mut out =
             Vec::with_capacity(usize::from(tagged) + HUB_CTRL_MAGIC.len() + 1 + body_capacity);
@@ -398,6 +403,10 @@ impl HubControlMsg {
                 out.push(u8::from(*applied));
                 out.extend_from_slice(config_digest);
             }
+            Self::Paired(frame) => {
+                out.push(17);
+                frame.encode(&mut out);
+            }
             Self::RateBudgetRequest {
                 req_id,
                 send_rate_bps,
@@ -524,6 +533,7 @@ impl HubControlMsg {
                 applied: body[8] == 1,
                 config_digest: body[9..41].try_into().ok()?,
             }),
+            17 => PairFrame::decode(body).map(Self::Paired),
             15 if body.len() == 20 => Some(Self::RateBudgetRequest {
                 req_id: u32::from_be_bytes(body[0..4].try_into().ok()?),
                 send_rate_bps: u64::from_be_bytes(body[4..12].try_into().ok()?),

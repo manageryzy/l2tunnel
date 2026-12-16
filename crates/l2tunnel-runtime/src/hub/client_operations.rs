@@ -1,5 +1,6 @@
 //! One deadline covers queueing, peer confirmation and any companion lane.
 use super::*;
+use l2tunnel_hub::control::PairChange as Change;
 use tokio::time::{Instant as Deadline, timeout_at};
 
 fn deadline(timeout: Duration) -> io::Result<Deadline> {
@@ -77,29 +78,6 @@ impl HubClientControl {
     }
 }
 
-/// The primary lane confirmed a mutation, but the downlink failed or disagreed.
-/// The downlink is stopped. The primary stays available for control and diagnosis.
-#[derive(Debug)]
-pub struct PartialLaneUpdate {
-    /// Reason the downlink could not confirm the same effective settings.
-    pub downlink: io::Error,
-}
-
-impl std::fmt::Display for PartialLaneUpdate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "primary lane applied the change, downlink interrupted ({})",
-            self.downlink
-        )
-    }
-}
-impl std::error::Error for PartialLaneUpdate {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.downlink)
-    }
-}
-
 impl HubClientLaneMeta {
     fn stopped(&self) -> bool {
         self.telemetry.termination().is_some()
@@ -108,75 +86,8 @@ impl HubClientLaneMeta {
     }
 }
 
-// Rate and LiveTune RPCs can compensate a confirmed update using the same
-// authenticated command and exact values. Record epochs must never go backwards.
-trait Reversible: Copy + Send + Sync + 'static {
-    fn snapshot(profile: HubNegotiatedProfile) -> Self;
-    fn command(self, reply: oneshot::Sender<io::Result<Self>>) -> HubClientCommand;
-    fn agrees(self, other: Self) -> bool;
-}
-
-impl Reversible for (u64, u64) {
-    fn snapshot(p: HubNegotiatedProfile) -> Self {
-        (p.rate_budget_bps, p.receive_rate_budget_bps)
-    }
-    fn command(self, reply: oneshot::Sender<io::Result<Self>>) -> HubClientCommand {
-        HubClientCommand::SetRateBudget {
-            send_rate_bps: self.0,
-            receive_rate_bps: self.1,
-            reply,
-        }
-    }
-    fn agrees(self, other: Self) -> bool {
-        self == other
-    }
-}
-
-impl Reversible for HubNegotiatedProfile {
-    fn snapshot(p: HubNegotiatedProfile) -> Self {
-        p
-    }
-    fn command(self, reply: oneshot::Sender<io::Result<Self>>) -> HubClientCommand {
-        HubClientCommand::LiveTune {
-            fec_num: self.fec_numerator,
-            fec_den: self.fec_denominator,
-            compression: self.compression,
-            device_mtu: self.device_mtu,
-            path_mtu: self.path_mtu,
-            rate_budget_bps: self.rate_budget_bps,
-            reply,
-        }
-    }
-    fn agrees(self, other: Self) -> bool {
-        self.fec_numerator == other.fec_numerator
-            && self.fec_denominator == other.fec_denominator
-            && self.compression == other.compression
-            && self.device_mtu == other.device_mtu
-            && self.path_mtu == other.path_mtu
-            && self.rate_budget_bps == other.rate_budget_bps
-            && self.receive_rate_budget_bps == other.receive_rate_budget_bps
-    }
-}
-
-async fn restore<T: Reversible>(
-    lane: &HubClientLaneMeta,
-    old: T,
-    applied: T,
-    until: Deadline,
-) -> bool {
-    !lane.stopped()
-        && (old.agrees(applied)
-            || request(&lane.cmd_tx, until, |reply| old.command(reply))
-                .await
-                .is_ok_and(|confirmed| old.agrees(confirmed)))
-}
-
-fn partial(downlink: io::Error) -> io::Error {
-    io::Error::new(downlink.kind(), PartialLaneUpdate { downlink })
-}
-
 impl HubClientControl {
-    fn lock_update(&self) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
+    fn lock_update(&self) -> io::Result<tokio::sync::OwnedMutexGuard<u32>> {
         self.primary
             .update_lock
             .clone()
@@ -184,77 +95,72 @@ impl HubClientControl {
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Hub update in progress"))
     }
 
-    async fn update<T: Reversible>(&self, timeout: Duration, change: T) -> io::Result<T> {
+    async fn paired(
+        &self,
+        sec: &HubClientLaneMeta,
+        change: Change,
+        timeout: Duration,
+    ) -> io::Result<(u32, HubNegotiatedProfile)> {
         let until = deadline(timeout)?;
-        let lock = self.lock_update()?;
-        let Some(sec) = &self.secondary else {
-            return request(&self.primary.cmd_tx, until, |reply| change.command(reply)).await;
-        };
-        // Reserve space before either peer can mutate. Only the bounded owner
-        // retains the lock and replies after admission, even if its waiter exits.
-        let permit = reserve(sec, until).await?;
+        let mut lock = self.lock_update()?;
         let Some((up, Some(down))) = self.live_tuning_lanes() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "paired profiles unavailable",
-            ));
+            return Err(io::ErrorKind::NotConnected.into());
         };
-        let old = (T::snapshot(up), T::snapshot(down));
-        let rx = enqueue(&self.primary.cmd_tx, until, |reply| change.command(reply)).await?;
-        let guard = client::PendingLane::new(sec);
-        let (a, b) = (self.primary.clone(), sec.clone());
+        if [up, down]
+            .iter()
+            .any(|p| p.capabilities & l2tunnel_hub::capabilities::ATOMIC_PAIR == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "paired updates require atomic support on both lanes",
+            ));
+        }
+        let (a, b) = tokio::try_join!(reserve(&self.primary, until), reserve(sec, until))?;
+        if Deadline::now() >= until {
+            return Err(expired());
+        }
+        *lock = lock.wrapping_add(1).max(1);
+        let id = *lock;
+        let decision = Arc::new(session_pipeline::Decision::default());
+        let publication = self.primary.pair_view.hold((up, down));
+        let guards = (
+            client::PendingLane::new(&self.primary),
+            client::PendingLane::new(sec),
+        );
+        let send = |permit: mpsc::OwnedPermit<HubClientCommand>, lane: &HubClientLaneMeta| {
+            let (reply, rx) = oneshot::channel();
+            permit.send(HubClientCommand::Paired(
+                session_pipeline::PairCommand::new(
+                    id,
+                    change,
+                    decision.clone(),
+                    lane.telemetry.clone(),
+                    reply,
+                ),
+            ));
+            async move { response(rx, until).await? }
+        };
+        let first = send(a, &self.primary);
+        let second = send(b, sec);
+        // The caller may leave at any await point. Once admitted, one owner
+        // retains both replies, the snapshot and the absolute deadline.
         tokio::spawn(async move {
-            let (_lock, guard) = (lock, guard);
-            let primary = match response(rx, until).await? {
-                Ok(value) => value,
-                Err(error) => {
-                    if error.kind() != io::ErrorKind::ConnectionAborted {
-                        guard.commit();
-                    }
-                    return Err(error);
+            let _lock = lock;
+            let _publication = publication;
+            let result = tokio::try_join!(first, second);
+            let answer = match result {
+                Ok((a, b)) if a.0 == b.0 => Ok(a),
+                Err(e) if decision.abort_before_commit() => Err(e),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "paired commit unconfirmed, reconnect both lanes",
+                    ));
                 }
             };
-            if b.stopped() {
-                return Err(partial(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "downlink stopped",
-                )));
-            }
-            if Deadline::now() >= until {
-                return Err(partial(expired()));
-            }
-            let (reply, rx) = oneshot::channel();
-            permit.send(change.command(reply));
-            match response(rx, until).await.map_err(partial)? {
-                Ok(second) if primary.agrees(second) => {
-                    guard.commit();
-                    Ok(primary)
-                }
-                Ok(second) => {
-                    let error =
-                        io::Error::new(io::ErrorKind::InvalidData, "lane settings disagree");
-                    let (up, down) = tokio::join!(
-                        restore(&a, old.0, primary, until),
-                        restore(&b, old.1, second, until)
-                    );
-                    if up && down {
-                        guard.commit();
-                        Err(error)
-                    } else {
-                        Err(partial(error))
-                    }
-                }
-                Err(error) => {
-                    if error.kind() != io::ErrorKind::ConnectionAborted
-                        && restore(&a, old.0, primary, until).await
-                    {
-                        guard.commit();
-                        Err(error)
-                    } else {
-                        Err(partial(error))
-                    }
-                }
-            }
+            guards.0.commit();
+            guards.1.commit();
+            answer
         })
         .await
         .map_err(io::Error::other)?
@@ -265,19 +171,25 @@ impl HubClientControl {
     pub fn live_tuning_lanes(
         &self,
     ) -> Option<(HubNegotiatedProfile, Option<HubNegotiatedProfile>)> {
-        let active = |lane: &HubClientLaneMeta| {
-            if lane.stopped() {
-                None
-            } else {
-                lane.telemetry.negotiated()
+        self.primary.pair_view.read(|snapshot| {
+            if self.primary.stopped()
+                || self
+                    .secondary
+                    .as_ref()
+                    .is_some_and(HubClientLaneMeta::stopped)
+            {
+                return None;
             }
-        };
-        let primary = active(&self.primary)?;
-        let downlink = match &self.secondary {
-            None => None,
-            Some(lane) => Some(active(lane)?),
-        };
-        Some((primary, downlink))
+            if let Some((up, down)) = snapshot {
+                return Some((up, Some(down)));
+            }
+            let up = self.primary.telemetry.negotiated()?;
+            let down = match &self.secondary {
+                Some(lane) => Some(lane.telemetry.negotiated()?),
+                None => None,
+            };
+            Some((up, down))
+        })
     }
 
     /// Apply tuning on every configured lane under one absolute deadline.
@@ -293,7 +205,7 @@ impl HubClientControl {
         rate_budget_bps: u64,
         timeout: Duration,
     ) -> io::Result<HubNegotiatedProfile> {
-        let (mut primary, downlink) = self
+        let (primary, downlink) = self
             .live_tuning_lanes()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "live tuning unavailable"))?;
         let supported = std::iter::once(primary).chain(downlink).all(|p| {
@@ -312,13 +224,36 @@ impl HubClientControl {
                 "live tuning unavailable on a configured lane",
             ));
         }
-        primary.fec_numerator = fec_num;
-        primary.fec_denominator = fec_den;
-        primary.compression = compression;
-        primary.device_mtu = device_mtu;
-        primary.path_mtu = path_mtu;
-        primary.rate_budget_bps = rate_budget_bps;
-        self.update(timeout, primary).await
+        if let Some(sec) = &self.secondary {
+            return self
+                .paired(
+                    sec,
+                    Change::Tune(
+                        fec_num,
+                        fec_den,
+                        compression,
+                        device_mtu,
+                        path_mtu,
+                        rate_budget_bps,
+                    ),
+                    timeout,
+                )
+                .await
+                .map(|(_, p)| p);
+        }
+        let _lock = self.lock_update()?;
+        request(&self.primary.cmd_tx, deadline(timeout)?, |reply| {
+            HubClientCommand::LiveTune {
+                fec_num,
+                fec_den,
+                compression,
+                device_mtu,
+                path_mtu,
+                rate_budget_bps,
+                reply,
+            }
+        })
+        .await
     }
 
     /// Explicitly tune the surviving uplink after downlink termination.
@@ -379,8 +314,21 @@ impl HubClientControl {
                 "a configured lane lacks directional budgets",
             ));
         }
-        self.update(timeout, (send_rate_bps, receive_rate_bps))
-            .await
+        if let Some(sec) = &self.secondary {
+            return self
+                .paired(sec, Change::Rates(send_rate_bps, receive_rate_bps), timeout)
+                .await
+                .map(|(_, p)| (p.rate_budget_bps, p.receive_rate_budget_bps));
+        }
+        let _lock = self.lock_update()?;
+        request(&self.primary.cmd_tx, deadline(timeout)?, |reply| {
+            HubClientCommand::SetRateBudget {
+                send_rate_bps,
+                receive_rate_bps,
+                reply,
+            }
+        })
+        .await
     }
 
     /// Validate both lanes before proposing an authenticated record epoch change.
@@ -403,49 +351,28 @@ impl HubClientControl {
             }
         }
         let until = deadline(timeout)?;
-        let lock = self.lock_update()?;
-        let Some(sec) = &self.secondary else {
-            return request(&self.primary.cmd_tx, until, |reply| {
-                HubClientCommand::SwitchRecordProfile { spec, reply }
-            })
-            .await;
-        };
-        let (up, down) = tokio::try_join!(reserve(&self.primary, until), reserve(sec, until))?;
-        if Deadline::now() >= until {
-            return Err(expired());
+        if let Some(sec) = &self.secondary {
+            return self
+                .paired(
+                    sec,
+                    Change::Record(
+                        spec.mode,
+                        spec.tx_mux_channels,
+                        spec.rx_mux_channels,
+                        spec.mux_mapping,
+                        spec.fec_numerator,
+                        spec.fec_denominator,
+                        spec.compression,
+                    ),
+                    timeout,
+                )
+                .await;
         }
-        let (decision, first, second) = session_pipeline::RecordVote::pair();
-        let start = |permit: mpsc::OwnedPermit<HubClientCommand>, vote| {
-            let (reply, rx) = oneshot::channel();
-            permit.send(HubClientCommand::PairedRecordSwitch { spec, vote, reply });
-            async move { response(rx, until).await? }
-        };
-        let guard = client::PendingLane::new(sec);
-        let a = start(up, first);
-        let b = start(down, second);
-        tokio::spawn(async move {
-            let (_lock, guard) = (lock, guard);
-            match tokio::try_join!(a, b) {
-                Ok((a, b))
-                    if a.0 == b.0
-                        && HubRecordProfileSpec::from_profile(&a.1) == spec
-                        && HubRecordProfileSpec::from_profile(&b.1) == spec =>
-                {
-                    guard.commit();
-                    Ok(a)
-                }
-                Err(e) if decision.abort_before_commit() => {
-                    guard.commit();
-                    Err(e)
-                }
-                _ => Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "paired record commit unconfirmed, downlink interrupted",
-                )),
-            }
+        let _lock = self.lock_update()?;
+        request(&self.primary.cmd_tx, until, |reply| {
+            HubClientCommand::SwitchRecordProfile { spec, reply }
         })
         .await
-        .map_err(io::Error::other)?
     }
 
     /// Query the remote Hub server's metrics on the control lane.

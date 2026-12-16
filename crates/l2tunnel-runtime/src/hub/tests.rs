@@ -3099,7 +3099,7 @@ async fn hub_paired_two_connections_directional_data_and_single_reconnect_preser
 }
 
 #[tokio::test]
-async fn paired_owner_finishes_after_caller_drops_and_fences_only_uncertainty() -> io::Result<()> {
+async fn paired_owner_reserves_both_slots_and_survives_caller_cancellation() -> io::Result<()> {
     use std::task::{Context, Waker};
     let fx = ParityFixture::new()?;
     let (server, _, _) = fx
@@ -3125,138 +3125,48 @@ async fn paired_owner_finishes_after_caller_drops_and_fences_only_uncertainty() 
     let mut control = alice.control();
     let (tx, mut rx) = mpsc::channel(1);
     control.primary.cmd_tx = tx;
-    let (down_tx, mut down_rx) = mpsc::channel(1);
+    let (down_tx, _down_rx) = mpsc::channel(1);
     control
         .secondary
         .as_mut()
         .ok_or_else(|| io::Error::other("downlink"))?
-        .cmd_tx = down_tx;
-    for failure in [
-        Some(io::ErrorKind::InvalidInput),
-        Some(io::ErrorKind::ConnectionAborted),
-        None,
-    ] {
-        let (stop, downlink) = watch::channel(false);
-        control
-            .secondary
-            .as_mut()
-            .ok_or_else(|| io::Error::other("downlink"))?
-            .shutdown_tx = stop;
-        let mut update =
-            Box::pin(control.set_rate_budget(10_000_000, 10_000_000, Duration::from_secs(2)));
-        assert!(
-            update
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        let Ok(HubClientCommand::SetRateBudget { reply, .. }) = rx.try_recv() else {
-            return Err(io::Error::other("missing primary command"));
-        };
-        if let Some(kind) = failure {
-            assert!(reply.send(Err(kind.into())).is_ok());
-            assert_eq!(update.await.err().map(|e| e.kind()), Some(kind));
-        } else {
-            assert!(reply.send(Ok((10_000_000, 10_000_000))).is_ok());
-            drop(update);
-            let next = control.set_rate_budget(1, 1, Duration::from_secs(1)).await;
-            assert_eq!(
-                next.err().map(|e| e.kind()),
-                Some(io::ErrorKind::WouldBlock)
-            );
-            let Some(HubClientCommand::SetRateBudget { reply, .. }) =
-                tokio::time::timeout(Duration::from_secs(1), down_rx.recv()).await?
-            else {
-                return Err(io::Error::other("missing companion command"));
-            };
-            assert!(reply.send(Ok((10_000_000, 10_000_000))).is_ok());
-            drop(
-                tokio::time::timeout(Duration::from_secs(1), control.primary.update_lock.lock())
-                    .await?,
-            );
-        }
-        assert_eq!(
-            *downlink.borrow(),
-            failure == Some(io::ErrorKind::ConnectionAborted)
-        );
-    }
-
-    // Full companion queue: no primary command can be admitted.
-    let held = control
-        .secondary
-        .as_ref()
-        .ok_or_else(|| io::Error::other("secondary"))?
-        .cmd_tx
-        .try_reserve()
-        .map_err(|_| io::Error::other("test reserve"))?;
-    let blocked = control
-        .set_rate_budget(1, 1, Duration::from_millis(5))
+        .cmd_tx = down_tx.clone();
+    let held = down_tx.reserve().await.map_err(io::Error::other)?;
+    let err = control
+        .set_rate_budget(10_000_000, 20_000_000, Duration::from_millis(5))
         .await;
-    assert_eq!(
-        blocked.err().map(|e| e.kind()),
-        Some(io::ErrorKind::TimedOut)
-    );
+    assert_eq!(err.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
     assert!(rx.try_recv().is_err());
     drop(held);
 
-    for restore_exact in [true, false] {
-        let (stop, downlink) = watch::channel(false);
-        control
-            .secondary
+    let live = alice.control();
+    let mut update = Box::pin(live.set_rate_budget(10_000_000, 20_000_000, Duration::from_secs(3)));
+    assert!(
+        update
             .as_mut()
-            .ok_or_else(|| io::Error::other("downlink"))?
-            .shutdown_tx = stop;
-        let (a, Some(b)) = control
-            .live_tuning_lanes()
-            .ok_or_else(|| io::Error::other("missing pair"))?
-        else {
-            return Err(io::Error::other("missing downlink"));
-        };
-        let replies = async {
-            for (commands, effective) in [(&mut rx, 10_000_000), (&mut down_rx, 9_000_000)] {
-                let Some(HubClientCommand::SetRateBudget { reply, .. }) = commands.recv().await
-                else {
-                    return Err(io::Error::other("missing update"));
-                };
-                assert!(reply.send(Ok((effective, effective))).is_ok());
-            }
-            for (commands, saved) in [(&mut rx, a), (&mut down_rx, b)] {
-                let Some(HubClientCommand::SetRateBudget {
-                    send_rate_bps,
-                    receive_rate_bps,
-                    reply,
-                }) = commands.recv().await
-                else {
-                    return Err(io::Error::other("missing compensation"));
-                };
-                assert_eq!(
-                    (send_rate_bps, receive_rate_bps),
-                    (saved.rate_budget_bps, saved.receive_rate_budget_bps)
-                );
-                let rates = if restore_exact {
-                    (send_rate_bps, receive_rate_bps)
-                } else {
-                    (1, 2)
-                };
-                assert!(reply.send(Ok(rates)).is_ok());
-            }
-            Ok::<(), io::Error>(())
-        };
-        let (result, served) = tokio::join!(
-            control.set_rate_budget(10_000_000, 10_000_000, Duration::from_secs(2)),
-            tokio::time::timeout(Duration::from_secs(3), replies)
-        );
-        served??;
-        let error = result
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(update);
+    assert_eq!(
+        live.set_rate_budget(1, 1, Duration::from_secs(1))
+            .await
             .err()
-            .ok_or_else(|| io::Error::other("mismatched grants reported success"))?;
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    drop(tokio::time::timeout(Duration::from_secs(4), live.primary.update_lock.lock()).await?);
+    let (up, Some(down)) = live
+        .live_tuning_lanes()
+        .ok_or_else(|| io::Error::other("missing pair"))?
+    else {
+        return Err(io::Error::other("missing lane"));
+    };
+    for p in [up, down] {
         assert_eq!(
-            error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<PartialLaneUpdate>()),
-            !restore_exact
+            (p.rate_budget_bps, p.receive_rate_budget_bps),
+            (10_000_000, 20_000_000)
         );
-        assert_eq!(*downlink.borrow(), !restore_exact);
     }
     alice.close().await;
     server.shutdown().await;
@@ -3264,7 +3174,7 @@ async fn paired_owner_finishes_after_caller_drops_and_fences_only_uncertainty() 
 }
 
 #[tokio::test]
-async fn paired_tuning_restores_geometry_and_retains_directional_caps() -> io::Result<()> {
+async fn paired_tuning_changes_geometry_and_retains_directional_caps() -> io::Result<()> {
     let fx = ParityFixture::new()?;
     let (server, _, _) = fx
         .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
@@ -3287,51 +3197,32 @@ async fn paired_tuning_restores_geometry_and_retains_directional_caps() -> io::R
         .live_tuning_lanes()
         .ok_or_else(|| io::Error::other("missing pair"))?;
     let before = previous.0;
-    let mut control = live.clone();
-    let (tx, mut rx) = mpsc::channel(1);
-    control
-        .secondary
-        .as_mut()
-        .ok_or_else(|| io::Error::other("missing secondary"))?
-        .cmd_tx = tx;
-    let refuse = async {
-        let Some(HubClientCommand::LiveTune { reply, .. }) = rx.recv().await else {
-            return Err(io::Error::other("missing tune command"));
-        };
-        // The primary has to have changed for this to exercise compensation.
-        let applied = live
-            .negotiated_profile()
-            .ok_or_else(|| io::Error::other("missing primary"))?;
+    live.live_tune(
+        1,
+        8,
+        before.compression,
+        4096,
+        before.path_mtu,
+        before.rate_budget_bps,
+        timeout,
+    )
+    .await?;
+    let (up, Some(down)) = live
+        .live_tuning_lanes()
+        .ok_or_else(|| io::Error::other("missing pair"))?
+    else {
+        return Err(io::Error::other("missing lane"));
+    };
+    for p in [up, down] {
         assert_eq!(
-            (
-                applied.fec_numerator,
-                applied.fec_denominator,
-                applied.device_mtu
-            ),
+            (p.fec_numerator, p.fec_denominator, p.device_mtu),
             (1, 8, 4096)
         );
-        assert_ne!(before, applied);
-        let _ = reply.send(Err(io::ErrorKind::Unsupported.into()));
-        Ok::<(), io::Error>(())
-    };
-    let (result, served) = tokio::join!(
-        control.live_tune(
-            1,
-            8,
-            before.compression,
-            4096,
-            before.path_mtu,
-            before.rate_budget_bps,
-            timeout
-        ),
-        tokio::time::timeout(timeout, refuse)
-    );
-    served??;
-    assert_eq!(
-        result.err().map(|e| e.kind()),
-        Some(io::ErrorKind::Unsupported)
-    );
-    assert_eq!(live.live_tuning_lanes(), Some(previous));
+        assert_eq!(
+            (p.rate_budget_bps, p.receive_rate_budget_bps),
+            (30_000_000, 40_000_000)
+        );
+    }
     let remote = alice.request_remote_meters(timeout).await?;
     assert_eq!(
         (remote.rate_budget_bps, remote.receive_rate_budget_bps),
@@ -3343,7 +3234,7 @@ async fn paired_tuning_restores_geometry_and_retains_directional_caps() -> io::R
 }
 
 #[tokio::test]
-async fn hub_paired_update_restores_primary_on_downlink_refusal() -> io::Result<()> {
+async fn hub_paired_preflight_refusal_preserves_primary_and_pair() -> io::Result<()> {
     let fx = ParityFixture::new()?;
     let (server, _, _) = fx
         .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
@@ -3395,34 +3286,23 @@ async fn hub_paired_update_restores_primary_on_downlink_refusal() -> io::Result<
     );
     assert_eq!(control.negotiated_profile(), Some(before));
     assert!(control.downlink_termination().is_none());
-    let (tx, mut rx) = mpsc::channel(1);
-    control
+    // A mixed-version peer cannot quietly degrade to two sequential mutations.
+    let sec = control
         .secondary
         .as_mut()
-        .ok_or_else(|| io::Error::other("downlink"))?
-        .cmd_tx = tx;
-    let reject = async {
-        if let Some(HubClientCommand::SetRateBudget { reply, .. }) = rx.recv().await {
-            let _ = reply.send(Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "injected refusal",
-            )));
-        }
-    };
-    let (result, responded) = tokio::join!(
-        control.set_rate_budget(10_000_000, 20_000_000, Duration::from_secs(3)),
-        tokio::time::timeout(Duration::from_secs(4), reject)
-    );
-    assert!(responded.is_ok());
-
-    let error = result
-        .err()
-        .ok_or_else(|| io::Error::other("unexpected success"))?;
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert!(
-        !error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<PartialLaneUpdate>())
+        .ok_or_else(|| io::Error::other("downlink"))?;
+    let mut old = sec
+        .telemetry
+        .negotiated()
+        .ok_or_else(|| io::Error::other("profile"))?;
+    old.capabilities &= !l2tunnel_hub::capabilities::ATOMIC_PAIR;
+    sec.telemetry = SharedPeerTelemetry::new(Some(old));
+    let denied = control
+        .set_rate_budget(10_000_000, 20_000_000, Duration::from_secs(2))
+        .await;
+    assert_eq!(
+        denied.err().map(|e| e.kind()),
+        Some(io::ErrorKind::Unsupported)
     );
     assert_eq!(control.negotiated_profile(), Some(before));
     let remote = alice.request_remote_meters(Duration::from_secs(3)).await?;

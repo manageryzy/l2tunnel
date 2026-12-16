@@ -657,8 +657,10 @@ struct StagedEpochState {
 mod admission_tests;
 #[cfg(test)]
 mod owner_parity;
+mod paired;
 mod record_switch;
-pub use record_switch::RecordVote;
+pub use paired::PairCommand;
+pub(in crate::hub) use paired::{ClientPair, Decision, PeerLink};
 mod tuning;
 
 // The high bit only extends Direct/Swift frames after both peers agreed to switch.
@@ -717,6 +719,7 @@ pub struct HubSessionPipeline {
     early_records: VecDeque<(Vec<u8>, bool)>,
     switch: record_switch::SwitchState,
     pending_update: Option<tuning::PendingUpdate>,
+    pair: paired::PairState,
     last_update: Option<(u32, HubControlMsg, HubControlMsg)>,
     update_uncertain: bool,
     mux_failed: bool,
@@ -833,6 +836,7 @@ impl HubSessionPipeline {
             early_records: VecDeque::new(),
             switch: record_switch::SwitchState::default(),
             pending_update: None,
+            pair: paired::PairState::default(),
             last_update: None,
             update_uncertain: false,
             mux_failed: false,
@@ -859,13 +863,18 @@ impl HubSessionPipeline {
     }
 
     /// Active negotiated profile (`None` for legacy v0.3.0 clients).
-    pub const fn negotiated(&self) -> Option<HubNegotiatedProfile> {
-        self.negotiated
+    pub fn negotiated(&self) -> Option<HubNegotiatedProfile> {
+        self.pair
+            .committed()
+            .map(|(profile, _)| profile)
+            .or(self.negotiated)
     }
 
     /// Current authenticated record-profile epoch (starts at `1`).
-    pub const fn record_epoch(&self) -> u32 {
-        self.record_epoch
+    pub fn record_epoch(&self) -> u32 {
+        self.pair
+            .committed()
+            .map_or(self.record_epoch, |(_, epoch)| epoch)
     }
 
     /// Active negotiated outer lane role (`FullDuplex` for legacy sessions).
@@ -990,6 +999,16 @@ impl HubSessionPipeline {
             m.swift_duplicates = rt.duplicates;
         }
         m.record_epoch = self.record_epoch;
+        if let Some((p, epoch)) = self.pair.committed() {
+            m.record_epoch = epoch;
+            m.fec_numerator = p.fec_numerator;
+            m.fec_denominator = p.fec_denominator;
+            m.device_mtu = p.device_mtu;
+            m.path_mtu = p.path_mtu;
+            m.tx_mux_channels = p.tx_mux_channels;
+            m.rx_mux_channels = p.rx_mux_channels;
+            (m.rate_budget_bps, m.receive_rate_budget_bps) = self.local_rates(p);
+        }
         m
     }
 
@@ -1068,6 +1087,9 @@ impl HubSessionPipeline {
     /// True transfers custody to bounded local storage. It does not prove wire transmission.
     /// False reports a counted peer-local drop, including exhausted admission capacity.
     pub fn enqueue_inner_packet(&mut self, now_micros: u64, packet: &[u8]) -> bool {
+        if self.pair.pending() {
+            self.advance_pair(now_micros);
+        }
         if packet.is_empty()
             || packet.len() > MAX_HUB_INNER_PACKET
             || (self.swift_sender.is_some()
@@ -1316,7 +1338,11 @@ impl HubSessionPipeline {
             return None;
         }
         self.maintenance_tick(now_micros);
-        if let Some(msg) = self.poll_switch(now_micros).or_else(|| self.poll_update()) {
+        if let Some(msg) = self
+            .poll_pair(now_micros)
+            .or_else(|| self.poll_switch(now_micros))
+            .or_else(|| self.poll_update())
+        {
             let bytes = msg
                 .encode_frame(usize::from(self.negotiated?.max_datagram_payload))
                 .ok()?;
@@ -1541,6 +1567,9 @@ impl HubSessionPipeline {
             && mux.retry_at > now_micros
         {
             consider(mux.retry_at);
+        }
+        if let Some(at) = self.pair.deadline(now_micros) {
+            consider(at);
         }
         if let Some(at) = self.switch_deadline(now_micros) {
             consider(at);
@@ -1811,14 +1840,19 @@ impl HubSessionPipeline {
 
     fn install_rate_budgets_local(&mut self, now_micros: u64, prof: HubNegotiatedProfile) {
         self.negotiated = Some(prof);
-        let (local_tx, local_rx) = if self.is_client {
+        (
+            self.metrics.rate_budget_bps,
+            self.metrics.receive_rate_budget_bps,
+        ) = self.local_rates(prof);
+        self.refresh_pacing_limit(now_micros, false);
+    }
+
+    fn local_rates(&self, prof: HubNegotiatedProfile) -> (u64, u64) {
+        if self.is_client {
             (prof.rate_budget_bps, prof.receive_rate_budget_bps)
         } else {
             (prof.receive_rate_budget_bps, prof.rate_budget_bps)
-        };
-        self.metrics.rate_budget_bps = local_tx;
-        self.metrics.receive_rate_budget_bps = local_rx;
-        self.refresh_pacing_limit(now_micros, false);
+        }
     }
 
     fn refresh_pacing_limit(&mut self, now: u64, reset: bool) {
@@ -2116,6 +2150,7 @@ impl HubSessionPipeline {
                     });
                 }
             }
+            HubControlMsg::Paired(frame) => self.receive_pair(now_micros, frame),
             msg @ (HubControlMsg::RecordSwitchPrepare { .. }
             | HubControlMsg::RecordSwitchReady { .. }
             | HubControlMsg::RecordSwitchCommit { .. }

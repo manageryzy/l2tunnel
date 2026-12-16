@@ -191,18 +191,19 @@ async fn common_rate_ack_at_expiry_cannot_mutate_the_live_budget() -> Result {
     driver.receive_rate_budget(cap + 500_001, &rate_frame(2, 0, 1, SEND, RECEIVE))?;
     assert!(update.as_mut().poll(&mut cx).is_pending());
     assert_eq!(driver.rate_budget_wake(), Some(cap + 2_000_000));
-    assert_eq!(
-        driver
-            .receive_rate_budget(cap + 2_000_000, &rate_frame(5, 0, 1, SEND, RECEIVE))
-            .err()
-            .map(|e| e.kind()),
-        Some(io::ErrorKind::ConnectionAborted)
-    );
+    driver.receive_rate_budget(cap + 2_000_000, &rate_frame(5, 0, 1, SEND, RECEIVE))?;
     assert_eq!(driver.bucket.rate, original);
     assert_eq!(
         update.as_mut().poll(&mut cx),
-        Poll::Ready(Err(RateBudgetError::Timeout))
+        Poll::Ready(Err(RateBudgetError::OutcomeUnknown))
     );
+    assert_eq!(
+        handle.set_rate_budget(RECEIVE, SEND).await,
+        Err(RateBudgetError::Busy)
+    );
+    driver.service_rate_budget(cap + 2_000_001)?;
+    driver.receive_rate_budget(cap + 2_000_002, &rate_frame(5, 0, 1, SEND, RECEIVE))?;
+    assert_eq!(driver.bucket.rate, SEND);
     Ok(())
 }
 
@@ -241,6 +242,61 @@ async fn expired_budget_reply_recovers_on_the_same_authenticated_session() -> Re
 }
 
 #[tokio::test]
+async fn common_budget_recovers_after_the_caller_timed_out_and_allows_another_change() -> Result {
+    let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let (handle, _requests) = attach(&mut fixture.endpoints[0].driver);
+    let (_peer, _peer_requests) = attach(&mut fixture.endpoints[1].driver);
+    let mut update = std::pin::pin!(handle.set_rate_budget(SEND, RECEIVE));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(update.as_mut().poll(&mut cx).is_pending());
+    let original = fixture.endpoints[0].driver.bucket.rate;
+    let start = fixture.now;
+    fixture.endpoints[0].driver.service_rate_budget(start)?;
+    // Expire the queued ACK and the first two outcome reports. Keep the
+    // authenticated control streams and ordinary transport turns running.
+    for _ in 0..6050 {
+        fixture.turn().await?;
+        fixture.endpoints[0]
+            .driver
+            .service_rate_budget(fixture.now)?;
+    }
+    assert_eq!(fixture.endpoints[0].driver.bucket.rate, original);
+    assert_eq!(fixture.endpoints[1].driver.bucket.rate, RECEIVE);
+    assert_eq!(
+        update.as_mut().poll(&mut cx),
+        Poll::Ready(Err(RateBudgetError::OutcomeUnknown))
+    );
+    assert_eq!(
+        handle.set_rate_budget(RECEIVE, SEND).await,
+        Err(RateBudgetError::Busy)
+    );
+    for _ in 0..250 {
+        for endpoint in &mut fixture.endpoints {
+            endpoint.driver.service_rate_budget(fixture.now)?;
+        }
+        fixture.turn().await?;
+        if fixture.endpoints[0].driver.bucket.rate == SEND {
+            break;
+        }
+    }
+    assert_eq!(fixture.endpoints[0].driver.bucket.rate, SEND);
+    let mut next = std::pin::pin!(handle.set_rate_budget(RECEIVE, SEND));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    for _ in 0..250 {
+        for endpoint in &mut fixture.endpoints {
+            endpoint.driver.service_rate_budget(fixture.now)?;
+        }
+        fixture.turn().await?;
+        if let Poll::Ready(result) = next.as_mut().poll(&mut cx) {
+            assert_eq!(result, Ok((RECEIVE, SEND)));
+            assert_eq!(fixture.endpoints[1].driver.bucket.rate, SEND);
+            return Ok(());
+        }
+    }
+    Err("next budget never completed on the same session".into())
+}
+
+#[tokio::test]
 async fn budget_verification_checks_identity_rates_and_cached_refusals() -> Result {
     let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
     for (index, endpoint) in fixture.endpoints.iter_mut().enumerate() {
@@ -259,12 +315,7 @@ async fn budget_verification_checks_identity_rates_and_cached_refusals() -> Resu
             driver.receive_rate_budget(at + 2, &rate_frame(5, 2, 1, SEND, RECEIVE))?;
             RateBudgetError::Busy
         } else {
-            let result =
-                driver.receive_rate_budget(at + 2, &rate_frame(5, 0, 1, SEND, RECEIVE + 1));
-            assert_eq!(
-                result.err().map(|e| e.kind()),
-                Some(io::ErrorKind::ConnectionAborted)
-            );
+            driver.receive_rate_budget(at + 2, &rate_frame(5, 0, 1, SEND, RECEIVE + 1))?;
             RateBudgetError::Malformed
         };
         assert_eq!(update.as_mut().poll(&mut cx), Poll::Ready(Err(error)));
@@ -318,13 +369,7 @@ async fn common_rate_ack_and_refusal_validate_echoed_fields() -> Result {
         assert!(update.as_mut().poll(&mut cx).is_pending());
         let original = driver.bucket.rate;
         driver.service_rate_budget(fixture.now)?;
-        assert_eq!(
-            driver
-                .receive_rate_budget(fixture.now + 1, &frame)
-                .err()
-                .map(|e| e.kind()),
-            Some(io::ErrorKind::ConnectionAborted)
-        );
+        driver.receive_rate_budget(fixture.now + 1, &frame)?;
         assert_eq!(
             update.as_mut().poll(&mut cx),
             Poll::Ready(Err(RateBudgetError::Malformed))

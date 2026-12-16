@@ -324,3 +324,49 @@ fn test_frame_boundaries_are_exact() {
     legacy.push(1);
     assert!(HubControlMsg::decode(&legacy).is_none());
 }
+
+#[test]
+fn paired_frames_have_exact_lengths_and_canonical_phase_tags() {
+    let mut frame = PairFrame {
+        phase: PairPhase::Prepare,
+        id: 1,
+        epoch: 2,
+        digest: [7; 32],
+        change: PairChange::Rates(3, 4),
+    };
+    let mut body = vec![1, 0, 0, 0, 1, 0, 0, 0, 2];
+    body.extend([7; 32]);
+    body.push(1);
+    body.extend(3_u64.to_be_bytes());
+    body.extend(4_u64.to_be_bytes());
+    exact(HubControlMsg::Paired(frame), 17, &body);
+    for change in [
+        PairChange::Tune(1, 4, HubCompression::Lz4, 1500, 1350, 1),
+        PairChange::Record(
+            HubDataPlaneMode::Direct,
+            1,
+            1,
+            HubMuxMapping::default(),
+            0,
+            1,
+            HubCompression::Lz4,
+        ),
+    ] {
+        frame.change = change;
+        for phase in [
+            PairPhase::Ready,
+            PairPhase::Commit,
+            PairPhase::Applied,
+            PairPhase::Refused,
+        ] {
+            frame.phase = phase;
+            let wire = HubControlMsg::Paired(frame).encode();
+            exact(HubControlMsg::Paired(frame), 17, &wire[3..]);
+            for pos in [3, 7, 11, 44] {
+                let mut bad = wire.clone();
+                bad[pos] = 0;
+                assert!(HubControlMsg::decode(&bad).is_none());
+            }
+        }
+    }
+}

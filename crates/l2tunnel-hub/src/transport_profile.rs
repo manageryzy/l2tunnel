@@ -89,6 +89,9 @@ pub mod capabilities {
     /// Swift receivers reserve space for any permitted Hub device MTU.
     pub const SWIFT_DEVICE_MTU: u32 = 1 << 17;
 
+    /// Both authenticated lanes share a single commit decision for profile changes.
+    pub const ATOMIC_PAIR: u32 = 1 << 18;
+
     /// All capabilities supported by this Hub v2 release.
     pub const ALL: u32 = QUIC_DATAGRAM
         | INNER_FRAGMENTATION
@@ -106,7 +109,8 @@ pub mod capabilities {
         | LOGICAL_MUX_CATALOG
         | DIRECTIONAL_TUNING
         | RECORD_EPOCH_FRAMING
-        | SWIFT_DEVICE_MTU;
+        | SWIFT_DEVICE_MTU
+        | ATOMIC_PAIR;
 }
 
 /// Authenticated outer-connection lane role for one Hub peer.
@@ -878,6 +882,9 @@ impl HubNegotiatedProfile {
             return None;
         }
         let lane_role = offer.lane_role;
+        if !lane_role.is_paired() || caps & capabilities::INBAND_CONTROL == 0 {
+            caps &= !capabilities::ATOMIC_PAIR;
+        }
 
         let use_quic_datagram =
             carrier == ActiveCarrier::Quic && (caps & capabilities::QUIC_DATAGRAM) != 0;

@@ -11,7 +11,6 @@ mod peer_registry;
 mod server;
 mod transcript;
 mod udp_stats;
-pub use client_operations::PartialLaneUpdate;
 use membership::{Membership, PeerLease, SharedRegistry};
 use peer_registry::{LaneEndpoint, LaneKey, LaneRegistry, RegisteredLane, register_lane};
 pub use server::HubServer;
@@ -794,7 +793,8 @@ pub struct HubClientConfig {
 
 #[derive(Clone)]
 struct HubClientLaneMeta {
-    update_lock: Arc<tokio::sync::Mutex<()>>,
+    update_lock: Arc<tokio::sync::Mutex<u32>>,
+    pair_view: session_pipeline::ClientPair,
     carrier: ActiveCarrier,
     remote: SocketAddr,
     cid: SessionCid,
@@ -912,7 +912,10 @@ impl HubClientControl {
 
     /// Current live negotiated transport profile.
     pub fn negotiated_profile(&self) -> Option<HubNegotiatedProfile> {
-        self.primary.telemetry.negotiated()
+        self.primary.pair_view.read(|old| {
+            old.map(|v| v.0)
+                .or_else(|| self.primary.telemetry.negotiated())
+        })
     }
 
     /// Live explicit control/uplink/downlink lane bindings and states (`active`/`interrupted`/`unbound`).

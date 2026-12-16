@@ -1210,29 +1210,46 @@ Up to 64 authenticated next-epoch frames may wait for the matching COMMIT_ACK.
 Excess frames count as receive drops. This barrier covers the pipeline.
 Completion at every physical socket and native device remains unqualified.
 
-[Paired operations](../../crates/l2tunnel-runtime/src/hub/client_operations.rs)
-reserve command space on both lanes before submitting a change. Once
-submitted, a task holds the update lock through confirmation or recovery,
-even if the caller stops waiting. One absolute deadline covers the work.
+### Atomic paired updates
 
-Rate and live tuning changes still take effect sequentially. If a healthy
-downlink refuses the change, the client requests the previous primary
-settings. If both lanes confirm different grants, the client restores
-each changed lane to its own saved settings. Recovery requires exact
-confirmation. Successful recovery returns an error for the requested
-change and keeps the pair available. An uncertain second result or failed
-restoration returns `PartialLaneUpdate` and interrupts the downlink.
-Use `HubClientControl::live_tune_primary` for a surviving uplink after
-downlink termination.
+Both directional lanes must negotiate `ATOMIC_PAIR` (bit 18) and
+in-band control. This covers rate budgets, FEC and MTU tuning, and record
+epochs. A new client refuses a paired mutation before queueing if either
+lane lacks support. Older clients still use their existing protocol.
+Upgrade both endpoints to obtain the guarantee.
 
-Record changes instead wait for both local pipelines to drain and
-validate their own authenticated READY for the same next epoch before
-either can send COMMIT. Before release, a refusal or lost vote aborts
-both proposals. Remote reservations expire on their original deadlines.
-After release, an unconfirmed commit interrupts the downlink. Committed
-epochs never roll back. Neither mechanism guarantees simultaneous
-application across independent peers. See the [migration ledger](../implementation-checklist.md#common-p2p-and-hub-v2-migration-fix-07)
-for the Linux checks.
+The [client owner](../../crates/l2tunnel-runtime/src/hub/client_operations.rs)
+reserves both queues, keeps the previous view visible and retains the
+operation lock through both replies, including when a caller leaves.
+[Control kind 17](../../crates/l2tunnel-hub/src/control/paired.rs) carries
+a nonzero pair serial, epoch, typed change and lane-specific digest.
+The digest binds the lane role, transaction and negotiated configuration.
+The two lanes can have different carrier geometry.
+
+1. Each pipeline validates and stages the proposal. New input waits in
+   the bounded hold queue while existing records drain. READY includes
+   the effective grant after server quota limits.
+2. The client releases COMMIT only after both lanes confirm the same
+   change and epoch. The [server decision](../../crates/l2tunnel-runtime/src/hub/session_pipeline/paired.rs)
+   belongs to the two active lane generations for this peer. It requires
+   distinct, matching COMMIT votes. The second vote commits the pair.
+3. APPLIED on either authenticated lane proves the server's shared
+   decision. The client commits both local targets and reports success
+   after both workers finish. A duplicate COMMIT replays the cached
+   decision. Settings and record epochs never roll back.
+
+Each reservation has a four-second deadline. Retries reuse the same
+identity without extending it. A refusal, expired reservation or lane
+replacement before a decision withdraws the outstanding votes. Input
+resumes with the old settings. If the client already released COMMIT and
+cannot establish the result, it closes both lanes for fresh authentication.
+It never keeps a potentially divergent uplink active.
+
+Atomicity covers the paired profile decision in a live session. Each
+worker installs the chosen state before its next data operation. The
+network can delay delivery of that decision to the client. The protocol
+has no crash-persistent transaction log and makes no claim of synchronized
+wall-clock delivery or physical device completion. See the [local evidence](../common-hub-migration-evidence.md#atomic-paired-updates-and-common-reconciliation-2026-12-16).
 
 ## Common-to-Hub Parity Checklist
 

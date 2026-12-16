@@ -9,7 +9,7 @@ pub(super) struct PendingUpdate {
     pub(super) sent: bool,
 }
 
-fn allowed_rate(requested: u64, effective: u64) -> bool {
+pub(super) fn allowed_rate(requested: u64, effective: u64) -> bool {
     effective <= MAX_HUB_RATE_BUDGET_BPS
         && (requested == 0 || (effective != 0 && effective <= requested))
 }
@@ -197,6 +197,14 @@ impl HubSessionPipeline {
         msg: HubControlMsg,
         events: &mut Vec<HubPipelineEvent>,
     ) {
+        if self.paired_control_required()
+            && matches!(
+                msg,
+                HubControlMsg::LiveTuneRequest { .. } | HubControlMsg::RateBudgetRequest { .. }
+            )
+        {
+            return;
+        }
         let Some(mut p) = self.negotiated else { return };
         // A replayed request must never roll a later configuration back. Re-emit
         // the last answer for an identical retry without reapplying the update.

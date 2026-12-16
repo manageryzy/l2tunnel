@@ -33,6 +33,7 @@ pub(crate) struct LaneRequest {
     endpoint: LaneEndpoint,
     lease: PeerLease,
     role: HubLaneRole,
+    link: session_pipeline::PeerLink,
     channel: HubLaneTransportChannel,
     sender: Option<FabricPortSender>,
     telemetry: SharedPeerTelemetry,
@@ -78,6 +79,7 @@ pub(super) async fn register_lane(
         endpoint,
         lease,
         role,
+        link: pipeline.pair_link(),
         sender: role.carries_downlink_data().then_some(sender),
         telemetry: SharedPeerTelemetry::for_port(pipeline, &vport),
         ready,
@@ -92,9 +94,16 @@ pub(super) async fn register_lane(
 }
 
 struct ActiveLane {
+    link: session_pipeline::PeerLink,
     generation: u64,
     cancel: watch::Sender<bool>,
     telemetry: SharedPeerTelemetry,
+}
+
+impl Drop for ActiveLane {
+    fn drop(&mut self) {
+        self.link.disconnect();
+    }
 }
 
 pub(crate) struct LaneSnapshot {
@@ -171,6 +180,7 @@ impl LaneRegistry {
             endpoint,
             lease,
             role,
+            link,
             channel,
             sender,
             telemetry,
@@ -227,9 +237,20 @@ impl LaneRegistry {
                 return Err(error);
             }
             let (cancel, cancel_rx) = watch::channel(false);
+            if companion && role.is_paired() {
+                let other = if session.lane_id == HubLaneId::PRIMARY {
+                    HubLaneId::SECONDARY
+                } else {
+                    HubLaneId::PRIMARY
+                };
+                if let Some(sibling) = self.active.get(&(id, other)) {
+                    sibling.link.bind(&link);
+                }
+            }
             self.active.insert(
                 (id, session.lane_id),
                 ActiveLane {
+                    link,
                     generation: session.generation,
                     cancel,
                     telemetry: telemetry.clone(),

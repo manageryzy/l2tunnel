@@ -8698,3 +8698,100 @@ and 120 complete Hub telemetry snapshots. See `final/gfw-report.txt`
 and `audit.log`. The private namespace checks and host before/after
 lists were empty. No public link, native Windows or Android device,
 or release-only 304-case lossy qualification was exercised.
+
+### Atomic paired updates and Common reconciliation, 2026-12-16
+
+This FIX-07 and FIX-12 change follows [live update recovery](#live-update-recovery-2026-12-16).
+The earlier LT-06 device qualification is unchanged. All comparisons
+used local Linux builds with the pre-existing RawPacket and smoltcp
+changes in the working tree. Control binaries match the preceding
+`79e823cd` checkpoint's local receipts. Logs and checksums are under
+`work/paired-atomic-20261216/`.
+
+- [Paired Hub](modules/multi-client-hub.md#atomic-paired-updates) uses a
+  single decision for rates, tuning and records. Kind 17 and bit 18
+  apply to new peers. Two queue permits and the same generation-scoped
+  transaction replace sequential commands and inverse writes.
+  The Rust runtime's `Paired` command replaces `PairedRecordSwitch`.
+  The obsolete `PartialLaneUpdate` error was removed. The protocol adds
+  `HubControlMsg::Paired` and Common adds `RateBudgetError::OutcomeUnknown`.
+  Consumers matching the Rust enums exhaustively must update their matches.
+- [Protocol tests](../crates/l2tunnel-hub/src/control/tests.rs) cover
+  lengths, tags and round trips. [Pipeline tests](../crates/l2tunnel-runtime/src/hub/session_pipeline/paired_tests.rs)
+  check two distinct votes, digest disagreement, one lost APPLIED reply,
+  different effective grants, immediate observation before the next lane
+  turn, expiry and lane replacement. If both APPLIED messages arrive at
+  expiry, both client lanes stop and the server retains its commit.
+  [Loopback tests](../crates/l2tunnel-runtime/src/hub/tests.rs)
+  cover the mixed-version refusal, queue admission, cancellation, paired
+  directional rates, Swift FEC and MTU, and a Direct epoch. The old-peer
+  case masks the feature in the observed profile.
+- [Common](modules/live-tuning.md#live-budget-agreement) detaches the local
+  caller when the result is unknown. The authenticated budget exchange
+  retains one command slot and retries a read-only check. The [loopback
+  test](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/control_replies.rs)
+  withheld reply service for 6,050 injected one-millisecond turns,
+  observed an unknown result and a busy slot, confirmed the original
+  budget and performed another change on the same session. A permanent
+  absence of proof can leave live budget tuning unavailable.
+
+`cargo test --locked --all-features -p l2tunnel-runtime -p l2tunnel-hub --lib -- paired_ control_replies record_switch::tests`
+passed 33 runtime and three protocol tests (`focus2.log`). Running the
+seven paired and delayed-outcome regressions 20 times recorded 140
+passes (`repeat.log`). The release daemon and CLI were rebuilt with
+`cargo build --release --locked --offline --bin l2tunneld --bin l2tunnelctl`,
+16 codegen units and LTO disabled (`release.log`).
+
+The local Linux `python3 tools/check.py` run (`verify.log`) passed. Adding
+the test for both late APPLIED messages brought the Rust result from
+3,370 to 3,371 passes with six ignored (`verify2.log`). The production
+sources and release binaries were unchanged. The Python tool suites ran
+803 tests with five skips and two unclosed-socket warnings during the
+self-tests. The simulator reported 1,895 passes and two passing subtests.
+`cargo check --locked --all-features --target x86_64-pc-windows-gnu -p l2tunnel-windows`
+and `cargo check --locked --target aarch64-linux-android -p l2tunnel-android`
+passed (`cross.log`). These are compilation checks only.
+
+Two local speed passes ran
+`python3 tools/benchmark_protocol_matrix.py --output ...` and
+`sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output ...`.
+The same harnesses used the saved control binaries for comparison.
+The second pass swapped CPU assignments. Each build passed 13 Common
+and 16 Hub cases per pass (116 measurements across both builds).
+For each case, `matrix-summary.txt` combines the two new/control ratios
+by geometric mean. Median changes across cases were −0.83% for Common
+in-tunnel download, −3.32% for Common TUN TCP, −1.03% for Hub download
+and −0.40% for Hub upload.
+
+Three measurements declined more than 10% on both CPU assignments.
+Each was repeated in 12 control versus updated pairs on matched cores,
+plus four control versus control pairs. Build order alternated, the
+transfer duration was five seconds and paired Hub trials shared the
+same loss seed. All 96 trials completed (`matched.txt`). The table
+shows median changes within pairs for the originally flagged metrics.
+
+| Case and metric | Pass 1 | Pass 2 | Matched builds | Same build twice |
+| --- | ---: | ---: | ---: | ---: |
+| Common `mtu_4096_over_1300_fec` in-tunnel download | −12.62% | −10.20% | +0.37% | −11.54% |
+| Hub `l3-quic-like-70ms-10pct` download | −11.47% | −14.41% | +4.21% | −4.11% |
+| Hub `l3-quic-legacy-70ms-10pct` upload | −10.25% | −12.44% | +5.75% | +24.77% |
+
+The large decreases did not persist on matched cores. The control
+pairs also varied substantially. These results cannot establish a
+small performance change or predict public link speeds.
+
+The isolated `sudo python3 tools/opengfw_lab.py --run-matrix ...` regression
+ran twice in nine parallel groups. Four cells in the first pass and ten
+different cells in the second failed when the lab's single-ping process
+exceeded its timeout (`serial/report-before.txt`). All 14 affected cells
+were repeated individually with the original settings and binary hashes.
+Combining the second pass with those serial results yielded 229 SURVIVED,
+59 expected BLOCKED, zero remaining failures and no verdict changes
+against the previous local build (`serial/gfw-report.txt`). Neither
+parallel pass alone was clean. All 36 observation cases passed and
+all 120 Hub snapshots had the expected counters. Binary, receipt and
+namespace checks passed (`audit.log`). The labs left no named network
+namespaces behind.
+
+These are local protocol and runtime checks. They do not cover remote
+CI, physical devices, public routes or the 304-cell lossy release gate.

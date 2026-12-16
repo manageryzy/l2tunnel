@@ -33,7 +33,8 @@ impl Established {
         let (cmd_tx, commands) = mpsc::channel(32);
         let telemetry = SharedPeerTelemetry::for_port(&mut self.pipeline, &vport);
         let primary = HubClientLaneMeta {
-            update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            update_lock: Arc::new(tokio::sync::Mutex::new(0)),
+            pair_view: Default::default(),
             carrier: self.carrier,
             remote: self.remote,
             cid: self.assigned.assigned_cid,

@@ -4,7 +4,9 @@
 //! under whole-message custody with the same MUX admission and channel budget
 //! as other control traffic. Both ends validate bounds (`1 Mbit/s ..= 10 Gbit/s`)
 //! and preserve the directional rates. The responder applies a valid request
-//! with reserved ACK capacity. The requester waits for a matching live ACK.
+//! with reserved ACK capacity. A pending outcome belongs to this session
+//! even after the local caller stops waiting. Only a matching proof can
+//! resolve it and release the budget slot.
 
 use super::profile_exchange::Exchange;
 use std::io;
@@ -42,6 +44,8 @@ pub enum RateBudgetError {
     Busy,
     /// Submission timed out, or the peer could not confirm the change.
     Timeout,
+    /// Confirmation is still pending on the active authenticated session.
+    OutcomeUnknown,
     /// Peer explicitly refused the requested bounds.
     PeerRefused,
     /// Peer sent a malformed reply.
@@ -115,6 +119,7 @@ pub(super) struct Port {
     shared: Option<Arc<Shared>>,
     // Replay only the last exact reply. Never reinstall an old budget on retry.
     last_reply: Option<(WireFrame, u8)>,
+    recovery_interval: u64,
     exchange: Exchange<[u8; FRAME_BYTES], WireFrame, MAX_OUTGOING>,
 }
 
@@ -123,12 +128,14 @@ impl Port {
         Self {
             shared,
             last_reply: None,
+            recovery_interval: 0,
             exchange: Exchange::new(super::control::ProfileTag::RateBudgetV1),
         }
     }
 
     fn complete_active(&mut self, result: Result<(u64, u64), RateBudgetError>) {
         self.exchange.finish();
+        self.recovery_interval = 0;
         if let Some(shared) = &self.shared {
             shared.finish(result);
         }
@@ -150,19 +157,40 @@ impl Port {
                 .exchange
                 .start(check.id, check, check.encode(), verify_until);
         }
-        self.complete_active(Err(RateBudgetError::Timeout));
         if submitted || frame.kind == KIND_VERIFY {
-            return Err(uncertain_budget());
+            return self.reconcile(now, frame, RateBudgetError::OutcomeUnknown);
         }
+        self.complete_active(Err(RateBudgetError::Timeout));
         Ok(())
     }
-}
 
-fn uncertain_budget() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "unconfirmed live budget, reconnect required",
-    )
+    fn reconcile(&mut self, now: u64, frame: WireFrame, reason: RateBudgetError) -> io::Result<()> {
+        if self.recovery_interval == 0 {
+            if let Some(shared) = &self.shared {
+                shared.detach(reason);
+            }
+            self.recovery_interval = DEADLINE_US;
+        } else {
+            // Invalid responses cannot force a burst of probes or postpone
+            // the pending retry. The normal expiry is the sole retry clock.
+            if reason == RateBudgetError::Malformed {
+                return Ok(());
+            }
+            self.recovery_interval = (self.recovery_interval * 2).min(16_000_000);
+        }
+        let check = WireFrame {
+            kind: KIND_VERIFY,
+            code: CODE_OK,
+            ..frame
+        };
+        self.exchange.finish();
+        self.exchange.start(
+            check.id,
+            check,
+            check.encode(),
+            now.saturating_add(self.recovery_interval),
+        )
+    }
 }
 
 impl Drop for Port {
@@ -264,15 +292,10 @@ impl super::Driver {
                 .start(id, frame, frame.encode(), now.saturating_add(DEADLINE_US))?;
         }
 
-        port.exchange
-            .drive_with_custody(self, now, |bytes, deadline| {
-                // Keep the first reliable envelope alive through verification.
-                // The original ACK is still ineligible when its own window ends.
-                match bytes[1] {
-                    KIND_REQUEST | KIND_ACK | KIND_REFUSAL => deadline.saturating_add(DEADLINE_US),
-                    _ => deadline,
-                }
-            })
+        // Reliable stream custody is governed by the negotiated message
+        // lifetime and lease. A local RPC timeout cannot tear down Liveness.
+        let lease = self.lease;
+        port.exchange.drive_with_custody(self, now, |_, _| lease)
     }
 
     pub(super) fn receive_rate_budget(&mut self, now: u64, bytes: &[u8]) -> io::Result<()> {
@@ -304,8 +327,7 @@ impl super::Driver {
         }
         match (frame.kind, frame.code) {
             _ if (send, receive) != (expected.initiator_send_rate, expected.peer_send_rate) => {
-                port.complete_active(Err(RateBudgetError::Malformed));
-                return Err(uncertain_budget());
+                return port.reconcile(now, expected, RateBudgetError::Malformed);
             }
             (KIND_ACK | KIND_OUTCOME, CODE_OK) => {
                 if let Err(error) = self.apply_rate_budget(now, send, receive) {
@@ -322,8 +344,7 @@ impl super::Driver {
             }
             (KIND_OUTCOME, CODE_MISSING) => port.complete_active(Err(RateBudgetError::Timeout)),
             _ => {
-                port.complete_active(Err(RateBudgetError::Malformed));
-                return Err(uncertain_budget());
+                return port.reconcile(now, expected, RateBudgetError::Malformed);
             }
         }
         Ok(())

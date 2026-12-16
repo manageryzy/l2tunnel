@@ -69,6 +69,7 @@ impl Handle {
                     RateBudgetError::InvalidRate => "invalid_rate",
                     RateBudgetError::Busy => "busy",
                     RateBudgetError::Timeout => "peer_timeout",
+                    RateBudgetError::OutcomeUnknown => "outcome_unknown",
                     RateBudgetError::PeerRefused => "peer_refused",
                     RateBudgetError::Malformed => "peer_malformed",
                     RateBudgetError::Closed => "not_running",

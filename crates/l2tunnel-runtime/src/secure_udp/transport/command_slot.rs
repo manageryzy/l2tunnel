@@ -7,11 +7,11 @@ type Reply<R, E> = oneshot::Sender<Result<R, E>>;
 
 enum State<Q, R, E> {
     Idle(u32),
-    // The port takes the request once. The reply stays here until completion.
+    // The port takes the request once. A detached caller releases only the reply.
     Pending {
         id: u32,
         request: Option<Q>,
-        reply: Reply<R, E>,
+        reply: Option<Reply<R, E>>,
     },
     Closed,
 }
@@ -48,7 +48,7 @@ impl<Q, R, E: Copy> Slot<Q, R, E> {
         *state = State::Pending {
             id,
             request: Some(request),
-            reply,
+            reply: Some(reply),
         };
         Ok(receiver)
     }
@@ -59,6 +59,28 @@ impl<Q, R, E: Copy> Slot<Q, R, E> {
             return None;
         };
         Some((*id, request.take()?))
+    }
+
+    // End the caller's wait while keeping this serial number and service
+    // reserved. Only the owner that resolves the exchange can reopen it.
+    pub(super) fn detach(&self, error: E) {
+        let reply = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let State::Pending {
+                request: None,
+                reply,
+                ..
+            } = &mut *state
+            else {
+                return;
+            };
+            reply.take()
+        };
+        if let Some(tx) = reply {
+            let _ = tx.send(Err(error));
+        }
     }
 
     pub(super) fn finish(&self, result: Result<R, E>) {
@@ -75,7 +97,10 @@ impl<Q, R, E: Copy> Slot<Q, R, E> {
         let next = State::Idle(id.wrapping_add(1).max(1));
         let previous = std::mem::replace(&mut *state, next);
         drop(state);
-        if let State::Pending { reply, .. } = previous {
+        if let State::Pending {
+            reply: Some(reply), ..
+        } = previous
+        {
             let _ = reply.send(result);
         }
     }
@@ -84,7 +109,10 @@ impl<Q, R, E: Copy> Slot<Q, R, E> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let previous = std::mem::replace(&mut *state, State::Closed);
         drop(state);
-        if let State::Pending { reply, .. } = previous {
+        if let State::Pending {
+            reply: Some(reply), ..
+        } = previous
+        {
             let _ = reply.send(Err(self.closed));
         }
     }

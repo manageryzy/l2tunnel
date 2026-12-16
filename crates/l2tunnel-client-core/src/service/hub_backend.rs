@@ -163,6 +163,11 @@ fn tuning_choices(
         path_mtu: n.path_mtu,
     });
     let mut choices = Vec::new();
+    let active = active
+        && neg.into_iter().chain(downlink).all(|p| {
+            !p.lane_role.is_paired()
+                || p.capabilities & l2tunnel_hub::capabilities::ATOMIC_PAIR != 0
+        });
     if let Some(p) = neg.filter(|p| active && HUB_PATH_MTU.contains(&p.path_mtu)) {
         for (num, den) in [(0, 8), (1, 8), (1, 4), (1, 3)] {
             for device_mtu in [1500, 4096, 9000, p.device_mtu] {
@@ -200,12 +205,6 @@ pub struct HubCommands<'a> {
 }
 
 fn update_failure(error: &io::Error, invalid: &'static str) -> &'static str {
-    if error
-        .get_ref()
-        .is_some_and(|e| e.is::<l2tunnel_runtime::hub::PartialLaneUpdate>())
-    {
-        return "partial_lane_update";
-    }
     match error.kind() {
         io::ErrorKind::Unsupported => "unsupported",
         io::ErrorKind::InvalidInput => invalid,
@@ -793,17 +792,9 @@ mod tuning_tests {
     };
 
     #[test]
-    fn partial_update_is_distinct_from_a_clean_refusal() {
+    fn uncertain_update_is_distinct_from_a_clean_refusal() {
         let refusal = io::Error::from(io::ErrorKind::Unsupported);
         assert_eq!(update_failure(&refusal, "invalid_rate"), "unsupported");
-        let partial = io::Error::new(
-            refusal.kind(),
-            l2tunnel_runtime::hub::PartialLaneUpdate { downlink: refusal },
-        );
-        assert_eq!(
-            update_failure(&partial, "invalid_rate"),
-            "partial_lane_update"
-        );
         assert_eq!(
             update_failure(&io::ErrorKind::ConnectionAborted.into(), "invalid_rate"),
             "outcome_unknown"
@@ -822,6 +813,15 @@ mod tuning_tests {
         )
         .ok_or_else(|| io::Error::other("profile"))?;
         let catalog = hub_tuning_view(Some(swift));
+        let mut paired = swift;
+        paired.lane_role = l2tunnel_hub::HubLaneRole::PairedUplink;
+        paired.capabilities |= capabilities::ATOMIC_PAIR;
+        let mut legacy = paired;
+        legacy.lane_role = l2tunnel_hub::HubLaneRole::PairedDownlink;
+        legacy.capabilities &= !capabilities::ATOMIC_PAIR;
+        let unavailable = tuning_choices(Some(paired), Some(legacy), true);
+        assert_eq!(unavailable.current, catalog.current);
+        assert!(!unavailable.live && unavailable.entries.is_empty());
         let inactive = tuning_choices(Some(swift), None, false);
         assert_eq!(inactive.current, catalog.current);
         assert!(inactive.entries.is_empty());

@@ -22,8 +22,8 @@ last reply. A stale ID or conflicting reuse cannot reinstall an old cap.
 A timeout before submission leaves the session open. Once submitted,
 the initiator accepts an ordinary ACK or refusal for two seconds. It
 then has up to two more seconds to verify the result on the same
-authenticated control stream. The hard deadline is four seconds from
-starting the request, even if the service loop runs late.
+authenticated control stream. The caller waits at most four seconds
+from starting the request, even if a service turn runs late.
 
 Verification uses the same 24-byte RateBudgetV1 frame. VERIFY (kind 4)
 and OUTCOME (kind 5) echo the request ID and both directional rates.
@@ -32,16 +32,25 @@ The responder replays the cached result without applying the rates
 again. For a previously unseen newer ID it records a missing result
 (code 3) before answering. A delayed original can no longer install
 those rates. Confirmed absence reports a timeout and keeps the session.
-An inconsistent reply or a still unknown result at the hard deadline
-requires reconnecting. Older peers can answer the original request but
-ignore verification.
+A missing outcome at the caller deadline returns `outcome_unknown`.
+An inconsistent echo returns `peer_malformed`. Both leave one pending
+budget exchange on the existing authenticated session. The caller can
+go away while the owner keeps the ID reserved. Read-only checks continue
+at intervals of two, four, eight and then sixteen seconds. Invalid replies
+cannot accelerate the retry clock. A pending check keeps the old local
+rate and makes new edits return `busy`. The remote cap may already differ.
 
-[Paired Hub updates](multi-client-hub.md#hub-v2-transition-limits)
-reserve downlink capacity before changing the primary lane. A rejected
-second update can restore the previous settings within the operation
-deadline. If the service reports `partial_lane_update`, check the
-effective primary settings and reconnect to restore the pair. A fixed
-VXLAN attachment omits the live device MTU capability.
+An exact positive proof installs the confirmed local rates once. A
+refusal or proof of absence leaves the old rates intact. Either result
+reopens the slot. The normal session lease, liveness and control-stream
+limits still apply. Older peers ignore VERIFY. If one loses its original
+reply, the tunnel can carry traffic but live budget edits can remain busy
+until a fresh session. No automatic reconnect is triggered by the budget
+deadline alone.
+
+[Paired Hub updates](multi-client-hub.md#atomic-paired-updates) require
+both lanes to negotiate `ATOMIC_PAIR`. A fixed VXLAN attachment omits
+the live device MTU capability.
 
 ## Client controls
 

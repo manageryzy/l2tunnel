@@ -300,7 +300,10 @@ impl HubClient {
 
     /// Current live negotiated transport profile (updated dynamically on live tuning / record switch).
     pub fn negotiated_profile(&self) -> Option<HubNegotiatedProfile> {
-        self.primary.telemetry.negotiated()
+        self.primary.pair_view.read(|old| {
+            old.map(|v| v.0)
+                .or_else(|| self.primary.telemetry.negotiated())
+        })
     }
 
     /// Explicit control/uplink/downlink lane bindings and live states (`active`/`interrupted`/`unbound`).
