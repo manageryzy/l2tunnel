@@ -1573,6 +1573,17 @@ impl Driver {
             flow_metrics: runtime.mux_counters.snapshot_flows(now),
             recovery_metrics: state.engine(state.epoch())?.recovery_metrics(),
         };
+        if let Some(policy) = &self.bucket.pacing
+            && let engine::RecoveryMetrics::Swift { channels } = &mut snapshot.recovery_metrics
+        {
+            let mut view = policy.observation();
+            view.effective_bps = self.bucket.rate.saturating_mul(8);
+            for channel in channels {
+                if let Some(sender) = &mut channel.send {
+                    sender.pacing = Some(view);
+                }
+            }
+        }
         snapshot.meters = super::meters::publish(&snapshot, runtime.buffer_metrics.as_ref(), now);
         Ok(snapshot)
     }

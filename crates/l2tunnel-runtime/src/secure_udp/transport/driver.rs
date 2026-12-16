@@ -244,7 +244,8 @@ where
                 driver.submit_control(now)?;
                 driver.service_tunnel_tests(now)?;
                 driver.service_remote_meters(now)?;
-                driver.service_rate_budget(now)
+                driver.service_rate_budget(now)?;
+                driver.service_swift_pacing(now)
             })?;
             driver
                 .service_carrier_switch(&mut socket, now, instant)

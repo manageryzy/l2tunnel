@@ -209,6 +209,9 @@ The `hub.{dir}` pattern accepts `tx` and `rx` for inner traffic. The
 catalog also describes Hub rates, MTUs, epoch, MUX widths, admissions,
 RTT and Swift counts. The [local Swift sender gauges](swift.md#reading-the-decision)
 show effective repair ratios, observations and decisions per channel or lane.
+When [adaptive pacing](swift.md#adaptive-wire-pacing) is enabled, the same
+prefix reports pacing rates in bits/s. Common repeats a single path rate on
+each sending channel. Never sum these gauges.
 A catalog match describes a possible measurement.
 Use `meters_read` to check availability in the running session.
 

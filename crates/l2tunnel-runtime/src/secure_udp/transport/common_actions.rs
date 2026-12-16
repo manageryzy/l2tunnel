@@ -592,6 +592,12 @@ impl Driver {
                     self.bucket.rate = runtime
                         .rate_override
                         .map_or(local.send().common().bytes_per_second(), |(s, _)| s);
+                    if let Some(pacing) = &mut self.bucket.pacing {
+                        *pacing = l2tunnel_swift::pacing::Controller::new(
+                            now,
+                            self.bucket.rate.saturating_mul(8),
+                        );
+                    }
                     if let Some(serializer) = runtime.serializer.as_mut() {
                         serializer.observe(now, self.bucket.rate)?;
                     }

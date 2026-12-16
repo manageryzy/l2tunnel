@@ -220,6 +220,11 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
             if let Some(sender) = snap.swift_lanes.get(&(s.peer_id, s.lane_id, s.generation)) {
                 session["swift_fec"] = serde_json::json!({
                     "effective_ratio": sender.repair_ratio,
+                    "pacing": sender.pacing.map(|p| serde_json::json!({
+                        "ceiling_bps": p.ceiling_bps, "effective_bps": p.effective_bps,
+                        "base_us": p.base_us, "excess_us": p.excess_us,
+                        "decision": format!("{:?}", p.decision),
+                    })),
                     "adaptation": sender.adaptation.map(|w| serde_json::json!({
                         "decision": format!("{:?}", w.decision),
                         "interval_us": w.interval_us, "sources": w.sources,

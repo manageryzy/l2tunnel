@@ -13,6 +13,11 @@ pub mod retained_tls;
 /// Same-carrier authentication and current bounded Common data transport.
 pub mod secure_udp;
 mod swift_meters;
+
+/// Local process policy. The peer cannot opt this endpoint in.
+fn swift_pacing_enabled() -> bool {
+    std::env::var_os("L2TUNNEL_SWIFT_ADAPTIVE_PACING").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
 use l2tunnel_auth::AuthenticatedIo;
 /// Optional independent packet compression.
 pub use l2tunnel_codec::Compression;

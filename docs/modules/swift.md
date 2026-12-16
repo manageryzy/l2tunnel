@@ -121,8 +121,8 @@ Check the [decision and rollback tests](../../crates/l2tunnel-swift/src/sender/a
 [Common channel isolation](../../crates/l2tunnel-swift/src/storage/tests.rs),
 [Common runtime selection](../../crates/l2tunnel-runtime/src/secure_udp/transport/common_engines/tests.rs)
 and [Hub floor and epoch tests](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs).
-SW-13 remains open for negotiated policy changes. This work does not
-change the pacing algorithm or select a different carrier.
+SW-13 remains open for negotiated policy changes. The FEC controller
+does not select a different carrier or change the wire budget.
 
 **Private Linux integration, December 16, 2026.** Two isolated Common
 TUN transfers used a 60 Mbps budget, four channels and a 1/4 floor.
@@ -161,6 +161,78 @@ peer, lane and generation. The existing peer meter wire payload is unchanged.
 | 5 | Try one lower tier after sustained recovery |
 | 6 | Restore protection after a probe |
 | 7 | Hold without ACK progress |
+
+### Adaptive wire pacing
+
+SW-01 and FIX-07, implemented and locally integration-tested for Swift
+senders. Set `L2TUNNEL_SWIFT_ADAPTIVE_PACING=1` in the environment of the
+daemon on each sending endpoint that should adapt. The runtime reads it
+when constructing a session. Other values and omission leave pacing fixed.
+A process running a Hub listener applies this choice to its Swift lanes.
+For downloads this is the server. For uploads it is the client.
+
+Set a **finite** directional budget first, for example 60 Mbps. A Hub
+rate of zero means unlimited and stays unpaced until a finite budget or
+receiver drain cap applies. The feature works independently of the Swift
+adaptive FEC switch. It requires neither a new peer capability nor a
+change to the wire format. Other record families have no Swift samples.
+
+The [controller](../../crates/l2tunnel-swift/src/pacing.rs) sets the refill
+rate of the existing [Common bucket](../../crates/l2tunnel-runtime/src/secure_udp/transport/rate_budget.rs)
+or [Hub lane pacer](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs).
+Common uses one wire budget across all sending channels, counts sources and
+retries across them and selects the freshest valid RTT. Each Hub lane has
+its own state. Hub applies receiver drain limits to the local transmit
+direction even on the server, including after a live budget change.
+The existing credit, control, admission, accounting and endpoint TCP
+mechanisms continue to apply. A replacement record epoch clears pacing
+history. A live budget reduction takes effect immediately.
+
+- Check at most every 250 ms. Require eight new sources and fresh RTT
+  evidence from feedback on a source sent once. Stale or sparse windows
+  break consecutive evidence and hold the current rate.
+- Compare smoothed RTT with the recent minimum. Refresh the baseline after
+  30 seconds. A delay increase of at least 15 ms or one third of the
+  baseline, whichever is larger, must persist for two samples.
+- Reduce by 1/8, or by 1/4 if excess delay reaches twice that threshold
+  or retries reach 5% of new sources. Retries alone never trigger a cut.
+  The reduction stops at the larger of 1 Mbps and 1/16 of the ceiling,
+  always respecting lower caps.
+- After two samples at or below half the delay threshold, add 1/16 of the
+  ceiling up to the cap. A queue can grow again as the sender tests for
+  spare capacity. Delay is a signal, not proof of congestion. A change of
+  route, a congested reverse path or delayed feedback may also raise RTT.
+
+Read `l2tunnelctl meters read swift.sender` locally. The Hub server also
+exposes these observations under `active_sessions[].swift_fec.pacing` in
+its local status JSON. The Common channel gauges repeat the same path rate.
+
+| Gauge under `swift.sender.chN` | Meaning |
+| --- | --- |
+| `pacing_ceiling_bps` | Local directional ceiling after any Hub drain cap |
+| `pacing_bps` | Effective refill rate in bits/s, zero for unlimited |
+| `pacing_base_us` | Recent minimum of the sampled RTT |
+| `pacing_excess_us` | Last eligible RTT above that baseline, zero while waiting |
+| `pacing_decision` | 0 waiting, 1 hold, 2 backoff, 3 recovery |
+
+**Private Linux tests, December 16, 2026.** Four rounds used real TUN
+transfers, a 60 Mbps budget, 40 ms injected base RTT and a seven-second
+24 Mbps forward bottleneck during a 23-second download. Each round also
+tested 15% independent forward loss without the bottleneck. All eight
+loss-only transfers held the configured rate. All eight adaptive bottleneck
+transfers backed off and returned to 60 Mbps. The table reports medians
+from [24 local transfers](../../work/live-pacing-20261216/transitions.txt).
+Queue figures are sampled netem backlog including the configured delay.
+Goodput covers each whole transfer, including the recovery period.
+
+| Mode | Mean backlog, fixed → adaptive | Queue drops, fixed → adaptive | Goodput, fixed → adaptive |
+| --- | ---: | ---: | ---: |
+| Common | 189 → 129 kB | 0 → 0 | 37.07 → 33.31 Mbps |
+| Hub | 510 → 210 kB | 13,379 → 1,766 | 26.21 → 24.98 Mbps |
+
+Lower queues cost throughput in this workload. Pacing remains opt-in.
+These measurements do not qualify any Internet route or establish the
+cause of loss on a real network.
 
 ## Why this design
 

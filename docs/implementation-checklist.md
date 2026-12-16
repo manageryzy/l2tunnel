@@ -43,6 +43,11 @@ across Common send channels and Hub lanes. Common adaptation is opt-in.
 The default cooldown remains in both runtimes after a recurring-loss
 regression in the experimental faster reduction.
 
+SW-01 and FIX-07 also cover [local Swift wire pacing](modules/swift.md#adaptive-wire-pacing).
+Common and Hub now share a delay-based sender controller for finite budgets.
+It remains opt-in. The private capacity-step tests measured lower queue
+occupancy with slower whole-transfer goodput. SW-13 stays open.
+
 | Phase | Implemented or tested | Remaining work |
 | --- | --- | --- |
 | 0. Baseline | Preserved source hashes, patches, binaries, share fixtures and reproductions. Separated negotiated Swift limits from adaptive sender capacity. [Reviewed and integrated the seven local edits](common-hub-migration-evidence.md#adaptive-swift-sender-integration-2026-12-14). | Track the lower 70 ms QUIC upload medians against the clean archive. |

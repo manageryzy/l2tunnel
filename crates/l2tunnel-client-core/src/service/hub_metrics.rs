@@ -348,6 +348,12 @@ mod tests {
         let local = build_hub_meter_table(&m, 0, 2, 51);
         let sample = l2tunnel_swift::SenderObservation {
             repair_ratio: (3, 2),
+            pacing: Some(l2tunnel_swift::pacing::Observation {
+                effective_bps: 30_000_000,
+                ceiling_bps: 40_000_000,
+                decision: l2tunnel_swift::pacing::Decision::Backoff,
+                ..Default::default()
+            }),
             adaptation: Some(l2tunnel_swift::FecObservation {
                 decision: l2tunnel_swift::FecDecision::Probe,
                 acknowledged: 511,
@@ -364,6 +370,8 @@ mod tests {
             },
         )
         .ok_or("paired")?;
+        assert_eq!(paired.get("swift.sender.ch0.pacing_bps"), Some(30_000_000));
+        assert_eq!(paired.get("swift.sender.ch1.pacing_decision"), Some(2));
         assert_eq!(paired.get("swift.sender.ch0.decision"), Some(5));
         assert_eq!(paired.get("swift.sender.ch1.acknowledged"), Some(511));
         for (path, _) in paired.matching("swift.sender", None) {

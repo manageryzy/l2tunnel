@@ -15,6 +15,17 @@ pub fn publish_swift_tuning(
         format_args!("{prefix}.adaptive"),
         u64::from(sender.adaptation.is_some()),
     )?;
+    if let Some(p) = sender.pacing {
+        for (name, value) in [
+            ("pacing_ceiling_bps", p.ceiling_bps),
+            ("pacing_bps", p.effective_bps),
+            ("pacing_base_us", p.base_us),
+            ("pacing_excess_us", p.excess_us),
+            ("pacing_decision", p.decision as u64),
+        ] {
+            table.put(format_args!("{prefix}.{name}"), value)?;
+        }
+    }
     if let Some(w) = sender.adaptation {
         for (name, value) in [
             ("decision", w.decision as u64),

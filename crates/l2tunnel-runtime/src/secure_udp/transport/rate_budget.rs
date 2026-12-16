@@ -150,7 +150,14 @@ impl super::Driver {
         receive_rate: u64,
     ) -> io::Result<()> {
         self.bucket.refill(now)?;
-        self.bucket.rate = send_rate;
+        self.bucket.rate = if let Some(policy) = &mut self.bucket.pacing {
+            policy.set_ceiling(now, send_rate.saturating_mul(8));
+            (policy.observation().effective_bps / 8)
+                .max(1)
+                .min(send_rate)
+        } else {
+            send_rate
+        };
         // Scale burst to 10 ms of wire budget (bounded to [64 KiB, 4 MiB]) so
         // 1-2 ms event-loop wakeups never discard wire tokens at 200-1000 Mb/s.
         let scaled_burst = usize::try_from(send_rate / 100)
@@ -171,13 +178,40 @@ impl super::Driver {
         }
         if let Some(runtime) = self.common.as_deref_mut() {
             if let Some(serializer) = runtime.serializer.as_mut() {
-                serializer.observe(now, send_rate)?;
+                serializer.observe(now, self.bucket.rate)?;
             }
             if let Some(credit) = runtime.credit.as_mut() {
                 credit.set_send_rate(send_rate);
                 credit.raise_ceiling_for_rates(send_rate, receive_rate);
             }
             runtime.rate_override = Some((send_rate, receive_rate));
+            runtime.observation_dirty = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn service_swift_pacing(&mut self, now: u64) -> io::Result<()> {
+        if !self.bucket.pacing.as_ref().is_some_and(|p| p.due(now)) {
+            return Ok(());
+        }
+        let sample = self
+            .transaction
+            .engine(self.transaction.epoch())?
+            .swift_path_sample();
+        let Some(policy) = &mut self.bucket.pacing else {
+            return Ok(());
+        };
+        let Some(bps) = policy.update(now, sample.unwrap_or_default()) else {
+            return Ok(());
+        };
+        // Account the old interval exactly once. Keep already reserved packets
+        // and all wake deadlines on the same byte bucket as ordinary traffic.
+        self.bucket.refill(now)?;
+        self.bucket.rate = (bps / 8).max(1);
+        if let Some(runtime) = self.common.as_deref_mut() {
+            if let Some(serializer) = &mut runtime.serializer {
+                serializer.observe(now, self.bucket.rate)?;
+            }
             runtime.observation_dirty = true;
         }
         Ok(())

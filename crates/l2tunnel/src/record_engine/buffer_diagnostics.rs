@@ -250,6 +250,19 @@ impl Engine {
             .map(|snap| snap.binding.id.0)
     }
 
+    /// Gather fresh timing and cumulative work without allocating a meter snapshot.
+    pub fn swift_path_sample(&self) -> Option<swift::pacing::Sample> {
+        let Owner::Swift(owned) = &self.owner else {
+            return None;
+        };
+        let engine = owned.engine();
+        let mut sample = swift::pacing::Sample::default();
+        for index in 0..engine.send_config().channels {
+            sample.add(&engine.channel_stats(index)?.send?);
+        }
+        Some(sample)
+    }
+
     /// Snapshot protocol-specific recovery/coding counters without mutation or I/O.
     pub fn recovery_metrics(&self) -> RecoveryMetrics {
         match &self.owner {

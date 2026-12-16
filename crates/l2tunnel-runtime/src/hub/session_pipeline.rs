@@ -417,6 +417,7 @@ impl RatePacer {
 
     fn set_rate(&mut self, rate_bps: u64, now_micros: u64) {
         self.refill(now_micros);
+        self.last_micros = now_micros;
         self.rate_bps = rate_bps;
         self.burst_bytes = Self::burst_for(rate_bps);
         if self.tokens_bytes > self.burst_bytes {
@@ -729,6 +730,8 @@ pub struct HubSessionPipeline {
     pending_probes: usize,
     probe_turn: bool,
     pacer: RatePacer,
+    pacing: Option<l2tunnel_swift::pacing::Controller>,
+    drain_limit_bps: u64,
     metrics: HubPeerMetrics,
     port_counters: Option<std::sync::Arc<super::VirtualPortCounters>>,
     last_rx_micros: u64,
@@ -843,6 +846,9 @@ impl HubSessionPipeline {
             pending_probes: 0,
             probe_turn: true,
             pacer: RatePacer::new(rate_budget, now_micros),
+            pacing: crate::swift_pacing_enabled()
+                .then(|| l2tunnel_swift::pacing::Controller::new(now_micros, rate_budget)),
+            drain_limit_bps: 0,
             metrics,
             port_counters: None,
             last_rx_micros: now_micros,
@@ -943,6 +949,10 @@ impl HubSessionPipeline {
     pub(super) fn swift_observation(&self) -> Option<l2tunnel_swift::SenderObservation> {
         let mut sample = self.swift_sender.as_ref()?.observation();
         sample.adaptation = self.adaptive_fec.as_ref().map(AdaptiveFec::observation);
+        sample.pacing = self
+            .pacing
+            .as_ref()
+            .map(l2tunnel_swift::pacing::Controller::observation);
         Some(sample)
     }
 
@@ -1846,7 +1856,28 @@ impl HubSessionPipeline {
         };
         self.metrics.rate_budget_bps = local_tx;
         self.metrics.receive_rate_budget_bps = local_rx;
-        self.pacer.set_rate(local_tx, now_micros);
+        self.refresh_pacing_limit(now_micros, false);
+    }
+
+    fn refresh_pacing_limit(&mut self, now: u64, reset: bool) {
+        // The negotiated profile uses client orientation. Metrics already
+        // contain the local sending direction on either side of the tunnel.
+        let ceiling = match (self.metrics.rate_budget_bps, self.drain_limit_bps) {
+            (0, b) | (b, 0) => b,
+            (a, b) => a.min(b),
+        };
+        let mut rate = ceiling;
+        if let Some(policy) = &mut self.pacing {
+            if reset {
+                *policy = l2tunnel_swift::pacing::Controller::new(now, ceiling);
+            } else {
+                policy.set_ceiling(now, ceiling);
+            }
+            rate = policy.observation().effective_bps;
+        }
+        if rate != self.pacer.rate_bps {
+            self.pacer.set_rate(rate, now);
+        }
     }
 
     fn install_staged_epoch(&mut self, now_micros: u64, next_epoch: u32, staged: StagedEpochState) {
@@ -1862,7 +1893,11 @@ impl HubSessionPipeline {
         self.metrics.rx_mux_channels = staged.profile.rx_mux_channels;
         self.metrics.record_epoch = next_epoch;
         self.adaptive_fec = adaptive_fec(now_micros, self.negotiated, self.swift_sender.as_ref());
+        if staged.profile.capabilities & capabilities::L2CR_CREDIT == 0 {
+            self.drain_limit_bps = 0;
+        }
         self.install_rate_budgets_local(now_micros, staged.profile);
+        self.refresh_pacing_limit(now_micros, true);
     }
 
     fn pacer_wire_bytes(&self, frame_len: usize) -> usize {
@@ -2053,12 +2088,8 @@ impl HubSessionPipeline {
                     && (prof.capabilities & capabilities::L2CR_CREDIT) != 0
                     && drain_bps > 0
                 {
-                    let eff = if prof.rate_budget_bps > 0 {
-                        prof.rate_budget_bps.min(drain_bps)
-                    } else {
-                        drain_bps
-                    };
-                    self.pacer.set_rate(eff, now_micros);
+                    self.drain_limit_bps = drain_bps;
+                    self.refresh_pacing_limit(now_micros, false);
                 }
             }
             msg @ (HubControlMsg::LiveTuneRequest { .. }
@@ -2163,6 +2194,15 @@ impl HubSessionPipeline {
             }
         }
 
+        if let (Some(policy), Some(sender)) = (&mut self.pacing, &self.swift_sender)
+            && policy.due(now_micros)
+        {
+            let mut sample = l2tunnel_swift::pacing::Sample::default();
+            sample.add(&sender.observation());
+            if let Some(rate) = policy.update(now_micros, sample) {
+                self.pacer.set_rate(rate, now_micros);
+            }
+        }
         if let (Some(policy), Some(sender)) = (&mut self.adaptive_fec, &mut self.swift_sender) {
             policy.update(now_micros, sender);
         }
@@ -2415,6 +2455,50 @@ mod tests {
                 ..
             }
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn pacing_retains_directional_and_credit_limits_on_live_updates() -> io::Result<()> {
+        let offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+        let mut profile = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &HubServerTransportPolicy::default(),
+            0,
+            ActiveCarrier::QuicLike,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+        profile.capabilities |= capabilities::L2CR_CREDIT;
+        profile.rate_budget_bps = 20_000_000;
+        profile.receive_rate_budget_bps = 60_000_000;
+        for client in [true, false] {
+            let mut p =
+                HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(profile), 0, client, 0)?;
+            p.pacing = Some(l2tunnel_swift::pacing::Controller::new(0, p.pacer.rate_bps));
+            p.handle_control_msg(
+                10,
+                HubControlMsg::CreditUpdate {
+                    window_bytes: 4096,
+                    drain_bps: 40_000_000,
+                },
+                &mut Vec::new(),
+            );
+            let expected = if client { 20_000_000 } else { 40_000_000 };
+            assert_eq!(p.pacer.rate_bps, expected);
+            let mut updated = profile;
+            updated.receive_rate_budget_bps = 100_000_000;
+            p.install_rate_budgets_local(20, updated);
+            assert_eq!(p.pacer.rate_bps, expected);
+            let mut changed = updated;
+            changed.receive_rate_budget_bps = 8_000_000;
+            p.install_rate_budgets_local(30, changed);
+            assert_eq!(
+                p.pacer.rate_bps,
+                if client { 20_000_000 } else { 8_000_000 }
+            );
+            assert!(p.pacer.tokens_bytes <= p.pacer.burst_bytes);
+        }
         Ok(())
     }
 

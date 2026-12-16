@@ -57,6 +57,10 @@ pub struct Observation {
     pub repair_ratio: (u32, u32),
     /// Present when the channel has an adaptive controller.
     pub adaptation: Option<FecObservation>,
+    /// Injected time of the latest fresh RTT sample from an unretransmitted source.
+    pub last_rtt_at_micros: u64,
+    /// Sender-local wire pacing shared by all channels on the same path.
+    pub pacing: Option<crate::pacing::Observation>,
     /// Packed native bytes, including prefixes, not yet cut into sources.
     pub queued_bytes: usize,
     /// Retained sources not yet confirmed by the peer.
@@ -97,6 +101,7 @@ pub struct Sender {
     repairs_due: u32,
     retransmit: VecDeque<u64>,
     smoothed_rtt: u64,
+    last_rtt_at_micros: u64,
     /// Highest `end` any feedback has reported.
     sampled_end: u64,
     /// Next idle probe time while unconfirmed sources remain.
@@ -185,6 +190,7 @@ impl Sender {
             repairs_due: 0,
             retransmit,
             smoothed_rtt: 0,
+            last_rtt_at_micros: 0,
             sampled_end: 0,
             probe_at: None,
             last_probe_feedback: None,
@@ -284,6 +290,8 @@ impl Sender {
             stats: self.stats,
             repair_ratio: self.repair_ratio(),
             adaptation: None,
+            last_rtt_at_micros: self.last_rtt_at_micros,
+            pacing: None,
             queued_bytes: self.queue.len(),
             unconfirmed: self.sources.len(),
             rto_micros: self.rto(),
@@ -794,6 +802,7 @@ impl Sender {
         if let Some(sample) = sampled {
             self.smoothed_rtt = sample;
             self.stats.smoothed_rtt_micros = sample;
+            self.last_rtt_at_micros = now;
         }
         if base > self.acked || fresh {
             // The peer is hearing us: no probe is needed until it goes quiet

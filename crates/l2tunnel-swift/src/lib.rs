@@ -24,6 +24,7 @@ pub mod diagnostics;
 pub mod flow;
 pub mod gf;
 pub mod header;
+pub mod pacing;
 pub mod policy;
 mod receiver;
 pub mod records;
