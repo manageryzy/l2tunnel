@@ -417,6 +417,7 @@ mod probe {
                 ping_interval: Duration::from_millis(10),
                 pong_timeout: Duration::from_secs(5),
             },
+            swift_adaptive_fec: false,
             report_interval: Some(Duration::from_millis(10)),
         }
     }

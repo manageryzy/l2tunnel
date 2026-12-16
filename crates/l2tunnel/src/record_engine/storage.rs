@@ -606,6 +606,25 @@ impl Plan {
             .ok_or(Error::Layout)?;
         Ok(self)
     }
+    /// Attach only sender-local Swift FEC controllers, accounting for their
+    /// exact per-channel state in both initial and replacement engines.
+    pub fn with_adaptive_swift(mut self) -> Result<Self, Error> {
+        if let RecordPlan::Swift(plan) = self.record {
+            let adaptive = plan.with_adaptive_fec().map_err(Error::Swift)?;
+            let extra = adaptive
+                .capacity_bytes()
+                .checked_sub(plan.capacity_bytes())
+                .ok_or(Error::Layout)?;
+            self.heap_bytes = self.heap_bytes.checked_add(extra).ok_or(Error::Layout)?;
+            self.capacity_bytes = self
+                .capacity_bytes
+                .checked_add(extra)
+                .ok_or(Error::Layout)?;
+            self.record = RecordPlan::Swift(adaptive);
+        }
+        Ok(self)
+    }
+
     /// Pre-admit exact Block/Direct ARQ output observations. Compact ARQ and
     /// unrelated families construct no block pools or diagnostic sidecar here.
     pub fn with_reliable_output_diagnostics(mut self) -> Result<Self, Error> {

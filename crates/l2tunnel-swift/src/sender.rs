@@ -6,7 +6,7 @@ use super::{
 use std::collections::VecDeque;
 
 mod adaptive;
-pub use adaptive::AdaptiveFec;
+pub use adaptive::{AdaptiveFec, FecDecision, FecObservation};
 
 /// Kind selected at the actual sender emission branch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +53,10 @@ struct Source {
 pub struct Observation {
     /// Counters for this current directional engine only.
     pub stats: SenderStats,
+    /// Effective local repairs per source.
+    pub repair_ratio: (u32, u32),
+    /// Present when the channel has an adaptive controller.
+    pub adaptation: Option<FecObservation>,
     /// Packed native bytes, including prefixes, not yet cut into sources.
     pub queued_bytes: usize,
     /// Retained sources not yet confirmed by the peer.
@@ -278,6 +282,8 @@ impl Sender {
     pub fn observation(&self) -> Observation {
         Observation {
             stats: self.stats,
+            repair_ratio: self.repair_ratio(),
+            adaptation: None,
             queued_bytes: self.queue.len(),
             unconfirmed: self.sources.len(),
             rto_micros: self.rto(),

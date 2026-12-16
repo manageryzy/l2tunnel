@@ -426,6 +426,8 @@ pub struct HubSnapshot {
     pub udp: HubUdpStatsSnapshot,
     /// Per-peer live CSR throughput, RTT, drop, and Swift FEC/ARQ telemetry.
     pub peer_metrics: BTreeMap<HubPeerId, HubPeerMetrics>,
+    /// Local Swift decisions by authenticated peer, lane and generation.
+    pub swift_lanes: BTreeMap<(HubPeerId, HubLaneId, u64), l2tunnel_swift::SenderObservation>,
     /// Per-generation QUIC DATAGRAM observations, keyed by peer, lane and generation.
     pub quic_lanes: BTreeMap<(HubPeerId, HubLaneId, u64), QuicLaneSample>,
     /// Per-peer explicit control/uplink/downlink lane bindings and live states (`active`/`interrupted`/`unbound`).
@@ -886,6 +888,16 @@ impl HubClientControl {
             }
             None => self.primary.telemetry.metrics(),
         }
+    }
+
+    /// Independent local Swift sender observations in primary and secondary lane order.
+    pub fn swift_senders(&self) -> [Option<l2tunnel_swift::SenderObservation>; 2] {
+        [
+            self.primary.telemetry.snapshot().2,
+            self.secondary
+                .as_ref()
+                .and_then(|lane| lane.telemetry.snapshot().2),
+        ]
     }
 
     /// Last local Quinn sample for the specified lane, absent before sampling or on other carriers.

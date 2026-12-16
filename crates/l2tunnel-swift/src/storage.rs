@@ -129,6 +129,7 @@ pub struct Limits {
 pub struct Plan {
     send: records::Config,
     receive: records::Config,
+    adaptive: bool,
     capacity_bytes: usize,
 }
 
@@ -139,8 +140,32 @@ impl Plan {
         Ok(Self {
             send,
             receive,
+            adaptive: false,
             capacity_bytes,
         })
+    }
+
+    /// Reserve a local controller per transmitting channel for positive
+    /// Swift FEC floors. ARQ-only profiles remain unchanged.
+    pub fn with_adaptive_fec(mut self) -> Result<Self, Error> {
+        if !self.adaptive && self.send.codec.repair_numerator > 0 {
+            let extra = array_bytes::<crate::AdaptiveFec>(self.send.channels)
+                .map_err(records::Error::Codec)?;
+            self.capacity_bytes = self
+                .capacity_bytes
+                .checked_add(extra)
+                .ok_or(Error::Budget)?;
+            self.adaptive = true;
+        }
+        Ok(self)
+    }
+
+    fn build_engine(self, allocation: &mut Allocation) -> Result<records::Engine, records::Error> {
+        let mut engine = records::Engine::new_reserved(self.send, self.receive, allocation)?;
+        if self.adaptive {
+            engine.reserve_adaptation(allocation)?;
+        }
+        Ok(engine)
     }
 
     /// Complete engine heap capacity, excluding the inline engine header.
@@ -193,7 +218,7 @@ impl Owned {
         if total > limits.capacity_bytes {
             return Err(Error::Budget);
         }
-        let engine = records::Engine::new_reserved(plan.send, plan.receive, &mut allocation)?;
+        let engine = plan.build_engine(&mut allocation)?;
         if allocation.used() != plan.capacity_bytes {
             drop(engine);
             return Err(records::Error::Codec(crate::Error::Storage).into());
@@ -378,7 +403,7 @@ impl Set {
         {
             allocation.fail_at = self.fail_at;
         }
-        let built = records::Engine::new_reserved(plan.send, plan.receive, &mut allocation);
+        let built = plan.build_engine(&mut allocation);
         let built = match built {
             Ok(engine) if allocation.used() == plan.capacity_bytes => Ok(engine),
             Ok(engine) => {

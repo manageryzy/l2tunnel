@@ -103,6 +103,8 @@ pub(crate) struct RuntimeDto {
     native: NativeDto,
     lifetime: LifetimeDto,
     credit: CreditDto,
+    #[serde(default)]
+    swift_adaptive_fec: bool,
     report_interval_micros: RequiredReport,
 }
 impl RuntimeDto {
@@ -176,6 +178,7 @@ impl RuntimeDto {
             rolling_fragments: None,
             rolling_ingress: None,
             credit: Some(self.credit.build()),
+            swift_adaptive_fec: self.swift_adaptive_fec,
             report_interval: self.report_interval_micros.0.map(Duration::from_micros),
         };
         Ok([

@@ -150,6 +150,7 @@ fn config(_kind: cover::Appearance) -> Config {
             ping_interval: Duration::from_millis(20),
             pong_timeout: Duration::from_millis(500),
         },
+        swift_adaptive_fec: false,
         report_interval: Some(Duration::from_millis(5)),
     }
 }

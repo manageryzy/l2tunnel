@@ -31,7 +31,9 @@ mod sender;
 pub mod storage;
 
 pub use receiver::Receiver;
-pub use sender::{AdaptiveFec, Observation as SenderObservation, Sender};
+pub use sender::{
+    AdaptiveFec, FecDecision, FecObservation, Observation as SenderObservation, Sender,
+};
 
 /// Datagram kind byte of an original source symbol.
 pub const KIND_SOURCE: u8 = 0;

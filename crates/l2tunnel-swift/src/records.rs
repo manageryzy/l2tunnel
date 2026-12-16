@@ -332,6 +332,7 @@ pub struct Engine {
     admitted: [u64; crate::MAX_CHANNELS],
     extracted: [u64; crate::MAX_CHANNELS],
     senders: Vec<Sender>,
+    controllers: Vec<crate::AdaptiveFec>,
     receivers: Vec<Receiver>,
     compressors: Vec<header::Compressor>,
     decompressors: Vec<header::Decompressor>,
@@ -471,6 +472,17 @@ impl Engine {
         ))
     }
 
+    pub(crate) fn reserve_adaptation(
+        &mut self,
+        allocation: &mut crate::storage::Allocation,
+    ) -> Result<(), Error> {
+        self.controllers = allocation.vec(self.senders.len())?;
+        for sender in &self.senders {
+            self.controllers.push(crate::AdaptiveFec::new(0, sender));
+        }
+        Ok(())
+    }
+
     fn from_storage(send: Config, receive: Config, storage: InitialStorage) -> Self {
         Self {
             send,
@@ -481,6 +493,7 @@ impl Engine {
             admitted: [0; crate::MAX_CHANNELS],
             extracted: [0; crate::MAX_CHANNELS],
             senders: storage.senders,
+            controllers: Vec::new(),
             receivers: storage.receivers,
             compressors: storage.compressors,
             decompressors: storage.decompressors,
@@ -524,7 +537,14 @@ impl Engine {
     /// Observe one channel without polling, allocating or changing protocol state.
     /// Indices beyond both current directions return None; at most 64 exist.
     pub fn channel_stats(&self, index: usize) -> Option<ChannelStats> {
-        let send = self.senders.get(index).map(Sender::observation);
+        let send = self.senders.get(index).map(|sender| {
+            let mut view = sender.observation();
+            view.adaptation = self
+                .controllers
+                .get(index)
+                .map(crate::AdaptiveFec::observation);
+            view
+        });
         let receive = self.receivers.get(index);
         if send.is_none() && receive.is_none() {
             return None;
@@ -1022,7 +1042,15 @@ impl Engine {
             }
             let (block, tail) = rest.split_at_mut(length);
             block[0] = crate::KIND_FEEDBACK;
-            self.senders[channel].on_feedback(now, block)?;
+            let sender = &mut self.senders[channel];
+            let before = sender.feedback_missing_totals().0;
+            sender.on_feedback(now, block)?;
+            // Invalid, stale or wrong-epoch feedback cannot advance the policy.
+            if let Some(policy) = self.controllers.get_mut(channel)
+                && sender.feedback_missing_totals().0 != before
+            {
+                policy.update(now, sender);
+            }
             rest = tail;
         }
         Ok(())
@@ -1166,6 +1194,7 @@ impl Engine {
             .iter()
             .map(header::Compressor::saved)
             .sum::<u64>();
+        self.controllers.clear();
         self.senders.clear();
         self.compressors.clear();
         for _ in 0..config.channels {

@@ -23,7 +23,7 @@ const PER_CHANNEL_MUX: usize = 8;
 /// Registers per inner flow (`tx` + `rx` + `state`).
 const PER_FLOW_MUX: usize = 6;
 /// Registers per Swift recovery channel (`swift.sender`, `swift.receiver`, `recovery.arq`).
-const PER_RECOVERY_CHANNEL: usize = 24;
+const PER_RECOVERY_CHANNEL: usize = 34;
 /// Registers per collector key outside its wait blocks: samples, three
 /// gauges per unit and three refusal totals.
 const PER_KEY: usize = 16;
@@ -140,6 +140,7 @@ fn recovery(table: &mut Table, snapshot: &CommonSnapshot) -> Result<(), TableErr
             for ch in channels {
                 let idx = ch.channel;
                 if let Some(send) = ch.send {
+                    crate::publish_swift_tuning(table, usize::from(idx), &send)?;
                     let s = send.stats;
                     let repairs = s.repairs.saturating_add(s.tail_repairs);
                     table.put(format_args!("swift.sender.ch{idx}.retries"), s.retransmits)?;

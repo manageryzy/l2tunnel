@@ -18,6 +18,7 @@ enum Schedule {
     Once,
     Repeat,
     Later,
+    AfterGuard,
     Flap,
     Steady,
     Medium,
@@ -50,6 +51,7 @@ impl Schedule {
             Self::Steady => 26,
             _ if ms <= INITIAL_END_MS => 26,
             Self::Repeat if (13_000..20_000).contains(&ms) => 26,
+            Self::AfterGuard if (19_000..26_000).contains(&ms) => 26,
             Self::Later if (16_000..23_000).contains(&ms) => 26,
             Self::Flap if ms % 10_000 < 3_000 => 26,
             _ => 0,
@@ -100,7 +102,7 @@ impl Delivery {
     }
 }
 
-fn run(seed: u64, schedule: Schedule, denominator: u32) -> Result<()> {
+fn run(seed: u64, schedule: Schedule, denominator: u32, probes: bool) -> Result<()> {
     let config = Config {
         datagram_bytes: 1280,
         window: 64,
@@ -118,6 +120,9 @@ fn run(seed: u64, schedule: Schedule, denominator: u32) -> Result<()> {
     let mut sender = Sender::new(config)?;
     let mut receiver = Receiver::new(config)?;
     let mut policy = AdaptiveFec::new(0, &sender);
+    if probes {
+        policy = policy.with_recovery_probes();
+    }
     let mut forward = VecDeque::<(u64, u64, Vec<u8>)>::new();
     let mut reverse = VecDeque::<(u64, Vec<u8>)>::new();
     let mut delivered = Delivery::default();
@@ -196,17 +201,31 @@ fn run(seed: u64, schedule: Schedule, denominator: u32) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let seeds = match (args.next().as_deref(), args.next()) {
-        (None, None) => 1,
-        (Some("--all"), None) => 32,
-        _ => return Err("usage: adaptive_recovery [--all]".into()),
-    };
+    let mut all = false;
+    let mut probes = false;
+    let mut long_gap = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--all" if !all => all = true,
+            "--experimental-probes" if !probes => probes = true,
+            "--long-gap" if !long_gap => long_gap = true,
+            _ => {
+                return Err(
+                    "usage: adaptive_recovery [--all] [--experimental-probes] [--long-gap]".into(),
+                );
+            }
+        }
+    }
+    let seeds = if all { 32 } else { 1 };
     println!(
         "scenario,seed,floor,packets,last_ms,max_gap_ms,gap_from_13s_ms,swift_bytes,sources,repairs,retransmits,last_source_ms,tail_ms"
     );
     for seed in 1..=seeds {
         for denominator in [4, 8] {
+            if long_gap {
+                run(seed, Schedule::AfterGuard, denominator, probes)?;
+                continue;
+            }
             for schedule in [
                 Schedule::Once,
                 Schedule::Repeat,
@@ -217,7 +236,7 @@ fn main() -> Result<()> {
                 Schedule::TailIndependent,
                 Schedule::TailBurst20,
             ] {
-                run(seed, schedule, denominator)?;
+                run(seed, schedule, denominator, probes)?;
             }
         }
     }

@@ -593,6 +593,7 @@ impl HubServer {
                 active_sessions,
                 peer_bindings,
                 peer_metrics,
+                swift_lanes,
                 quic_lanes,
             },
         ) = rx
@@ -612,6 +613,7 @@ impl HubServer {
             fabric,
             udp: self.udp_stats.snapshot(),
             peer_metrics,
+            swift_lanes,
             quic_lanes,
             peer_bindings,
         })

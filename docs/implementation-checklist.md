@@ -38,6 +38,11 @@ in order. The [dated evidence log](common-hub-migration-evidence.md)
 preserves the observations, commands and results for each change.
 The parent gates remain open.
 
+SW-01 and FIX-07 share [live Swift observations](modules/swift.md#live-repair-adaptation)
+across Common send channels and Hub lanes. Common adaptation is opt-in.
+The default cooldown remains in both runtimes after a recurring-loss
+regression in the experimental faster reduction.
+
 | Phase | Implemented or tested | Remaining work |
 | --- | --- | --- |
 | 0. Baseline | Preserved source hashes, patches, binaries, share fixtures and reproductions. Separated negotiated Swift limits from adaptive sender capacity. [Reviewed and integrated the seven local edits](common-hub-migration-evidence.md#adaptive-swift-sender-integration-2026-12-14). | Track the lower 70 ms QUIC upload medians against the clean archive. |

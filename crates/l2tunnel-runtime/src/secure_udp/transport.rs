@@ -232,6 +232,9 @@ pub struct Config {
     pub native: NativeBudget,
     /// Explicit active lease and authenticated round-trip timers.
     pub lifetime: Lifetime,
+    /// Opt in to sender-local Swift repair adaptation for positive FEC floors.
+    /// No change to the negotiated record profile, peer budget or wire format.
+    pub swift_adaptive_fec: bool,
     /// Local coalesced reporting cadence; excluded from peer configuration bytes.
     pub report_interval: Option<Duration>,
 }

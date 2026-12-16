@@ -941,7 +941,9 @@ impl HubSessionPipeline {
 
     /// Local sender state for this lane only. Never aggregate sequence numbers.
     pub(super) fn swift_observation(&self) -> Option<l2tunnel_swift::SenderObservation> {
-        self.swift_sender.as_ref().map(SwiftSender::observation)
+        let mut sample = self.swift_sender.as_ref()?.observation();
+        sample.adaptation = self.adaptive_fec.as_ref().map(AdaptiveFec::observation);
+        Some(sample)
     }
 
     /// Snapshot of all per-peer runtime metrics (including Swift FEC/ARQ counters).
@@ -2667,6 +2669,11 @@ mod tests {
         );
 
         // A control update unrelated to repairs must preserve the learned ratio.
+        let observed = tx
+            .swift_observation()
+            .and_then(|s| s.adaptation)
+            .ok_or_else(|| io::Error::other("missing local policy"))?;
+        assert!(observed.sources > 0);
         let active = (tx.metrics().fec_numerator, tx.metrics().fec_denominator);
         let tuned = tx.tune_target(
             neg.fec_numerator,
@@ -2714,6 +2721,10 @@ mod tests {
         )?;
         tx.install_tuning_local(clock, changed);
         tx.maintenance_tick(clock + 250_000);
+        assert_eq!(
+            tx.swift_observation().and_then(|s| s.adaptation),
+            Some(Default::default())
+        );
         assert_eq!(
             (tx.metrics().fec_numerator, tx.metrics().fec_denominator),
             (1, 3)

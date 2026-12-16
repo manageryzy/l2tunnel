@@ -68,7 +68,7 @@ impl ControlRpcState {
         }
         // Another executor may resume the caller as soon as handle_event
         // completes a oneshot. Publish the confirmed state before that reply.
-        telemetry.update(pipeline.metrics(), pipeline.negotiated());
+        telemetry.sample_pipeline(pipeline);
         // Only a fresh, successful application reaches this publication.
         // Duplicate requests replay the answer without charging another switch.
         let mut apply = |appearance| {

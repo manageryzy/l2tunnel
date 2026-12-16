@@ -15,6 +15,7 @@ use tokio::time::Instant;
 
 enum Scope<'a> {
     Client {
+        senders: &'a [Option<l2tunnel_swift::SenderObservation>],
         elapsed_us: u64,
         device: Option<(u64, u64)>,
     },
@@ -27,7 +28,7 @@ enum Scope<'a> {
 }
 
 fn registers(m: &HubPeerMetrics, scope: Scope<'_>) -> Option<Table> {
-    let mut table = Table::new(Limits::for_entries(48, 48)).ok()?;
+    let mut table = Table::new(Limits::for_entries(68, 48)).ok()?;
     let mut put = |name, value| table.put_str(name, value).ok();
     if let Scope::Client { elapsed_us, .. } | Scope::Server { elapsed_us, .. } = scope {
         put("meta.version", l2tunnel_meters::catalog::VERSION)?;
@@ -94,6 +95,13 @@ fn registers(m: &HubPeerMetrics, scope: Scope<'_>) -> Option<Table> {
             table.put(format_args!("hub.udp.{name}"), value).ok()?;
         }
     }
+    if let Scope::Client { senders, .. } = scope {
+        for (idx, sender) in senders.iter().enumerate() {
+            if let Some(sender) = sender {
+                l2tunnel_runtime::publish_swift_tuning(&mut table, idx, sender).ok()?;
+            }
+        }
+    }
     table.seal().ok()?;
     Some(table)
 }
@@ -111,6 +119,7 @@ pub fn build_hub_meter_table(
         Scope::Client {
             elapsed_us,
             device: Some((device_read, device_written)),
+            senders: &[],
         },
     )
     .unwrap_or_else(Table::empty)
@@ -215,6 +224,7 @@ impl HubMeasurements {
             Scope::Client {
                 elapsed_us: self.elapsed_us(),
                 device: self.counts(),
+                senders: &control.swift_senders(),
             },
         )
     }
@@ -336,6 +346,29 @@ mod tests {
             ..Default::default()
         };
         let local = build_hub_meter_table(&m, 0, 2, 51);
+        let sample = l2tunnel_swift::SenderObservation {
+            repair_ratio: (3, 2),
+            adaptation: Some(l2tunnel_swift::FecObservation {
+                decision: l2tunnel_swift::FecDecision::Probe,
+                acknowledged: 511,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let paired = registers(
+            &m,
+            Scope::Client {
+                elapsed_us: 51,
+                device: Some((0, 2)),
+                senders: &[Some(sample), Some(sample)],
+            },
+        )
+        .ok_or("paired")?;
+        assert_eq!(paired.get("swift.sender.ch0.decision"), Some(5));
+        assert_eq!(paired.get("swift.sender.ch1.acknowledged"), Some(511));
+        for (path, _) in paired.matching("swift.sender", None) {
+            assert!(l2tunnel_meters::catalog::lookup(path).is_some(), "{path}");
+        }
         let server = listener_table(&m, 64, HostDeviceStats::default(), None).ok_or("server")?;
         assert_eq!(server.get("hub.device.attached"), Some(0));
         assert_eq!(server.get("hub.device.unattached_drops"), Some(0));

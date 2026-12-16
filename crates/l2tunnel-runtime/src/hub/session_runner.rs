@@ -316,6 +316,7 @@ struct PeerTelemetryState {
     cover_switches: u64,
     metrics: HubPeerMetrics,
     quic: Option<QuicLaneSample>,
+    swift: Option<l2tunnel_swift::SenderObservation>,
     negotiated: Option<HubNegotiatedProfile>,
     flow_recovery: HubUdpFlowRecoverySnapshot,
     termination: Option<HubSessionTermination>,
@@ -335,6 +336,7 @@ impl SharedPeerTelemetry {
                 cover_switches: 0,
                 metrics: HubPeerMetrics::default(),
                 quic: None,
+                swift: None,
                 negotiated,
                 flow_recovery: HubUdpFlowRecoverySnapshot::default(),
                 termination: None,
@@ -369,7 +371,16 @@ impl SharedPeerTelemetry {
 
     /// Update metrics & negotiated profile snapshot.
     pub fn update(&self, metrics: HubPeerMetrics, negotiated: Option<HubNegotiatedProfile>) {
-        self.publish(metrics, negotiated, None);
+        self.publish(metrics, negotiated, None, None);
+    }
+
+    fn sample_pipeline(&self, pipeline: &HubSessionPipeline) {
+        self.publish(
+            pipeline.metrics(),
+            pipeline.negotiated(),
+            None,
+            pipeline.swift_observation(),
+        );
     }
 
     fn publish(
@@ -377,9 +388,11 @@ impl SharedPeerTelemetry {
         metrics: HubPeerMetrics,
         negotiated: Option<HubNegotiatedProfile>,
         quic: Option<QuicLaneSample>,
+        swift: Option<l2tunnel_swift::SenderObservation>,
     ) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.metrics = metrics;
+            guard.swift = swift;
             guard.negotiated = negotiated;
             // An intervening control event must not erase the last transport sample.
             if let Some(sample) = quic {
@@ -388,10 +401,16 @@ impl SharedPeerTelemetry {
         }
     }
 
-    pub(super) fn snapshot(&self) -> (HubPeerMetrics, Option<QuicLaneSample>) {
+    pub(super) fn snapshot(
+        &self,
+    ) -> (
+        HubPeerMetrics,
+        Option<QuicLaneSample>,
+        Option<l2tunnel_swift::SenderObservation>,
+    ) {
         self.inner
             .lock()
-            .map(|g| (g.metrics, g.quic))
+            .map(|g| (g.metrics, g.quic, g.swift))
             .unwrap_or_default()
     }
 
@@ -1134,7 +1153,7 @@ fn finalize_termination(
         session_uptime_micros: now_us,
         reason,
     };
-    telemetry.update(pipeline.metrics(), pipeline.negotiated());
+    telemetry.sample_pipeline(pipeline);
     telemetry.set_termination(term.clone());
     term
 }
@@ -1341,14 +1360,16 @@ pub async fn run_quic_datagram_session<F>(
             {
                 m.rtt_micros = q_rtt;
             }
+            let swift = pipeline.swift_observation();
             telemetry.publish(
                 m,
                 pipeline.negotiated(),
                 Some(QuicLaneSample {
                     sampled_us: now,
                     transport,
-                    swift: pipeline.swift_observation(),
+                    swift,
                 }),
+                swift,
             );
         }
 
@@ -1647,7 +1668,7 @@ pub async fn run_stream_session<R, W, F>(
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         let has_more_outbound =
@@ -1836,7 +1857,7 @@ where
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
@@ -2169,7 +2190,7 @@ where
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
             telemetry.update_flow_recovery(recovery);
         }
 
@@ -2349,7 +2370,7 @@ where
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
@@ -2502,7 +2523,7 @@ pub async fn run_openvpn_client_session<P>(
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) {
@@ -2695,7 +2716,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
@@ -2850,7 +2871,7 @@ where
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
@@ -3004,7 +3025,7 @@ pub async fn run_udp_obfs_client_session<P>(
         }
 
         if rpc.telemetry_due(now) {
-            telemetry.update(pipeline.metrics(), pipeline.negotiated());
+            telemetry.sample_pipeline(&pipeline);
         }
 
         if sent == 128 && pipeline.has_immediate_outbound(now) {

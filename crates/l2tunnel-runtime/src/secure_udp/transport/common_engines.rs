@@ -99,6 +99,7 @@ pub(super) struct EngineSettings {
     pub(super) rolling_fragments: Option<records::FragmentPolicy>,
     pub(super) compact_feedback_overhead: Option<usize>,
     pub(super) rolling_wait_diagnostics: bool,
+    pub(super) swift_adaptive_fec: bool,
 }
 
 /// Keep the admitted inventory and the settings for later generations together.
@@ -170,6 +171,11 @@ impl EngineSettings {
                 fragments,
             ),
         }?;
+        let plan = if self.swift_adaptive_fec {
+            plan.with_adaptive_swift()?
+        } else {
+            plan
+        };
         if self.rolling_wait_diagnostics {
             plan.with_rolling_wait_diagnostics()?
                 .with_reliable_output_diagnostics()?

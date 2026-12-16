@@ -807,6 +807,7 @@ impl CommonTransactionContract {
             rolling_fragments: self.resources.rolling_fragments,
             compact_feedback_overhead: Some(self.feedback_overhead_bytes()?),
             rolling_wait_diagnostics: diagnostics,
+            swift_adaptive_fec: self.resources.swift_adaptive_fec,
         })
     }
     fn entry_plan(&self, value: common::Configuration) -> io::Result<engine::storage::Plan> {

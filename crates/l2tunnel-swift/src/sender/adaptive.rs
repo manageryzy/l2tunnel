@@ -63,6 +63,7 @@ struct Sample {
     retransmits: u64,
     reports: u64,
     missing: u64,
+    acked: u64,
 }
 
 impl Sample {
@@ -72,10 +73,55 @@ impl Sample {
         Self {
             sources: stats.sources,
             retransmits: stats.retransmits,
+            acked: sender.acked,
             reports,
             missing,
         }
     }
+}
+
+/// Explanation of the most recent eligible sender window. Numeric values are
+/// also exported as local meter gauges.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FecDecision {
+    /// No eligible sample since installation.
+    #[default]
+    Waiting = 0,
+    /// No change warranted by the latest measurements.
+    Hold = 1,
+    /// Residual retries required a higher repair tier.
+    Increase = 2,
+    /// Peer reports still show substantial gaps.
+    Gaps = 3,
+    /// Ordinary cooldown completed.
+    Decrease = 4,
+    /// Fresh clean acknowledgments justified a reversible reduction.
+    Probe = 5,
+    /// New distress reversed the preceding probe.
+    Rollback = 6,
+    /// Feedback did not advance the cumulative ACK.
+    NoProgress = 7,
+}
+
+/// Local, directional evidence for one decision. Retries include extra copies
+/// and missing symbols can recur across reports. Neither is a wire loss rate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FecObservation {
+    /// Last eligible window's decision.
+    pub decision: FecDecision,
+    /// Newly emitted sources.
+    pub sources: u64,
+    /// Retransmissions per thousand sources.
+    pub retry_permille: u64,
+    /// Accepted feedback blocks.
+    pub reports: u64,
+    /// Sum of missing counts across those blocks.
+    pub missing: u64,
+    /// Cumulative ACK advance in sources.
+    pub acknowledged: u64,
+    /// Wall time covered by this sample in the injected clock.
+    pub interval_us: u64,
 }
 
 /// Loss controller for one sender. Construct a fresh controller after replacing
@@ -88,6 +134,12 @@ pub struct AdaptiveFec {
     lossy_windows: u8,
     downstep_threshold: u8,
     stepped_down_recently: bool,
+    sampled_at: u64,
+    pristine: u8,
+    clear_micros: u64,
+    recovery_probes: bool,
+    probe_from: Option<Ratio>,
+    observation: FecObservation,
 }
 
 impl AdaptiveFec {
@@ -101,7 +153,26 @@ impl AdaptiveFec {
             lossy_windows: 0,
             downstep_threshold: 8,
             stepped_down_recently: false,
+            sampled_at: now_micros,
+            pristine: 0,
+            clear_micros: 0,
+            recovery_probes: false,
+            probe_from: None,
+            observation: FecObservation::default(),
         }
+    }
+
+    /// Experimental early reductions for controlled comparisons. Later bursts
+    /// can incur longer delivery stalls. Neither runtime enables this by default.
+    #[must_use]
+    pub fn with_recovery_probes(mut self) -> Self {
+        self.recovery_probes = true;
+        self
+    }
+
+    /// Inspect the latest decision without advancing the controller.
+    pub const fn observation(&self) -> FecObservation {
+        self.observation
     }
 
     /// Sample cumulative statistics at most once per interval. A short window
@@ -128,20 +199,118 @@ impl AdaptiveFec {
         }
         let reports = sample.reports.saturating_sub(self.last.reports);
         let missing = sample.missing.saturating_sub(self.last.missing);
+        let acknowledged = sample.acked.saturating_sub(self.last.acked);
+        let interval_us = now_micros.saturating_sub(self.sampled_at);
+        self.sampled_at = now_micros;
         self.last = sample;
         let gaps = reports >= 4 && u128::from(missing) * 2 >= u128::from(reports) * 5;
         let residual = retries.saturating_mul(1000) / sources;
-        let next = self.select(
+        let mut window = FecObservation {
+            sources,
+            reports,
+            missing,
+            acknowledged,
+            interval_us,
+            retry_permille: residual,
+            decision: FecDecision::Hold,
+        };
+        let next = self.decide(
             cur,
             retries,
-            residual,
             gaps,
             sender.stats().smoothed_rtt_micros,
+            &mut window,
         );
+        self.observation = window;
         if next != cur {
             // Only the validated floor and the fixed tiers can be installed.
             sender.install_repair_ratio(next.0, next.1);
         }
+    }
+
+    fn decide(
+        &mut self,
+        cur: Ratio,
+        retries: u64,
+        gaps: bool,
+        rtt: u64,
+        w: &mut FecObservation,
+    ) -> Ratio {
+        let progressing = w.reports > 0 && w.acknowledged > 0;
+        // Do not interpret an idle interval, repeated ACKs or a lost feedback
+        // direction as recovery. Upward retry pressure remains actionable.
+        let pristine = self.recovery_probes
+            && progressing
+            && w.reports >= 4
+            && w.acknowledged >= 64
+            && w.missing == 0
+            && retries == 0
+            && w.interval_us <= 1_000_000;
+        // Keep the ordinary cooldown through an initial quiet period. Short
+        // respites between bursts can have perfect ACKs. Only continuous
+        // evidence counts, including across ordinary one-tier reductions.
+        const CLEAR_GUARD_US: u64 = 10_000_000;
+        if pristine && fec_ratio_gt(cur, self.base) {
+            self.clear_micros = self.clear_micros.saturating_add(w.interval_us);
+        } else {
+            self.clear_micros = 0;
+            self.pristine = 0;
+        }
+        if let Some(previous) = self.probe_from {
+            if retries > 0 || gaps {
+                self.probe_from = None;
+                self.clean_windows = 0;
+                self.lossy_windows = 0;
+                self.stepped_down_recently = false;
+                self.downstep_threshold = 16;
+                w.decision = FecDecision::Rollback;
+                // Severe renewed loss must still be able to jump two tiers.
+                return if w.retry_permille >= 120 {
+                    fec_step_up(cur, 2)
+                } else {
+                    previous
+                };
+            }
+            if progressing {
+                self.probe_from = None;
+            }
+        }
+        if !progressing && w.retry_permille < 5 {
+            self.clean_windows = 0;
+            self.lossy_windows = 0;
+            w.decision = FecDecision::NoProgress;
+            return cur;
+        }
+        // Only accelerate a clean return to an existing positive floor.
+        // Respect the ordinary longer cooldown after an oscillation.
+        if pristine
+            && self.base.0 > 0
+            && fec_ratio_gt(cur, self.base)
+            && self.downstep_threshold == 8
+        {
+            self.pristine = self.pristine.saturating_add(1);
+            if self.pristine >= 3 && self.clear_micros >= CLEAR_GUARD_US {
+                self.pristine = 0;
+                self.clean_windows = 0;
+                self.lossy_windows = 0;
+                self.probe_from = Some(cur);
+                self.stepped_down_recently = true;
+                w.decision = FecDecision::Probe;
+                return fec_step_down(cur, self.base);
+            }
+        }
+        let next = self.select(cur, retries, w.retry_permille, gaps, rtt);
+        if next != cur {
+            self.pristine = 0;
+            w.decision = if fec_ratio_gt(next, cur) {
+                FecDecision::Increase
+            } else {
+                FecDecision::Decrease
+            };
+        } else if gaps {
+            w.decision = FecDecision::Gaps;
+        }
+        next
     }
 
     fn select(
@@ -258,6 +427,133 @@ impl AdaptiveFec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture() -> Result<(AdaptiveFec, Sender), crate::Error> {
+        let sender = Sender::new(crate::Config {
+            datagram_bytes: 1280,
+            window: 64,
+            repair_numerator: 1,
+            repair_denominator: 4,
+            flow_sources: 4096,
+            queue_bytes: 65536,
+            max_packet: 1400,
+            flush_micros: 250,
+            feedback_micros: 1000,
+            tail_micros: 2000,
+            min_rto_micros: 8000,
+            max_rto_micros: 1_000_000,
+        })?;
+        Ok((AdaptiveFec::new(0, &sender).with_recovery_probes(), sender))
+    }
+
+    fn window(
+        policy: &mut AdaptiveFec,
+        tx: &mut Sender,
+        retries: u64,
+        advance: u64,
+        missing: u64,
+    ) -> FecDecision {
+        tx.stats.sources += 300;
+        tx.stats.retransmits += retries;
+        tx.feedback_samples += 8;
+        tx.feedback_missing_sum += missing;
+        tx.acked += advance;
+        policy.update(policy.checked_at + 250_000, tx);
+        policy.observation().decision
+    }
+
+    #[test]
+    fn normal_policy_preserves_cooldown_even_after_long_quiet_periods() -> Result<(), crate::Error>
+    {
+        let (_, mut tx) = fixture()?;
+        let mut policy = AdaptiveFec::new(0, &tx);
+        for _ in 0..4 {
+            window(&mut policy, &mut tx, 40, 300, 0);
+        }
+        assert_eq!(tx.repair_ratio(), (3, 2));
+        for i in 1..=56 {
+            let expected = if i % 8 == 0 {
+                FecDecision::Decrease
+            } else {
+                FecDecision::Hold
+            };
+            assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), expected);
+        }
+        assert_eq!(tx.repair_ratio(), (1, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn clean_recovery_requires_progress_and_rolls_back_on_renewed_pressure()
+    -> Result<(), crate::Error> {
+        for (retries, missing) in [(0, 20), (1, 0), (40, 0)] {
+            let (mut policy, mut tx) = fixture()?;
+            assert_eq!(
+                window(&mut policy, &mut tx, 40, 300, 0),
+                FecDecision::Increase
+            );
+            assert_eq!(tx.repair_ratio(), (1, 2));
+            for _ in 0..10 {
+                assert_eq!(
+                    window(&mut policy, &mut tx, 0, 0, 0),
+                    FecDecision::NoProgress
+                );
+            }
+            assert_eq!(tx.repair_ratio(), (1, 2));
+            // At 500 ms per eligible sample the first two reductions
+            // follow the normal eight-window rule before a guarded probe.
+            for _ in 0..2 {
+                window(&mut policy, &mut tx, 40, 300, 0);
+            }
+            assert_eq!(tx.repair_ratio(), (5, 4));
+            for i in 1..=19 {
+                policy.update(policy.checked_at + 250_000, &mut tx);
+                let expected = if i % 8 == 0 {
+                    FecDecision::Decrease
+                } else {
+                    FecDecision::Hold
+                };
+                assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), expected);
+            }
+            assert_eq!(tx.repair_ratio(), (3, 4));
+            policy.update(policy.checked_at + 250_000, &mut tx);
+            assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), FecDecision::Probe);
+            assert_eq!(tx.repair_ratio(), (2, 3));
+            assert_eq!(
+                window(&mut policy, &mut tx, retries, 300, missing),
+                FecDecision::Rollback
+            );
+            let restored = tx.repair_ratio();
+            assert_eq!(restored, if retries == 40 { (1, 1) } else { (3, 4) });
+            for _ in 0..15 {
+                assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), FecDecision::Hold);
+            }
+            assert_eq!(
+                window(&mut policy, &mut tx, 0, 300, 0),
+                FecDecision::Decrease
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_time_and_weak_evidence_cannot_complete_fast_probe() -> Result<(), crate::Error> {
+        let (mut policy, mut tx) = fixture()?;
+        window(&mut policy, &mut tx, 40, 300, 0);
+        for _ in 0..2 {
+            window(&mut policy, &mut tx, 0, 300, 0);
+        }
+        policy.update(5_000_000, &mut tx);
+        assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), FecDecision::Hold);
+        assert_eq!(window(&mut policy, &mut tx, 0, 300, 1), FecDecision::Hold);
+        assert_eq!(window(&mut policy, &mut tx, 0, 300, 0), FecDecision::Hold);
+        assert_eq!(policy.clear_micros, 250_000);
+        let before = policy.observation();
+        policy.update(2, &mut tx);
+        assert_eq!(before, policy.observation());
+        assert_eq!(tx.repair_ratio(), (1, 2));
+        Ok(())
+    }
 
     #[test]
     fn tiers_stop_at_ceiling_and_negotiated_floor() {

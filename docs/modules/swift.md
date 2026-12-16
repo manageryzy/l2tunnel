@@ -61,13 +61,106 @@ margin bounded by the coding window. A feedback block reports gaps
 inside the newest window. Its count must fit both the window and the
 reported sequence range. Explicit retry requests can cover older gaps.
 
-Only Hub peers using SwiftFec with the negotiated `ADAPTIVE_FEC` capability
-enable the [loss controller](../../crates/l2tunnel-swift/src/sender/adaptive.rs).
-It uses retransmissions and peer gap reports to adjust the sender between
-the negotiated floor and 3/2. The receiver keeps its negotiated settings.
-An unrelated MTU or budget update preserves the learned ratio. A new
-floor or record epoch starts a fresh observation interval. Common
-continues to send at its configured repair proportion.
+### Live repair adaptation
+
+SW-01 and FIX-07, implemented for sender-local repair scheduling. Hub
+SwiftFec uses the negotiated `ADAPTIVE_FEC` capability as before. With
+Common P2P, set `runtime.swift_adaptive_fec` to `true` in a Common
+transaction plan to enable adaptation for outgoing Swift channels with a
+positive configured repair proportion. Omission and `false` preserve fixed
+sending. Each endpoint can opt in separately. ARQ-only Common channels
+and other profiles remain unchanged. This is a startup selection. It does
+not turn a local file edit into an authenticated change of peer settings.
+
+The [controller](../../crates/l2tunnel-swift/src/sender/adaptive.rs)
+treats the configured proportion as a floor and uses local tiers up to
+3/2. These are repair symbols per source, not percentages of total bytes.
+The receiver keeps its settings. Window size, packet format, channel count,
+wire rate budget, receiver credit and endpoint congestion control are
+unchanged. Each Common sending channel gets a separately
+[reserved controller](../../crates/l2tunnel-swift/src/storage.rs) on
+construction, including replacement epochs. Only accepted feedback for
+that channel drives sampling. Hub maintains one controller per sending
+lane. An unrelated Hub MTU or rate change preserves the learned tier.
+A new floor or record epoch restarts observation.
+
+For positive ratios the controller checks at most every 250 ms. It uses
+256 new sources per ordinary sample, or 24 when at least six retries have
+already occurred. A retry fraction of at least 12% raises protection by
+two tiers. Percentages describe sender retries, including copies. Repeated
+reports and retransmits cannot measure physical packet loss.
+
+The runtime keeps ordinary cooldown. A threshold of eight clean samples
+reduces protection one tier. An increase after a reduction can extend
+this threshold to 64. Missing ACK progress cannot count as clean
+recovery. A complete outage still requires successful delivery after
+the outage.
+
+**Experimental recovery probes.** The offline example accepts
+`--experimental-probes`. Neither runtime enables the experiment.
+A faster
+single-tier reduction requires ten seconds of consecutive clean evidence,
+at least three qualifying samples since the last reduction, a positive
+floor and no extended oscillation cooldown. Each sample spans at most
+one second, advances the cumulative ACK by at least 64 sources, contains
+at least four reports and has no missing counts or retries. The first
+following eligible sample with retries or significant gaps restores the
+previous tier or escalates for severe loss. A rollback doubles the normal
+cooldown. In the 70 ms RTT codec replay, a new 26% loss episode after
+12 clean seconds increased the median longest delivery pause measured
+from second 13 onward from 34 to 75 ms across 32 seeds and two floors. The shorter recovery time after isolated
+loss did not justify enabling probes on live links. Reproduce the
+extended comparison with the following commands.
+
+```sh
+cargo run --release -p l2tunnel-swift --example adaptive_recovery -- --all --long-gap
+cargo run --release -p l2tunnel-swift --example adaptive_recovery -- --all --long-gap --experimental-probes
+```
+
+Check the [decision and rollback tests](../../crates/l2tunnel-swift/src/sender/adaptive.rs),
+[Common channel isolation](../../crates/l2tunnel-swift/src/storage/tests.rs),
+[Common runtime selection](../../crates/l2tunnel-runtime/src/secure_udp/transport/common_engines/tests.rs)
+and [Hub floor and epoch tests](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs).
+SW-13 remains open for negotiated policy changes. This work does not
+change the pacing algorithm or select a different carrier.
+
+**Private Linux integration, December 16, 2026.** Two isolated Common
+TUN transfers used a 60 Mbps budget, four channels and a 1/4 floor.
+Only the server set `runtime.swift_adaptive_fec`. With roughly five
+seconds of 30% forward netem loss, the busy channel reached 2/3 and
+returned to 1/4 about 6.6 seconds after loss stopped. A second run
+applied 30% and then 35% loss with about six clean seconds between
+episodes. The sender reached 1/1 and returned to 1/4 about 14.2 seconds
+after the second episode. The three idle channels stayed at 1/4 and
+the reverse sender remained fixed. Ratios were sampled at roughly
+0.36-second intervals. These check live response and delivery, not
+Internet throughput. Local [single event](../../work/live-swift-20261216/stable/transition.txt),
+[recurrence](../../work/live-swift-20261216/stable/repeat.txt) and
+[replay comparison](../../work/live-swift-20261216/stable/verified.txt)
+receipts are retained separately.
+
+### Reading the decision
+
+Use `l2tunnelctl meters read swift.sender` or inspect the same prefix
+in the GUI meter browser. `swift.sender.chN` indexes Common ordering
+channels or Hub local client lanes (0 primary, 1 secondary). Read
+`adaptive` and the effective `fec_num` and `fec_den`. Adaptive senders
+also report `sample_us` (interval duration), `sample_sources`,
+`acknowledged`, `reports`, `missing` and `retry_permille` for the last
+eligible sample. These gauges can remain unchanged during idle time.
+The local Hub listener JSON reports `swift_fec` separately for each
+peer, lane and generation. The existing peer meter wire payload is unchanged.
+
+| Decision gauge | Meaning |
+| ---: | --- |
+| 0 | Waiting for an eligible sample |
+| 1 | Hold the current tier |
+| 2 | Increase protection |
+| 3 | Hold while the peer reports gaps |
+| 4 | Reduce after ordinary cooldown |
+| 5 | Try one lower tier after sustained recovery |
+| 6 | Restore protection after a probe |
+| 7 | Hold without ACK progress |
 
 ## Why this design
 

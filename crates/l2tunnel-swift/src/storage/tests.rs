@@ -231,6 +231,91 @@ fn config(channels: usize) -> records::Config {
     }
 }
 
+#[test]
+fn adaptive_fec_charges_only_positive_senders_and_keeps_channels_separate() -> TestResult {
+    let arq = duplex(2, 1)?;
+    assert_eq!(arq.with_adaptive_fec()?, arq);
+    let mut send = config(2);
+    send.codec.repair_numerator = 1;
+    send.codec.repair_denominator = 4;
+    let plain = Plan::for_engine(send, config(1))?;
+    let plan = plain.with_adaptive_fec()?;
+    assert_eq!(plan.with_adaptive_fec()?, plan);
+    assert_eq!(
+        plan.capacity_bytes() - plain.capacity_bytes(),
+        2 * size_of::<crate::AdaptiveFec>()
+    );
+    assert!(matches!(
+        Owned::new(plan, owned_limits(plain)?),
+        Err(Error::Budget)
+    ));
+    let mut tx = Owned::new(plan, owned_limits(plan)?)?;
+    let channel = records::ChannelId::new(0).ok_or(Error::Stale)?;
+    let mut serial = 0;
+    // Force actual retransmissions by repeatedly requesting the current ACK
+    // base before acknowledging it. No other channel sees these reports.
+    for i in 0..40u32 {
+        let now = u64::from(i) * 4000;
+        let mut entry = tx.entry();
+        entry.offer_on_channel_identified(now, channel, &[0xad; 71])?;
+        let mut original = false;
+        for _ in 0..8 {
+            serial += 1;
+            if let Some(body) = entry.poll(now, RecordNumber(serial), true)?
+                && body[0] & crate::KIND_MASK == crate::KIND_SOURCE
+            {
+                original = true;
+                break;
+            }
+        }
+        assert!(original);
+        let mut fb = vec![crate::KIND_FEEDBACK];
+        fb.extend_from_slice(&i.to_be_bytes());
+        fb.extend_from_slice(&(i + 1).to_be_bytes());
+        fb.extend_from_slice(&[0, 1, 1, 0, 0]);
+        entry.accept(now + 100, RecordNumber(serial), &mut fb)?;
+        serial += 1;
+        entry.poll(now + 200, RecordNumber(serial), true)?;
+        let mut ack = vec![crate::KIND_FEEDBACK];
+        ack.extend_from_slice(&(i + 1).to_be_bytes());
+        ack.extend_from_slice(&(i + 1).to_be_bytes());
+        ack.extend_from_slice(&[0, 0, 0]);
+        entry.accept(
+            if i == 39 { 250_000 } else { now + 300 },
+            RecordNumber(serial),
+            &mut ack,
+        )?;
+    }
+    let sample = |idx| {
+        tx.engine()
+            .channel_stats(idx)
+            .and_then(|s| s.send)
+            .ok_or("missing sender")
+    };
+    assert_eq!(sample(0)?.repair_ratio, (1, 2));
+    assert_eq!(
+        sample(0)?.adaptation.ok_or("disabled")?.decision,
+        crate::FecDecision::Increase
+    );
+    assert_eq!(sample(1)?.repair_ratio, (1, 4));
+    assert_eq!(
+        sample(1)?.adaptation.ok_or("disabled")?.decision,
+        crate::FecDecision::Waiting
+    );
+    assert_eq!(tx.engine().send_config(), send);
+    assert_eq!(tx.engine().receive_config(), config(1));
+    let fixed = Owned::new(plain, owned_limits(plain)?)?;
+    assert_eq!(
+        fixed
+            .engine()
+            .channel_stats(0)
+            .and_then(|s| s.send)
+            .and_then(|s| s.adaptation),
+        None
+    );
+    Ok(())
+}
+
 fn duplex(send: usize, receive: usize) -> Result<Plan, Error> {
     Plan::for_engine(config(send), config(receive))
 }

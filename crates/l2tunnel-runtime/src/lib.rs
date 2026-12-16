@@ -12,6 +12,7 @@ pub mod proxy;
 pub mod retained_tls;
 /// Same-carrier authentication and current bounded Common data transport.
 pub mod secure_udp;
+mod swift_meters;
 use l2tunnel_auth::AuthenticatedIo;
 /// Optional independent packet compression.
 pub use l2tunnel_codec::Compression;
@@ -22,6 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
 use std::pin::Pin;
 use std::time::Duration;
+pub use swift_meters::publish_swift_tuning;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Shared bulk-direction policy; half duplex is the default.

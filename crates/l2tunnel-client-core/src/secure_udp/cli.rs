@@ -935,6 +935,7 @@ impl Selection {
                 period: Duration::from_millis(10),
                 idle_period: Duration::from_millis(250),
             }),
+            swift_adaptive_fec: false,
             report_interval: Some(self.report.unwrap_or(Duration::from_secs(1))),
         };
         let responder = transport::Config {

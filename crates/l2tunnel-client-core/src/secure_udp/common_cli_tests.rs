@@ -196,6 +196,17 @@ fn carrier_plan_inspection_derives_exact_cover_capacity_and_keeps_requested_full
     Ok(())
 }
 #[test]
+fn swift_adaptation_is_an_optional_strict_local_boolean() -> io::Result<()> {
+    let mut doc = document(2)?;
+    decode(&doc)?;
+    doc["runtime"]["swift_adaptive_fec"] = json!(true);
+    decode(&doc)?;
+    doc["runtime"]["swift_adaptive_fec"] = json!("true");
+    assert!(decode(&doc).is_err());
+    Ok(())
+}
+
+#[test]
 fn complete_plan_bounds_full64_and_rejects_noncanonical_or_missing_fields() -> io::Result<()> {
     let full = document(64)?;
     assert_eq!(decode(&full)?.catalog.descriptors().len(), 64);

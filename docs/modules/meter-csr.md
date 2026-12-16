@@ -207,7 +207,9 @@ their absolute indices. `runtime.wire.hub` covers exactly four frame
 counts and byte totals. Only Common uses `runtime.wire.{lane}`.
 The `hub.{dir}` pattern accepts `tx` and `rx` for inner traffic. The
 catalog also describes Hub rates, MTUs, epoch, MUX widths, admissions,
-RTT and Swift counts. A catalog match describes a possible measurement.
+RTT and Swift counts. The [local Swift sender gauges](swift.md#reading-the-decision)
+show effective repair ratios, observations and decisions per channel or lane.
+A catalog match describes a possible measurement.
 Use `meters_read` to check availability in the running session.
 
 ## Common in-band remote read

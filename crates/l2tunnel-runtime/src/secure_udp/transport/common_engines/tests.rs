@@ -192,6 +192,50 @@ pub(in crate::secure_udp::transport) fn native() -> records::NativeLimits {
         stall_micros: 50_000,
     }
 }
+#[test]
+fn local_swift_opt_in_is_directional_and_arq_stays_fixed() -> Result {
+    let mut forward = swift_config(false);
+    forward.codec.repair_numerator = 1;
+    forward.codec.repair_denominator = 4;
+    let c = C::new(
+        configuration::EnvelopeDigest::new([0x39; 32]),
+        configuration::Descriptor::new(
+            1500,
+            Duplex::Full,
+            common(false)?,
+            common(true)?,
+            configuration::Profile::Swift {
+                forward,
+                reverse: swift_config(true),
+            },
+        )?,
+    )?;
+    for (role, enable, expected) in [
+        (Role::Client, false, false),
+        (Role::Client, true, true),
+        (Role::Server, true, false),
+    ] {
+        let mut s = settings();
+        s.swift_adaptive_fec = enable;
+        let plan = s.bank_plan(c, identity(role), Epoch(10), EXTERNAL)?;
+        let bank = Bank::new(
+            &plan,
+            storage::storage::Limits {
+                capacity_bytes: plan.capacity_bytes(),
+            },
+        )?;
+        let records::RecoveryMetrics::Swift { channels } =
+            bank.engine(Epoch(10))?.recovery_metrics()
+        else {
+            return Err("expected Swift".into());
+        };
+        let senders = channels.iter().filter_map(|c| c.send).collect::<Vec<_>>();
+        assert_eq!(senders.len(), if role == Role::Client { 3 } else { 2 });
+        assert!(senders.iter().all(|s| s.adaptation.is_some() == expected));
+    }
+    Ok(())
+}
+
 fn settings() -> EngineSettings {
     EngineSettings {
         geometry: geometry(),
@@ -201,6 +245,7 @@ fn settings() -> EngineSettings {
         rolling_fragments: None,
         compact_feedback_overhead: None,
         rolling_wait_diagnostics: false,
+        swift_adaptive_fec: false,
     }
 }
 pub(in crate::secure_udp::transport) fn initial_plan(role: Role) -> Result<BankPlan> {

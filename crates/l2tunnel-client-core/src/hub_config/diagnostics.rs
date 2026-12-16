@@ -217,6 +217,17 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                 "activated_micros": s.activated_micros,
                 "last_authenticated_micros": s.last_authenticated_micros,
             });
+            if let Some(sender) = snap.swift_lanes.get(&(s.peer_id, s.lane_id, s.generation)) {
+                session["swift_fec"] = serde_json::json!({
+                    "effective_ratio": sender.repair_ratio,
+                    "adaptation": sender.adaptation.map(|w| serde_json::json!({
+                        "decision": format!("{:?}", w.decision),
+                        "interval_us": w.interval_us, "sources": w.sources,
+                        "retry_permille": w.retry_permille, "reports": w.reports,
+                        "missing": w.missing, "acknowledged": w.acknowledged,
+                    })),
+                });
+            }
             if let Some(sample) = snap.quic_lanes.get(&(s.peer_id, s.lane_id, s.generation)) {
                 let mut fields = serde_json::Map::new();
                 fields.insert("sampled_us".into(), sample.sampled_us.into());
