@@ -2751,9 +2751,7 @@ name = "l2tunnel-windows"
 version = "0.3.4"
 dependencies = [
  "l2tunnel",
- "l2tunnel-auth",
  "l2tunnel-client-core",
- "l2tunnel-core",
  "l2tunnel-desktop-ui",
  "l2tunnel-device",
  "l2tunnel-platform-windows",

@@ -1808,45 +1808,6 @@ impl HubSessionPipeline {
         }
     }
 
-    /// Synchronize local rate budgets when the paired control lane (lane 0) updates budgets
-    /// for a companion downlink lane (lane 1).
-    pub fn apply_paired_lane_rates(
-        &mut self,
-        now_micros: u64,
-        client_send_bps: u64,
-        server_send_bps: u64,
-    ) {
-        if let Some(mut prof) = self.negotiated {
-            prof.rate_budget_bps = client_send_bps;
-            prof.receive_rate_budget_bps = server_send_bps;
-            self.install_rate_budgets_local(now_micros, prof);
-        }
-    }
-
-    /// Synchronize a paired downlink lane (lane 1) after a live tuning update on control lane 0.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_paired_lane_tuning(
-        &mut self,
-        now_micros: u64,
-        fec_num: u16,
-        fec_den: u16,
-        compression: HubCompression,
-        device_mtu: u16,
-        path_mtu: u16,
-        rate_budget_bps: u64,
-    ) {
-        if let Ok(prof) = self.tune_target(
-            fec_num,
-            fec_den,
-            compression,
-            device_mtu,
-            path_mtu,
-            rate_budget_bps,
-        ) {
-            self.install_tuning_local(now_micros, prof);
-        }
-    }
-
     fn install_rate_budgets_local(&mut self, now_micros: u64, prof: HubNegotiatedProfile) {
         self.negotiated = Some(prof);
         let (local_tx, local_rx) = if self.is_client {

@@ -37,6 +37,8 @@ pub enum HubForwardExit {
     Shutdown,
     /// Device EOF, invalid packet length, or loss of its readiness descriptor.
     DeviceClosed,
+    /// Permanent local adapter I/O failure.
+    DeviceError(io::ErrorKind),
 }
 
 /// An attachment stays with the owner across reconnects.
@@ -131,13 +133,19 @@ impl HubAttachment {
                     tokio::select! {
                         n = client.recv_many_packets(&mut packets, WRITE_BUDGET) => {
                             if n == 0 { return HubForwardExit::SessionEnded; }
-                            report(write_batch(fd.get_mut(), &mut packets));
+                            let (counts,failure) = write_batch(fd.get_mut(), &mut packets);
+                            report(counts);
+                            if let Some(kind)=failure { return HubForwardExit::DeviceError(kind); }
                         }
                         ready = fd.readable_mut() => {
-                            let Ok(mut guard) = ready else { return HubForwardExit::DeviceClosed; };
+                            let mut guard = match ready {
+                                Ok(guard) => guard,
+                                Err(e) => return HubForwardExit::DeviceError(e.kind()),
+                            };
                             let (counts, state) = read_batch(guard.get_inner_mut(), &mut input, |pkt| client.send_packet(pkt));
                             if counts.device_read != 0 { report(counts); }
                             match state {
+                                ReadState::Failed(kind) => return HubForwardExit::DeviceError(kind),
                                 ReadState::Closed => return HubForwardExit::DeviceClosed,
                                 ReadState::Idle => guard.clear_ready(),
                                 ReadState::Budget => {}
@@ -166,11 +174,14 @@ async fn forward_polled(
         tokio::select! {
             n = client.recv_many_packets(packets, WRITE_BUDGET) => {
                 if n == 0 { return HubForwardExit::SessionEnded; }
-                report(write_batch(dev, packets));
+                let (counts,failure) = write_batch(dev, packets);
+                report(counts);
+                if let Some(kind)=failure { return HubForwardExit::DeviceError(kind); }
             }
             _ = poll.tick() => {
                 let (counts, state) = read_batch(dev, &mut input, |pkt| client.send_packet(pkt));
                 if counts.device_read != 0 { report(counts); }
+                if let ReadState::Failed(kind) = state { return HubForwardExit::DeviceError(kind); }
                 if state == ReadState::Closed { return HubForwardExit::DeviceClosed; }
             }
         }
@@ -182,6 +193,7 @@ enum ReadState {
     Idle,
     Budget,
     Closed,
+    Failed(io::ErrorKind),
 }
 
 fn read_batch(
@@ -196,7 +208,12 @@ fn read_batch(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 return (counts, ReadState::Closed);
             }
-            Ok(None) | Err(_) => return (counts, ReadState::Idle),
+            Ok(None) => return (counts, ReadState::Idle),
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock => return (counts, ReadState::Idle),
+                io::ErrorKind::Interrupted | io::ErrorKind::InvalidData => continue,
+                kind => return (counts, ReadState::Failed(kind)),
+            },
         };
         let Some(packet) = input.get(..n) else {
             return (counts, ReadState::Closed);
@@ -213,15 +230,28 @@ fn read_batch(
 fn write_batch(
     dev: &mut impl PacketDevice<Error = io::Error>,
     packets: &mut Vec<Vec<u8>>,
-) -> HubPacketCounts {
-    let mut counts = HubPacketCounts::default();
+) -> (HubPacketCounts, Option<io::ErrorKind>) {
+    let mut counts = HubPacketCounts {
+        received: packets.len() as u64,
+        ..Default::default()
+    };
     for packet in packets.drain(..) {
-        counts.received += 1;
-        if dev.transmit(&packet).is_ok() {
-            counts.device_written += 1;
+        let result = match dev.transmit(&packet) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => dev.transmit(&packet),
+            result => result,
+        };
+        match result {
+            Ok(()) => counts.device_written += 1,
+            Err(e) => match e.kind() {
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::InvalidData => {}
+                kind => return (counts, Some(kind)),
+            },
         }
     }
-    counts
+    (counts, None)
 }
 
 #[cfg(test)]
@@ -258,6 +288,9 @@ mod tests {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
             self.writes.push(id);
+            if id == 4 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             if id == 2 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -297,6 +330,31 @@ mod tests {
     }
 
     #[test]
+    fn device_failure_is_terminal_but_interruption_keeps_readiness() {
+        let mut dev = DeviceFixture {
+            remaining: 0,
+            end: Some(io::ErrorKind::Interrupted),
+            writes: vec![],
+        };
+        let mut input = [0; 8];
+        assert_eq!(
+            read_batch(&mut dev, &mut input, |_| true).1,
+            ReadState::Budget
+        );
+        dev.end = Some(io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            read_batch(&mut dev, &mut input, |_| true).1,
+            ReadState::Failed(io::ErrorKind::BrokenPipe)
+        );
+        let mut packets = vec![vec![1], vec![4], vec![3]];
+        let (counts, failure) = write_batch(&mut dev, &mut packets);
+        assert_eq!(failure, Some(io::ErrorKind::BrokenPipe));
+        assert_eq!((counts.received, counts.device_written), (3, 1));
+        assert_eq!(dev.writes, [1, 4]);
+        assert!(packets.is_empty());
+    }
+
+    #[test]
     fn write_backpressure_accounts_only_accepted_packets_and_retains_order() {
         let mut dev = DeviceFixture {
             remaining: 0,
@@ -304,7 +362,8 @@ mod tests {
             writes: Vec::new(),
         };
         let mut packets = vec![vec![1], vec![2], vec![3]];
-        let counts = write_batch(&mut dev, &mut packets);
+        let (counts, failure) = write_batch(&mut dev, &mut packets);
+        assert_eq!(failure, None);
         assert_eq!(dev.writes, [1, 2, 3]);
         assert_eq!(counts.received, 3);
         assert_eq!(counts.device_written, 2);

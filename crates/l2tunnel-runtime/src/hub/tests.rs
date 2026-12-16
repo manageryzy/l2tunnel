@@ -3099,6 +3099,73 @@ async fn hub_paired_two_connections_directional_data_and_single_reconnect_preser
 }
 
 #[tokio::test]
+async fn paired_cancellation_fences_downlink_before_caller_consumes_primary_ack() -> io::Result<()>
+{
+    use std::task::{Context, Waker};
+    let fx = ParityFixture::new()?;
+    let (server, _, _) = fx
+        .start_l3_server(HubServerTransportPolicy::default(), 200_000_000)
+        .await?;
+    let udp = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("UDP port"))?;
+    let tcp = server
+        .tcp_addr()
+        .ok_or_else(|| io::Error::other("TCP port"))?;
+    let alice = HubClient::connect_pair(
+        fx.alice_udp_cfg(
+            udp,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::QuicLike)),
+        ),
+        fx.alice_tcp_cfg(
+            tcp,
+            Some(HubClientOffer::for_carrier(ActiveCarrier::TcpTls)),
+        ),
+    )
+    .await?;
+    let mut control = alice.control();
+    let (tx, mut rx) = mpsc::channel(1);
+    control.primary.cmd_tx = tx;
+    for failure in [
+        Some(io::ErrorKind::InvalidInput),
+        Some(io::ErrorKind::ConnectionAborted),
+        None,
+    ] {
+        let (stop, downlink) = watch::channel(false);
+        control
+            .secondary
+            .as_mut()
+            .ok_or_else(|| io::Error::other("downlink"))?
+            .shutdown_tx = stop;
+        let mut update =
+            Box::pin(control.set_rate_budget(10_000_000, 10_000_000, Duration::from_secs(2)));
+        assert!(
+            update
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let Ok(HubClientCommand::SetRateBudget { reply, .. }) = rx.try_recv() else {
+            return Err(io::Error::other("missing primary command"));
+        };
+        if let Some(kind) = failure {
+            assert!(reply.send(Err(kind.into())).is_ok());
+            assert_eq!(update.await.err().map(|e| e.kind()), Some(kind));
+        } else {
+            assert!(reply.send(Ok((10_000_000, 10_000_000))).is_ok());
+            drop(update);
+        }
+        assert_eq!(
+            *downlink.borrow(),
+            failure != Some(io::ErrorKind::InvalidInput)
+        );
+    }
+    alice.close().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn hub_paired_update_reports_downlink_refusal_and_retains_primary_control() -> io::Result<()>
 {
     let fx = ParityFixture::new()?;

@@ -147,38 +147,7 @@ pub(super) fn feedback_body_len(
     .sum::<usize>()
         + usize::from(count).div_ceil(8)
 }
-fn varint_len(value: u64) -> usize {
-    ((64 - value.leading_zeros()).max(1) as usize).div_ceil(7)
-}
-fn write_varint(mut value: u64, output: &mut [u8], position: &mut usize) {
-    loop {
-        let low = (value & 0x7f) as u8;
-        value >>= 7;
-        output[*position] = low | if value == 0 { 0 } else { 0x80 };
-        *position += 1;
-        if value == 0 {
-            break;
-        }
-    }
-}
-fn read_varint(input: &[u8], position: &mut usize) -> Result<u64, RecoveryError> {
-    let mut value = 0;
-    for index in 0..10 {
-        let byte = *input.get(*position).ok_or(RecoveryError::MalformedPacket)?;
-        *position += 1;
-        if index == 9 && byte > 1 {
-            return Err(RecoveryError::MalformedPacket);
-        }
-        value |= u64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if index > 0 && byte == 0 {
-                return Err(RecoveryError::MalformedPacket);
-            }
-            return Ok(value);
-        }
-    }
-    Err(RecoveryError::MalformedPacket)
-}
+use super::super::body::{read_varint, varint_len, write_varint};
 
 #[cfg(test)]
 mod tests;

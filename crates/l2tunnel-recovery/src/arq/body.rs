@@ -276,7 +276,7 @@ pub(super) fn write_varint(mut value: u64, output: &mut [u8], position: &mut usi
         }
     }
 }
-fn read_varint(input: &[u8], position: &mut usize) -> Result<u64, RecoveryError> {
+pub(super) fn read_varint(input: &[u8], position: &mut usize) -> Result<u64, RecoveryError> {
     let mut value = 0;
     for index in 0..10 {
         let byte = *input.get(*position).ok_or(RecoveryError::MalformedPacket)?;

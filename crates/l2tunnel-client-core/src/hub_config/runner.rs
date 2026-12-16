@@ -62,10 +62,13 @@ pub async fn finish_session(client: HubClient, end: HubForwardExit) -> HubSessio
         return control.downlink_termination().unwrap_or(primary);
     }
     let mut closed = client.close_with_reason().await;
-    closed.reason = if end == HubForwardExit::Shutdown {
-        HubSessionExitReason::Shutdown
-    } else {
-        HubSessionExitReason::DeviceClosed
+    closed.reason = match end {
+        HubForwardExit::Shutdown => HubSessionExitReason::Shutdown,
+        HubForwardExit::DeviceError(kind) => HubSessionExitReason::Io {
+            kind,
+            detail: "Hub attachment I/O failed",
+        },
+        _ => HubSessionExitReason::DeviceClosed,
     };
     closed
 }

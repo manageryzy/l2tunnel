@@ -389,6 +389,7 @@ struct Bucket {
     // Current refill rate in bytes/s. The configured budget stays in the
     // active policy or authenticated override and is never renegotiated here.
     rate: u64,
+    plan_burst: usize,
     burst: usize,
     tokens: u128,
     last: u64,
@@ -399,12 +400,27 @@ impl Bucket {
     fn new(rate: u64, burst: usize) -> Self {
         Self {
             rate,
+            plan_burst: burst,
             burst,
             tokens: burst as u128 * SCALE,
             last: 0,
             generated: 0,
             discarded: 0,
         }
+    }
+    // Scale the live component to 10 ms. The descriptor minimum is independent
+    // of the last live rate and can itself be larger than the scaling cap.
+    fn set_burst(&mut self, plan_burst: usize, live_rate: Option<u64>) {
+        self.plan_burst = plan_burst;
+        self.burst = live_rate.map_or(plan_burst, |rate| {
+            let scaled = (rate / 100).clamp(64 << 10, 4 << 20);
+            plan_burst.max(usize::try_from(scaled).unwrap_or(usize::MAX))
+        });
+        let cap = self.burst as u128 * SCALE;
+        self.discarded = self
+            .discarded
+            .saturating_add(self.tokens.saturating_sub(cap));
+        self.tokens = self.tokens.min(cap);
     }
     fn refill(&mut self, now: u64) -> io::Result<()> {
         let elapsed = now

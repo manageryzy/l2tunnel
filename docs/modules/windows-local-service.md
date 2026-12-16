@@ -234,8 +234,13 @@ HOST_OPTIONS: --profile ABSOLUTE_DIR --wintun-dll ABSOLUTE_DLL
   (v5) to open the Wintun adapter and the peer session from the provisioned
   plan.
 - Unsupported paths fail explicitly. On other operating systems `execute`
-  returns `Unsupported` after validation. The retained `connect --carrier
-  tcp-tls` validator still returns `Unsupported`.
+  returns `Unsupported` after validation. The old standalone `connect` command
+  now returns a migration message before reading options or touching the device.
+  Use `l2tunnel-windows daemon` with `l2tunnelctl` or the desktop GUI.
+- The daemon builds native attachments from the validated profile. For a
+  Hub client this includes file and command overrides, the effective device
+  MTU and both configured outer peers. Wintun rejects an outer IPv4 peer
+  inside the adapter subnet. VXLAN retains its own attachment path.
 
 The operator must trust the installation paths. The service runs the
 installed executable, loads the profile and loads the pinned DLL as

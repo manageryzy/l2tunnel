@@ -51,6 +51,10 @@ impl<B: AsRef<[u8]>, T, const LIMIT: usize> Exchange<B, T, LIMIT> {
         self.active = None;
     }
 
+    pub(super) fn submitted(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.submitted)
+    }
+
     pub(super) fn expired(&self, now: u64) -> bool {
         self.active
             .as_ref()

@@ -249,7 +249,11 @@ async fn run_sessions(
         if end == HubForwardExit::Shutdown {
             return Ok(());
         }
-        if end == HubForwardExit::DeviceClosed || !file_cfg.auto_reconnect {
+        if matches!(
+            end,
+            HubForwardExit::DeviceClosed | HubForwardExit::DeviceError(_)
+        ) || !file_cfg.auto_reconnect
+        {
             return hub_termination_to_io_result(&term);
         }
         tokio::select! {

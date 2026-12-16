@@ -510,25 +510,7 @@ pub fn terminal_text(terminal: &TerminalState) -> String {
 }
 /// Short text of a completion.
 pub fn result_text(result: &OperationResult) -> String {
-    match result {
-        OperationResult::Connected { generation } => format!("connected (generation {generation})"),
-        OperationResult::Aborted => "aborted".into(),
-        OperationResult::Applied { code } => format!("applied ({code})"),
-        OperationResult::Rejected { code } => format!("rejected ({code})"),
-        OperationResult::CommonCommitted { epoch, .. } => format!("committed (epoch {epoch})"),
-        OperationResult::CommonRefused { reason, .. } => format!("refused ({reason})"),
-        OperationResult::ReuseConfirmed { generation } => {
-            format!("reuse confirmed (generation {generation})")
-        }
-        OperationResult::ReuseRefused { reason, .. } => format!("reuse refused ({reason})"),
-        OperationResult::Cancelled => "cancelled".into(),
-        OperationResult::OutcomeUnknown => "outcome unknown".into(),
-        OperationResult::Failed { error_kind } => format!("failed ({error_kind})"),
-        OperationResult::HostApplied { summary } => format!("applied ({summary})"),
-        OperationResult::HostRefused { reason } => format!("refused ({reason})"),
-        OperationResult::ProfileApplied { summary } => format!("applied ({summary})"),
-        OperationResult::ProfileRefused { reason } => format!("refused ({reason})"),
-    }
+    result.summary_text()
 }
 /// One line for an operation, as the CLI prints it.
 pub fn operation_text(state: &OperationState) -> String {

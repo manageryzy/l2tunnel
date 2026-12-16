@@ -8,7 +8,29 @@ proposal generation remains Swift-only, while the local API/GUI tuning controls
 Packed catalog entries, and authenticated live speed-budget tuning
 (`ProfileTag::RateBudgetV1 = 6`, local API `rate_budget_set`) scales forward/reverse
 caps (1 Mbit/s..=10 Gbit/s), pacing bursts, credit ceilings, and runtime work
-batches live on both peers without reconnecting.
+batches on both peers during a session.
+
+### Live budget agreement
+
+Common derives burst capacity from the active plan and the current live
+send cap. The rate contribution is 10 ms of traffic bounded to 64 KiB
+through 4 MiB. Lowering a cap discards excess tokens. Changing the plan
+recomputes the same bounds without carrying over an old peak.
+
+Each side refuses a crossed request as busy. An exact retry replays the
+last reply. A stale ID or conflicting reuse cannot reinstall an old cap.
+A request that times out locally before submission leaves the connection
+open. After submission a missing or inconsistent confirmation ends the
+session because the other peer may already have changed its limits.
+A fresh connection is required to restore agreement.
+
+For paired Hub clients, cancellation or a lost reply can leave the primary
+changed as soon as its command enters the queue. The client stops the
+downlink on an uncertain outcome or a failed second update. This includes
+a record commit without confirmation and an accepted acknowledgement
+whose values fail validation. An explicit primary refusal on a healthy
+session leaves both lanes available. There is no cross-lane
+rollback. A fixed VXLAN attachment omits the live device MTU capability.
 
 ## Client controls
 
@@ -29,8 +51,10 @@ setting separately. A missing combination requires another selection.
   See [paired update limits](multi-client-hub.md#hub-v2-transition-limits).
 * Speed budgets use bytes/s in both directions at the local API. Hub
   status uses bits/s. Editing one direction preserves the exact other
-  rate when representable. Desktop requires two whole-byte rates. Android
-  requires an explicit preset for a missing or unrepresentable direction.
+  rate when representable. Desktop accepts a first finite budget on an
+  unlimited Hub connection. Supply a finite cap for each unlimited rate
+  or rate that cannot be represented in whole bytes/s before applying.
+  Android requires an explicit preset for each such direction.
   Unequal Hub budgets require directional support on every configured lane.
   A requested cap is neither a throughput measurement nor a guarantee of
   the effective cap.

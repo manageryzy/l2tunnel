@@ -24,6 +24,7 @@ const KIND_REFUSAL: u8 = 3;
 
 const CODE_OK: u8 = 0;
 const CODE_OUT_OF_BOUNDS: u8 = 1;
+const CODE_BUSY: u8 = 2;
 
 const DEADLINE_US: u64 = 2_000_000;
 const MAX_OUTGOING: usize = 4;
@@ -105,6 +106,8 @@ pub(super) type Shared = super::command_slot::Slot<(u64, u64), (u64, u64), RateB
 /// Session-loop side of live speed-budget updates.
 pub(super) struct Port {
     shared: Option<Arc<Shared>>,
+    // Replay only the last exact reply. Never reinstall an old budget on retry.
+    last_reply: Option<(WireFrame, [u8; FRAME_BYTES])>,
     exchange: Exchange<[u8; FRAME_BYTES], (u64, u64), MAX_OUTGOING>,
 }
 
@@ -112,6 +115,7 @@ impl Port {
     pub(super) fn new(shared: Option<Arc<Shared>>) -> Self {
         Self {
             shared,
+            last_reply: None,
             exchange: Exchange::new(super::control::ProfileTag::RateBudgetV1),
         }
     }
@@ -123,11 +127,25 @@ impl Port {
         }
     }
 
-    fn expire(&mut self, now: u64) {
+    fn expire(&mut self, now: u64) -> io::Result<()> {
         if self.exchange.expired(now) {
+            let submitted = self.exchange.submitted();
             self.complete_active(Err(RateBudgetError::Timeout));
+            // The other endpoint may have installed the budget before the ACK
+            // was lost. Only a fresh session can prove agreement in v1.
+            if submitted {
+                return Err(uncertain_budget());
+            }
         }
+        Ok(())
     }
+}
+
+fn uncertain_budget() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "unconfirmed live budget, reconnect required",
+    )
 }
 
 impl Drop for Port {
@@ -159,16 +177,8 @@ impl super::Driver {
             } else {
                 send_rate
             };
-        // Scale burst to 10 ms of wire budget (bounded to [64 KiB, 4 MiB]) so
-        // 1-2 ms event-loop wakeups never discard wire tokens at 200-1000 Mb/s.
-        let scaled_burst = usize::try_from(send_rate / 100)
-            .unwrap_or(4 << 20)
-            .clamp(64 << 10, 4 << 20);
-        self.bucket.burst = self.bucket.burst.max(scaled_burst).min(4 << 20);
-        self.bucket.tokens = self
-            .bucket
-            .tokens
-            .min(self.bucket.burst as u128 * super::SCALE);
+        self.bucket
+            .set_burst(self.bucket.plan_burst, Some(send_rate));
         if send_rate.max(receive_rate) > 12_500_000 {
             self.config.work.receive_packets = self.config.work.receive_packets.clamp(1024, 4096);
             self.config.work.send_batch = self.config.work.send_batch.clamp(256, 4096);
@@ -221,7 +231,7 @@ impl super::Driver {
     }
 
     fn drive_rate_budget(&mut self, port: &mut Port, now: u64) -> io::Result<()> {
-        port.expire(now);
+        port.expire(now)?;
         if port.exchange.idle()
             && let Some(shared) = &port.shared
             && let Some((id, (send_rate, receive_rate))) = shared.take_queued()
@@ -249,7 +259,7 @@ impl super::Driver {
         let Some(mut port) = self.rate_budget.take() else {
             return Ok(());
         };
-        port.expire(now);
+        port.expire(now)?;
         let result = match WireFrame::decode(bytes) {
             Some(frame) => self.handle_rate_frame(&mut port, now, frame),
             None => Ok(()),
@@ -267,7 +277,20 @@ impl super::Driver {
             if frame.code != CODE_OK || !port.exchange.can_reply() {
                 return Ok(());
             }
-            let (kind, code) = if valid_rate(send) && valid_rate(receive) {
+            if let Some((previous, reply)) = port.last_reply {
+                if previous == frame {
+                    port.exchange.reply(reply, now.saturating_add(DEADLINE_US));
+                    return Ok(());
+                }
+                // IDs increase modulo u32, skipping zero. A stale ID or a
+                // conflicting reuse must never commit a second mutation.
+                if frame.id.wrapping_sub(previous.id) >= 1 << 31 || frame.id == previous.id {
+                    return Ok(());
+                }
+            }
+            let (kind, code) = if !port.exchange.idle() {
+                (KIND_REFUSAL, CODE_BUSY)
+            } else if valid_rate(send) && valid_rate(receive) {
                 self.apply_rate_budget(now, receive, send)?;
                 (KIND_ACK, CODE_OK)
             } else {
@@ -279,6 +302,7 @@ impl super::Driver {
                 ..frame
             }
             .encode();
+            port.last_reply = Some((frame, response));
             port.exchange
                 .reply(response, now.saturating_add(DEADLINE_US));
             return Ok(());
@@ -289,7 +313,8 @@ impl super::Driver {
         };
         match (frame.kind, frame.code) {
             _ if (send, receive) != expected => {
-                port.complete_active(Err(RateBudgetError::Malformed))
+                port.complete_active(Err(RateBudgetError::Malformed));
+                return Err(uncertain_budget());
             }
             (KIND_ACK, CODE_OK) => {
                 if let Err(error) = self.apply_rate_budget(now, send, receive) {
@@ -301,7 +326,11 @@ impl super::Driver {
             (KIND_REFUSAL, CODE_OUT_OF_BOUNDS) => {
                 port.complete_active(Err(RateBudgetError::PeerRefused))
             }
-            _ => port.complete_active(Err(RateBudgetError::Malformed)),
+            (KIND_REFUSAL, CODE_BUSY) => port.complete_active(Err(RateBudgetError::Busy)),
+            _ => {
+                port.complete_active(Err(RateBudgetError::Malformed));
+                return Err(uncertain_budget());
+            }
         }
         Ok(())
     }

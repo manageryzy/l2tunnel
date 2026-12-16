@@ -38,6 +38,10 @@ in order. The [dated evidence log](common-hub-migration-evidence.md)
 preserves the observations, commands and results for each change.
 The parent gates remain open.
 
+The [architecture cleanup](common-hub-migration-evidence.md#architecture-cleanup-2026-12-16)
+covers Common budget agreement, paired Hub cancellation, native attachment
+ownership, the shared client controls and ARQ and Packed encoding boundaries.
+
 SW-01 and FIX-07 share [live Swift observations](modules/swift.md#live-repair-adaptation)
 across Common send channels and Hub lanes. Common adaptation is opt-in.
 The default cooldown remains in both runtimes after a recurring-loss

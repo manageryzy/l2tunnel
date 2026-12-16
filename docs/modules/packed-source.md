@@ -27,8 +27,10 @@ physical copy counts (1..4). Copy eligibility is supplied by the enclosing
 configured policy and must not be inferred from a packet being a latency probe.
 
 The first unit fixes the deadline; replacements/additions cannot extend it.
-Capacity, copy-policy change, 255 units, a large unit, deadline or explicit flush
-seals the source. The generic large-unit threshold is exactly
+Capacity, a copy-policy change, a large unit, the deadline or explicit
+flush seals the source. The unit that reaches the count limit also seals it
+immediately. The base packer uses 255 and the sender passes its negotiated
+limit to the same operation. A limit of one preserves the original unit bytes. The generic large-unit threshold is exactly
 `unit.len() > (symbol_bytes - 6) / 2`. If adding a unit must first seal the previous
 source, `push` returns a retry outcome without accepting that new unit. The caller
 drains and retries the unchanged input. Sealed bytes remain immutable until

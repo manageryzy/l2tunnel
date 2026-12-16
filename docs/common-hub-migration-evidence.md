@@ -8477,3 +8477,115 @@ formatting and release hashes. Local evidence is under
 `check-current.log`, `gfw-report.txt`, `matched/compare.txt` and the
 `repeat-*.jsonl` receipts in the last directory. The original binaries
 are preserved in `client-status/previous/`.
+
+### Architecture cleanup, 2026-12-16
+
+FIX-07, SW-01 and FIX-12. This checkpoint covers the following paths.
+The product-wide audit and native platform gates stay open.
+
+| Path | Change | Regression coverage |
+| --- | --- | --- |
+| [Common budgets](../crates/l2tunnel-runtime/src/secure_udp/transport/rate_budget.rs) | Refuse crossed requests, replay the last exact reply and ignore old or conflicting IDs. An unconfirmed submitted request ends the session. Both live changes and new record epochs derive the burst from the plan and current override. | [Driver fixtures](../crates/l2tunnel-runtime/src/secure_udp/transport/tests/common_selected/control_replies.rs) exercise crossed frames, stale IDs, reply capacity, pre-submission timeout, exact expiry, echoed fields and token accounting around 4 MiB. |
+| [Paired Hub updates](../crates/l2tunnel-runtime/src/hub/client_operations.rs) | Protect the downlink from the instant the primary accepts a command into its queue. Preserve a usable pair on clean refusal. Stop the downlink on cancellation, lost reply, uncertain primary state or failed second update. | [Paired control](../crates/l2tunnel-runtime/src/hub/tests.rs) injects replies on the primary command channel, including cancellation before the caller reads a successful reply. [Runner tests](../crates/l2tunnel-runtime/src/hub/session_runner.rs) distinguish a refusal from a session that requires new authentication. |
+| [Hub attachments](../crates/l2tunnel-client-core/src/hub_config/attachment.rs) | Permanent I/O errors end forwarding and retain their error kind. Temporary pressure stays bounded. A fixed VXLAN client withdraws the Swift device MTU capability. | Device fixtures cover interrupted reads, writes under pressure and a failed write mid-batch. [Profile tests](../crates/l2tunnel-client-core/src/hub_config/tests.rs) check the capability and the resolved MTU and peer supplied to the attachment factory. |
+| [Windows daemon](../apps/l2tunnel-windows/src/host.rs) | Use one native builder for Common and Hub. Build from the validated configuration after overrides. Check both Wintun peers against the adapter subnet. | Portable CLI tests check subnet rejection and the migration message before any option or device I/O. Native Windows verification remains open. |
+| [Client controls](../crates/l2tunnel-client-core/src/local/tuning.rs) | Desktop can set a first finite Hub budget and keeps an untouched exact rate. CLI and desktop share operation summaries. | [Headless UI tests](../crates/l2tunnel-desktop-ui/src/gui_tests.rs) exercise the first finite budget and a one-direction edit. |
+| [Packed](../crates/l2tunnel-codec/src/packed.rs) and [ARQ](../crates/l2tunnel-recovery/src/arq/body.rs) | Apply the count limit in one packer on admission of the final unit. ARQ and CompactARQ share canonical integer encoding and decoding. | Count limits 1, 2 and 255, exact bytes, backpressure, timers and existing Python vectors. |
+
+The preserved Python packer emitted the same bytes as the Rust fixtures
+at limits one and two. At exactly 500 µs, processing the timer first
+emitted a 72-byte source. Processing the second unit first emitted a
+150-byte source. Rust consistently processes the deadline first. The
+255-unit Rust case uses a larger symbol than Python's default 1,460 bytes.
+See `work/architecture-cleanup-20261216/packed-boundary.txt`. The simulator
+and its historical receipts remain unchanged.
+
+The retired Windows standalone `connect` parser, its unsupported executor
+and the unused Hub `SyncPairedRates` and `SyncPairedTuning` commands and
+pipeline setters have been removed. External Rust callers using these
+symbols must migrate to the daemon or negotiated Hub operations. The
+Common busy refusal uses code 2 in the existing v1 frame. Older requesters
+may report a malformed reply for that code. A paired update still has no
+atomic rollback. The [Swift notes](modules/swift.md#adaptive-wire-pacing)
+distinguish test-injected drain limits from negotiated receiver credit.
+
+#### Local checks and performance comparison
+
+Local receipts are in `work/architecture-cleanup-20261216/`. The control
+binaries came from the existing workspace at `aaaac157`. Both builds include
+the separate, unchanged RawPacket and smoltcp edits in this checkout.
+The local checkpoint excludes those edits. Swift adaptive pacing was off.
+These measurements describe isolated Linux namespaces on a shared host.
+
+- `python3 tools/check.py` passed on the final sources (`full2.log`).
+  The run included 3,360 Rust passes with six ignored, 803 Python tests
+  with five skips and 1,895 simulator passes plus two subtests. The UDP
+  echo self-test still emitted two unclosed socket warnings.
+- Ran `cargo fmt --all`, workspace Clippy with all targets and features and
+  `-D warnings`, focused codec, recovery, Common, Hub, client and desktop
+  tests, and `cargo check --locked --all-features --target x86_64-pc-windows-gnu -p l2tunnel-windows`.
+  The final Hub tests in `rpc.log` cover cancellation, an uncertain RPC and
+  lost commit or acknowledgement. See `test1.log`, `test2.log` and `suite2.log`
+  for the earlier focused checks.
+- Rebuilt `cargo build --release --locked --offline --bin l2tunneld --bin l2tunnelctl`
+  with LTO disabled and 16 codegen units. See `original.sha256`,
+  `release3.log` and `final/release.sha256`. After changing the handling of
+  uncertain primary replies, repeated both matrices with the new binaries.
+  The earlier runs remain in the parent directory.
+- Ran `sudo python3 tools/opengfw_lab.py --run-matrix` in nine disjoint
+  private network and mount namespaces. All 288 verdicts matched the
+  preceding local build, with 229 survived, 59 expected blocks, zero cell
+  errors, 36 observation passes and 120 complete Hub snapshots. See
+  `work/arf160` through `work/arf168` and `final/gfw-report.txt`.
+- Ran `python3 tools/benchmark_protocol_matrix.py --output ...` and
+  `sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output ...`
+  in isolated networks with the CPU assignments reversed on the second run.
+  Each build passed all 13 Common and 16 Hub cases twice. Taking the
+  geometric mean of the two ratios per case and then the median across
+  cases gave +0.75% for Common in-tunnel downloads, +0.15% for Common
+  TUN TCP, −0.39% for Hub downloads and −9.66% for Hub uploads.
+  See `final/matrix-summary.txt` and `final/audit.log`.
+
+The following repeats used alternating order on the same cores. Each
+entry shows the median percentage change across 12 updated/control
+pairs. Each group also included four control/control pairs. The Common
+download uses the harness's fixed three-second in-tunnel test. Kernel
+TCP and Hub directions used five seconds. The second series for two
+cases moved to different cores and used different loss seeds where
+applicable. See `final/matched.txt`, `matched2.txt`, `rotated.txt` and
+`hubrepeat.txt` in that directory.
+
+| Case | Download | Common TUN TCP or Hub upload |
+| --- | ---: | ---: |
+| Common media-like ARQ | +4.93% | −4.83% |
+| Common 4096 over 1400 | −1.34% | +3.71% |
+| Common OpenVPN-like ARQ | −3.16% | −4.80% |
+| Common TLS-like ARQ | −2.47% | +1.35% |
+| Common QUIC-like FEC 1/8 | −12.96%, then +0.40% | −1.04%, then +3.77% |
+| Hub L3 QUIC v2, 70 ms, 10% loss | +7.34%, then −1.15% | −9.08%, then +0.32% |
+| Hub L3 QUIC-like v2, clean | −6.57% | +1.88% |
+| Hub L2 QUIC v2, 10% loss | −5.00% | −5.75% |
+
+To check the lower Hub upload median, I repeated all 16 cases at four
+seconds per direction. Each case had four pairs on the same CPU set,
+alternating order with matched loss seeds. Two additional attempts on
+legacy QUIC hit TCP sender timeouts, one on the L3 control and one on the
+L2 updated build. Those attempts remain in `final/allpairs/`. The 61
+original complete pairs gave +1.48% download and −2.88% upload. Running
+the three missing pairs in `final/resume-*` brought the totals to 64,
+with +1.97% download and −2.78% upload. Median upload changes were +2.56%
+with the control first and −4.41% with the updated build first. See
+`final/summary.txt` and `final/allpairs/comparison.json`.
+
+L2 QUIC v2 at 10% loss and clean L3 QUIC v2 each had lower uploads in
+all four short pairs (median −35.36% and −12.31%). With eight seconds
+per direction on different CPU sets, 12 more pairs per case gave +6.66%
+and +4.31% respectively (`final/longer.txt`). Both builds had severe
+outliers. Some identical-build comparisons also differed by more than
+the measured changes. The short upload deficit merits monitoring. These
+runs establish neither a consistent regression nor a throughput gain.
+
+`final/verify_runs.txt` accounts for all 514 supplemental attempts,
+including both timeouts. The private namespace checks and before/after
+host lists were empty. No public link or native Windows device was
+tested. The full release-only lossy matrix was outside this checkpoint.

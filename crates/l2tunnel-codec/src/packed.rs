@@ -354,7 +354,20 @@ impl Packer {
     }
     /// Admit an exact unit; a retry outcome does not consume the caller's unit.
     pub fn push(&mut self, unit: &[u8], copies: u8, now: u64) -> Result<Push, Error> {
+        self.push_with_limit(unit, copies, now, u8::MAX)
+    }
+
+    pub(crate) fn push_with_limit(
+        &mut self,
+        unit: &[u8],
+        copies: u8,
+        now: u64,
+        limit: u8,
+    ) -> Result<Push, Error> {
         self.clock(now)?;
+        if limit == 0 {
+            return Err(Error::Configuration);
+        }
         validate_unit(unit, self.config.symbol_bytes)?;
         if !(1..=4).contains(&copies) {
             return Err(Error::Configuration);
@@ -382,7 +395,7 @@ impl Packer {
             Some(SealReason::Timer)
         } else if self.count > 0 && self.copies != copies {
             Some(SealReason::CopyPolicy)
-        } else if usize::from(self.count) == MAX_UNITS {
+        } else if self.count >= limit {
             Some(SealReason::UnitLimit)
         } else if self.count > 0 && projected > self.config.symbol_bytes {
             Some(SealReason::Capacity)
@@ -413,7 +426,10 @@ impl Packer {
         if self.count > 1 {
             self.buffer[1] = self.count;
         }
-        if unit.len() > (self.config.symbol_bytes - 6) / 2 {
+        // Match Python's unit_limit priority, including a one-unit source.
+        if self.count == limit {
+            self.reason = Some(SealReason::UnitLimit);
+        } else if unit.len() > (self.config.symbol_bytes - 6) / 2 {
             self.reason = Some(SealReason::LargeUnit);
         }
         Ok(Push::Accepted)

@@ -55,7 +55,8 @@ pub use parse::{
 };
 pub(crate) use parse::{parse_hub_mux_mapping, validate_hub_mtu};
 pub use profile::{
-    prepare_hub_profile, prepare_hub_profile_with_attachment, validate_hub_document,
+    prepare_hub_profile, prepare_hub_profile_with_attachment, prepare_hub_profile_with_factory,
+    validate_hub_document,
 };
 pub(crate) use provision::prepare_hub_peer;
 pub use provision::{

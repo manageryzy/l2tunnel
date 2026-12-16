@@ -1,8 +1,8 @@
 # Windows foreground Wintun boundary
 
-Current status: the older standalone TCP/TLS foreground slice (`native.rs`, now
-a thin stub returning `Unsupported`) has been superseded by the Common Windows
-service host (`apps/l2tunnel-windows/src/host.rs`, `service.rs`), named-pipe
+The standalone TCP/TLS `connect` command was retired. Its parser now
+reports the migration before processing options. The executable uses the
+Windows service host (`apps/l2tunnel-windows/src/host.rs`, `service.rs`), named-pipe
 local API v5 (`l2tunnel-platform-windows/src/local_pipe`), and shared GUI
 (`l2tunnel-windows-gui`), which are implemented and cross-compiled for
 `x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnullvm` with a live x64 Wintun
@@ -188,7 +188,7 @@ evidence for the combined app/platform change.
 
 ## Foreground startup and operation
 
-The actual call chain is:
+The retired command used this call chain.
 
 ```text
 l2tunnel-windows.exe connect
@@ -230,26 +230,10 @@ The full Windows service event-log requirement remains CL-27. The newer Windows
 named-pipe local API v5 endpoint and shared GUI are tracked separately in
 [Windows local service](windows-local-service.md).
 
-Example native Windows invocation, after locally provisioning the official
-architecture-matching DLL and existing DER/PKCS#8 member credentials in
-administrator-controlled locations:
-
-```powershell
-.\l2tunnel-windows.exe connect --carrier tcp-tls --layer tun `
-  --remote 192.0.2.10:4433 --ca C:\l2tunnel\ca.der `
-  --server-name tunnel.example --identity C:\l2tunnel\member.pk8 `
-  --wintun-dll C:\l2tunnel\wintun.dll --wintun-sha256 TRUSTED_64_HEX_DIGEST `
-  --address 10.81.0.2/24 --mtu 1500 --duplex half --compression off
-```
-
-This command is an unexecuted native recipe, not a saved successful run. Replace
-the documentation address and digest from your trusted local provisioning. The
-peer must use the existing matching managed TCP/TLS frame configuration, e.g.
-Linux `serve --layer tun --carrier tcp --max-packet 1500 --duplex half`, with its
-own certificate/key, allowlist, device and owned interface configuration. Both
-half and full duplex are explicit existing modes. The outer IPv4 peer cannot be
-inside the newly configured Wintun on-link subnet; the frontend rejects that
-route-loop configuration before creating the device.
+The earlier standalone invocation was never qualified on native Windows.
+Use the [Windows service and its clients](windows-local-service.md) for
+current operation. The daemon checks that the outer IPv4 peer is outside
+the new Wintun subnet before creating the device.
 
 Credential input is bounded and private key input buffers are zeroized after
 parsing. This slice reads explicitly provisioned files; it neither writes keys
@@ -259,10 +243,10 @@ window-control or service state-machine replacement is introduced.
 
 ## Scoped implementation ledger
 
-- [x] [WFG-01] Implement the real safe-dependency Wintun adapter with bounded validation, explicit trust inputs, nonblocking packet I/O and owned handle release; record affected checks. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs), [foreground source](../../apps/l2tunnel-windows/src/native.rs).
-- [x] [WFG-02] Wire explicit foreground startup and cancellation through the existing shared Prepared/Run/Handle API, preserving requested/effective observations and platform credential ownership; record affected checks. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs), [foreground source](../../apps/l2tunnel-windows/src/native.rs).
-- [x] [WFG-03] Validate failure/cancellation ownership, actual maintained TLS with fake packet devices, both duplex selections and DLL/configuration bounds on Linux; record this as portable evidence only. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs), [foreground source](../../apps/l2tunnel-windows/src/native.rs).
-- [x] [WFG-04] Cross-check and link the actual Windows app/adapter with pinned dependencies; record that no native device operation was executed. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs), [foreground source](../../apps/l2tunnel-windows/src/native.rs).
+- [x] [WFG-01] Implement the real safe-dependency Wintun adapter with bounded validation, explicit trust inputs, nonblocking packet I/O and owned handle release; record affected checks. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs).
+- [x] [WFG-02] Wire explicit foreground startup and cancellation through the existing shared Prepared/Run/Handle API, preserving requested/effective observations and platform credential ownership; record affected checks. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs).
+- [x] [WFG-03] Validate failure/cancellation ownership, actual maintained TLS with fake packet devices, both duplex selections and DLL/configuration bounds on Linux; record this as portable evidence only. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs).
+- [x] [WFG-04] Cross-check and link the actual Windows app/adapter with pinned dependencies; record that no native device operation was executed. Evidence: [scoped validation](../../work/windows-wintun-20261116/validation.json), [platform source](../../crates/l2tunnel-platform-windows/src/lib.rs).
 - [ ] [WFG-05] Run the native Windows device matrix above, including driver faults, privileges, both IP families, cancellation, output stalls and all owned resource cleanup. Preserve full CL-25..27 and TEST-14 acceptance.
 
 ## Executed checks and integration handoff

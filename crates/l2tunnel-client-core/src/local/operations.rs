@@ -544,6 +544,31 @@ pub enum OperationResult {
     },
 }
 impl OperationResult {
+    /// Short completion text shared by the CLI and graphical clients.
+    pub fn summary_text(&self) -> String {
+        match self {
+            OperationResult::Connected { generation } => {
+                format!("connected (generation {generation})")
+            }
+            OperationResult::Aborted => "aborted".into(),
+            OperationResult::Applied { code } => format!("applied ({code})"),
+            OperationResult::Rejected { code } => format!("rejected ({code})"),
+            OperationResult::CommonCommitted { epoch, .. } => format!("committed (epoch {epoch})"),
+            OperationResult::CommonRefused { reason, .. } => format!("refused ({reason})"),
+            OperationResult::ReuseConfirmed { generation } => {
+                format!("reuse confirmed (generation {generation})")
+            }
+            OperationResult::ReuseRefused { reason, .. } => format!("reuse refused ({reason})"),
+            OperationResult::Cancelled => "cancelled".into(),
+            OperationResult::OutcomeUnknown => "outcome unknown".into(),
+            OperationResult::Failed { error_kind } => format!("failed ({error_kind})"),
+            OperationResult::HostApplied { summary } => format!("applied ({summary})"),
+            OperationResult::HostRefused { reason } => format!("refused ({reason})"),
+            OperationResult::ProfileApplied { summary } => format!("applied ({summary})"),
+            OperationResult::ProfileRefused { reason } => format!("refused ({reason})"),
+        }
+    }
+
     /// Whether the completion is a success.
     pub fn succeeded(&self) -> bool {
         matches!(

@@ -896,27 +896,6 @@ fn write_status(
     }
     Ok(())
 }
-fn result_text(result: &OperationResult) -> String {
-    match result {
-        OperationResult::Connected { generation } => format!("connected (generation {generation})"),
-        OperationResult::Aborted => "aborted".into(),
-        OperationResult::Applied { code } => format!("applied ({code})"),
-        OperationResult::Rejected { code } => format!("rejected ({code})"),
-        OperationResult::CommonCommitted { epoch, .. } => format!("committed (epoch {epoch})"),
-        OperationResult::CommonRefused { reason, .. } => format!("refused ({reason})"),
-        OperationResult::ReuseConfirmed { generation } => {
-            format!("reuse confirmed (generation {generation})")
-        }
-        OperationResult::ReuseRefused { reason, .. } => format!("reuse refused ({reason})"),
-        OperationResult::Cancelled => "cancelled".into(),
-        OperationResult::OutcomeUnknown => "outcome unknown".into(),
-        OperationResult::Failed { error_kind } => format!("failed ({error_kind})"),
-        OperationResult::HostApplied { summary } => format!("applied ({summary})"),
-        OperationResult::HostRefused { reason } => format!("refused ({reason})"),
-        OperationResult::ProfileApplied { summary } => format!("applied ({summary})"),
-        OperationResult::ProfileRefused { reason } => format!("refused ({reason})"),
-    }
-}
 fn write_operation(out: &mut dyn Write, operation: &OperationState) -> io::Result<()> {
     write!(
         out,
@@ -924,7 +903,7 @@ fn write_operation(out: &mut dyn Write, operation: &OperationState) -> io::Resul
         operation.id, operation.kind, operation.state
     )?;
     if let Some(result) = &operation.result {
-        write!(out, ", {}", result_text(result))?;
+        write!(out, ", {}", result.summary_text())?;
     }
     if let Some(setup) = &operation.setup {
         write!(out, ", setup {} {}", setup.stage, setup.outcome)?;

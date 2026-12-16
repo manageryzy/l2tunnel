@@ -11,26 +11,43 @@ fn deadline(timeout: Duration) -> io::Result<Deadline> {
     })
 }
 
+fn expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Hub operation deadline expired")
+}
+
+async fn enqueue<T>(
+    commands: &mpsc::Sender<HubClientCommand>,
+    until: Deadline,
+    make: impl FnOnce(oneshot::Sender<io::Result<T>>) -> HubClientCommand,
+) -> io::Result<oneshot::Receiver<io::Result<T>>> {
+    if Deadline::now() >= until {
+        return Err(expired());
+    }
+    let (reply, rx) = oneshot::channel();
+    timeout_at(until, commands.send(make(reply)))
+        .await
+        .map_err(|_| expired())?
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Hub lane stopped"))?;
+    Ok(rx)
+}
+
+// Separate an explicit negative response from a lost or expired reply.
+async fn response<T>(
+    rx: oneshot::Receiver<io::Result<T>>,
+    until: Deadline,
+) -> io::Result<io::Result<T>> {
+    timeout_at(until, rx)
+        .await
+        .map_err(|_| expired())?
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Hub lane reply dropped"))
+}
+
 async fn request<T>(
     commands: &mpsc::Sender<HubClientCommand>,
     until: Deadline,
     make: impl FnOnce(oneshot::Sender<io::Result<T>>) -> HubClientCommand,
 ) -> io::Result<T> {
-    let expired = || io::Error::new(io::ErrorKind::TimedOut, "Hub operation deadline expired");
-    if Deadline::now() >= until {
-        return Err(expired());
-    }
-    timeout_at(until, async {
-        let (reply, rx) = oneshot::channel();
-        commands
-            .send(make(reply))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Hub lane stopped"))?;
-        rx.await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Hub lane reply dropped"))?
-    })
-    .await
-    .map_err(|_| expired())?
+    response(enqueue(commands, until, make).await?, until).await?
 }
 
 impl HubClientControl {
@@ -98,12 +115,23 @@ impl HubClientControl {
                 "paired downlink unavailable",
             ));
         }
-        let primary = request(&self.primary.cmd_tx, until, &make).await?;
         let Some(sec) = &self.secondary else {
-            return Ok(primary);
+            return request(&self.primary.cmd_tx, until, make).await;
         };
-        // After primary confirmation, cancellation must stop a potentially divergent downlink.
+        let rx = enqueue(&self.primary.cmd_tx, until, &make).await?;
+        // No await separates admission from arming the guard. The primary
+        // can install its ACK even if the caller never polls the reply.
         let guard = client::PendingLane::new(sec);
+        let primary = match response(rx, until).await? {
+            Ok(value) => value,
+            Err(error) => {
+                // A fenced primary cannot certify that both lanes still agree.
+                if error.kind() != io::ErrorKind::ConnectionAborted {
+                    guard.commit();
+                }
+                return Err(error);
+            }
+        };
         let downlink = match request(&sec.cmd_tx, until, make).await {
             Ok(value) if agrees(&primary, &value) => {
                 guard.commit();

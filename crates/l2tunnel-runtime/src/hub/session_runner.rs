@@ -269,28 +269,6 @@ pub enum HubClientCommand {
         /// Reply with `(active_epoch, updated_profile)`.
         reply: oneshot::Sender<io::Result<(u32, HubNegotiatedProfile)>>,
     },
-    /// Synchronize paired downlink lane rate budgets from the primary control lane.
-    SyncPairedRates {
-        /// Effective client->hub wire budget in bits/s.
-        send_rate_bps: u64,
-        /// Effective hub->client wire budget in bits/s.
-        receive_rate_bps: u64,
-    },
-    /// Synchronize paired downlink lane live tuning from the primary control lane.
-    SyncPairedTuning {
-        /// Effective FEC numerator.
-        fec_num: u16,
-        /// Effective FEC denominator.
-        fec_den: u16,
-        /// Effective compression.
-        compression: HubCompression,
-        /// Effective device MTU.
-        device_mtu: u16,
-        /// Effective path MTU.
-        path_mtu: u16,
-        /// Effective wire rate budget in bits/s.
-        rate_budget_bps: u64,
-    },
 }
 
 /// Latest local observation for one authenticated Hub QUIC DATAGRAM lane.
@@ -538,6 +516,23 @@ fn generate_chunks(
     }
 }
 
+// A negative result after an ambiguous commit must stop a paired downlink.
+// Only an ordinary refusal lets the caller keep using both lanes.
+fn update_error(
+    pipeline: &HubSessionPipeline,
+    kind: io::ErrorKind,
+    detail: &'static str,
+) -> io::Error {
+    if pipeline.requires_reconnect() {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "Hub update outcome unknown",
+        )
+    } else {
+        io::Error::new(kind, detail)
+    }
+}
+
 impl ControlRpcState {
     fn check_session(
         &mut self,
@@ -590,7 +585,8 @@ impl ControlRpcState {
         if let Some(req_id) = pipeline.take_switch_timeout()
             && let Some(reply) = self.pending_record_switch.remove(&req_id)
         {
-            let _ = reply.send(Err(io::Error::new(
+            let _ = reply.send(Err(update_error(
+                pipeline,
                 io::ErrorKind::TimedOut,
                 "record switch deadline expired",
             )));
@@ -632,7 +628,8 @@ impl ControlRpcState {
                 let result = if accepted {
                     Ok(profile)
                 } else {
-                    Err(io::Error::new(
+                    Err(update_error(
+                        pipeline,
                         io::ErrorKind::InvalidInput,
                         "peer rejected live tuning",
                     ))
@@ -654,7 +651,8 @@ impl ControlRpcState {
                     if accepted {
                         let _ = tx.send(Ok((send_rate_bps, receive_rate_bps)));
                     } else {
-                        let _ = tx.send(Err(io::Error::new(
+                        let _ = tx.send(Err(update_error(
+                            pipeline,
                             io::ErrorKind::InvalidInput,
                             "peer rejected rate budget update",
                         )));
@@ -671,7 +669,8 @@ impl ControlRpcState {
                     if accepted {
                         let _ = tx.send(Ok((epoch, profile)));
                     } else {
-                        let _ = tx.send(Err(io::Error::new(
+                        let _ = tx.send(Err(update_error(
+                            pipeline,
                             io::ErrorKind::InvalidInput,
                             "peer rejected record-profile switch",
                         )));
@@ -1113,30 +1112,6 @@ impl ControlRpcState {
                         let _ = reply.send(Err(e));
                     }
                 }
-            }
-            HubClientCommand::SyncPairedRates {
-                send_rate_bps,
-                receive_rate_bps,
-            } => {
-                pipeline.apply_paired_lane_rates(now_us, send_rate_bps, receive_rate_bps);
-            }
-            HubClientCommand::SyncPairedTuning {
-                fec_num,
-                fec_den,
-                compression,
-                device_mtu,
-                path_mtu,
-                rate_budget_bps,
-            } => {
-                pipeline.apply_paired_lane_tuning(
-                    now_us,
-                    fec_num,
-                    fec_den,
-                    compression,
-                    device_mtu,
-                    path_mtu,
-                    rate_budget_bps,
-                );
             }
         }
     }
@@ -3386,6 +3361,35 @@ mod rpc_tests {
             drop(rx);
             assert_eq!(rpc.check_session(3, &mut pipe).is_some(), sent);
             assert!(rpc.pending_rate_budget.is_empty());
+            let (reply, mut outcome) = oneshot::channel();
+            rpc.pending_rate_budget.insert(17, reply);
+            rpc.handle_event(
+                4,
+                HubPipelineEvent::RateBudgetUpdated {
+                    req_id: 17,
+                    accepted: false,
+                    send_rate_bps: 0,
+                    receive_rate_bps: 0,
+                    profile: pipe
+                        .negotiated()
+                        .ok_or_else(|| io::Error::other("Hub profile"))?,
+                },
+                &mut pipe,
+                &mut |_| false,
+            );
+            let expected = if sent {
+                io::ErrorKind::ConnectionAborted
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            assert_eq!(
+                outcome
+                    .try_recv()
+                    .ok()
+                    .and_then(Result::err)
+                    .map(|e| e.kind()),
+                Some(expected)
+            );
         }
         Ok(())
     }

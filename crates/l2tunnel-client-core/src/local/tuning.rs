@@ -126,13 +126,20 @@ impl Snapshot {
     /// Effective upload and download caps in the whole bytes/s accepted by
     /// rate_budget_set. Never round a Hub rate for an unrelated edit.
     pub fn wire_budget_bytes(&self) -> Option<(u64, u64)> {
+        let (send, receive) = self.editable_wire_budget_bytes()?;
+        Some((send?, receive?))
+    }
+
+    /// A missing direction needs an explicit replacement before submission.
+    /// Clients may set their first finite rate even when both are unlimited.
+    pub fn editable_wire_budget_bytes(&self) -> Option<(Option<u64>, Option<u64>)> {
         match (&self.common, &self.hub) {
-            (Some(common), None) => Some((common.send_rate?, common.receive_rate?)),
-            (None, Some(hub)) if hub.role == "hub-client" => {
+            (Some(common), None) => Some((Some(common.send_rate?), Some(common.receive_rate?))),
+            (None, Some(hub)) if hub.role == "hub-client" && hub.exit_reason.is_none() => {
                 let bytes = |bits: u64| (bits > 0 && bits.is_multiple_of(8)).then_some(bits / 8);
                 Some((
-                    bytes(hub.rate_budget_bps)?,
-                    bytes(hub.receive_rate_budget_bps)?,
+                    bytes(hub.rate_budget_bps),
+                    bytes(hub.receive_rate_budget_bps),
                 ))
             }
             _ => None,

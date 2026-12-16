@@ -604,15 +604,10 @@ impl Driver {
                     if let Some(credit) = runtime.credit.as_mut() {
                         credit.set_send_rate(self.bucket.rate);
                     }
-                    let plan_burst = local.send().common().burst_bytes();
-                    self.bucket.burst = if runtime.rate_override.is_some() {
-                        usize::try_from(self.bucket.rate / 100)
-                            .unwrap_or(4 << 20)
-                            .clamp(plan_burst, 4 << 20)
-                    } else {
-                        plan_burst
-                    };
-                    self.bucket.tokens = self.bucket.tokens.min(self.bucket.burst as u128 * SCALE);
+                    self.bucket.set_burst(
+                        local.send().common().burst_bytes(),
+                        runtime.rate_override.map(|(send, _)| send),
+                    );
                     self.config.path_mtu = value.descriptor().path_mtu();
                     work.applied = true;
                 }

@@ -263,6 +263,11 @@ impl HubClientFileConfig {
         if let Some(suite) = protection {
             offer.preferred_protection = suite;
         }
+        // The driverless VXLAN attachment allocates its frame buffers at
+        // startup. Do not negotiate pipeline changes beyond that contract.
+        if self.vxlan_bind.is_some() {
+            offer.capabilities &= !l2tunnel_hub::capabilities::SWIFT_DEVICE_MTU;
+        }
         offer.device_mtu = self.device_mtu;
         offer.path_mtu = self.path_mtu;
         offer.rate_budget_bps = self.rate_budget_bps;

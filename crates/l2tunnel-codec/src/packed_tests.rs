@@ -169,8 +169,8 @@ fn due_input_policy_capacity_and_count_require_retry_without_consuming_input() {
     for _ in 0..255 {
         assert_eq!(packer.push(&unit, 1, 0).unwrap(), Push::Accepted);
     }
-    assert_eq!(packer.push(&unit, 1, 0).unwrap(), Push::FlushRequired);
     assert_eq!(packer.pending().unwrap().reason, SealReason::UnitLimit);
+    assert_eq!(packer.push(&unit, 1, 0).unwrap(), Push::Backpressure);
     assert_eq!(
         parse(packer.pending().unwrap().payload, 65_535)
             .unwrap()
@@ -243,4 +243,22 @@ fn fragment_geometry_and_borrowed_parser_boundaries() {
     assert_eq!(parse(&padded, 100).unwrap().encoded_len(), 98);
     padded[99] = 1;
     assert!(parse(&padded, 100).is_err());
+}
+
+#[test]
+fn negotiated_unit_limit_seals_immediately_before_the_timer() {
+    let mut p = packer(1460);
+    let unit = [0, 0, 0, 5];
+    assert_eq!(p.push_with_limit(&unit, 1, 0, 2), Ok(Push::Accepted));
+    assert!(p.pending().is_none());
+    assert_eq!(p.push_with_limit(&unit, 1, 1, 2), Ok(Push::Accepted));
+    let sealed = p.pending().unwrap();
+    assert_eq!(sealed.reason, SealReason::UnitLimit);
+    assert_eq!(
+        sealed.payload,
+        &[255, 2, 0, 4, 0, 0, 0, 5, 0, 4, 0, 0, 0, 5]
+    );
+    p.commit().unwrap();
+    assert_eq!(p.push_with_limit(&unit, 1, 2, 1), Ok(Push::Accepted));
+    assert_eq!(p.pending().unwrap().reason, SealReason::UnitLimit);
 }

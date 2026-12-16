@@ -1350,6 +1350,21 @@ fn hub_tcp_mss_validates_lanes_and_preserves_old_profiles() -> io::Result<()> {
         ]),
     };
     prepare_hub_profile(&doc)?;
+    let mut overridden = doc.clone();
+    overridden
+        .options
+        .insert("--remote".into(), "192.0.2.14:4242".into());
+    overridden
+        .options
+        .insert("--device-mtu".into(), "1400".into());
+    let mut called = false;
+    super::prepare_hub_profile_with_factory(&overridden, |config, _| {
+        called = true;
+        assert_eq!(config.remote.to_string(), "192.0.2.14:4242");
+        assert_eq!(config.device_mtu, 1400);
+        Ok(None)
+    })?;
+    assert!(called);
     for bad in ["535", "65536", "invalid"] {
         doc.options.insert("--tcp-mss".into(), bad.into());
         assert!(prepare_hub_profile(&doc).is_err());
@@ -1775,4 +1790,25 @@ async fn hub_cover_choices_follow_active_framing_even_when_roaming_is_available(
         ]
     );
     Ok(())
+}
+
+#[test]
+fn fixed_vxlan_attachment_pins_the_offered_mtu() -> io::Result<()> {
+    let (dir, peer) = client_fixture("vxlan-mtu")?;
+    let mut cfg = HubClientFileConfig::load(&peer.client_config)?;
+    cfg.layer = "tap".into();
+    cfg.engine = "swift-fec".into();
+    cfg.carrier = "quic-like".into();
+    cfg.vxlan_bind = Some("127.0.0.1:40401".parse().map_err(io::Error::other)?);
+    cfg.vxlan_peer = Some("127.0.0.1:40402".parse().map_err(io::Error::other)?);
+    cfg.vni = Some(17);
+    cfg.validate()?;
+    let offer = cfg
+        .build_transport_offer()?
+        .ok_or_else(|| io::Error::other("missing offer"))?;
+    assert_eq!(
+        offer.capabilities & l2tunnel_hub::capabilities::SWIFT_DEVICE_MTU,
+        0
+    );
+    fs::remove_dir_all(dir)
 }

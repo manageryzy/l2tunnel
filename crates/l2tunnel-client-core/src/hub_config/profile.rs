@@ -88,6 +88,18 @@ pub fn prepare_hub_profile_with_attachment(
     document: &ProfileDocument,
     custom_attachment: Option<crate::service::Attachment>,
 ) -> io::Result<crate::service::Prepared> {
+    prepare_hub_profile_with_factory(document, |_, _| Ok(custom_attachment))
+}
+
+/// Resolve the file and all overrides exactly once. The attachment builder sees
+/// the same validated client profile that will own the Hub connection.
+pub fn prepare_hub_profile_with_factory(
+    document: &ProfileDocument,
+    factory: impl FnOnce(
+        &HubClientFileConfig,
+        l2tunnel_device::PacketLayer,
+    ) -> io::Result<Option<crate::service::Attachment>>,
+) -> io::Result<crate::service::Prepared> {
     use crate::service::hub_backend::{HubClientPlan, HubServerPlan};
 
     let path = validate_hub_document(document)?;
@@ -208,7 +220,7 @@ pub fn prepare_hub_profile_with_attachment(
                 );
             }
             let (layer, _) = cfg.validate()?;
-            let attachment = custom_attachment.unwrap_or_else(|| {
+            let attachment = factory(&cfg, layer)?.unwrap_or_else(|| {
                 crate::service::Attachment::new(layer, move || {
                     Err(io::Error::new(
                         io::ErrorKind::Unsupported,

@@ -304,14 +304,7 @@ fn speed_budget(
     let Some(snapshot) = model.status().and_then(|s| s.observation.as_ref()) else {
         return commands;
     };
-    let Some((send, receive)) = snapshot.wire_budget_bytes() else {
-        if snapshot
-            .hub
-            .as_ref()
-            .is_some_and(|hub| hub.role == "hub-client")
-        {
-            ui.weak("Live budget editing requires two negotiated rates in whole bytes/s.");
-        }
+    let Some((send, receive)) = snapshot.editable_wire_budget_bytes() else {
         return commands;
     };
     let credit = snapshot.common.as_ref().and_then(|c| c.credit);
@@ -319,16 +312,33 @@ fn speed_budget(
         let mbps = bytes.saturating_add(BYTES_PER_MBIT / 2) / BYTES_PER_MBIT;
         u32::try_from(mbps).unwrap_or(10_000).clamp(1, 10_000)
     };
-    let mut up = form.upload_mbps.unwrap_or_else(|| display(send));
-    let mut down = form.download_mbps.unwrap_or_else(|| display(receive));
+    let mut up = form.upload_mbps.or_else(|| send.map(display)).unwrap_or(0);
+    let mut down = form
+        .download_mbps
+        .or_else(|| receive.map(display))
+        .unwrap_or(0);
 
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
     ui.strong("Speed budget");
-    ui.weak(format!(
-        "Effective upload / download  {send} / {receive} B/s"
-    ));
+    if let (Some(up), Some(down)) = (send, receive) {
+        ui.weak(format!("Effective upload / download  {up} / {down} B/s"));
+    } else if let Some(hub) = &snapshot.hub {
+        let label = |bps: u64| {
+            if bps == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{bps} bit/s")
+            }
+        };
+        ui.weak(format!(
+            "Effective upload / download  {} / {}",
+            label(hub.rate_budget_bps),
+            label(hub.receive_rate_budget_bps)
+        ));
+        ui.weak("Enter a finite cap for each unset direction.");
+    }
     egui::Grid::new("tuning-speed-budget")
         .num_columns(2)
         .spacing([16.0, 6.0])
@@ -339,25 +349,25 @@ fn speed_budget(
                 if ui
                     .add(
                         egui::DragValue::new(&mut up)
-                            .range(1..=10_000)
+                            .range(u32::from(send.is_some())..=10_000)
                             .speed(5.0)
                             .suffix(" Mb/s"),
                     )
                     .changed()
                 {
-                    form.upload_mbps = Some(up);
+                    form.upload_mbps = (up != 0).then_some(up);
                 }
                 ui.label("Down");
                 if ui
                     .add(
                         egui::DragValue::new(&mut down)
-                            .range(1..=10_000)
+                            .range(u32::from(receive.is_some())..=10_000)
                             .speed(5.0)
                             .suffix(" Mb/s"),
                     )
                     .changed()
                 {
-                    form.download_mbps = Some(down);
+                    form.download_mbps = (down != 0).then_some(down);
                 }
             });
             ui.end_row();
@@ -385,8 +395,8 @@ fn speed_budget(
     // Only explicit edits are whole Mbit/s. Rounding the untouched value
     // changes the peer's cap on every unrelated update.
     let bytes = |mbps: u32| u64::from(mbps) * BYTES_PER_MBIT;
-    let send_rate = form.upload_mbps.map_or(send, bytes);
-    let receive_rate = form.download_mbps.map_or(receive, bytes);
+    let send_rate = form.upload_mbps.map(bytes).or(send);
+    let receive_rate = form.download_mbps.map(bytes).or(receive);
     if send_rate == send {
         form.upload_mbps = None;
     }
@@ -398,13 +408,16 @@ fn speed_budget(
 
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let ready = connected && dirty && !busy;
+        let pair = send_rate.zip(receive_rate);
+        let ready = connected && dirty && !busy && pair.is_some();
         let btn = if ready {
             crate::pages::primary_button("Apply budget")
         } else {
             egui::Button::new("Apply budget")
         };
-        if ui.add_enabled(ready, btn).clicked() {
+        if ui.add_enabled(ready, btn).clicked()
+            && let Some((send_rate, receive_rate)) = pair
+        {
             commands.extend(model.set_rate_budget(send_rate, receive_rate));
         }
         if dirty && !busy && ui.button("Reset").clicked() {
@@ -428,7 +441,7 @@ fn speed_budget(
     }
     if let Some(warning) = credit
         .as_ref()
-        .and_then(|credit| clamped_udp_buffer_warning(send.max(receive), credit))
+        .and_then(|credit| clamped_udp_buffer_warning(send.max(receive).unwrap_or(0), credit))
     {
         ui.add_space(4.0);
         ui.colored_label(ui.visuals().warn_fg_color, warning);

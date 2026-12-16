@@ -10,9 +10,6 @@ pub mod diagnostics;
 pub mod host;
 /// Bounded local command parsing, without an installed service executor.
 pub mod input;
-/// Actual Windows execution capability reporting.
-#[cfg(windows)]
-pub mod native;
 /// Windows service install/uninstall and service-control-manager entry.
 pub mod service;
 /// Joined blocking setup ownership, independent of a tunnel implementation.

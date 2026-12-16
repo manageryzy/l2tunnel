@@ -2086,3 +2086,37 @@ fn ux_polish_overview_wizard_shortcut_direct_save_and_events_export_no_refill() 
     );
     Ok(())
 }
+
+#[test]
+fn unlimited_hub_can_set_first_finite_budget() -> Result<(), String> {
+    let mut harness = HeadlessHarness::new();
+    let mut model = online_model("connected", Some("office"));
+    let mut snapshot = hub_snapshot("hub-client")?;
+    let hub = snapshot.hub.as_mut().ok_or("missing hub")?;
+    hub.rate_budget_bps = 0;
+    hub.receive_rate_budget_bps = 0;
+    assert_eq!(snapshot.editable_wire_budget_bytes(), Some((None, None)));
+    observe(&mut model, snapshot)?;
+    let mut state = UiState::default();
+    state.tune.session = model.session_key();
+    state.tune.upload_mbps = Some(50);
+    let (output, _) = harness.render(&mut model, &mut state, Page::Connection);
+    assert!(HeadlessHarness::has_text(
+        &output,
+        "Enter a finite cap for each unset direction."
+    ));
+    state.tune.download_mbps = Some(2000);
+    let commands =
+        harness.click_button("Apply budget", &mut model, &mut state, Page::Connection)?;
+    assert!(commands.iter().any(|cmd| matches!(
+        cmd,
+        Command::Query {
+            query: Query::RateBudgetSet {
+                send_rate: 6_250_000,
+                receive_rate: 250_000_000
+            },
+            ..
+        }
+    )));
+    Ok(())
+}

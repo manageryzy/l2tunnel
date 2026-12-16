@@ -114,7 +114,15 @@ async fn common_rate_and_meter_replies_respect_exact_expiry_before_service_turn(
         let cap = fixture.now + 2_000_000;
         let at = if index == 0 { cap - 1 } else { cap };
         driver.receive_remote_meters(at, &meter_refusal(2)?);
-        driver.receive_rate_budget(at, &rate_frame(2, 0, 2, SEND, RECEIVE))?;
+        let result = driver.receive_rate_budget(at, &rate_frame(2, 0, 2, SEND, RECEIVE));
+        if at == cap {
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(io::ErrorKind::ConnectionAborted)
+            );
+        } else {
+            result?;
+        }
         if at < cap {
             assert!(update.as_mut().poll(&mut cx).is_pending());
             assert!(read.as_mut().poll(&mut cx).is_pending());
@@ -185,7 +193,13 @@ async fn common_rate_ack_at_expiry_cannot_mutate_the_live_budget() -> Result {
     let original = driver.bucket.rate;
     driver.service_rate_budget(fixture.now)?;
     let cap = driver.rate_budget_wake().ok_or("no pending rate request")?;
-    driver.receive_rate_budget(cap, &rate_frame(2, 0, 1, SEND, RECEIVE))?;
+    assert_eq!(
+        driver
+            .receive_rate_budget(cap, &rate_frame(2, 0, 1, SEND, RECEIVE))
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::ConnectionAborted)
+    );
     assert_eq!(driver.bucket.rate, original);
     assert_eq!(
         update.as_mut().poll(&mut cx),
@@ -208,12 +222,73 @@ async fn common_rate_ack_and_refusal_validate_echoed_fields() -> Result {
         assert!(update.as_mut().poll(&mut cx).is_pending());
         let original = driver.bucket.rate;
         driver.service_rate_budget(fixture.now)?;
-        driver.receive_rate_budget(fixture.now + 1, &frame)?;
+        assert_eq!(
+            driver
+                .receive_rate_budget(fixture.now + 1, &frame)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::ConnectionAborted)
+        );
         assert_eq!(
             update.as_mut().poll(&mut cx),
             Poll::Ready(Err(RateBudgetError::Malformed))
         );
         assert_eq!(driver.bucket.rate, original);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn crossed_budgets_refuse_both_requests_then_allow_a_fresh_one() -> Result {
+    let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    let now = fixture.now;
+    let [a, b] = &mut fixture.endpoints;
+    let (a, b) = (&mut a.driver, &mut b.driver);
+    let (ha, _ra) = attach(a);
+    let (hb, _rb) = attach(b);
+    let original = (a.bucket.rate, b.bucket.rate);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut first = std::pin::pin!(ha.set_rate_budget(SEND, SEND));
+    let mut second = std::pin::pin!(hb.set_rate_budget(RECEIVE, RECEIVE));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    a.service_rate_budget(now)?;
+    b.service_rate_budget(now)?;
+    a.receive_rate_budget(now + 1, &rate_frame(1, 0, 1, RECEIVE, RECEIVE))?;
+    b.receive_rate_budget(now + 1, &rate_frame(1, 0, 1, SEND, SEND))?;
+    assert_eq!((a.bucket.rate, b.bucket.rate), original);
+    a.receive_rate_budget(now + 2, &rate_frame(3, 2, 1, SEND, SEND))?;
+    b.receive_rate_budget(now + 2, &rate_frame(3, 2, 1, RECEIVE, RECEIVE))?;
+    assert_eq!(first.await, Err(RateBudgetError::Busy));
+    assert_eq!(second.await, Err(RateBudgetError::Busy));
+    let mut retry = std::pin::pin!(ha.set_rate_budget(SEND, RECEIVE));
+    assert!(retry.as_mut().poll(&mut cx).is_pending());
+    a.service_rate_budget(now + 3)?;
+    b.receive_rate_budget(now + 4, &rate_frame(1, 0, 2, SEND, RECEIVE))?;
+    a.receive_rate_budget(now + 5, &rate_frame(2, 0, 2, SEND, RECEIVE))?;
+    assert_eq!(retry.await, Ok((SEND, RECEIVE)));
+    b.receive_rate_budget(now + 6, &rate_frame(1, 0, 1, SEND, SEND))?;
+    b.receive_rate_budget(now + 7, &rate_frame(1, 0, 2, RECEIVE, SEND))?;
+    assert_eq!((a.bucket.rate, b.bucket.rate), (SEND, RECEIVE));
+    Ok(())
+}
+
+#[test]
+fn live_burst_recomputes_from_plan_and_accounts_for_clipped_tokens() -> Result {
+    let mut bucket = Bucket::new(1_250_000_000, 8192);
+    bucket.set_burst(8192, Some(bucket.rate));
+    assert_eq!(bucket.burst, 4 << 20);
+    bucket.refill(10_000)?;
+    let before = bucket.discarded;
+    bucket.set_burst(8192, Some(125_000));
+    assert_eq!(bucket.allowance(), 64 << 10);
+    assert_eq!(bucket.discarded - before, ((4 << 20) - (64 << 10)) * SCALE);
+    for plan in [(4 << 20) - 1, 4 << 20, (4 << 20) + 1, 5 << 20] {
+        bucket.set_burst(plan, Some(125_000));
+        assert_eq!(bucket.burst, plan);
+        assert_eq!(bucket.allowance(), 64 << 10);
+    }
+    bucket.set_burst(8192, None);
+    assert_eq!(bucket.allowance(), 8192);
     Ok(())
 }

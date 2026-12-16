@@ -172,8 +172,8 @@ A process running a Hub listener applies this choice to its Swift lanes.
 For downloads this is the server. For uploads it is the client.
 
 Set a **finite** directional budget first, for example 60 Mbps. A Hub
-rate of zero means unlimited and stays unpaced until a finite budget or
-receiver drain cap applies. The feature works independently of the Swift
+rate of zero means unlimited. A normal Hub session stays unpaced in
+that direction until a finite budget applies. The feature works independently of the Swift
 adaptive FEC switch. It requires neither a new peer capability nor a
 change to the wire format. Other record families have no Swift samples.
 
@@ -182,10 +182,12 @@ rate of the existing [Common bucket](../../crates/l2tunnel-runtime/src/secure_ud
 or [Hub lane pacer](../../crates/l2tunnel-runtime/src/hub/session_pipeline.rs).
 Common uses one wire budget across all sending channels, counts sources and
 retries across them and selects the freshest valid RTT. Each Hub lane has
-its own state. Hub applies receiver drain limits to the local transmit
-direction even on the server, including after a live budget change.
-The existing credit, control, admission, accounting and endpoint TCP
-mechanisms continue to apply. A replacement record epoch clears pacing
+its own state. Tests can inject a receiver drain limit into the lane pacer.
+Hub omits [L2CR_CREDIT](multi-client-hub.md#hub-v2-transition-limits) from
+negotiation. The decoder and injected-limit tests cover the contract only.
+Live receiver credit still needs a producer and enforcement of the outstanding
+window. Common credit, control traffic, admission, accounting and endpoint
+TCP keep their existing behavior. A replacement record epoch clears pacing
 history. A live budget reduction takes effect immediately.
 
 - Check at most every 250 ms. Require eight new sources and fresh RTT

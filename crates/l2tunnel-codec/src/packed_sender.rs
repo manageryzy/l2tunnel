@@ -499,10 +499,6 @@ impl Sender {
             if self.has_pending_source() || !self.aligned.is_pending() {
                 break;
             }
-            if self.records.len() >= usize::from(self.config.max_units) {
-                self.packing.flush();
-                break;
-            }
             let Some(id) = self.next_unit else {
                 return self.fail(Error::Exhausted);
             };
@@ -530,12 +526,16 @@ impl Sender {
             let tail = self.group_fragment_tails
                 && offset.is_some_and(|offset| offset != 0)
                 && unit.completes_record;
-            let pushed = match self.packing.push(unit.bytes, copies, now) {
-                Err(packed::Error::ClockExhausted) => {
-                    return self.fail(Error::Packing(packed::Error::ClockExhausted));
-                }
-                other => other.map_err(Error::Packing)?,
-            };
+            let pushed =
+                match self
+                    .packing
+                    .push_with_limit(unit.bytes, copies, now, self.config.max_units)
+                {
+                    Err(packed::Error::ClockExhausted) => {
+                        return self.fail(Error::Packing(packed::Error::ClockExhausted));
+                    }
+                    other => other.map_err(Error::Packing)?,
+                };
             match pushed {
                 packed::Push::Accepted => {
                     if self.records.is_empty() {
@@ -556,9 +556,6 @@ impl Sender {
                     }
                     if !self.aligned.is_pending() {
                         self.staged_at = None;
-                    }
-                    if self.records.len() == usize::from(self.config.max_units) {
-                        self.packing.flush();
                     }
                 }
                 packed::Push::FlushRequired | packed::Push::Backpressure => break,
