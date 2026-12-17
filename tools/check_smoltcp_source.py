@@ -35,7 +35,7 @@ def main() -> None:
              if not {'target', '__pycache__'}.intersection(path.relative_to(source).parts)]
     if any(path.is_symlink() for path in paths):
         raise ValueError('source package contains a symlink')
-    actual = {str(path.relative_to(source)): digest(path) for path in paths if path.is_file()}
+    actual = {path.relative_to(source).as_posix(): digest(path) for path in paths if path.is_file()}
     if actual != expected or set(expected) != set(original) or len(actual) != 134:
         raise ValueError('source tree differs from the reviewed 134-file package')
     changed = sorted(name for name in expected if expected[name] != original[name])

@@ -8,10 +8,16 @@ permissions:
 jobs:
   host:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
     steps:
+      # The reviewed source manifest hashes the checked-in bytes.
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -28,6 +34,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.92.0 --profile minimal
       - run: rustup target add --toolchain 1.92.0 aarch64-linux-android x86_64-linux-android
+      - name: Select the NDK compilers for Rust native dependencies
+        shell: bash
+        run: |
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for target in aarch64-linux-android x86_64-linux-android; do
+            key="${target//-/_}"
+            test -x "$bin/${target}26-clang"
+            echo "CC_${key}=$bin/${target}26-clang" >> "$GITHUB_ENV"
+            echo "AR_${key}=$bin/llvm-ar" >> "$GITHUB_ENV"
+          done
       # Compile-only: validates Android Rust targets without linking JNI or device VpnService.
       - run: cargo check --locked --target aarch64-linux-android -p l2tunnel-android
       - run: cargo check --locked --target x86_64-linux-android -p l2tunnel-android
