@@ -133,7 +133,7 @@ impl HubAttachment {
                     tokio::select! {
                         n = client.recv_many_packets(&mut packets, WRITE_BUDGET) => {
                             if n == 0 { return HubForwardExit::SessionEnded; }
-                            let (counts,failure) = write_batch(fd.get_mut(), &mut packets);
+                            let (counts,failure) = write_batch(IoPath::Native, fd.get_mut(), &mut packets);
                             report(counts);
                             if let Some(kind)=failure { return HubForwardExit::DeviceError(kind); }
                         }
@@ -142,7 +142,7 @@ impl HubAttachment {
                                 Ok(guard) => guard,
                                 Err(e) => return HubForwardExit::DeviceError(e.kind()),
                             };
-                            let (counts, state) = read_batch(guard.get_inner_mut(), &mut input, |pkt| client.send_packet(pkt));
+                            let (counts, state) = read_batch(IoPath::Native, guard.get_inner_mut(), &mut input, |pkt| client.send_packet(pkt));
                             if counts.device_read != 0 { report(counts); }
                             match state {
                                 ReadState::Failed(kind) => return HubForwardExit::DeviceError(kind),
@@ -174,16 +174,35 @@ async fn forward_polled(
         tokio::select! {
             n = client.recv_many_packets(packets, WRITE_BUDGET) => {
                 if n == 0 { return HubForwardExit::SessionEnded; }
-                let (counts,failure) = write_batch(dev, packets);
+                let (counts,failure) = write_batch(IoPath::Polled, dev, packets);
                 report(counts);
                 if let Some(kind)=failure { return HubForwardExit::DeviceError(kind); }
             }
             _ = poll.tick() => {
-                let (counts, state) = read_batch(dev, &mut input, |pkt| client.send_packet(pkt));
+                let (counts, state) = read_batch(IoPath::Polled, dev, &mut input, |pkt| client.send_packet(pkt));
                 if counts.device_read != 0 { report(counts); }
                 if let ReadState::Failed(kind) = state { return HubForwardExit::DeviceError(kind); }
                 if state == ReadState::Closed { return HubForwardExit::DeviceClosed; }
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IoPath {
+    #[cfg(unix)]
+    Native,
+    Polled,
+}
+
+impl IoPath {
+    fn link_interrupted(self, _error: &io::Error) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Native => {
+                l2tunnel_runtime::secure_udp::transport::is_transient_native_device_error(_error)
+            }
+            Self::Polled => false,
         }
     }
 }
@@ -197,6 +216,7 @@ enum ReadState {
 }
 
 fn read_batch(
+    path: IoPath,
     dev: &mut impl PacketDevice<Error = io::Error>,
     input: &mut [u8],
     mut send: impl FnMut(Vec<u8>) -> bool,
@@ -212,6 +232,8 @@ fn read_batch(
             Err(e) => match e.kind() {
                 io::ErrorKind::WouldBlock => return (counts, ReadState::Idle),
                 io::ErrorKind::Interrupted | io::ErrorKind::InvalidData => continue,
+                // Wait for fresh readiness after a TAP/TUN link transition.
+                _ if path.link_interrupted(&e) => return (counts, ReadState::Idle),
                 kind => return (counts, ReadState::Failed(kind)),
             },
         };
@@ -228,6 +250,7 @@ fn read_batch(
 }
 
 fn write_batch(
+    path: IoPath,
     dev: &mut impl PacketDevice<Error = io::Error>,
     packets: &mut Vec<Vec<u8>>,
 ) -> (HubPacketCounts, Option<io::ErrorKind>) {
@@ -247,6 +270,9 @@ fn write_batch(
                 | io::ErrorKind::WouldBlock
                 | io::ErrorKind::InvalidInput
                 | io::ErrorKind::InvalidData => {}
+                // Like backpressure, a transient native write drops just this
+                // packet. Only a successful write contributes to device_written.
+                _ if path.link_interrupted(&e) => {}
                 kind => return (counts, Some(kind)),
             },
         }
@@ -306,25 +332,26 @@ mod tests {
             writes: Vec::new(),
         };
         let mut input = [0; 8];
-        let (counts, state) = read_batch(&mut dev, &mut input, |packet| packet == [1]);
+        let (counts, state) =
+            read_batch(IoPath::Polled, &mut dev, &mut input, |packet| packet == [1]);
         assert_eq!(state, ReadState::Budget);
         assert_eq!(counts.device_read, 256);
         assert_eq!(counts.admitted, 128);
         assert_eq!(counts.admitted_bytes, 128);
-        let (last, state) = read_batch(&mut dev, &mut input, |_| false);
+        let (last, state) = read_batch(IoPath::Polled, &mut dev, &mut input, |_| false);
         assert_eq!(state, ReadState::Closed);
         assert_eq!(last.device_read, 1);
         assert_eq!(last.admitted, 0);
         for end in [None, Some(io::ErrorKind::WouldBlock)] {
             dev.end = end;
             assert_eq!(
-                read_batch(&mut dev, &mut input, |_| false),
+                read_batch(IoPath::Polled, &mut dev, &mut input, |_| false),
                 (HubPacketCounts::default(), ReadState::Idle)
             );
         }
         dev.remaining = 1;
         assert_eq!(
-            read_batch(&mut dev, &mut [], |_| true),
+            read_batch(IoPath::Polled, &mut dev, &mut [], |_| true),
             (HubPacketCounts::default(), ReadState::Closed)
         );
     }
@@ -338,20 +365,66 @@ mod tests {
         };
         let mut input = [0; 8];
         assert_eq!(
-            read_batch(&mut dev, &mut input, |_| true).1,
+            read_batch(IoPath::Polled, &mut dev, &mut input, |_| true).1,
             ReadState::Budget
         );
         dev.end = Some(io::ErrorKind::BrokenPipe);
         assert_eq!(
-            read_batch(&mut dev, &mut input, |_| true).1,
+            read_batch(IoPath::Polled, &mut dev, &mut input, |_| true).1,
             ReadState::Failed(io::ErrorKind::BrokenPipe)
         );
         let mut packets = vec![vec![1], vec![4], vec![3]];
-        let (counts, failure) = write_batch(&mut dev, &mut packets);
+        let (counts, failure) = write_batch(IoPath::Polled, &mut dev, &mut packets);
         assert_eq!(failure, Some(io::ErrorKind::BrokenPipe));
         assert_eq!((counts.received, counts.device_written), (3, 1));
         assert_eq!(dev.writes, [1, 4]);
         assert!(packets.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn native_link_transition_drops_only_failed_writes_and_resumes_on_readiness() {
+        struct Link(i32);
+        impl PacketDevice for Link {
+            type Error = io::Error;
+            fn layer(&self) -> PacketLayer {
+                PacketLayer::Ethernet
+            }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+            fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+                if packet == [2] {
+                    return Err(io::Error::from_raw_os_error(self.0));
+                }
+                Ok(())
+            }
+        }
+        for errno in [5, 100, 105] {
+            let mut link = Link(errno);
+            let mut packets = vec![vec![1], vec![2], vec![3]];
+            let (counts, failure) = write_batch(IoPath::Native, &mut link, &mut packets);
+            assert_eq!(failure, None);
+            assert_eq!((counts.received, counts.device_written), (3, 2));
+            assert!(packets.is_empty());
+            assert_eq!(
+                read_batch(IoPath::Native, &mut link, &mut [0; 8], |_| true).1,
+                ReadState::Idle
+            );
+        }
+        // An EIO outside the native path or a removed interface remains fatal.
+        for (path, errno) in [(IoPath::Polled, 5), (IoPath::Native, 19)] {
+            let kind = io::Error::from_raw_os_error(errno).kind();
+            let mut link = Link(errno);
+            assert_eq!(
+                write_batch(path, &mut link, &mut vec![vec![2]]).1,
+                Some(kind)
+            );
+            assert_eq!(
+                read_batch(path, &mut link, &mut [0; 8], |_| true).1,
+                ReadState::Failed(kind)
+            );
+        }
     }
 
     #[test]
@@ -362,7 +435,7 @@ mod tests {
             writes: Vec::new(),
         };
         let mut packets = vec![vec![1], vec![2], vec![3]];
-        let (counts, failure) = write_batch(&mut dev, &mut packets);
+        let (counts, failure) = write_batch(IoPath::Polled, &mut dev, &mut packets);
         assert_eq!(failure, None);
         assert_eq!(dev.writes, [1, 2, 3]);
         assert_eq!(counts.received, 3);

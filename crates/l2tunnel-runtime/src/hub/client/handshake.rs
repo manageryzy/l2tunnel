@@ -306,7 +306,7 @@ mod tests {
             handshake_timeout: Duration::from_secs(5),
             transport_offer: None,
         };
-        let (_, setup) = ClientSetup::split(config, Default::default(), budget);
+        let (_, setup) = ClientSetup::split(config, NO_PROTECTOR, budget);
         let (exchange, m1) = setup.datagram(None)?;
         assert_eq!(&m1[..4], b"L2H2");
         assert_eq!(m1[4], HUB_MSG_M1);

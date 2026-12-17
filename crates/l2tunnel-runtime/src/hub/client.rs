@@ -24,18 +24,16 @@ use quic::connect_hub_quic;
 use tls::connect_hub_tcp;
 use udp::{connect_hub_udp, connect_hub_udp_inner};
 
+#[cfg(unix)]
+const NO_PROTECTOR: MaybeProtector = None;
+#[cfg(not(unix))]
+const NO_PROTECTOR: MaybeProtector = ();
+
 impl HubClient {
     /// Connect and authenticate to a multi-client [`HubServer`], returning the verified
     /// read-only [`AssignedDebugInfo`] (forced VNI, domain ID, VRF, IP, isolation).
     pub async fn connect(config: HubClientConfig) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            Self::connect_inner(config, None).await
-        }
-        #[cfg(not(unix))]
-        {
-            Self::connect_inner(config, ()).await
-        }
+        Self::connect_inner(config, NO_PROTECTOR).await
     }
 
     /// Connect and authenticate to a multi-client [`HubServer`], protecting every
@@ -62,14 +60,7 @@ impl HubClient {
         uplink: HubClientConfig,
         downlink: HubClientConfig,
     ) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            Self::connect_pair_inner(uplink, downlink, None).await
-        }
-        #[cfg(not(unix))]
-        {
-            Self::connect_pair_inner(uplink, downlink, ()).await
-        }
+        Self::connect_pair_inner(uplink, downlink, NO_PROTECTOR).await
     }
 
     /// Connect an opt-in paired two-connection Hub session with socket protection (`VpnService.protect()`).
@@ -214,7 +205,7 @@ impl HubClient {
         let sender = Mutex::new(Some(send_wire));
         budget
             .connect(|attempt| {
-                let (_, setup) = ClientSetup::split(config.clone(), Default::default(), attempt);
+                let (_, setup) = ClientSetup::split(config.clone(), NO_PROTECTOR, attempt);
                 let send = || {
                     sender
                         .lock()

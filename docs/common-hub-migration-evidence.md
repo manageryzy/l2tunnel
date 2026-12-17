@@ -9260,3 +9260,28 @@ performance. See `final/validation.txt`, `final/cleanup.log` and
 `final/end_audit.log`. All namespace checks passed. The private emulator,
 ADB server, temporary profiles, SDK and test credentials were removed.
 No release was cut or published.
+
+## Hub TAP interface transitions (2026-12-17)
+
+During v0.4.0 qualification, 34 of the first 49 cells in the 70 ms RTT,
+15% loss per direction, 100 Mbps matrix failed both attempts. The server
+was still running when the authenticated Hub client exited. During the
+live namespace and MAC change in cell 001, the Linux client received
+two EIO errors on 86-byte writes to its TAP descriptor. The first run
+stopped after confirming the failure. The logs are under
+`work/bench-lossy-15pct-20261217-v040/` in `run.log` and `diag/try-1.log`.
+
+Under FIX-07, the Hub native packet loop now uses the same transient
+error classification as Common. A failed native write drops that packet
+and does not count it as written. A transient read yields until new
+readiness. A device removal, a closed descriptor or an unrelated I/O
+error still terminates forwarding. The VXLAN path keeps its own policy.
+
+The client-core test
+`native_link_transition_drops_only_failed_writes_and_resumes_on_readiness`
+passed during `python3 tools/check.py`. Three previously failing Hub TAP
+cells (quic-like, tls-like and udp-obfs) passed on the first attempt with
+the repaired development build and the same link transition. The
+`provisional/` receipts in that directory include both directions and
+namespace cleanup. These three checks are separate from the required
+full release matrix on the packaged binaries.

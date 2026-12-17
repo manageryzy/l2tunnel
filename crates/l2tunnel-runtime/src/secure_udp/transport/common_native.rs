@@ -20,7 +20,9 @@ impl native_storage::Queue<CommonNative> {
     }
 }
 
-fn is_transient_native_device_error(error: &io::Error) -> bool {
+/// Native device interruptions, temporary link outages and queue pressure.
+/// Callers retain their own retry, drop and readiness policies.
+pub fn is_transient_native_device_error(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
         io::ErrorKind::Interrupted | io::ErrorKind::NetworkDown

@@ -30,8 +30,10 @@ use tokio::{
 };
 
 use super::raw_carrier_io as raw_carrier;
+#[cfg(test)]
+use driver::begin_driver_turn;
 #[cfg(all(test, unix))]
-use driver::{DriverExecution, IoEvent, Selected, begin_driver_turn, next_io, next_selected};
+use driver::{DriverExecution, IoEvent, Selected, next_io, next_selected};
 use driver::{SelectedWake, run_driver_clock};
 use native_ready::{NativeGuard, NativeReady};
 
@@ -105,6 +107,7 @@ pub(crate) use common::{
 };
 pub use common_connections::{ConnectionIngressLimits, ConnectionIngressSnapshot};
 pub use common_contract::CommonTransactionContract;
+pub use common_native::is_transient_native_device_error;
 pub use common_reuse::{
     ConnectionReuseError, ConnectionReuseOutcome, ConnectionReusePhase, ConnectionReuseSnapshot,
 };

@@ -2867,9 +2867,13 @@ async fn recv_mock_packet(queue: &SharedPacketQueue, timeout: Duration) -> io::R
 #[tokio::test]
 async fn hub_tcp_mss_is_advertised_before_tls_on_each_new_socket() -> io::Result<()> {
     let fx = ParityFixture::new()?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     for limit in [536, 1100, 1460] {
+        // Closing before TLS now permits another connection attempt. Keep
+        // retries out of the next sample's accept queue and leave time for
+        // the client's own deadline to fire before the outer test deadline.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let mut cfg = fx.alice_tcp_cfg(listener.local_addr()?, None);
+        cfg.handshake_timeout = Duration::from_secs(1);
         let HubClientCarrier::TcpTls { tcp_mss, .. } = &mut cfg.carrier else {
             return Err(io::Error::other("expected TLS fixture"));
         };
