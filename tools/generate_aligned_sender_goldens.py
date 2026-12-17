@@ -35,7 +35,7 @@ def generate():
     rows = ["# aligned-sender-goldens-v1; actual Python sender, unchanged inner symbol bytes"]
     for name in ("compact.py", "aligned_records.py", "shared_records.py"):
         source = ROOT / "simulator/src/l2tunnel_sim" / name
-        rows.append(f"# python_source={source.relative_to(ROOT)}; sha256={hashlib.sha256(source.read_bytes()).hexdigest()}")
+        rows.append(f"# python_source={source.relative_to(ROOT).as_posix()}; sha256={hashlib.sha256(source.read_bytes()).hexdigest()}")
     rows.append("# case\tstep\tsymbol\tshort\tfirst\tchannel\tframe_hex\tsource:record:symbol_hex")
     count = 0
     for name, symbol, short, first, frames in cases():

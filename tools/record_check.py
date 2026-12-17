@@ -27,7 +27,7 @@ def hashes() -> dict[str, str]:
         paths.add(editor)
     paths.update(path for path in (ROOT / 'simulator').glob('*')
                  if path.is_file() and path.suffix in ('.toml', '.md'))
-    return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+    return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
 

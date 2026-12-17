@@ -45,7 +45,7 @@ def generate():
     rows = ['# packed-goldens-v1; actual Python methods; times in integer microseconds']
     for name in ('packed_wire.py', 'compact_wire.py', 'aligned_records.py', 'compact.py'):
         path = ROOT / 'simulator/src/l2tunnel_sim' / name
-        rows.append(f'# python_source={path.relative_to(ROOT)}; sha256={hashlib.sha256(path.read_bytes()).hexdigest()}')
+        rows.append(f'# python_source={path.relative_to(ROOT).as_posix()}; sha256={hashlib.sha256(path.read_bytes()).hexdigest()}')
     small = unit(0, 0, b'a' * 66)
     medium = unit(1, 0, b'b' * 123)
     large = unit(2, 0, b'c' * 900)
