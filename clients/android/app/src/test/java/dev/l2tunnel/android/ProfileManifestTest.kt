@@ -133,6 +133,46 @@ class ProfileManifestTest {
         assertEquals(PrivilegeBackend.SU, parsed.privilegeBackend)
     }
 
+    @Test
+    fun tlsSettingsRoundTripAndRejectMalformedHexOrNames() {
+        val dir = File("/tmp/demo")
+        val common = AndroidVpnProfile.parse(dir, validClient).copy(
+            carrier = "raw-packet",
+            rawSni = "cover.example",
+            rawServerName = "tls.example",
+            rawServerPinSha256 = "AB".repeat(32),
+        )
+        val parsed = AndroidVpnProfile.parse(dir, common.toClientJson())
+        assertEquals("ab".repeat(32), parsed.rawServerPinSha256)
+        assertEquals("tls.example", parsed.rawServerName)
+        val malformed = "z".repeat(64)
+        assertTrue(runCatching {
+            AndroidVpnProfile.parse(dir, common.copy(rawServerPinSha256 = malformed).toClientJson())
+        }.isFailure)
+        for (carrier in listOf("tcp", "quic", "https", "raw-packet")) {
+            val hub = common.copy(
+                isHub = true,
+                cover = carrier,
+                hubServerPubHex = "ac".repeat(32),
+                hubSni = "front.example",
+                hubServerName = "hub.example",
+                hubServerPinSha256 = "CD".repeat(32),
+            )
+            val saved = AndroidVpnProfile.parseHub(dir, hub.toHubJson())
+            assertEquals("cd".repeat(32), saved.hubServerPinSha256)
+            assertEquals("hub.example", saved.hubServerName)
+            assertEquals("front.example", saved.hubSni)
+            for (bad in listOf(
+                hub.copy(hubServerPubHex = malformed),
+                hub.copy(hubServerPinSha256 = malformed),
+                hub.copy(hubSni = "wrong host"),
+                hub.copy(hubServerName = "x".repeat(254)),
+            )) {
+                assertTrue(runCatching { AndroidVpnProfile.parseHub(dir, bad.toHubJson()) }.isFailure)
+            }
+        }
+    }
+
     @Test(expected = UnsupportedLayerException::class)
     fun refusesInvalidLayerExplicitly() {
         val badClient = validClient.replace("\"layer\": \"tun\"", "\"layer\": \"l4\"")

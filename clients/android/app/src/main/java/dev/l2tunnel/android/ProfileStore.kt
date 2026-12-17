@@ -25,6 +25,15 @@ data class StoredProfileSummary(
     val editableProfile: AndroidVpnProfile? get() = profile ?: draftProfile
 }
 
+/** A selection made while connected applies only to the next connection. */
+internal fun VpnUiState.displayProfile(
+    profiles: List<StoredProfileSummary>,
+    selectedProfileId: String?,
+): StoredProfileSummary? {
+    val id = if (running) profileName else selectedProfileId
+    return profiles.firstOrNull { it.id == id }
+}
+
 /**
  * Multi-profile store under `noBackupFilesDir/profiles/<id>/` with Keystore AES-GCM secret
  * protection (CL-31) and transparent support for legacy `filesDir/profiles/default`.
@@ -95,10 +104,14 @@ class ProfileStore(
             null
         }
         val peerKeyFile = File(dir, "noise-peer.pub")
-        val fingerprint = if (peerKeyFile.isFile) {
-            KeystoreSecretStore.sha256ShortHex(peerKeyFile.readBytes())
-        } else {
-            null
+        // Hub sessions and share links read the key from hub.json. An older
+        // binary copy can be absent or stale when a profile was edited elsewhere.
+        val fingerprint = when {
+            File(dir, "hub.json").isFile -> draft?.hubServerPubHex?.let {
+                KeystoreSecretStore.sha256ShortHex(parseHex32(it))
+            }
+            peerKeyFile.isFile -> KeystoreSecretStore.sha256ShortHex(peerKeyFile.readBytes())
+            else -> null
         }
         val clientNoisePubHex = readPublicHex(File(dir, "noise-client.pub"))
         val clientMemberPubHex = readPublicHex(File(dir, "member.pub"))
@@ -106,7 +119,7 @@ class ProfileStore(
             File(dir, "$secret${KeystoreSecretStore.ENC_SUFFIX}").isFile || File(dir, secret).isFile
         }
         val present = buildSet {
-            for (name in listOf("client.json", "hub.json", "server.cert.der", "android_vpn.json", "common.json", "noise-peer.pub", "noise-client.pub", "member.pub")) {
+            for (name in PUBLIC_PROFILE_FILES) {
                 if (File(dir, name).isFile) add(name)
             }
             for (secret in secrets) add(secret)
@@ -419,7 +432,6 @@ class ProfileStore(
             File(dir, "client.json").delete()
             val profile = parsed.toAndroidVpnProfile(dir)
             saveEditedProfile(safeId, profile)
-            KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "noise-peer.pub"), parsed.serverPub)
             if (parsed.caDer != null) {
                 KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "server.cert.der"), parsed.caDer)
             } else {
@@ -472,11 +484,14 @@ class ProfileStore(
         val vpnJson = updated.toAndroidVpnJson()
         if (updated.isHub) {
             val hubJson = updated.toHubJson()
-            AndroidVpnProfile.parseHub(dir, hubJson, vpnJson)
+            val parsed = AndroidVpnProfile.parseHub(dir, hubJson, vpnJson)
+            val serverKey = parseHex32(requireNotNull(parsed.hubServerPubHex))
             KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "hub.json"), hubJson.toByteArray(Charsets.UTF_8))
+            KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "noise-peer.pub"), serverKey)
             KeystoreSecretStore.writeOwnerOnlyBytes(File(dir, "android_vpn.json"), vpnJson.toByteArray(Charsets.UTF_8))
             return summarize(dir)
         }
+        require(!File(dir, "hub.json").isFile) { "Cannot save Common settings over a Hub profile" }
         // Re-validate before writing so invalid configs are never persisted.
         val clientJson = updated.toClientJson()
         val parsed = AndroidVpnProfile.parse(dir, clientJson, vpnJson)
@@ -524,7 +539,9 @@ class ProfileStore(
         require(!dst.exists()) { "Profile '${dst.name}' already exists" }
         dst.mkdirs()
         KeystoreSecretStore.setOwnerOnlyDir(dst)
-        for (name in listOf("client.json", "android_vpn.json", "common.json", "noise-peer.pub")) {
+        // Ciphertext is bound to the profile ID. Copy public files only,
+        // then seal each secret separately for the destination below.
+        for (name in PUBLIC_PROFILE_FILES) {
             val f = File(src, name)
             if (f.isFile) {
                 KeystoreSecretStore.writeOwnerOnlyBytes(File(dst, name), f.readBytes())
@@ -611,7 +628,7 @@ class ProfileStore(
 
     companion object {
         const val MAX_SINGLE_FILE_BYTES = 512 * 1024
-        val ALLOWED_PROFILE_FILES: Set<String> = setOf(
+        private val PUBLIC_PROFILE_FILES = setOf(
             "client.json",
             "hub.json",
             "android_vpn.json",
@@ -621,12 +638,8 @@ class ProfileStore(
             "noise-peer.pub",
             "noise-client.pub",
             "member.pub",
-            "noise-private.key",
-            "member.pk8",
-            "admission.key",
-            "noise-psk.key",
-            "hub-obfs.key",
         )
+        val ALLOWED_PROFILE_FILES: Set<String> = PUBLIC_PROFILE_FILES + KeystoreSecretStore.ALL_SECRET_NAMES
 
         fun parseHex32(raw: String): ByteArray {
             val cleaned = raw.trim().replace(" ", "").replace(":", "").lowercase()

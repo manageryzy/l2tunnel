@@ -87,11 +87,11 @@ data class AndroidVpnProfile(
     val isHub: Boolean = false,
     /** Hub server Noise static X25519 public key (64 hex chars). */
     val hubServerPubHex: String? = null,
-    /** Optional TLS cover SNI (for `tcp`/`quic` hub carriers). */
+    /** Optional TLS cover SNI (for Hub TLS carriers). */
     val hubSni: String? = null,
-    /** Optional TLS certificate verification hostname (for `tcp`/`quic` hub carriers). */
+    /** Optional TLS certificate verification hostname (for Hub TLS carriers). */
     val hubServerName: String? = null,
-    /** Optional 64-hex SHA-256 leaf certificate pin (for `tcp`/`quic`/`raw-packet` hub carriers). */
+    /** Optional 64-hex SHA-256 leaf certificate pin (for Hub TLS carriers). */
     val hubServerPinSha256: String? = null,
     val hubTransport: HubTransportOptions = HubTransportOptions(capsule = "auto"),
 ) {
@@ -276,6 +276,7 @@ data class AndroidVpnProfile(
         val SUPPORTED_CARRIERS: List<String> = listOf("udp", "raw-packet")
         val SUPPORTED_RAW_SUITES: List<String> = listOf("aead", "integrity")
         val SUPPORTED_COVERS: List<String> = listOf("quic-like", "media-like", "tls-like", "stun-like")
+        internal val HUB_TLS_CARRIERS = setOf("tcp", "https", "raw-packet", "quic")
         val SUPPORTED_HUB_CARRIERS: List<String> = listOf(
             "quic-like", "media-like", "tls-like", "stun-like", "udp-obfs", "openvpn-like", "tcp", "https", "quic", "raw-packet",
         )
@@ -296,6 +297,23 @@ data class AndroidVpnProfile(
             val redirectPolicy: RedirectPolicy? = null,
             val privilegeBackend: PrivilegeBackend = PrivilegeBackend.AUTO,
         )
+
+        internal fun isHex32(value: String): Boolean =
+            value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+        private fun optionalTlsName(obj: JSONObject, key: String): String? {
+            if (obj.isNull(key)) return null
+            val name = obj.getString(key).trim().ifEmpty { return null }
+            require(name.length <= 253 && name.none { it.isWhitespace() }) { "Invalid $key" }
+            return name
+        }
+
+        private fun optionalServerPin(obj: JSONObject): String? {
+            if (obj.isNull("server_pin_sha256")) return null
+            val pin = obj.getString("server_pin_sha256").trim().ifEmpty { return null }
+            require(isHex32(pin)) { "server_pin_sha256 must be 64 hex chars" }
+            return pin.lowercase()
+        }
 
         private fun parseAndroidVpnJson(androidVpnJsonText: String?): VpnOptions {
             if (androidVpnJsonText.isNullOrBlank()) return VpnOptions()
@@ -411,15 +429,12 @@ data class AndroidVpnProfile(
             val noiseProfile = hub.optString("noise_profile", "ik").trim()
             require(noiseProfile in SUPPORTED_NOISE) { "Unsupported Noise profile: $noiseProfile" }
             val serverPubHex = hub.optString("server_noise_public_hex", "").trim()
-            require(serverPubHex.length == 64) { "hub.json server_noise_public_hex must be 64 hex chars" }
+            require(isHex32(serverPubHex)) { "hub.json server_noise_public_hex must be 64 hex chars" }
             val hs = hub.optInt("handshake_timeout_secs", 15)
             require(hs in 1..120) { "handshake_timeout_secs must be in 1..120" }
-            val sni = hub.optString("sni", "").trim().ifEmpty { null }
-            val serverName = hub.optString("server_name", "").trim().ifEmpty { null }
-            val serverPin = hub.optString("server_pin_sha256", "").trim().ifEmpty { null }
-            if (serverPin != null) {
-                require(serverPin.length == 64) { "server_pin_sha256 must be 64 hex chars" }
-            }
+            val sni = optionalTlsName(hub, "sni")
+            val serverName = optionalTlsName(hub, "server_name")
+            val serverPin = optionalServerPin(hub)
             val deviceMtu = hub.optInt("device_mtu", hub.optInt("tun_mtu", 1500))
             val pathMtu = hub.optInt("path_mtu", 1400)
             require(deviceMtu in 1280..9000 && pathMtu in 1200..1500) { "Invalid Hub MTU" }
@@ -477,7 +492,7 @@ data class AndroidVpnProfile(
                 hubServerPubHex = serverPubHex.lowercase(),
                 hubSni = sni,
                 hubServerName = serverName,
-                hubServerPinSha256 = serverPin?.lowercase(),
+                hubServerPinSha256 = serverPin,
                 hubTransport = transport,
             )
         }
@@ -606,24 +621,9 @@ data class AndroidVpnProfile(
                 "aead"
             }
             require(rawSuite in SUPPORTED_RAW_SUITES) { "raw_suite must be 'aead' or 'integrity'" }
-            val rawSni = if (client.has("sni") && !client.isNull("sni")) {
-                client.optString("sni", "").trim().ifEmpty { null }
-            } else {
-                null
-            }
-            val rawServerName = if (client.has("server_name") && !client.isNull("server_name")) {
-                client.optString("server_name", "").trim().ifEmpty { null }
-            } else {
-                null
-            }
-            val rawServerPin = if (client.has("server_pin_sha256") && !client.isNull("server_pin_sha256")) {
-                client.optString("server_pin_sha256", "").trim().ifEmpty { null }
-            } else {
-                null
-            }
-            if (rawServerPin != null) {
-                require(rawServerPin.length == 64) { "server_pin_sha256 must be 64 hex chars" }
-            }
+            val rawSni = optionalTlsName(client, "sni")
+            val rawServerName = optionalTlsName(client, "server_name")
+            val rawServerPin = optionalServerPin(client)
 
             val vpn = parseAndroidVpnJson(androidVpnJsonText)
 
@@ -656,7 +656,7 @@ data class AndroidVpnProfile(
                 rawSuite = rawSuite,
                 rawSni = rawSni,
                 rawServerName = rawServerName,
-                rawServerPinSha256 = rawServerPin?.lowercase(),
+                rawServerPinSha256 = rawServerPin,
                 privilegeBackend = vpn.privilegeBackend,
             )
         }
@@ -686,7 +686,7 @@ data class AndroidVpnProfile(
                         "Missing Hub obfuscation key"
                     }
                 }
-                if (parsed.cover in setOf("tcp", "https", "raw-packet", "quic")) {
+                if (parsed.cover in HUB_TLS_CARRIERS) {
                     require(File(profileDir, "server.cert.der").isFile) {
                         "Hub carrier '${parsed.cover}' requires server.cert.der (from ca= in Share URI)"
                     }

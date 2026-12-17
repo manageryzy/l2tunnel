@@ -38,6 +38,10 @@ in order. The [dated evidence log](common-hub-migration-evidence.md)
 preserves the observations, commands and results for each change.
 The parent gates remain open.
 
+The [desktop and Android walkthrough](common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
+records FIX-07 repairs under CL-18, CL-31 and CL-33. Native Windows and
+physical Android qualification remain open.
+
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The measured retry floor applies only to
 the Hub server's temporary stream. Public setup qualification stays open.

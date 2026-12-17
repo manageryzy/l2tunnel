@@ -414,8 +414,28 @@ fun ProfilesScreen(
         }
     }
 
-    // Typed L3 TUN Profile Editor Dialog (landscape-aware, always editable even when incomplete)
-    if (editingSummary != null) {
+    // A readable draft can still be edited when keys or certificates are missing.
+    val unreadableMode = when {
+        editingSummary == null || editingSummary.editableProfile != null -> null
+        "hub.json" in editingSummary.presentFiles -> "Hub"
+        "client.json" in editingSummary.presentFiles -> "Common"
+        else -> null
+    }
+    if (unreadableMode != null) {
+        AlertDialog(
+            onDismissRequest = { editingProfileId = null },
+            title = { Text("Cannot edit $unreadableMode profile") },
+            text = {
+                Text(
+                    "The settings could not be read. Your files are unchanged. " +
+                        "Import a working profile under a different name to keep the original.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { editingProfileId = null }) { Text("Close") }
+            },
+        )
+    } else if (editingSummary != null) {
         val initial = editingSummary.editableProfile ?: defaultProfileTemplate(editingSummary.directory)
         ProfileEditorDialog(
             profileId = editingSummary.id,
@@ -657,9 +677,15 @@ private fun ProfileEditorDialog(
     var vxlanPeer by remember(profileId) { mutableStateOf(initial.vxlanPeer ?: "") }
     var vxlanVni by remember(profileId) { mutableStateOf(initial.vxlanVni?.toString() ?: "100") }
     var rawSuite by remember(profileId) { mutableStateOf(initial.rawSuite) }
-    var rawSni by remember(profileId) { mutableStateOf(initial.rawSni ?: initial.hubSni ?: "") }
-    var rawServerName by remember(profileId) { mutableStateOf(initial.rawServerName ?: initial.hubServerName ?: "l2tunnel.internal") }
-    var rawServerPin by remember(profileId) { mutableStateOf(initial.rawServerPinSha256 ?: initial.hubServerPinSha256 ?: "") }
+    var sni by remember(profileId) {
+        mutableStateOf((if (initial.isHub) initial.hubSni else initial.rawSni).orEmpty())
+    }
+    var serverName by remember(profileId) {
+        mutableStateOf((if (initial.isHub) initial.hubServerName else initial.rawServerName).orEmpty())
+    }
+    var serverPin by remember(profileId) {
+        mutableStateOf((if (initial.isHub) initial.hubServerPinSha256 else initial.rawServerPinSha256).orEmpty())
+    }
     var noiseProfile by remember(profileId) { mutableStateOf(initial.noiseProfile) }
     var tunMtu by remember(profileId) { mutableStateOf(initial.tunMtu.toString()) }
     var pathMtu by remember(profileId) { mutableStateOf(initial.pathMtu.toString()) }
@@ -672,12 +698,17 @@ private fun ProfileEditorDialog(
     var tuneRepair by remember(profileId) { mutableStateOf(initial.tuneRepair ?: "off,1/8,1/4") }
     var tuneDeviceMtu by remember(profileId) { mutableStateOf(initial.tuneDeviceMtu ?: "") }
     var tunePathMtu by remember(profileId) { mutableStateOf(initial.tunePathMtu ?: "1280,1300,1400,1500") }
-    var peerPubHex by remember(profileId) { mutableStateOf("") }
+    var peerPubHex by remember(profileId) { mutableStateOf(initial.hubServerPubHex.orEmpty()) }
     var admissionHex by remember(profileId) { mutableStateOf("") }
     var copiedNotice by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    val needsRoot = layerMode == "tap" || (!initial.isHub && carrier == "raw-packet")
+    val rawPacket = (if (initial.isHub) cover else carrier) == "raw-packet"
+    val needsRoot = layerMode == "tap" || rawPacket
+    val hubTls = initial.isHub && cover in AndroidVpnProfile.HUB_TLS_CARRIERS
+    val commonTls = !initial.isHub && rawPacket
+    val invalidPin = (hubTls || commonTls) && serverPin.isNotBlank() && !AndroidVpnProfile.isHex32(serverPin.trim())
+    val invalidPeerKey = initial.isHub && !AndroidVpnProfile.isHex32(peerPubHex.trim())
 
     val leftFields: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -797,14 +828,12 @@ private fun ProfileEditorDialog(
                         .testTag(UiTestTags.EDITOR_VXLAN_VNI_INPUT),
                 )
             }
-            if ((!initial.isHub && carrier == "raw-packet") ||
-                (initial.isHub && cover in setOf("tcp", "quic", "raw-packet"))
-            ) {
+            if (commonTls || hubTls) {
                 Text(
                     if (initial.isHub) "Hub TLS / SNI Verification" else "Fake TCP Suite & TLS Bootstrap",
                     style = MaterialTheme.typography.labelMedium,
                 )
-                if (!initial.isHub && carrier == "raw-packet") {
+                if (commonTls) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         AndroidVpnProfile.SUPPORTED_RAW_SUITES.forEach { suite ->
                             FilterChip(
@@ -817,8 +846,8 @@ private fun ProfileEditorDialog(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = rawSni,
-                        onValueChange = { rawSni = it },
+                        value = sni,
+                        onValueChange = { sni = it },
                         label = { Text("Cover SNI (optional)") },
                         singleLine = true,
                         modifier = Modifier
@@ -826,9 +855,9 @@ private fun ProfileEditorDialog(
                             .testTag(UiTestTags.EDITOR_RAW_SNI_INPUT),
                     )
                     OutlinedTextField(
-                        value = rawServerName,
-                        onValueChange = { rawServerName = it },
-                        label = { Text("TLS Server Name") },
+                        value = serverName,
+                        onValueChange = { serverName = it },
+                        label = { Text("TLS Server Name (optional)") },
                         singleLine = true,
                         modifier = Modifier
                             .weight(1f)
@@ -836,9 +865,13 @@ private fun ProfileEditorDialog(
                     )
                 }
                 OutlinedTextField(
-                    value = rawServerPin,
-                    onValueChange = { rawServerPin = it },
+                    value = serverPin,
+                    onValueChange = { serverPin = it },
                     label = { Text("Server Cert SHA-256 Pin (64 hex, optional)") },
+                    isError = invalidPin,
+                    supportingText = if (invalidPin) {
+                        { Text("Enter 64 hexadecimal characters or clear the pin.") }
+                    } else null,
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -846,7 +879,11 @@ private fun ProfileEditorDialog(
                 )
             }
             Text(
-                if (!initial.isHub && carrier == "raw-packet") "Inner Cover Framing" else "Initial UDP Cover",
+                when {
+                    initial.isHub -> "Hub carrier"
+                    commonTls -> "Inner Cover Framing"
+                    else -> "Initial UDP Cover"
+                },
                 style = MaterialTheme.typography.labelMedium,
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -918,30 +955,32 @@ private fun ProfileEditorDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = tuneRepair,
-                onValueChange = { tuneRepair = it },
-                label = { Text("Live Tuning FEC Catalog (optional)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!initial.isHub) {
                 OutlinedTextField(
-                    value = tuneDeviceMtu,
-                    onValueChange = { tuneDeviceMtu = it },
-                    label = { Text("Live Internal MTUs") },
+                    value = tuneRepair,
+                    onValueChange = { tuneRepair = it },
+                    label = { Text("Live Tuning FEC Catalog (optional)") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = tunePathMtu,
-                    onValueChange = { tunePathMtu = it },
-                    label = { Text("Live Capsule MTUs") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tuneDeviceMtu,
+                        onValueChange = { tuneDeviceMtu = it },
+                        label = { Text("Live Internal MTUs") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = tunePathMtu,
+                        onValueChange = { tunePathMtu = it },
+                        label = { Text("Live Capsule MTUs") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
-            Text("Keystore Keys & Plan Files", style = MaterialTheme.typography.labelMedium)
+            Text(if (initial.isHub) "Keystore Keys & Certificate" else "Keystore Keys & Plan Files", style = MaterialTheme.typography.labelMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton(onClick = onGenerateKeystoreKeys) {
                     Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -986,9 +1025,15 @@ private fun ProfileEditorDialog(
             OutlinedTextField(
                 value = peerPubHex,
                 onValueChange = { peerPubHex = it },
+                isError = invalidPeerKey,
+                supportingText = if (invalidPeerKey) {
+                    { Text("Enter a 64-character hexadecimal public key.") }
+                } else null,
                 label = {
                     Text(
-                        if ("noise-peer.pub" in presentFiles) {
+                        if (initial.isHub) {
+                            "Hub server Noise public key (64 hex)"
+                        } else if ("noise-peer.pub" in presentFiles) {
                             "Server Noise Pubkey (64 hex · saved ✓)"
                         } else {
                             "Server Noise Pubkey (paste 64 hex)"
@@ -998,26 +1043,34 @@ private fun ProfileEditorDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = admissionHex,
-                onValueChange = { admissionHex = it },
-                label = {
-                    Text(
-                        if ("admission.key" in presentFiles) {
-                            "Admission Secret (64 hex · Keystore sealed ✓)"
-                        } else {
-                            "Admission Secret (paste 64 hex)"
-                        },
-                    )
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (!initial.isHub) {
+                OutlinedTextField(
+                    value = admissionHex,
+                    onValueChange = { admissionHex = it },
+                    label = {
+                        Text(
+                            if ("admission.key" in presentFiles) {
+                                "Admission Secret (64 hex · Keystore sealed ✓)"
+                            } else {
+                                "Admission Secret (paste 64 hex)"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                listOf("common.json", "server.cert.der", "noise-peer.pub", "noise-private.key", "member.pk8", "admission.key").forEach { f ->
+                val files = buildList {
+                    if (!initial.isHub) addAll(listOf("common.json", "noise-peer.pub", "admission.key"))
+                    addAll(listOf("server.cert.der", "noise-private.key", "member.pk8"))
+                    if (noiseProfile == "ikpsk2") add("noise-psk.key")
+                    if (initial.isHub && initial.hubTransport.requiresKey(cover)) add("hub-obfs.key")
+                }
+                files.forEach { f ->
                     val present = f in presentFiles
                     OutlinedButton(onClick = { onReplaceKeyFile(f) }) {
                         Icon(
@@ -1083,6 +1136,7 @@ private fun ProfileEditorDialog(
         confirmButton = {
             Button(
                 modifier = Modifier.testTag(UiTestTags.EDITOR_SAVE_BTN),
+                enabled = !invalidPin && !invalidPeerKey,
                 onClick = {
                     try {
                         val parsedTunMtu = tunMtu.trim().toInt()
@@ -1111,18 +1165,22 @@ private fun ProfileEditorDialog(
                             tunPrefixLength = parsedPrefix,
                             routes = parsedRoutes,
                             dnsServers = parsedDns,
-                            tuneRepair = tuneRepair.trim().ifEmpty { null },
-                            tuneDeviceMtu = tuneDeviceMtu.trim().ifEmpty { null },
-                            tunePathMtu = tunePathMtu.trim().ifEmpty { null },
+                            tuneRepair = if (initial.isHub) initial.tuneRepair else tuneRepair.trim().ifEmpty { null },
+                            tuneDeviceMtu = if (initial.isHub) initial.tuneDeviceMtu else tuneDeviceMtu.trim().ifEmpty { null },
+                            tunePathMtu = if (initial.isHub) initial.tunePathMtu else tunePathMtu.trim().ifEmpty { null },
                             tapDevice = if (layerMode == "tap") tapDevice.trim().ifEmpty { AndroidVpnProfile.DEFAULT_TAP_DEVICE } else null,
                             tapMac = if (layerMode == "tap") tapMac.trim().ifEmpty { null } else null,
                             vxlanBind = if (layerMode == "vxlan") vxlanBind.trim() else null,
                             vxlanPeer = if (layerMode == "vxlan") vxlanPeer.trim() else null,
                             vxlanVni = effVxlanVni,
                             rawSuite = rawSuite,
-                            rawSni = if (!initial.isHub) rawSni.trim().ifEmpty { null } else initial.rawSni,
-                            rawServerName = if (!initial.isHub) rawServerName.trim().ifEmpty { null } else initial.rawServerName,
-                            rawServerPinSha256 = if (!initial.isHub) rawServerPin.trim().ifEmpty { null } else initial.rawServerPinSha256,
+                            rawSni = if (commonTls) sni.trim().ifEmpty { null } else initial.rawSni,
+                            rawServerName = if (commonTls) serverName.trim().ifEmpty { null } else initial.rawServerName,
+                            rawServerPinSha256 = if (commonTls) serverPin.trim().ifEmpty { null } else initial.rawServerPinSha256,
+                            hubSni = if (hubTls) sni.trim().ifEmpty { null } else initial.hubSni,
+                            hubServerName = if (hubTls) serverName.trim().ifEmpty { null } else initial.hubServerName,
+                            hubServerPinSha256 = if (hubTls) serverPin.trim().ifEmpty { null } else initial.hubServerPinSha256,
+                            hubServerPubHex = if (initial.isHub) peerPubHex.trim() else null,
                             privilegeBackend = privilegeBackend,
                         )
                         if (updated.isHub) {
@@ -1142,14 +1200,14 @@ private fun ProfileEditorDialog(
                                 File(initial.profileDir, "common.json"),
                             )
                         }
-                        if (peerPubHex.isNotBlank()) {
+                        if (!initial.isHub && peerPubHex.isNotBlank()) {
                             val err = onSaveHexKey("noise-peer.pub", peerPubHex)
                             if (err != null) {
                                 errorText = "Server Noise Pubkey: $err"
                                 return@Button
                             }
                         }
-                        if (admissionHex.isNotBlank()) {
+                        if (!initial.isHub && admissionHex.isNotBlank()) {
                             val err = onSaveHexKey("admission.key", admissionHex)
                             if (err != null) {
                                 errorText = "Admission Secret: $err"

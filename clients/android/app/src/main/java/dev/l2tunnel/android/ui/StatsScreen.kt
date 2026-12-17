@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import dev.l2tunnel.android.DiagnosticsExportStatus
 import dev.l2tunnel.android.DiagnosticsExporter
 import dev.l2tunnel.android.VpnUiState
 import java.text.SimpleDateFormat
@@ -48,10 +50,11 @@ import java.util.Locale
 fun StatsScreen(
     state: VpnUiState,
     isWideLayout: Boolean,
+    exportStatus: DiagnosticsExportStatus? = null,
     onExportDiagnostics: (Boolean) -> Unit,
 ) {
     val scroll = rememberScrollState()
-    var redactEndpoints by remember { mutableStateOf(true) }
+    var redactEndpoints by rememberSaveable { mutableStateOf(true) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
     Column(
@@ -82,6 +85,7 @@ fun StatsScreen(
                         state = state,
                         redactEndpoints = redactEndpoints,
                         onToggleRedact = { redactEndpoints = it },
+                        exportStatus = exportStatus,
                         onExportDiagnostics = onExportDiagnostics,
                         timeFmt = timeFmt,
                     )
@@ -96,6 +100,7 @@ fun StatsScreen(
                 state = state,
                 redactEndpoints = redactEndpoints,
                 onToggleRedact = { redactEndpoints = it },
+                exportStatus = exportStatus,
                 onExportDiagnostics = onExportDiagnostics,
                 timeFmt = timeFmt,
             )
@@ -220,6 +225,7 @@ private fun DiagnosticsAndEventsCard(
     state: VpnUiState,
     redactEndpoints: Boolean,
     onToggleRedact: (Boolean) -> Unit,
+    exportStatus: DiagnosticsExportStatus?,
     onExportDiagnostics: (Boolean) -> Unit,
     timeFmt: SimpleDateFormat,
 ) {
@@ -246,11 +252,23 @@ private fun DiagnosticsAndEventsCard(
             }
             Button(
                 modifier = Modifier.testTag(UiTestTags.STATS_EXPORT_BTN),
+                enabled = exportStatus != DiagnosticsExportStatus.Writing,
                 onClick = { onExportDiagnostics(redactEndpoints) },
             ) {
                 Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Export Diagnostics JSON")
+            }
+            if (exportStatus != null) {
+                Text(
+                    text = exportStatus.message,
+                    color = if (exportStatus == DiagnosticsExportStatus.Failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
             if (state.events.isEmpty()) {

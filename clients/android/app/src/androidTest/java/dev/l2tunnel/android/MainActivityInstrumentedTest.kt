@@ -6,10 +6,13 @@ import android.net.Uri
 import android.os.Build
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.rule.GrantPermissionRule
 import dev.l2tunnel.android.ui.UiTestTags
@@ -44,16 +47,41 @@ class MainActivityInstrumentedTest {
         composeRule.onNodeWithTag(UiTestTags.OVERVIEW_HEADLINE).assertIsDisplayed()
 
         composeRule.onNodeWithTag(UiTestTags.NAV_CONNECTION).performClick()
-        composeRule.onNodeWithTag(UiTestTags.coverButton("quic-like")).assertIsDisplayed()
+        composeRule.onNodeWithTag(UiTestTags.coverButton("quic-like")).performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag(UiTestTags.NAV_PROFILES).performClick()
-        composeRule.onNodeWithTag(UiTestTags.PROFILES_IMPORT_URI_BTN).assertIsDisplayed()
+        composeRule.onNodeWithTag(UiTestTags.PROFILES_IMPORT_URI_BTN).performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag(UiTestTags.NAV_STATS).performClick()
-        composeRule.onNodeWithTag(UiTestTags.STATS_EXPORT_BTN).assertIsDisplayed()
+        composeRule.onNodeWithTag(UiTestTags.STATS_EXPORT_BTN).performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag(UiTestTags.NAV_OVERVIEW).performClick()
         composeRule.onNodeWithTag(UiTestTags.OVERVIEW_HEADLINE).assertIsDisplayed()
+    }
+
+    private fun assertShareImportPreview(uri: String, mode: String, endpoint: String) {
+        composeRule.activityRule.scenario.onActivity { activity ->
+            val intent = Intent(activity, MainActivity::class.java)
+                .setAction(Intent.ACTION_VIEW)
+                .setData(Uri.parse(uri))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            activity.startActivity(intent)
+        }
+
+        // Intent delivery can follow an idle frame. Wait for the preview to be composed
+        // before scrolling past the URI fields in the dialog body.
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithTag(UiTestTags.IMPORT_URI_PREVIEW).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_DIALOG).assertIsDisplayed()
+        composeRule.onNodeWithText(mode, substring = true)
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextContains(endpoint, substring = true)
+        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_PREVIEW).assertIsDisplayed()
+        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CONFIRM_BTN).assertIsDisplayed().assertIsEnabled()
+        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CANCEL_BTN).assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_DIALOG).assertDoesNotExist()
     }
 
     @Test
@@ -67,19 +95,7 @@ class MainActivityInstrumentedTest {
             serverPub = ByteArray(32) { 0x42 },
         ).encode()
 
-        composeRule.activityRule.scenario.onActivity { activity ->
-            val intent = Intent(activity, MainActivity::class.java)
-                .setAction(Intent.ACTION_VIEW)
-                .setData(Uri.parse(hubUri))
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            activity.startActivity(intent)
-        }
-
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_DIALOG).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_PREVIEW).assertIsDisplayed()
-        composeRule.onNodeWithText("Hub v2 (TUN)", substring = true).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CONFIRM_BTN).assertIsEnabled()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CANCEL_BTN).performClick()
+        assertShareImportPreview(hubUri, "Hub v2 (TUN)", "198.51.100.10:4433")
     }
 
     @Test
@@ -92,19 +108,7 @@ class MainActivityInstrumentedTest {
             peerPub = ByteArray(32) { 0x19 },
         ).encode()
 
-        composeRule.activityRule.scenario.onActivity { activity ->
-            val intent = Intent(activity, MainActivity::class.java)
-                .setAction(Intent.ACTION_VIEW)
-                .setData(Uri.parse(commonUri))
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            activity.startActivity(intent)
-        }
-
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_DIALOG).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_PREVIEW).assertIsDisplayed()
-        composeRule.onNodeWithText("1-to-1", substring = true).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CONFIRM_BTN).assertIsEnabled()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CANCEL_BTN).performClick()
+        assertShareImportPreview(commonUri, "1-to-1 (TUN)", "198.51.100.10:24440")
     }
 
     @Test
@@ -119,18 +123,6 @@ class MainActivityInstrumentedTest {
             serverPub = ByteArray(32) { 0x43 },
         ).encode()
 
-        composeRule.activityRule.scenario.onActivity { activity ->
-            val intent = Intent(activity, MainActivity::class.java)
-                .setAction(Intent.ACTION_VIEW)
-                .setData(Uri.parse(hubTapUri))
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            activity.startActivity(intent)
-        }
-
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_DIALOG).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_PREVIEW).assertIsDisplayed()
-        composeRule.onNodeWithText("L2 TAP", substring = true).assertIsDisplayed()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CONFIRM_BTN).assertIsEnabled()
-        composeRule.onNodeWithTag(UiTestTags.IMPORT_URI_CANCEL_BTN).performClick()
+        assertShareImportPreview(hubTapUri, "Hub v2 (L2 TAP · Root", "198.51.100.10:4433")
     }
 }

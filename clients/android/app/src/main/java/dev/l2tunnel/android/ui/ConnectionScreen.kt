@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -276,6 +277,7 @@ private fun SpeedBudgetCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TunnelTestCard(
     state: VpnUiState,
@@ -306,34 +308,33 @@ private fun TunnelTestCard(
             )
             val test = state.tunnelTest
             val testRunning = test?.state == "running"
-            Row(
+            // Let whole actions wrap in a narrow pane or with a larger system font.
+            val buttonPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilledTonalButton(
                     onClick = { onTestPing(5) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag(UiTestTags.TEST_PING_BTN),
+                    contentPadding = buttonPadding,
+                    modifier = Modifier.testTag(UiTestTags.TEST_PING_BTN),
                 ) {
                     Text("Ping (5)")
                 }
                 Button(
                     onClick = { onTestSpeed("download", streams, 4000) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag(UiTestTags.TEST_DOWNLOAD_BTN),
+                    contentPadding = buttonPadding,
+                    modifier = Modifier.testTag(UiTestTags.TEST_DOWNLOAD_BTN),
                 ) {
                     Text("Download")
                 }
                 FilledTonalButton(
                     onClick = { onTestSpeed("upload", streams, 4000) },
                     enabled = connected && !testRunning,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag(UiTestTags.TEST_UPLOAD_BTN),
+                    contentPadding = buttonPadding,
+                    modifier = Modifier.testTag(UiTestTags.TEST_UPLOAD_BTN),
                 ) {
                     Text("Upload")
                 }

@@ -251,6 +251,8 @@ complete it.
   discovery, profile workflow, connect/disconnect, effective state, errors and
   reconnect handling. Run privileged setup through the platform service/helper;
   do not launch the whole GUI with administrator/root privileges.
+  The [2026-12-17 GUI walkthrough](common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
+  covers profile recovery, service selection and live Linux session controls.
 - [ ] [CL-19] Implement the advanced transport/device/mode/QoS editors from the
   shared schema. Show capability/fallback reasons, authentication trust settings,
   VXLAN attachment scope and the consequences of a reconnect before applying.
@@ -373,6 +375,9 @@ the chosen driver artifact and terms before packaging.
   and storage behavior after provider capability testing; never assume that a
   nonexportable OS key can satisfy every Rust crypto API. Keep credentials out of
   backups/logs and define unlock, rotation and removal behavior.
+  The [Android walkthrough](common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
+  covers profile editing, deep links and diagnostic export on API 35.
+  Physical-device and provider qualification remain open.
   Progress (2026-11-26, JVM unit-tested and live-verified on Android 12 API 32 +
   Android 15 API 35 x86_64 MuMu emulators; no physical Android device run yet):
   `clients/android` implements an adaptive 4-tab Jetpack Compose + Material 3
@@ -405,6 +410,8 @@ Native lifecycle behavior must be validated on the declared Android API levels.
   real services: connect, profile validation, fallback, QoS apply, coordinated
   mode change, cancellation, uncertain commit and reattachment. Validate requested
   versus effective status across both peers, rather than just button responses.
+  The [GUI walkthrough](common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
+  adds interactive client evidence. Full CLI parity remains open.
 - [ ] [CL-34] Extend [the isolated local lab](testing.md) with client-driven TAP
   bridge, TUN routing and VXLAN attachment scenarios under `tc`/netem. Cover
   congestion, 1/16/64 flows, QoS starvation bounds, active L3 growth/backoff,

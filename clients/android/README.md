@@ -32,6 +32,22 @@ and landscape/wide (`>= 600 dp`) left `NavigationRail` + 2-column dashboards.
 
 ---
 
+### Profiles and diagnostics
+
+Overview opens Profiles & Keys when the selected profile is missing or
+incomplete. While connected, selecting a different profile applies to the
+next connection. Overview and diagnostics identify the running profile.
+The editor shows settings for the current profile type. A duplicate keeps
+the profile type and certificate and seals the copied secrets for its own ID.
+
+On Stats & Logs, IP endpoint redaction is enabled by default for IPv4 and
+IPv6. After the system document picker returns, the screen reports whether
+saving succeeded, failed or was canceled. A successful export states whether
+redaction was enabled. The report includes VXLAN support and distinguishes
+the root requirement for TAP from the current root availability.
+
+---
+
 ## Share URIs (`ShareUri.kt`)
 
 `ShareUri.kt` maintains byte-exact parity with

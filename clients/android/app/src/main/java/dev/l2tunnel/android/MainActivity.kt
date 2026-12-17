@@ -12,6 +12,7 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -46,15 +47,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import dev.l2tunnel.android.ui.ConnectionScreen
 import dev.l2tunnel.android.ui.L2TunnelTheme
 import dev.l2tunnel.android.ui.OverviewScreen
 import dev.l2tunnel.android.ui.ProfilesScreen
 import dev.l2tunnel.android.ui.StatsScreen
 import dev.l2tunnel.android.ui.UiTestTags
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.io.File
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -76,8 +84,7 @@ class MainActivity : ComponentActivity() {
     private var profileBannerState by mutableStateOf<String?>(null)
     private var pendingIncomingUri by mutableStateOf<String?>(null)
     private var privilegeStatusState by mutableStateOf(PrivilegeStatus())
-    private var pendingKeyTarget: Pair<String, String>? = null
-    private var pendingDiagnosticsRedact: Boolean = true
+    private val documents by viewModels<DocumentRequests>()
     private val probeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "l2t-priv-probe").apply { isDaemon = true }
     }
@@ -118,17 +125,27 @@ class MainActivity : ComponentActivity() {
     private val importSingleFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
-        val target = pendingKeyTarget
-        pendingKeyTarget = null
-        if (uri != null && target != null) {
-            handleSingleKeyImport(target.first, target.second, uri)
+        val target = documents.takeKeyTarget()
+        if (uri != null) {
+            if (target != null) {
+                handleSingleKeyImport(target.first, target.second, uri)
+            } else {
+                profileBannerState = "Key import expired. Select the key file again."
+            }
         }
     }
 
     private val exportDiagnosticsLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri: Uri? ->
-        if (uri != null) handleDiagnosticsExport(uri)
+        // A document provider may block. Do not retain this Activity across rotation.
+        val resolver = applicationContext.contentResolver
+        val snapshot = L2TunnelVpnService.uiState.value
+        val active = snapshot.displayProfile(profilesState, activeProfileIdState)
+        val rootAvailable = privilegeStatusState.hasAnyRoot
+        documents.finishExport(uri, { resolver.openOutputStream(it) }) { redact ->
+            DiagnosticsExporter.buildReportJson(BuildConfig.VERSION_NAME, snapshot, active, redact, rootAvailable)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -504,15 +521,16 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onReplaceKeyFile = { id, fileName ->
-                                pendingKeyTarget = id to fileName
+                                documents.beginKeyImport(id, fileName)
                                 importSingleFileLauncher.launch(arrayOf("*/*"))
                             },
                         )
                         else -> StatsScreen(
                             state = vpnState,
                             isWideLayout = isWide,
+                            exportStatus = documents.exportStatus,
                             onExportDiagnostics = { redact ->
-                                pendingDiagnosticsRedact = redact
+                                documents.beginExport(redact)
                                 val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                                 exportDiagnosticsLauncher.launch("l2tunnel-diagnostics-$ts.json")
                             },
@@ -524,8 +542,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadProfiles() {
+        val previous = profilesState.firstOrNull { it.id == activeProfileIdState }
         profilesState = profileStore.listProfiles()
         activeProfileIdState = profileStore.activeProfileId()
+        val current = profilesState.firstOrNull { it.id == activeProfileIdState }
+        if (previous?.id != current?.id || previous?.isValid != current?.isValid ||
+            previous?.validationError != current?.validationError
+        ) {
+            overviewErrorState = null
+        }
     }
 
     private fun selectProfile(id: String) {
@@ -608,30 +633,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleDiagnosticsExport(uri: Uri) {
-        try {
-            val active = profilesState.firstOrNull { it.id == activeProfileIdState }
-            val version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.4"
-            } catch (_: Exception) {
-                "0.3.4"
-            }
-            val json = DiagnosticsExporter.buildReportJson(
-                appVersion = version,
-                state = L2TunnelVpnService.uiState.value,
-                activeProfile = active,
-                redactEndpoints = pendingDiagnosticsRedact,
-            )
-            contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(json.toByteArray(Charsets.UTF_8))
-                out.flush()
-            }
-            profileBannerState = "Exported redacted diagnostics JSON."
-        } catch (e: Exception) {
-            profileBannerState = "Diagnostics export failed: ${e.message}"
-        }
-    }
-
     private fun resolveDisplayName(uri: Uri): String? {
         return try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -641,4 +642,59 @@ class MainActivity : ComponentActivity() {
             null
         }
     }
+}
+
+/** Save only picker routing metadata. URIs, file contents and reports never enter saved state. */
+internal class DocumentRequests(private val saved: SavedStateHandle) : ViewModel() {
+    var exportStatus by mutableStateOf<DiagnosticsExportStatus?>(null)
+        private set
+
+    fun beginKeyImport(profileId: String, fileName: String) {
+        saved["keyTarget"] = arrayOf(profileId, fileName)
+    }
+
+    fun takeKeyTarget(): Pair<String, String>? =
+        saved.remove<Array<String>>("keyTarget")?.let { (id, file) -> id to file }
+
+    fun beginExport(redact: Boolean) {
+        exportStatus = null
+        saved["redact"] = redact
+    }
+
+    fun finishExport(uri: Uri?, open: (Uri) -> OutputStream?, report: (Boolean) -> String) {
+        val redact = saved.remove<Boolean>("redact")
+        when {
+            uri == null -> exportStatus = DiagnosticsExportStatus.Canceled
+            redact == null -> exportStatus = DiagnosticsExportStatus.Failed
+            else -> {
+                exportStatus = DiagnosticsExportStatus.Writing
+                viewModelScope.launch {
+                    exportStatus = withContext(Dispatchers.IO) {
+                        writeDiagnostics(redact, { open(uri) }, report)
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum class DiagnosticsExportStatus(val message: String) {
+    Writing("Saving diagnostics…"),
+    Redacted("Diagnostics saved with endpoint redaction."),
+    Unredacted("Diagnostics saved without endpoint redaction."),
+    Canceled("Diagnostics export canceled."),
+    Failed("Could not save diagnostics. Choose a writable location and try again."),
+}
+
+internal fun writeDiagnostics(
+    redact: Boolean,
+    open: () -> OutputStream?,
+    report: (Boolean) -> String,
+): DiagnosticsExportStatus = try {
+    val json = report(redact)
+    checkNotNull(open()).bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+    if (redact) DiagnosticsExportStatus.Redacted else DiagnosticsExportStatus.Unredacted
+} catch (_: Exception) {
+    // Provider exceptions can include file paths and URIs. Keep the visible failure generic.
+    DiagnosticsExportStatus.Failed
 }

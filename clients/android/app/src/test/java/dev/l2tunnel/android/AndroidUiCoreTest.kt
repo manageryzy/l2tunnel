@@ -185,6 +185,83 @@ class AndroidUiCoreTest {
     }
 
     @Test
+    fun staleCommonSavePreservesUnreadableHubAndItsInterfaceSettings() {
+        val root = Files.createTempDirectory("l2t-hub-recover-").toFile()
+        try {
+            val store = ProfileStore(root, secretStore = KeystoreSecretStore(InMemoryAesKeyProvider()))
+            val dir = store.profileDir("broken").also { it.mkdirs() }
+            val hub = File(dir, "hub.json").also { it.writeText("{") }
+            val vpn = File(dir, "android_vpn.json").also { it.writeText("{}") }
+            val summary = store.summarize(dir)
+            assertEquals(null, summary.editableProfile)
+            assertTrue("hub.json" in summary.presentFiles)
+            val common = AndroidVpnProfile.parse(dir, validClientJson())
+            val result = runCatching { store.saveEditedProfile(summary.id, common) }
+            assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+            assertFalse(File(dir, "client.json").exists())
+            assertEquals("{", hub.readText())
+            assertEquals("{}", vpn.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun editedHubKeyAndTlsFilesSurviveDuplication() {
+        val root = Files.createTempDirectory("l2t-hub-copy-").toFile()
+        try {
+            val secrets = KeystoreSecretStore(InMemoryAesKeyProvider())
+            val store = ProfileStore(root, secretStore = secrets)
+            val uri = HubShareUri(
+                name = "original",
+                layer = "tun",
+                carrier = "https",
+                remote = "198.51.100.20:443",
+                noise = "ik",
+                serverPub = ByteArray(32) { 0x11 },
+                caDer = byteArrayOf(48, 4, 2, 1),
+                secrets = HubShareSecrets(
+                    noisePrivate = ByteArray(32) { 0x22 },
+                    memberPk8 = ByteArray(48) { 0x33 },
+                ),
+            )
+            val original = store.importShareUri(uri.encode())
+            val newKey = ByteArray(32) { 0x44 }
+            val updated = checkNotNull(original.profile).copy(
+                hubServerPubHex = ShareProfileUri.hexEncode(newKey),
+                hubServerPinSha256 = "ab".repeat(32),
+                hubSni = "front.example",
+                hubServerName = "tls.example",
+            )
+            val saved = store.saveEditedProfile(original.id, updated)
+            val fingerprint = KeystoreSecretStore.sha256ShortHex(newKey)
+            assertEquals(fingerprint, saved.peerKeyFingerprint)
+            val peerFile = File(saved.directory, "noise-peer.pub")
+            assertArrayEquals(newKey, peerFile.readBytes())
+            peerFile.writeBytes(uri.serverPub)
+            assertEquals(fingerprint, store.summarize(saved.directory).peerKeyFingerprint)
+            peerFile.writeBytes(newKey)
+            for (name in listOf("noise-client.pub", "member.pub")) {
+                File(saved.directory, name).writeBytes(ByteArray(32) { 0x55 })
+            }
+            val copy = store.duplicateProfile(original.id, "copy")
+            assertTrue(copy.isValid && copy.keystoreSealed)
+            assertEquals(fingerprint, copy.peerKeyFingerprint)
+            assertEquals("55".repeat(32), copy.clientNoisePubHex)
+            assertEquals("55".repeat(32), copy.clientMemberPubHex)
+            val exported = HubShareUri.decode(store.exportShareUri(copy.id))
+            assertArrayEquals(uri.caDer, exported.caDer)
+            assertArrayEquals(newKey, exported.serverPub)
+            assertEquals(updated.hubServerName, exported.serverName)
+            assertEquals(updated.hubSni, exported.sni)
+            assertArrayEquals(ByteArray(32) { 0xab.toByte() }, exported.serverPin)
+            assertArrayEquals(ByteArray(32) { 0x22 }, secrets.readSecret(copy.directory, "noise-private.key"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun splitTunnelAlwaysPreventsSelfLoop() {
         val selfPkg = "dev.l2tunnel.android"
         val base = AndroidVpnProfile.parse(
@@ -232,6 +309,24 @@ class AndroidUiCoreTest {
         val parsed = JSONObject(report)
         assertEquals("l2tunnel-android-diagnostics-v1", parsed.getString("schema"))
         assertFalse(parsed.getJSONObject("capabilities").getBoolean("tap_supported"))
+    }
+
+    @Test
+    fun diagnosticsRedactsIpv6WithoutHidingTimesAndReflectsRootAvailability() {
+        val sample = "11:22:33 [2001:db8::12]:443 fe80::1%tun0 ::ffff:192.0.2.2 ::1"
+        assertEquals(
+            "11:22:33 <redacted-ip> <redacted-ip> <redacted-ip> <redacted-ip>",
+            DiagnosticsExporter.redactAddresses(sample),
+        )
+        val state = VpnUiState(peer = "[2001:db8::12]:443", effectiveLayer = "TAP L2")
+        val report = JSONObject(DiagnosticsExporter.buildReportJson("test", state, null, rootAvailable = true))
+        assertTrue(report.getJSONObject("capabilities").getBoolean("tap_supported"))
+        assertTrue(report.getJSONObject("capabilities").getBoolean("vxlan_supported"))
+        assertEquals("<redacted-ip>", report.getJSONObject("session").getString("peer"))
+        assertEquals("TAP L2", report.getJSONObject("session").getString("effective_layer"))
+        val raw = JSONObject(DiagnosticsExporter.buildReportJson("test", state, null, redactEndpoints = false))
+        assertEquals(state.peer, raw.getJSONObject("session").getString("peer"))
+        assertFalse(raw.getJSONObject("capabilities").getBoolean("tap_supported"))
     }
 
     @Test

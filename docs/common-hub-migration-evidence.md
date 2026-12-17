@@ -8879,3 +8879,46 @@ and release testing are outside this walkthrough.
   and Change service with an unanswered pipe on Wine and Xvfb
   (`winewalk.log`, `wine-*.png`). Native Windows, UAC, driver and service
   installation remain separate checks.
+
+### Android
+
+* Overview guides an empty or incomplete profile to setup and distinguishes
+  the current session from the next selection. The editor preserves Hub
+  keys, TLS settings and privilege choices. Duplicating a profile retains
+  the manifest and certificate. Unreadable settings cannot silently become
+  a blank Common profile. Diagnostics report IPv4 and IPv6 redaction,
+  cancellation and write failures in Stats. The Connection test actions
+  wrap as whole buttons on smaller screens.
+* Built both JNI ABIs with `scripts/build-android-rust.sh`
+  and used `clients/android/scripts/run-gradle.sh --offline --max-workers 6
+  :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest`.
+  All 76 JVM tests passed. The Android 15 API 35 x86_64 emulator ran all
+  four instrumentation cases in portrait and again in landscape. Preview
+  checks now wait for the incoming intent, scroll the dialog and assert
+  the mode, endpoint and confirmation state. Walked all four tabs,
+  created and saved an incomplete profile, checked the updated prompt and
+  canceled then completed an export through the system picker.
+* A local driver (`android-live.py`) used helpers from
+  [verify_android_real_ui_e2e.py](../tools/verify_android_real_ui_e2e.py)
+  in private network namespaces with the emulator's loopback alias, fresh
+  profiles and temporary Linux peers. On the final APK, five pings passed
+  through Common TUN both before and after a live switch from quic-like to
+  media-like (`mobile4/result.json`). Five Hub TUN pings passed in a
+  separate run (`mobile5/result.json`). Both showed Connected, displayed
+  live controls and counters, then disconnected and removed `tun0`.
+  No host routes changed. The private ADB servers and emulator stopped.
+* An earlier Common connection timed out during setup. The cause remains
+  unknown. Two subsequent Common attempts passed. The combined final
+  session lost the emulator after Hub connected, so Hub teardown evidence
+  comes from the separate repeat (`finalhub.log`). These results cover
+  local UI operation, with physical devices, root backends and long-run
+  connection reliability still open.
+
+### Local checks
+
+`python3 tools/check.py` passed (`verify.log`). It recorded 3,373 Rust
+passes and six ignored tests, 805 Python tooling tests including five skips,
+and 1,895 simulator passes with two passing subtests. The existing Python
+UDP self-test still emitted unclosed-socket warnings. Android Gradle and
+emulator checks ran separately. No remote CI or public endpoints were used
+for these GUI flows.

@@ -1,5 +1,6 @@
 package dev.l2tunnel.android.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -22,6 +24,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -53,6 +56,7 @@ import dev.l2tunnel.android.PrivilegeStatus
 import dev.l2tunnel.android.SplitTunnelMode
 import dev.l2tunnel.android.StoredProfileSummary
 import dev.l2tunnel.android.VpnUiState
+import dev.l2tunnel.android.displayProfile
 
 @Composable
 fun OverviewScreen(
@@ -72,6 +76,7 @@ fun OverviewScreen(
     onRefreshPrivilege: () -> Unit = {},
 ) {
     val scroll = rememberScrollState()
+    val displayedProfile = state.displayProfile(profiles, activeProfile?.id)
 
     Column(
         modifier = Modifier
@@ -103,7 +108,7 @@ fun OverviewScreen(
                     )
                     CapabilitySecurityCard(
                         state = state,
-                        activeProfile = activeProfile,
+                        activeProfile = displayedProfile,
                         privilegeStatus = privilegeStatus,
                         onOpenProfilesTab = onOpenProfilesTab,
                         onRequestShizukuPermission = onRequestShizukuPermission,
@@ -115,7 +120,7 @@ fun OverviewScreen(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    LiveMetricsGrid(state = state, activeProfile = activeProfile)
+                    LiveMetricsGrid(state = state, activeProfile = displayedProfile)
                     LiveSparklineCard(state = state)
                 }
             }
@@ -131,11 +136,11 @@ fun OverviewScreen(
                 onDisconnect = onDisconnect,
                 onOpenProfilesTab = onOpenProfilesTab,
             )
-            LiveMetricsGrid(state = state, activeProfile = activeProfile)
+            LiveMetricsGrid(state = state, activeProfile = displayedProfile)
             LiveSparklineCard(state = state)
             CapabilitySecurityCard(
                 state = state,
-                activeProfile = activeProfile,
+                activeProfile = displayedProfile,
                 privilegeStatus = privilegeStatus,
                 onOpenProfilesTab = onOpenProfilesTab,
                 onRequestShizukuPermission = onRequestShizukuPermission,
@@ -159,6 +164,14 @@ private fun HeroConnectionCard(
     onOpenProfilesTab: () -> Unit,
 ) {
     var profileMenuOpen by remember { mutableStateOf(false) }
+    val runningName = state.profileName?.takeIf { state.running }
+    val needsSetup = !state.running && activeProfile?.isValid != true
+    val currentError = when {
+        !needsSetup -> inlineError
+        activeProfile == null -> null
+        else -> activeProfile.validationError?.takeIf { it.isNotBlank() }
+            ?: "Review the required files and settings in Profiles & Keys."
+    }
     val connected = state.running && state.phase == "connected"
     val containerColor = when {
         connected -> MaterialTheme.colorScheme.primaryContainer
@@ -214,11 +227,16 @@ private fun HeroConnectionCard(
 
                 Box {
                     AssistChip(
-                        modifier = Modifier.testTag(UiTestTags.OVERVIEW_PROFILE_CHIP),
+                        modifier = Modifier.widthIn(max = 140.dp).testTag(UiTestTags.OVERVIEW_PROFILE_CHIP),
+                        colors = AssistChipDefaults.assistChipColors(
+                            labelColor = contentColor,
+                            trailingIconContentColor = contentColor,
+                        ),
+                        border = BorderStroke(1.dp, contentColor.copy(alpha = 0.6f)),
                         onClick = { profileMenuOpen = true },
                         label = {
                             Text(
-                                text = activeProfile?.id ?: "No profile",
+                                text = runningName ?: activeProfile?.id ?: "No profile",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -259,7 +277,14 @@ private fun HeroConnectionCard(
                 }
             }
 
-            if (!inlineError.isNullOrBlank()) {
+            if (runningName != null && activeProfile != null && activeProfile.id != runningName) {
+                Text(
+                    text = "Disconnect and connect again to use ${activeProfile.id}.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            if (!currentError.isNullOrBlank()) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -274,13 +299,13 @@ private fun HeroConnectionCard(
                         Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = inlineError,
+                            text = currentError,
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.testTag(UiTestTags.OVERVIEW_ERROR),
                         )
                     }
                 }
-            } else if (!state.detail.isNullOrBlank()) {
+            } else if (!needsSetup && !state.detail.isNullOrBlank()) {
                 Text(text = state.detail, style = MaterialTheme.typography.bodySmall)
             }
 
@@ -288,7 +313,11 @@ private fun HeroConnectionCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (!state.running) {
+                if (needsSetup) {
+                    Button(onClick = onOpenProfilesTab, modifier = Modifier.weight(1f)) {
+                        Text(if (activeProfile == null) "Create or import a profile" else "Complete profile")
+                    }
+                } else if (!state.running) {
                     Button(
                         onClick = onConnect,
                         modifier = Modifier
@@ -486,9 +515,9 @@ private fun CapabilitySecurityCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            } else {
+            } else if (state.running) {
                 Text(
-                    text = "No valid profile selected. Import a .zip profile bundle or configure one in Profiles & Keys.",
+                    text = "Saved settings for the running profile are unavailable.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

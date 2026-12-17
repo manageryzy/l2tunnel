@@ -1,5 +1,6 @@
 package dev.l2tunnel.android
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -11,8 +12,11 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextLayoutResult
 import dev.l2tunnel.android.ui.ConnectionScreen
 import dev.l2tunnel.android.ui.L2TunnelTheme
 import dev.l2tunnel.android.ui.OverviewScreen
@@ -155,7 +159,56 @@ class ComposeUiFlowsTest {
     }
 
     @Test
+    fun overviewRequiresAValidProfileAndRefreshesValidationAfterEdits() {
+        val valid = sampleSummary()
+        val draft = valid.copy(profile = null, draftProfile = valid.profile, validationError = "Missing common.json")
+        val selected = androidx.compose.runtime.mutableStateOf<StoredProfileSummary?>(null)
+        var openedProfiles = 0
+        var connects = 0
+        composeRule.setContent {
+            L2TunnelTheme {
+                OverviewScreen(
+                    state = VpnUiState(),
+                    profiles = listOfNotNull(selected.value),
+                    activeProfile = selected.value,
+                    inlineError = null,
+                    isWideLayout = false,
+                    onSelectProfile = {},
+                    onConnect = { connects++ },
+                    onReconnect = {},
+                    onDisconnect = {},
+                    onOpenProfilesTab = { openedProfiles++ },
+                )
+            }
+        }
+
+        val connect = composeRule.onNodeWithTag(UiTestTags.OVERVIEW_CONNECT_BTN)
+        val error = composeRule.onNodeWithTag(UiTestTags.OVERVIEW_ERROR)
+        connect.assertDoesNotExist()
+        error.assertDoesNotExist()
+        composeRule.onNodeWithText("Create or import a profile").performClick()
+        composeRule.runOnIdle { selected.value = draft }
+        connect.assertDoesNotExist()
+        error.assertTextContains("Missing common.json")
+        composeRule.onNodeWithText("Complete profile").performClick()
+        composeRule.runOnIdle { selected.value = draft.copy(validationError = "Missing noise-peer.pub") }
+        error.assertTextContains("Missing noise-peer.pub")
+        assertEquals(2, openedProfiles)
+        assertEquals(0, connects)
+
+        composeRule.runOnIdle { selected.value = valid }
+        error.assertDoesNotExist()
+        composeRule.onNodeWithText("Complete profile").assertDoesNotExist()
+        connect.performClick()
+        assertEquals(1, connects)
+    }
+
+    @Test
     fun overviewScreenConnectedStateTriggersReconnectAndDisconnect() {
+        val current = sampleSummary("hub-main", isHub = true)
+        val next = sampleSummary("office")
+        val profiles = listOf(current, next)
+        val selected = androidx.compose.runtime.mutableStateOf(current)
         var disconnectClicks = 0
         var reconnectClicks = 0
 
@@ -169,12 +222,13 @@ class ComposeUiFlowsTest {
                         cover = "quic-like",
                         peer = "198.51.100.10:4433",
                         rttMicros = 4_200L,
+                        profileName = current.id,
                     ),
-                    profiles = listOf(sampleSummary("hub-main", isHub = true)),
-                    activeProfile = sampleSummary("hub-main", isHub = true),
+                    profiles = profiles,
+                    activeProfile = selected.value,
                     inlineError = null,
                     isWideLayout = false,
-                    onSelectProfile = {},
+                    onSelectProfile = { id -> selected.value = profiles.first { it.id == id } },
                     onConnect = {},
                     onReconnect = { reconnectClicks++ },
                     onDisconnect = { disconnectClicks++ },
@@ -184,6 +238,12 @@ class ComposeUiFlowsTest {
         }
 
         composeRule.onNodeWithTag(UiTestTags.OVERVIEW_HEADLINE).assertTextContains("Connected")
+        val chip = composeRule.onNodeWithTag(UiTestTags.OVERVIEW_PROFILE_CHIP)
+        chip.performClick()
+        composeRule.onNodeWithText(next.id).performClick()
+        chip.assertTextContains(current.id)
+        composeRule.onNodeWithText("Disconnect and connect again to use office.").assertExists()
+        composeRule.onNodeWithText("Hub · quic-like", substring = true).assertExists()
         composeRule.onNodeWithTag(UiTestTags.OVERVIEW_RECONNECT_BTN).performClick()
         composeRule.onNodeWithTag(UiTestTags.OVERVIEW_DISCONNECT_BTN).performClick()
         assertEquals(1, reconnectClicks)
@@ -301,29 +361,27 @@ class ComposeUiFlowsTest {
         assertEquals(listOf(25_000_000L to 25_000_000L), rateBudgets)
     }
 
-    @Test
-    fun profilesScreenImportUriDialogAcceptsCommonAndHubTunAndRefusesHubTap() {
-        val imported = mutableListOf<Pair<String, String?>>()
-
+    private fun renderProfiles(
+        profiles: () -> List<StoredProfileSummary> = { emptyList() },
+        onImport: (String, String?) -> String? = { _, _ -> null },
+        onSave: (String, AndroidVpnProfile) -> Unit = { _, _ -> },
+    ) {
         composeRule.setContent {
             L2TunnelTheme {
                 ProfilesScreen(
-                    profiles = emptyList(),
+                    profiles = profiles(),
                     activeProfileId = null,
                     statusBanner = null,
                     isWideLayout = false,
                     onSelectProfile = {},
                     onImportZip = {},
-                    onImportShareUri = { uri, name ->
-                        imported += (uri to name)
-                        null
-                    },
+                    onImportShareUri = onImport,
                     onBuildShareUri = { _, _ -> "" },
                     onSystemShareText = { _, _ -> },
                     onCreateProfile = { null },
                     onGenerateKeystoreKeys = {},
                     onSaveHexKey = { _, _, _ -> null },
-                    onSaveProfile = { _, _ -> },
+                    onSaveProfile = onSave,
                     onDuplicateProfile = { _, _ -> },
                     onDeleteProfile = {},
                     onSealKeystore = {},
@@ -331,6 +389,91 @@ class ComposeUiFlowsTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun unreadableManifestsDoNotOpenTheDefaultEditor() {
+        val broken = listOf("Hub", "Common").map { mode ->
+            sampleSummary(mode, isHub = mode == "Hub").copy(profile = null, validationError = "Invalid settings")
+        }
+        renderProfiles(profiles = { broken }, onSave = { _, _ -> error("Unexpected save") })
+        for (summary in broken) {
+            composeRule.onNodeWithTag(UiTestTags.profileEditBtn(summary.id)).performScrollTo().performClick()
+            val title = composeRule.onNodeWithText("Cannot edit ${summary.id} profile")
+            title.assertIsDisplayed()
+            composeRule.onNodeWithTag(UiTestTags.EDITOR_SAVE_BTN).assertDoesNotExist()
+            composeRule.onNodeWithText("Close").performClick()
+            title.assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun hubEditorPersistsAndClearsHttpsFieldsAndSelectsRawPacketPrivilege() {
+        val base = sampleSummary(isHub = true)
+        val profile = androidx.compose.runtime.mutableStateOf(
+            checkNotNull(base.profile).copy(cover = "https", carrier = "https"),
+        )
+        renderProfiles(
+            profiles = {
+                listOf(base.copy(profile = null, draftProfile = profile.value, validationError = "Missing key"))
+            },
+            onSave = { _, edited ->
+                profile.value = AndroidVpnProfile.parseHub(
+                    base.directory, edited.toHubJson(), edited.toAndroidVpnJson(),
+                )
+            },
+        )
+        fun openEditor() {
+            composeRule.onNodeWithTag(UiTestTags.profileEditBtn(base.id)).performScrollTo().performClick()
+        }
+        val sni = composeRule.onNodeWithTag(UiTestTags.EDITOR_RAW_SNI_INPUT)
+        val host = composeRule.onNodeWithTag(UiTestTags.EDITOR_RAW_SERVER_NAME_INPUT)
+        val pin = composeRule.onNodeWithTag(UiTestTags.EDITOR_RAW_PIN_INPUT)
+        val save = composeRule.onNodeWithTag(UiTestTags.EDITOR_SAVE_BTN)
+        openEditor()
+        composeRule.onNodeWithText("admission.key").assertDoesNotExist()
+        composeRule.onNodeWithText("common.json").assertDoesNotExist()
+        composeRule.onNodeWithText("noise-peer.pub").assertDoesNotExist()
+        sni.performScrollTo().performTextReplacement("front.example")
+        host.performScrollTo().performTextReplacement("tls.example")
+        pin.performScrollTo().performTextReplacement("z".repeat(64))
+        save.assertIsNotEnabled()
+        pin.performTextReplacement("AB".repeat(32))
+        val peer = composeRule.onNodeWithText("Hub server Noise public key (64 hex)")
+        peer.performScrollTo().performTextClearance()
+        save.assertIsNotEnabled()
+        peer.performTextReplacement("bc".repeat(32))
+        save.assertIsEnabled().performClick()
+        composeRule.runOnIdle {
+            assertEquals("front.example", profile.value.hubSni)
+            assertEquals("tls.example", profile.value.hubServerName)
+            assertEquals("ab".repeat(32), profile.value.hubServerPinSha256)
+            assertEquals("bc".repeat(32), profile.value.hubServerPubHex)
+        }
+
+        openEditor()
+        sni.assertTextContains("front.example").performScrollTo().performTextClearance()
+        host.assertTextContains("tls.example").performScrollTo().performTextClearance()
+        pin.assertTextContains("ab".repeat(32)).performScrollTo().performTextClearance()
+        composeRule.onNodeWithText("raw-packet").performScrollTo().performClick()
+        composeRule.onNodeWithTag(UiTestTags.editorPrivilegeChip("su")).performScrollTo().performClick()
+        save.assertIsEnabled().performClick()
+        composeRule.runOnIdle {
+            assertEquals(null, profile.value.hubSni)
+            assertEquals(null, profile.value.hubServerName)
+            assertEquals(null, profile.value.hubServerPinSha256)
+            assertTrue(profile.value.requiresRoot)
+            assertEquals(PrivilegeBackend.SU, profile.value.privilegeBackend)
+        }
+    }
+
+    @Test
+    fun profilesScreenImportUriDialogAcceptsCommonAndHubTunAndRefusesHubTap() {
+        val imported = mutableListOf<Pair<String, String?>>()
+        renderProfiles(onImport = { uri, name ->
+            imported += (uri to name)
+            null
+        })
 
         // Open Share URI dialog
         composeRule.onNodeWithTag(UiTestTags.PROFILES_IMPORT_URI_BTN).performClick()
@@ -533,6 +676,10 @@ class ComposeUiFlowsTest {
         composeRule.onNodeWithTag(UiTestTags.TEST_DOWNLOAD_BTN).performScrollTo().performClick()
         composeRule.onNodeWithTag(UiTestTags.TEST_UPLOAD_BTN).performScrollTo().performClick()
 
+        val layout = mutableListOf<TextLayoutResult>()
+        composeRule.onNodeWithText("Download", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+        assertEquals(1, layout.single().lineCount)
         assertEquals(listOf(e4096), tuningSwitched)
         assertEquals(listOf(5), pingCounts)
         assertEquals(

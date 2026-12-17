@@ -11,14 +11,33 @@ import org.json.JSONObject
 object DiagnosticsExporter {
     private val IPV4_REGEX = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b""")
 
-    fun redactAddresses(text: String): String =
-        IPV4_REGEX.replace(text, "<redacted-ip>")
+    // Match a literal before IPv4 so mapped addresses are removed as a unit.
+    // URI validates numeric IPv6 syntax locally without a name service lookup.
+    private val IPV6_TOKEN = Regex(
+        """\[[0-9A-Fa-f:.]{2,45}(?:%[\w.-]+)?\](?::\d{1,5})?|(?<![0-9A-Fa-f:])[0-9A-Fa-f:]{1,39}:[0-9A-Fa-f:.]{0,43}(?:%[\w.-]+)?""",
+    )
+
+    fun redactAddresses(text: String): String {
+        val masked = IPV6_TOKEN.replace(text) { match ->
+            val token = match.value
+            val address = token.removePrefix("[").substringBefore(']').substringBefore('%').trimEnd('.')
+            if (address.count { it == ':' } >= 2 &&
+                runCatching { java.net.URI("http://[$address]") }.isSuccess
+            ) {
+                "<redacted-ip>"
+            } else {
+                token
+            }
+        }
+        return IPV4_REGEX.replace(masked, "<redacted-ip>")
+    }
 
     fun buildReportJson(
         appVersion: String,
         state: VpnUiState,
         activeProfile: StoredProfileSummary?,
         redactEndpoints: Boolean = true,
+        rootAvailable: Boolean = false,
     ): String {
         fun clean(value: String?): String? =
             if (value == null) null else if (redactEndpoints) redactAddresses(value) else value
@@ -37,9 +56,10 @@ object DiagnosticsExporter {
             .put(
                 "capabilities",
                 JSONObject()
-                    .put("layer", "tun_l3_only")
-                    .put("tap_supported", false)
-                    .put("vxlan_supported", false)
+                    .put("layer", if (rootAvailable) "tun_tap_vxlan" else "tun_vxlan")
+                    .put("tap_supported", rootAvailable)
+                    .put("tap_requires_root", true)
+                    .put("vxlan_supported", true)
                     .put("vpn_service_protect", true)
                     .put("keystore_envelope_encryption", true),
             )
@@ -52,6 +72,8 @@ object DiagnosticsExporter {
                     .put("detail", clean(state.detail))
                     .put("peer", clean(state.peer))
                     .put("cover", state.cover)
+                    .put("effective_layer", clean(state.effectiveLayer))
+                    .put("effective_carrier", state.effectiveCarrier)
                     .put("rtt_micros", state.rttMicros)
                     .put("metrics_generation", state.metrics?.generation)
                     .put("counter_scope", if (state.hubSession) "hub_frames" else "common_wire")
@@ -89,7 +111,7 @@ object DiagnosticsExporter {
 
         val metersArr = JSONArray()
         for (m in state.meters.take(64)) {
-            metersArr.put(JSONObject().put("path", m.path).put("value", m.value))
+            metersArr.put(JSONObject().put("path", clean(m.path)).put("value", m.value))
         }
         root.put("meters", metersArr)
 
@@ -98,7 +120,7 @@ object DiagnosticsExporter {
             eventsArr.put(
                 JSONObject()
                     .put("timestamp_ms", e.timestampMs)
-                    .put("source", e.source)
+                    .put("source", clean(e.source))
                     .put("message", clean(e.message)),
             )
         }
