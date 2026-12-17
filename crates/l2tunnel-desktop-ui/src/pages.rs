@@ -124,6 +124,7 @@ pub struct UiState {
     pub socks: crate::socks_panel::SocksForm,
     /// Selected live carrier switch target on the Connection page.
     pub carrier_target: String,
+    pub(crate) carrier_for: Option<crate::model::CarrierSession>,
     /// Live-tuning controls being edited.
     pub tune: crate::tuning_panel::TuneForm,
     /// Elapsed milliseconds since `ServiceInfo` was fetched (for live uptime).
@@ -184,6 +185,7 @@ impl Default for UiState {
             tests: crate::test_panel::TestForm::default(),
             socks: crate::socks_panel::SocksForm::default(),
             carrier_target: String::new(),
+            carrier_for: None,
             info_elapsed_ms: 0,
             status_elapsed_ms: 0,
             meters_side: MeterSide::Local,
@@ -1086,9 +1088,7 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
         .cloned();
     let hub_active = model
         .status()
-        .and_then(|status| status.observation.as_ref())
-        .and_then(|observation| observation.hub.as_ref())
-        .is_some();
+        .is_some_and(|status| status.active_hub().is_some());
     let connected = model
         .status()
         .is_some_and(|status| status.phase == "connected");
@@ -1124,6 +1124,10 @@ fn connection(ui: &mut egui::Ui, model: &mut Model, state: &mut UiState) -> Vec<
             commands.extend(carrier_switch_section(ui, model, state, connected));
         }
 
+        // The raw protocol catalog belongs only to Common sessions.
+        if hub_active {
+            return;
+        }
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
@@ -1307,14 +1311,19 @@ fn carrier_switch_section(
     connected: bool,
 ) -> Vec<Command> {
     let mut commands = Vec::new();
+    let session = model.carrier_session();
+    if state.carrier_for != session {
+        state.carrier_for = session;
+        state.carrier_target.clear();
+    }
+    let pending = model.carrier_switch_busy() || model.carrier_switch_loading();
     ui.horizontal(|ui| {
         ui.strong("Live carrier & UDP cover");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if model.carrier_switch_busy() || model.carrier_switch_loading() {
+            if pending {
                 ui.spinner();
             }
-            if connected && !model.carrier_switch_loading() && ui.small_button("Refresh").clicked()
-            {
+            if connected && !pending && ui.small_button("Refresh").clicked() {
                 commands.extend(model.refresh_carrier_switch());
             }
         });
@@ -1333,7 +1342,9 @@ fn carrier_switch_section(
         ui.colored_label(ui.visuals().warn_fg_color, error);
     }
     let Some(view) = model.carrier_switch().cloned() else {
-        ui.weak("Loading live carrier choices…");
+        if model.carrier_switch_error().is_none() {
+            ui.weak("Loading live carrier choices…");
+        }
         return commands;
     };
     let current_id = view
@@ -1376,6 +1387,7 @@ fn carrier_switch_section(
     let can_switch = connected
         && selected_available
         && state.carrier_target != current_id
+        && !model.carrier_switch_loading()
         && !model.carrier_switch_busy();
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {

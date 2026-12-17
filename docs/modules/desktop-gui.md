@@ -14,6 +14,21 @@ and elevated service installation/restart. Elevated root/UAC installer execution
 tasks closed). This does not by itself complete CL-18..CL-23 or CL-33 in
 [client design](../client-design.md).
 
+## Editing and recovery
+
+* **Change service** keeps the proposed address separate until Attach. Cancel
+  or Escape returns to the existing service.
+* If a profile cannot be read, retry the read or cancel the editor. The
+  validation messages and actions have reserved space below the scrolling
+  form. A detached editor can export its contents and needs an attachment
+  to save to a service.
+* A failed SOCKS5 submission leaves the draft available for correction
+  across status polls. Connection choices refresh when the service or session
+  changes. A Hub session does not offer the Common protocol catalog.
+
+The [GUI walkthrough](../common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
+covers the shared client, Linux on X11 and offline Windows navigation under Wine.
+
 ## Recorded decisions (owner, 2026-11-23)
 
 - CL-17 toolkit: Rust, egui/eframe (`=0.35.0`, glow renderer, X11 and

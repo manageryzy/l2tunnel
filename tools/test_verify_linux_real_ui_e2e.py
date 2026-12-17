@@ -9,6 +9,20 @@ from tools import verify_linux_real_ui_e2e as mod
 
 
 class VerifyLinuxRealUiE2eTest(unittest.TestCase):
+    def test_row_button_skips_other_dialogs_and_disabled_controls(self) -> None:
+        label = mod.UiNode("Plan", "label", 100, 430, 125, 18)
+        target = mod.UiNode("Browse", "push button", 850, 429, 55, 20)
+        nodes = [
+            mod.UiNode("Browse", "push button", 850, 407, 55, 20),
+            mod.UiNode("Browse", "push button", 700, 429, 55, 20, enabled=False),
+            mod.UiNode("Browse", "push button", 10, 429, 55, 20),
+            mod.UiNode("Browse", "push button", 500, 650, 55, 20),
+            label,
+        ]
+        with self.assertRaises(RuntimeError):
+            mod.row_button(nodes, "Plan", "Browse")
+        self.assertIs(mod.row_button([*nodes, target], "Plan", "Browse"), target)
+
     def test_select_node_orders_top_to_bottom_and_filters_enabled_and_y_bounds(self) -> None:
         nodes = [
             mod.UiNode("Cancel", "push button", 900, 300, 60, 20, enabled=True),

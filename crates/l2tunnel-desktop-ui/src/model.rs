@@ -411,6 +411,15 @@ pub(crate) struct TuningKey {
     source: TuningSource,
 }
 
+// Carrier choices belong to a connection. FEC or record changes within
+// that connection need not discard a carrier selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CarrierSession {
+    attach: u64,
+    service: Option<ServiceId>,
+    generation: Option<u64>,
+}
+
 /// GUI state.
 #[derive(Debug, Default)]
 pub struct Model {
@@ -433,7 +442,7 @@ pub struct Model {
     devices: Option<Vec<DeviceState>>,
     routes: Option<Vec<RouteState>>,
     profiles: Option<Vec<ProfileSummary>>,
-    profile: Option<ProfileEntry>,
+    profile: Option<Result<ProfileEntry, String>>,
     keys: Option<(String, Vec<KeyReference>)>,
     sessions: Option<Vec<SessionState>>,
     /// Latest tunnel test.
@@ -460,7 +469,10 @@ pub struct Model {
     socks_flows: Option<SocksFlows>,
     socks_busy: bool,
     socks_error: Option<String>,
+    // A late status read must not clear a failed write or overwrite its draft.
+    socks_apply_error: Option<String>,
     /// Live in-session carrier switch view, busy flag, and error state.
+    carrier_for: Option<CarrierSession>,
     carrier_switch: Option<CarrierSwitchView>,
     carrier_switch_busy: bool,
     carrier_switch_error: Option<String>,
@@ -659,6 +671,8 @@ impl Model {
         self.socks_flows = None;
         self.socks_busy = false;
         self.socks_error = None;
+        self.socks_apply_error = None;
+        self.carrier_for = None;
         self.carrier_switch = None;
         self.carrier_switch_busy = false;
         self.carrier_switch_error = None;
@@ -1021,7 +1035,21 @@ impl Model {
     }
     /// Latest loaded profile.
     pub fn loaded_profile(&self) -> Option<&ProfileEntry> {
-        self.profile.as_ref()
+        self.profile.as_ref()?.as_ref().ok()
+    }
+    /// An editor must stop waiting after a failed read or a new attachment.
+    pub(crate) fn profile_load_error(&self, name: &str) -> Option<&str> {
+        match &self.profile {
+            Some(Ok(entry)) if entry.name == name => return None,
+            Some(Err(reason)) => return Some(reason),
+            _ => {}
+        }
+        let pending = self
+            .in_flight
+            .iter()
+            .chain(&self.again)
+            .any(|q| matches!(q, Query::Profile(n) if n == name));
+        (!pending).then_some("Profile loading was interrupted")
     }
     /// Submit a route change.
     pub fn change_route(&mut self, change: RouteChange) -> Vec<Command> {
@@ -1035,6 +1063,8 @@ impl Model {
             return Vec::new();
         }
         let operation = self.status.as_ref().and_then(|status| status.operation);
+        // A previous delete or default change must never complete a new save.
+        let _ = self.take_action_result(action);
         self.busy = Some(action);
         self.notice = format!("Submitting {}…", action.name());
         vec![Command::Act {
@@ -1276,11 +1306,12 @@ impl Model {
     }
     /// Apply updated SOCKS5 settings.
     pub fn apply_socks(&mut self, settings: SocksSettings) -> Vec<Command> {
-        if self.socks_busy {
+        if self.socks_busy || self.path.is_none() {
             return Vec::new();
         }
         self.socks_busy = true;
         self.socks_error = None;
+        self.socks_apply_error = None;
         self.query(Query::SocksSet(Box::new(settings)))
     }
     /// Latest SOCKS5 status.
@@ -1303,16 +1334,46 @@ impl Model {
     }
     /// Last SOCKS5 error, if any.
     pub fn socks_error(&self) -> Option<&str> {
-        self.socks_error.as_deref()
+        self.socks_apply_error
+            .as_deref()
+            .or(self.socks_error.as_deref())
+    }
+    pub(crate) fn socks_apply_failed(&self) -> bool {
+        self.socks_apply_error.is_some()
+    }
+    pub(crate) fn discard_socks_apply_error(&mut self) {
+        self.socks_apply_error = None;
+    }
+    pub(crate) fn carrier_session(&self) -> Option<CarrierSession> {
+        let status = self.status.as_ref().filter(|s| s.phase == "connected")?;
+        Some(CarrierSession {
+            attach: self.attach,
+            service: self.service,
+            generation: status.generation,
+        })
     }
     /// Read live carrier-switch targets and current carrier state.
     pub fn refresh_carrier_switch(&mut self) -> Vec<Command> {
+        let Some(session) = self.carrier_session() else {
+            return Vec::new();
+        };
+        // Keep the original key until the outstanding read or write completes.
+        if self.carrier_switch_loading() || self.carrier_switch_busy {
+            return Vec::new();
+        }
+        if self.carrier_for != Some(session) {
+            self.carrier_switch = None;
+            self.carrier_for = Some(session);
+        }
         self.carrier_switch_error = None;
         self.query(Query::CarrierSwitchGet)
     }
     /// Perform a live in-session make-before-break carrier / UDP cover switch.
     pub fn switch_carrier(&mut self, target: String) -> Vec<Command> {
-        if self.carrier_switch_busy {
+        if self.carrier_switch_busy
+            || self.carrier_switch_loading()
+            || self.carrier_switch().is_none()
+        {
             return Vec::new();
         }
         self.carrier_switch_busy = true;
@@ -1321,7 +1382,9 @@ impl Model {
     }
     /// Latest live carrier-switch view.
     pub fn carrier_switch(&self) -> Option<&CarrierSwitchView> {
-        self.carrier_switch.as_ref()
+        self.carrier_switch
+            .as_ref()
+            .filter(|_| self.carrier_for == self.carrier_session())
     }
     /// Whether a live carrier-switch read is in flight.
     pub fn carrier_switch_loading(&self) -> bool {
@@ -1335,7 +1398,9 @@ impl Model {
     }
     /// Last live carrier-switch error, if any.
     pub fn carrier_switch_error(&self) -> Option<&str> {
-        self.carrier_switch_error.as_deref()
+        self.carrier_switch_error
+            .as_deref()
+            .filter(|_| self.carrier_for == self.carrier_session())
     }
     /// Identity of the attached service instance.
     pub fn service(&self) -> Option<ServiceId> {
@@ -1458,6 +1523,26 @@ impl Model {
                 if matches!(query, Query::Tuning) && self.tuning_for != self.session_key() {
                     return self.refresh_tuning();
                 }
+                if let (Query::Profile(_), Some(newer)) = (&query, &again) {
+                    // The editor was reopened while the previous read was pending.
+                    return self.query(newer.clone());
+                }
+                if matches!(query, Query::CarrierSwitchGet | Query::CarrierSwitch(_)) {
+                    self.carrier_switch_busy = false;
+                    if self.carrier_for != self.carrier_session() {
+                        // A late write may have succeeded on the old session. Never replay it.
+                        return self.refresh_carrier_switch();
+                    }
+                    if let Ok(reply) = &result
+                        && reply.service.is_some()
+                        && reply.service != self.service
+                    {
+                        self.carrier_switch = None;
+                        self.carrier_switch_error =
+                            Some("Service changed. Refreshing status…".into());
+                        return self.refresh(false);
+                    }
+                }
                 let reply = match result {
                     Ok(reply) => reply,
                     Err(error) => {
@@ -1489,15 +1574,14 @@ impl Model {
                             }
                             Query::SocksSet(_) => {
                                 self.socks_busy = false;
-                                self.socks_error = Some(text);
+                                self.socks_apply_error = Some(text);
                             }
-                            Query::CarrierSwitchGet => {
+                            Query::CarrierSwitchGet | Query::CarrierSwitch(_) => {
+                                // The active carrier is uncertain after an interrupted switch.
+                                self.carrier_switch = None;
                                 self.carrier_switch_error = Some(text);
                             }
-                            Query::CarrierSwitch(_) => {
-                                self.carrier_switch_busy = false;
-                                self.carrier_switch_error = Some(text);
-                            }
+                            Query::Profile(_) => self.profile = Some(Err(text)),
                             Query::Profiles if self.profiles.is_none() => {
                                 self.profiles = Some(Vec::new());
                                 self.notice = format!("profile list failed: {text}");
@@ -1534,11 +1618,16 @@ impl Model {
                         }
                     }
                     Query::Profile(name) => {
-                        if reply.ok {
-                            self.profile = reply.profile;
+                        self.profile = Some(if reply.ok {
+                            reply
+                                .profile
+                                .filter(|entry| entry.name == name)
+                                .ok_or_else(|| {
+                                    "Service did not return the requested profile".to_owned()
+                                })
                         } else {
-                            self.notice = format!("profile {name}: {}", bounded(&reply.code));
-                        }
+                            Err(bounded(&reply.code))
+                        });
                     }
                     Query::TestStart(_) | Query::TestGet | Query::TestCancel(_) => {
                         if let Some(test) = reply.test.and_then(|test| test.test) {
@@ -1748,22 +1837,25 @@ impl Model {
                                 }
                                 _ => format!("SOCKS5 refused ({})", bounded(&reply.code)),
                             };
-                            self.socks_error = Some(reason);
+                            self.socks_apply_error = Some(reason);
                         }
                     }
                     Query::CarrierSwitchGet => {
-                        if reply.ok {
-                            self.carrier_switch = reply.carrier_switch.map(|view| *view);
+                        if reply.ok
+                            && let Some(view) = reply.carrier_switch
+                        {
+                            self.carrier_switch = Some(*view);
                             self.carrier_switch_error = None;
-                        } else if reply.code != "not_running" {
-                            self.carrier_switch_error = Some(format!(
-                                "carrier targets refused ({})",
-                                bounded(&reply.code)
-                            ));
+                        } else {
+                            self.carrier_switch = None;
+                            self.carrier_switch_error = Some(if reply.ok {
+                                "Service did not return carrier choices".into()
+                            } else {
+                                format!("Carrier targets unavailable ({})", bounded(&reply.code))
+                            });
                         }
                     }
                     Query::CarrierSwitch(target) => {
-                        self.carrier_switch_busy = false;
                         if let Some(view) = reply.carrier_switch {
                             self.carrier_switch = Some(*view);
                         }

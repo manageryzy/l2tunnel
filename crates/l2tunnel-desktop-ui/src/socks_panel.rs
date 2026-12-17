@@ -30,8 +30,6 @@ pub struct SocksForm {
     pub allowed_clients: String,
     /// Draft maximum simultaneous flows.
     pub max_flows: String,
-    /// Whether the form has been populated from the attached service.
-    pub synced: bool,
     /// Whether the user has unsaved edits.
     pub dirty: bool,
 }
@@ -47,7 +45,6 @@ impl Default for SocksForm {
             password: String::new(),
             allowed_clients: "127.0.0.1/32".into(),
             max_flows: SOCKS_DEFAULT_MAX_FLOWS.to_string(),
-            synced: false,
             dirty: false,
         }
     }
@@ -64,7 +61,6 @@ impl SocksForm {
         self.password.clear();
         self.allowed_clients = settings.allowed_clients.join(", ");
         self.max_flows = settings.max_flows.to_string();
-        self.synced = true;
         self.dirty = false;
     }
 
@@ -122,8 +118,10 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut SocksForm) -> Vec<
     if status.is_none() && !model.socks_loading() && model.socks_error().is_none() {
         commands.extend(model.refresh_socks());
     }
+    form.dirty |= model.socks_apply_failed();
     if let Some(status) = &status
-        && (!form.synced || (!form.dirty && !model.socks_busy()))
+        && !form.dirty
+        && !model.socks_busy()
     {
         form.load_from(&status.settings);
     }
@@ -332,7 +330,7 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut SocksForm) -> Vec<
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let can_apply = validated.is_ok() && !model.socks_busy();
+            let can_apply = validated.is_ok() && !model.socks_busy() && model.path().is_some();
             if ui
                 .add_enabled(can_apply, egui::Button::new("Apply"))
                 .clicked()
@@ -346,6 +344,7 @@ pub fn panel(ui: &mut egui::Ui, model: &mut Model, form: &mut SocksForm) -> Vec<
                 && let Some(status) = &status
                 && ui.button("Reset").clicked()
             {
+                model.discard_socks_apply_error();
                 form.load_from(&status.settings);
             }
         });

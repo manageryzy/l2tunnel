@@ -1037,21 +1037,9 @@ fn socks5_settings_and_flows_flow() {
     )));
 }
 
-#[test]
-fn live_carrier_switch_updates_view_and_refreshes_status() {
+fn carrier_choices(service: u64) -> Box<OperationReply> {
     use l2tunnel_client_core::local::{CarrierChoice, CarrierSwitchView};
-
-    let mut model = Model::default();
-    let _ = model.attach("/run/x/api.sock");
-    let _ = model.handle(Message::Status {
-        attach: 1,
-        start_follower: true,
-        result: Ok(status_reply("connected", None, 1, 7)),
-    });
-
-    let refresh = model.refresh_carrier_switch();
-    assert_eq!(refresh.len(), 1);
-    let mut view_reply = reply("ok", 7);
+    let mut view_reply = reply("ok", service);
     view_reply.carrier_switch = Some(Box::new(CarrierSwitchView {
         current_carrier: "udp".into(),
         current_cover: Some("quic-like".into()),
@@ -1079,10 +1067,92 @@ fn live_carrier_switch_updates_view_and_refreshes_status() {
             },
         ],
     }));
+    Box::new(view_reply)
+}
+
+#[test]
+fn live_carrier_replies_belong_to_the_connection_that_requested_them() {
+    let mut model = Model::default();
+    let _ = model.attach("/run/x/api.sock");
+    let connected = |model: &mut Model, generation, service| {
+        let mut response = status_reply("connected", None, 1, service);
+        if let Some(status) = &mut response.status {
+            status.generation = Some(generation);
+        }
+        let _ = model.handle(Message::Status {
+            attach: 1,
+            start_follower: false,
+            result: Ok(response),
+        });
+    };
+    let choices = || Message::Query {
+        attach: 1,
+        query: Query::CarrierSwitchGet,
+        result: Ok(carrier_choices(7)),
+    };
+    connected(&mut model, 1, 7);
+    assert_eq!(model.refresh_carrier_switch().len(), 1);
+    connected(&mut model, 2, 7);
+    assert!(model.refresh_carrier_switch().is_empty());
+    let refresh = model.handle(choices());
+    assert!(matches!(
+        refresh.as_slice(),
+        [Command::Query {
+            query: Query::CarrierSwitchGet,
+            ..
+        }]
+    ));
+    assert!(model.carrier_switch().is_none());
+    let _ = model.handle(choices());
+    assert!(model.carrier_switch().is_some());
+
+    assert_eq!(model.switch_carrier("media-like".into()).len(), 1);
+    connected(&mut model, 2, 8);
+    assert!(model.carrier_switch().is_none());
+    let refresh = model.handle(Message::Query {
+        attach: 1,
+        query: Query::CarrierSwitch("media-like".into()),
+        result: Ok(carrier_choices(7)),
+    });
+    assert!(matches!(
+        refresh.as_slice(),
+        [Command::Query {
+            query: Query::CarrierSwitchGet,
+            ..
+        }]
+    ));
+    assert!(!model.carrier_switch_busy());
+    assert!(model.carrier_switch().is_none());
+    assert!(model.switch_carrier("media-like".into()).is_empty());
+
     let _ = model.handle(Message::Query {
         attach: 1,
         query: Query::CarrierSwitchGet,
-        result: Ok(Box::new(view_reply)),
+        result: Err("timeout".into()),
+    });
+    assert_eq!(model.carrier_switch_error(), Some("timeout"));
+    connected(&mut model, 3, 8);
+    assert!(model.carrier_switch_error().is_none());
+}
+
+#[test]
+fn live_carrier_switch_updates_view_and_refreshes_status() {
+    use l2tunnel_client_core::local::{CarrierChoice, CarrierSwitchView};
+
+    let mut model = Model::default();
+    let _ = model.attach("/run/x/api.sock");
+    let _ = model.handle(Message::Status {
+        attach: 1,
+        start_follower: true,
+        result: Ok(status_reply("connected", None, 1, 7)),
+    });
+
+    let refresh = model.refresh_carrier_switch();
+    assert_eq!(refresh.len(), 1);
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::CarrierSwitchGet,
+        result: Ok(carrier_choices(7)),
     });
     assert_eq!(
         model

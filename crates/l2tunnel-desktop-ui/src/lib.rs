@@ -144,6 +144,18 @@ pub fn main_entry_result(
             name,
             options,
             Box::new(move |creation| {
+                // Helper text includes active endpoints, refusal reasons and field guidance.
+                // Keep it readable against panels and the brighter input backgrounds.
+                creation.egui_ctx.all_styles_mut(|style| {
+                    let (body, hint) = if style.visuals.dark_mode {
+                        (200, 160)
+                    } else {
+                        (45, 85)
+                    };
+                    style.visuals.widgets.noninteractive.fg_stroke.color =
+                        eframe::egui::Color32::from_gray(body);
+                    style.visuals.weak_text_color = Some(eframe::egui::Color32::from_gray(hint));
+                });
                 let context = creation.egui_ctx.clone();
                 let worker = worker::Worker::start(move || context.request_repaint())?;
                 let mut app = app::App::new(worker, socket, page);

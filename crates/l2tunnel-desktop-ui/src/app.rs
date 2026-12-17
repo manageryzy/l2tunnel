@@ -20,7 +20,8 @@ const NOTICE: Duration = Duration::from_secs(20);
 pub struct App {
     model: Model,
     worker: Worker,
-    socket: String,
+    /// Uncommitted text. The model owns the active service path.
+    socket_draft: Option<String>,
     retry_at: Option<Instant>,
     sample_at: Instant,
     meters_at: Instant,
@@ -31,8 +32,6 @@ pub struct App {
     last_connected_ms: Option<u64>,
     page: Page,
     ui: pages::UiState,
-    /// The service field is open for editing.
-    choosing: bool,
     /// User dismissed the top older-service reminder banner for this attachment.
     update_dismissed: bool,
     /// Notice text and when it first appeared.
@@ -45,7 +44,7 @@ impl App {
         let mut app = Self {
             model: Model::default(),
             worker,
-            socket,
+            socket_draft: None,
             retry_at: None,
             sample_at: now,
             meters_at: now,
@@ -56,12 +55,11 @@ impl App {
             last_connected_ms: None,
             page,
             ui: pages::UiState::default(),
-            choosing: false,
             update_dismissed: false,
             notice: (String::new(), now),
         };
-        if !app.socket.is_empty() {
-            app.attach();
+        if !socket.is_empty() {
+            app.attach(&socket);
         }
         let commands = pages::opened(&mut app.model, page);
         app.dispatch(commands);
@@ -91,7 +89,7 @@ impl App {
         let commands = pages::opened(&mut self.model, page);
         self.dispatch(commands);
     }
-    fn attach(&mut self) {
+    fn attach(&mut self, socket: &str) {
         self.retry_at = None;
         self.info_loaded = false;
         self.info_at = None;
@@ -102,7 +100,7 @@ impl App {
         self.ui.service_update = None;
         self.ui.socks = crate::socks_panel::SocksForm::default();
         self.clear_confirmations();
-        let commands = self.model.attach(&self.socket);
+        let commands = self.model.attach(socket);
         self.dispatch(commands);
     }
     fn act(&mut self, action: Action) {
@@ -178,33 +176,30 @@ impl App {
             ui.colored_label(ui.visuals().warn_fg_color, detail.as_str());
         }
         ui.horizontal_wrapped(|ui| {
-            if self.choosing {
+            if let Some(draft) = &mut self.socket_draft {
                 ui.label("Service socket");
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.socket)
+                    egui::TextEdit::singleline(draft)
+                        .id(egui::Id::new("service-socket"))
                         .desired_width(320.0)
                         .hint_text(pages::SOCKET_HINT),
                 );
                 let entered =
                     edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if ui.button("Attach").clicked() || entered {
-                    self.choosing = false;
-                    self.attach();
-                }
+                let attach = ui.button("Attach").clicked() || entered;
                 if ui.button("Cancel").clicked() {
-                    self.choosing = false;
+                    self.socket_draft = None;
+                } else if attach && let Some(socket) = self.socket_draft.take() {
+                    self.attach(&socket);
                 }
             } else {
+                let socket = self.socket_path();
                 ui.weak(format!(
                     "Service: {}",
-                    if self.socket.is_empty() {
-                        "none"
-                    } else {
-                        self.socket.as_str()
-                    }
+                    if socket.is_empty() { "none" } else { socket }
                 ));
                 if ui.small_button("Change service…").clicked() {
-                    self.choosing = true;
+                    self.socket_draft = Some(socket.to_owned());
                 }
             }
         });
@@ -226,8 +221,8 @@ impl App {
             let commands = self.model.handle(message);
             self.dispatch(commands);
         }
-        if let Some(socket) = self.model.take_started() {
-            self.socket = socket.display().to_string();
+        if self.model.take_started().is_some() {
+            self.socket_draft = None;
         }
         if self.model.notice != self.notice.0 {
             self.notice = (self.model.notice.clone(), now);
@@ -313,6 +308,7 @@ impl App {
     pub(crate) fn draw_ui(&mut self, ui: &mut egui::Ui) {
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.clear_confirmations();
+            self.socket_draft = None;
         }
         egui::Panel::top("top").show(ui, |ui| {
             let max_w = ui.available_width().min(1020.0);
@@ -392,8 +388,11 @@ impl App {
         &mut self.ui
     }
 
-    #[cfg(test)]
+    /// Service path used for commands, empty while detached.
     pub(crate) fn socket_path(&self) -> &str {
-        &self.socket
+        self.model
+            .path()
+            .and_then(std::path::Path::to_str)
+            .unwrap_or_default()
     }
 }

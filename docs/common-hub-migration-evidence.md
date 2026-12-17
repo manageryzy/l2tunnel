@@ -8845,3 +8845,37 @@ are under `work/edits-integration-20261217/`.
   simulator passes with two passing subtests (`check.log`). The Python
   self-tests still emitted two unclosed-socket warnings. No public route,
   physical device or release qualification was performed.
+
+## GUI walkthrough 2026-12-17
+
+FIX-07, CL-18, CL-31 and CL-33. Local receipts and screenshots are under
+`work/gui-walkthrough-20261217/`. Lab addresses, throughput and timing
+describe isolated clients on this Linux host. Public route qualification
+and release testing are outside this walkthrough.
+
+### Desktop
+
+* The [shared GUI](modules/desktop-gui.md#editing-and-recovery) keeps service
+  edits separate from the attachment, preserves rejected SOCKS5 drafts and
+  drops carrier choices from earlier sessions. Profile reads expose Retry
+  and Cancel. Profile saves ignore stale action results. A failing click
+  test reproduced validation text pushing the footer below the screen.
+  The editor now reserves the measured footer before scrolling the form.
+* `cargo test --locked --offline -p l2tunnel-desktop-ui` passed all 62
+  tests. Rebuilt the Linux GUI with `cargo build --release --locked --offline
+  -p l2tunnel-linux --features gui --bin l2tunnel-linux-gui` with LTO off
+  and 16 codegen units. Used the existing release daemon and CLI.
+* Ran [verify_linux_real_ui_e2e.py](../tools/verify_linux_real_ui_e2e.py)
+  via a local click logger under Xvfb. The file picker test now matches
+  actions to the correct row. The fake client, server and offline workflows
+  passed 17 steps across eight pages (`walk3/receipt.json`). The real
+  Common TUN workflow passed 12 steps (`finalreal/receipt.json`) inside
+  private network and mount namespaces. HTTP transfers and pings passed
+  across three live UDP cover changes in one generation with zero ping
+  loss. Tuning, budget, in-tunnel tests, diagnostics, disconnect,
+  reconnect and stop passed. No named namespace remained.
+* Cross-built `l2tunnel-windows-gui` with `--target x86_64-pc-windows-gnu`
+  and `--features gui`. Exercised the eight navigation entries, Advanced
+  and Change service with an unanswered pipe on Wine and Xvfb
+  (`winewalk.log`, `wine-*.png`). Native Windows, UAC, driver and service
+  installation remain separate checks.

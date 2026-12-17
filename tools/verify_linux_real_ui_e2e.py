@@ -162,6 +162,22 @@ def select_node(
     return None
 
 
+def row_button(nodes: list[UiNode], label: str, button: str) -> UiNode:
+    """Match an action to its label even when AT-SPI exposes windows behind it."""
+    anchor = select_node(nodes, name=label, role="label")
+    if anchor is None:
+        raise RuntimeError(f"Missing row label {label!r}")
+    candidates = [
+        node for node in nodes
+        if node.role == "push button" and node.name == button and node.enabled
+        and node.x >= anchor.x + anchor.w and node.w > 0 and node.h > 0
+        and node.y <= anchor.center[1] < node.y + node.h
+    ]
+    if not candidates:
+        raise RuntimeError(f"Missing {button!r} next to {label!r}")
+    return min(candidates, key=lambda node: node.x)
+
+
 def pick_free_display(start: int = 91, end: int = 130) -> int:
     """Pick an unused X11 display number."""
     for disp in range(start, end):
@@ -837,14 +853,12 @@ def run_suite_fake_client(
         session.screenshot(shots_dir / "a03_profile_editor.png")
 
         # Open built-in File Chooser ("Browse…") -> verify "Choose a file" -> Cancel chooser
-        session.click(name="Browse…", role="push button")
+        session.wait_for(name="Transaction plan file *", role="label")
+        session.x11.click(*row_button(session.dump_nodes()[1], "Transaction plan file *", "Browse…").center)
         session.wait_for(name="⬆ Up", role="push button", timeout=6.0)
         session.screenshot(shots_dir / "a04_file_chooser.png")
-        # Close file chooser via its Cancel button (bottom-most Cancel)
-        _f, nodes = session.dump_nodes()
-        cancels = [n for n in nodes if n.name == "Cancel" and n.role == "push button" and n.enabled]
-        cancels.sort(key=lambda n: n.y)
-        session.x11.click(*cancels[-1].center, settle=0.25)
+        cancel = row_button(session.dump_nodes()[1], "Click a file to choose it.", "Cancel")
+        session.x11.click(*cancel.center, settle=0.25)
 
         # Save the generated profile into fake_local_service
         session.click(name="💾 Save", role="push button", scroll_into_view=False)

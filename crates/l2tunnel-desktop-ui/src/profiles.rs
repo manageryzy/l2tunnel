@@ -544,18 +544,25 @@ pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState)
     // keep the user's edits and display the reason inline.
     if let Some(editor) = &mut state.editor
         && editor.saving
-        && let Some(result) = model.take_action_result(Action::Profile)
     {
-        match result {
-            Ok(_) => {
+        match model.take_action_result(Action::Profile) {
+            Some(Ok(_)) => {
                 state.editor = None;
                 state.browser = None;
                 return commands;
             }
-            Err(reason) => {
+            Some(Err(reason)) => {
                 editor.saving = false;
                 editor.save_error = Some(reason);
             }
+            None if !model.busy() => {
+                editor.saving = false;
+                editor.save_error = Some(
+                    "Service changed before confirmation. Check the saved profile before retrying."
+                        .into(),
+                );
+            }
+            None => {}
         }
     }
     let Some(editor) = &mut state.editor else {
@@ -565,7 +572,7 @@ pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState)
         commands.extend(model.refresh_devices());
     }
     let title = match (&editor.waiting, &editor.original) {
-        (Some((name, _)), _) => format!("Loading {name}…"),
+        (Some((name, _)), _) => format!("Open profile {name}"),
         (None, Some((name, _))) => format!("Edit profile {name}"),
         (None, None) => "New profile".to_owned(),
     };
@@ -578,20 +585,36 @@ pub fn windows(ctx: &egui::Context, model: &mut Model, state: &mut ProfileState)
         .resizable(true)
         .default_size([920.0, 660.0])
         .show(ctx, |ui| {
-            if editor.waiting.is_some() {
-                ui.spinner();
+            if let Some((name, _)) = &editor.waiting {
+                if let Some(error) = model.profile_load_error(name) {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Could not load {name}: {error}"),
+                    );
+                    if ui
+                        .add_enabled(model.path().is_some(), egui::Button::new("Retry"))
+                        .clicked()
+                    {
+                        commands.extend(model.load_profile(name.clone()));
+                    }
+                } else {
+                    ui.spinner();
+                    ui.label("Loading profile…");
+                }
+                close = ui.button("Cancel").clicked();
                 return;
             }
-            let scroll_max = (ui.available_height() - 140.0)
-                .min(ctx.content_rect().height() - 220.0)
-                .max(200.0);
-            egui::ScrollArea::vertical()
-                .max_height(scroll_max)
+            // Validation and wrapped actions change height. Reserve their actual
+            // space before sizing the form so the window cannot grow each frame.
+            close = egui::Panel::bottom("profile-editor-actions")
+                .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    form(ui, model, editor, &mut state.browser);
-                });
-            ui.separator();
-            close = footer(ui, model, editor, &mut state.browser, &mut commands);
+                    footer(ui, model, editor, &mut state.browser, &mut commands)
+                })
+                .inner;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                form(ui, model, editor, &mut state.browser);
+            });
         });
     if !open || close {
         state.editor = None;
@@ -933,7 +956,9 @@ fn footer(
         ui.colored_label(ui.visuals().error_fg_color, format!("Save failed: {error}"));
     }
     let validation = editor.validation();
-    if validation.errors.is_empty() {
+    if validation.errors.is_empty() && model.path().is_none() {
+        ui.weak("Attach to a service to save this profile. You can still export it.");
+    } else if validation.errors.is_empty() {
         ui.colored_label(
             egui::Color32::from_rgb(60, 180, 90),
             "✔ Ready to save. The service checks the complete plan when you save.",
@@ -962,7 +987,7 @@ fn footer(
     }
     ui.horizontal_wrapped(|ui| {
         let ready =
-            validation.errors.is_empty() && document.is_ok() && !model.busy() && !editor.saving;
+            validation.errors.is_empty() && document.is_ok() && model.path().is_some() && !model.busy() && !editor.saving;
         let save_btn = if ready {
             crate::pages::primary_button("💾 Save")
         } else {

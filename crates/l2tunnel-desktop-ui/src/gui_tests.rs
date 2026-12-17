@@ -842,7 +842,7 @@ fn socks5_panel_refresh_apply_and_statistics_meters_and_export_clicks() -> Resul
     let _ = model.handle(Message::Query {
         attach: 1,
         query: Query::SocksGet,
-        result: Ok(Box::new(socks_reply)),
+        result: Ok(Box::new(socks_reply.clone())),
     });
     let socks_refresh = harness.click_button("Refresh", &mut model, &mut ui_state, Page::Socks5)?;
     assert!(
@@ -856,23 +856,47 @@ fn socks5_panel_refresh_apply_and_statistics_meters_and_export_clicks() -> Resul
         "expected Query::SocksGet, got {socks_refresh:?}"
     );
 
-    ui_state.socks.synced = true;
+    ui_state.socks.dirty = true;
     ui_state.socks.enabled = true;
     ui_state.socks.listen_host = "127.0.0.1".into();
-    ui_state.socks.listen_port = "1080".into();
+    ui_state.socks.listen_port = "1089".into();
     ui_state.socks.allowed_clients = "127.0.0.1/32".into();
     ui_state.socks.max_flows = "128".into();
     let socks_apply = harness.click_button("Apply", &mut model, &mut ui_state, Page::Socks5)?;
-    assert!(
-        socks_apply.iter().any(|c| matches!(
-            c,
+    let applied = socks_apply
+        .into_iter()
+        .find_map(|command| match command {
             Command::Query {
-                query: Query::SocksSet(_),
+                query: Query::SocksSet(settings),
                 ..
-            }
-        )),
-        "expected Query::SocksSet, got {socks_apply:?}"
-    );
+            } => Some(settings),
+            _ => None,
+        })
+        .ok_or("missing SOCKS5 apply command")?;
+    assert!(applied.enabled);
+    assert_eq!(applied.listen_port, 1089);
+    let mut refused = base_reply(7);
+    refused.ok = false;
+    refused.code = "bind_failed".into();
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::SocksSet(applied),
+        result: Ok(Box::new(refused)),
+    });
+    // The outstanding status refresh can finish after the failed write.
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::SocksGet,
+        result: Ok(Box::new(socks_reply)),
+    });
+    let (out, _) = harness.render(&mut model, &mut ui_state, Page::Socks5);
+    assert!(HeadlessHarness::has_text(&out, "could not bind"));
+    assert!(ui_state.socks.dirty);
+    assert_eq!(ui_state.socks.listen_port, "1089");
+    let _ = harness.click_button("Reset", &mut model, &mut ui_state, Page::Socks5)?;
+    assert!(!ui_state.socks.dirty);
+    assert_eq!(ui_state.socks.listen_port, "1080");
+    assert!(model.socks_error().is_none());
 
     // 2) Statistics page: with metrics loaded, expanding CSR Meters collapsing header triggers Query::Meters.
     let mut stats_model = online_model("connected", Some("office"));
@@ -1082,6 +1106,10 @@ fn hub_tuning_discards_superseded_reads_and_handles_a_single_alternative() -> Re
         result: Ok(Box::new(reply)),
     });
     let mut state = UiState::default();
+    let (out, _) = harness.render(&mut model, &mut state, Page::Connection);
+    assert!(HeadlessHarness::has_text(&out, "Live carrier"));
+    assert!(!HeadlessHarness::has_text(&out, "Protocol catalog"));
+    assert!(!HeadlessHarness::has_text(&out, "Connect first"));
     let _ = harness.click_button("Off (ARQ only)", &mut model, &mut state, Page::Connection)?;
     let commands =
         harness.click_button("Apply tuning", &mut model, &mut state, Page::Connection)?;
@@ -1165,6 +1193,7 @@ fn connection_live_carrier_switch_tuning_speed_budget_and_catalog_hot_switch_cli
     });
 
     // Populate live carrier-switch choices (UDP covers available; TCP unavailable with reason).
+    let _ = model.refresh_carrier_switch();
     let mut carrier_reply = base_reply(7);
     carrier_reply.carrier_switch = Some(Box::new(local::CarrierSwitchView {
         current_carrier: "udp".into(),
@@ -1255,7 +1284,15 @@ fn connection_live_carrier_switch_tuning_speed_budget_and_catalog_hot_switch_cli
         result: Ok(Box::new(catalog_reply)),
     });
 
-    let mut ui_state = UiState::default();
+    let mut ui_state = UiState {
+        carrier_target: "media-like".into(),
+        ..UiState::default()
+    };
+    let _ = harness.render(&mut model, &mut ui_state, Page::Connection);
+    assert_eq!(
+        ui_state.carrier_target, "quic-like",
+        "discard the previous session's selection"
+    );
 
     // 1) Carrier switch: select "UDP / media-like" radio -> click "Switch carrier live".
     let _ = harness.click_button(
@@ -1557,6 +1594,109 @@ fn devices_configure_delete_and_routes_default_toggle_and_policy_presets_clicks(
     Ok(())
 }
 
+fn run_window_frame(
+    h: &mut HeadlessHarness,
+    input: egui::RawInput,
+    m: &mut Model,
+    ps: &mut crate::profiles::ProfileState,
+) -> (egui::FullOutput, Vec<Command>) {
+    let mut emitted = Vec::new();
+    let out = h.ctx.run_ui(input, |ui| {
+        emitted = crate::profiles::windows(ui.ctx(), m, ps);
+    });
+    (out, emitted)
+}
+
+fn click_in_window(
+    h: &mut HeadlessHarness,
+    label: &str,
+    m: &mut Model,
+    ps: &mut crate::profiles::ProfileState,
+) -> Result<Vec<Command>, String> {
+    // Warm up 2 frames so floating egui::Window finishes auto-sizing before clicking.
+    let inp0 = h.base_input();
+    let _ = run_window_frame(h, inp0, m, ps);
+    let inp = h.base_input();
+    let (out, _) = run_window_frame(h, inp, m, ps);
+    let pos = HeadlessHarness::find_node_center(&out, label)
+        .ok_or_else(|| format!("window button '{label}' not found"))?;
+    let mut press = h.base_input();
+    press.events.push(egui::Event::PointerMoved(pos));
+    press.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (_, mut cmds) = run_window_frame(h, press, m, ps);
+    let mut release = h.base_input();
+    release.events.push(egui::Event::PointerMoved(pos));
+    release.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (_, rel_cmds) = run_window_frame(h, release, m, ps);
+    cmds.extend(rel_cmds);
+    Ok(cmds)
+}
+
+#[test]
+fn failed_profile_reads_offer_retry_and_cancel() -> Result<(), String> {
+    let mut harness = HeadlessHarness::new();
+    let mut model = online_model("disconnected", None);
+    let mut ui_state = UiState::default();
+    let _ = harness.click_button("Duplicate", &mut model, &mut ui_state, Page::Management)?;
+    let mut refused = base_reply(7);
+    refused.ok = false;
+    refused.code = "missing_profile".into();
+    for (result, reason) in [
+        (Err("broken pipe".to_owned()), "broken pipe"),
+        (Ok(Box::new(refused)), "missing_profile"),
+        (Ok(Box::new(base_reply(7))), "did not return"),
+    ] {
+        let _ = model.handle(Message::Query {
+            attach: 1,
+            query: Query::Profile("office".into()),
+            result,
+        });
+        let input = harness.base_input();
+        let _ = run_window_frame(&mut harness, input, &mut model, &mut ui_state.profiles);
+        let input = harness.base_input();
+        let (out, _) = run_window_frame(&mut harness, input, &mut model, &mut ui_state.profiles);
+        assert!(HeadlessHarness::has_text(&out, reason));
+        let retry = click_in_window(&mut harness, "Retry", &mut model, &mut ui_state.profiles)?;
+        assert!(retry.iter().any(|cmd| matches!(cmd, Command::Query {query: Query::Profile(name), ..} if name == "office")));
+        assert!(model.profile_load_error("office").is_none());
+    }
+    let mut success = base_reply(7);
+    let mut editor = crate::profiles::Editor::template();
+    editor.name = "office".into();
+    success.profile = Some(local::ProfileEntry {
+        name: editor.name.clone(),
+        revision: 9,
+        document: editor.document()?,
+    });
+    let _ = model.handle(Message::Query {
+        attach: 1,
+        query: Query::Profile("office".into()),
+        result: Ok(Box::new(success)),
+    });
+    let input = harness.base_input();
+    let _ = run_window_frame(&mut harness, input, &mut model, &mut ui_state.profiles);
+    let editor = ui_state
+        .profiles
+        .editor
+        .as_ref()
+        .ok_or("missing duplicate")?;
+    assert_eq!(editor.name, "office-copy");
+    assert!(editor.original.is_none());
+    let _ = click_in_window(&mut harness, "Cancel", &mut model, &mut ui_state.profiles)?;
+    assert!(ui_state.profiles.editor.is_none());
+    Ok(())
+}
+
 #[test]
 fn management_editor_save_browse_keys_generate_wizard_generate_and_service_stop_clicks()
 -> Result<(), String> {
@@ -1626,50 +1766,6 @@ fn management_editor_save_browse_keys_generate_wizard_generate_and_service_stop_
     key_ui.profiles.wizard.live_crawl = false;
 
     // Render modal window and click "Generate Server Config & Client Link".
-    let run_window_frame = |h: &mut HeadlessHarness,
-                            input: egui::RawInput,
-                            m: &mut Model,
-                            ps: &mut crate::profiles::ProfileState| {
-        let mut emitted = Vec::new();
-        let out = h.ctx.run_ui(input, |ui| {
-            emitted = crate::profiles::windows(ui.ctx(), m, ps);
-        });
-        (out, emitted)
-    };
-    let click_in_window = |h: &mut HeadlessHarness,
-                           label: &str,
-                           m: &mut Model,
-                           ps: &mut crate::profiles::ProfileState|
-     -> Result<Vec<Command>, String> {
-        // Warm up 2 frames so floating egui::Window finishes auto-sizing before clicking.
-        let inp0 = h.base_input();
-        let _ = run_window_frame(h, inp0, m, ps);
-        let inp = h.base_input();
-        let (out, _) = run_window_frame(h, inp, m, ps);
-        let pos = HeadlessHarness::find_node_center(&out, label)
-            .ok_or_else(|| format!("window button '{label}' not found"))?;
-        let mut press = h.base_input();
-        press.events.push(egui::Event::PointerMoved(pos));
-        press.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let (_, mut cmds) = run_window_frame(h, press, m, ps);
-        let mut release = h.base_input();
-        release.events.push(egui::Event::PointerMoved(pos));
-        release.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let (_, rel_cmds) = run_window_frame(h, release, m, ps);
-        cmds.extend(rel_cmds);
-        Ok(cmds)
-    };
-
     let _ = click_in_window(
         &mut harness,
         "Generate Server Config & Client Link",
@@ -1720,13 +1816,22 @@ fn management_editor_save_browse_keys_generate_wizard_generate_and_service_stop_
         .as_ref()
         .map(|e| (e.validation().errors, e.document().err(), e.saving))
         .unwrap_or_default();
+    // A prior delete/default reply must not satisfy the editor's new save.
+    let _ = key_model.handle(Message::Action {
+        attach: 1,
+        action: Action::Profile,
+        outcome: crate::model::ActionOutcome::Reply(Box::new(base_reply(7))),
+    });
     let save_cmds = click_in_window(
         &mut harness,
         "💾 Save",
         &mut key_model,
         &mut key_ui.profiles,
     )?;
+    let input = harness.base_input();
+    let _ = run_window_frame(&mut harness, input, &mut key_model, &mut key_ui.profiles);
     let saving_after = key_ui.profiles.editor.as_ref().is_some_and(|e| e.saving);
+    assert!(saving_after, "must wait for the current save reply");
     assert!(
         save_cmds.iter().any(|c| matches!(
             c,
@@ -1740,6 +1845,33 @@ fn management_editor_save_browse_keys_generate_wizard_generate_and_service_stop_
         key_model.busy(),
         key_model.notice
     );
+
+    // Changing sockets interrupts confirmation. Keep the draft usable and
+    // leave Save disabled while detached.
+    let _ = key_model.attach("");
+    let input = harness.base_input();
+    let (out, _) = run_window_frame(&mut harness, input, &mut key_model, &mut key_ui.profiles);
+    assert!(HeadlessHarness::has_text(
+        &out,
+        "Service changed before confirmation"
+    ));
+    assert!(HeadlessHarness::has_text(
+        &out,
+        "Attach to a service to save"
+    ));
+    let _ = click_in_window(
+        &mut harness,
+        "💾 Save",
+        &mut key_model,
+        &mut key_ui.profiles,
+    )?;
+    let draft = key_ui
+        .profiles
+        .editor
+        .as_ref()
+        .ok_or("lost interrupted draft")?;
+    assert!(!draft.saving);
+    assert_eq!(draft.name, "auto-wiz");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())
@@ -1891,7 +2023,11 @@ fn app_shell_sidebar_navigation_top_bar_escape_and_update_banner_clicks() -> Res
     let click_app =
         |h: &mut HeadlessHarness, label: &str, app: &mut crate::app::App| -> Result<(), String> {
             let inp = h.base_input();
-            let out = run_app(h, inp, app);
+            let mut out = run_app(h, inp, app);
+            // The operation Cancel above the socket editor is disabled while idle.
+            if let Some(tree) = &mut out.platform_output.accesskit_update {
+                tree.nodes.retain(|(_, node)| !node.is_disabled());
+            }
             let pos = HeadlessHarness::find_node_center(&out, label)
                 .ok_or_else(|| format!("app node '{label}' not found"))?;
             let mut press = h.base_input();
@@ -1916,14 +2052,15 @@ fn app_shell_sidebar_navigation_top_bar_escape_and_update_banner_clicks() -> Res
         };
 
     // 1) Escape clears armed confirmations.
-    let mut esc = harness.base_input();
-    esc.events.push(egui::Event::Key {
+    let escape = egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,
         pressed: true,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
-    });
+    };
+    let mut esc = harness.base_input();
+    esc.events.push(escape.clone());
     let _ = run_app(&mut harness, esc, &mut app);
     assert!(app.ui_state_mut().confirm.is_none());
 
@@ -1939,11 +2076,45 @@ fn app_shell_sidebar_navigation_top_bar_escape_and_update_banner_clicks() -> Res
         assert_eq!(app.page(), page);
     }
 
-    // 4) Top bar "Change service…" opens socket editor and "Cancel" closes it.
-    click_app(&mut harness, "Change service…", &mut app)?;
-    let inp_choose = harness.base_input();
-    let out = run_app(&mut harness, inp_choose, &mut app);
-    assert!(HeadlessHarness::has_text(&out, "Attach"));
+    // 4) Only Attach commits the draft. Cancel and Escape retain the actual target.
+    let edit_socket =
+        |h: &mut HeadlessHarness, app: &mut crate::app::App, text: &str| -> Result<(), String> {
+            click_app(h, "Change service…", app)?;
+            let input = h.base_input();
+            let out = run_app(h, input, app);
+            assert!(HeadlessHarness::has_text(&out, "Attach"));
+            h.ctx
+                .memory_mut(|memory| memory.request_focus(egui::Id::new("service-socket")));
+            let mut input = h.base_input();
+            input.events.push(egui::Event::Text(text.to_owned()));
+            let _ = run_app(h, input, app);
+            Ok(())
+        };
+    edit_socket(&mut harness, &mut app, "  test-service.sock  ")?;
+    assert!(app.model().path().is_none());
+    click_app(&mut harness, "Attach", &mut app)?;
+    for via_escape in [false, true] {
+        edit_socket(&mut harness, &mut app, "-other")?;
+        assert_eq!(app.socket_path(), "test-service.sock");
+        if via_escape {
+            let mut input = harness.base_input();
+            input.events.push(escape.clone());
+            let _ = run_app(&mut harness, input, &mut app);
+        } else {
+            click_app(&mut harness, "Cancel", &mut app)?;
+        }
+        let input = harness.base_input();
+        let out = run_app(&mut harness, input, &mut app);
+        assert!(HeadlessHarness::has_text(
+            &out,
+            "Service: test-service.sock"
+        ));
+        assert!(!HeadlessHarness::has_text(&out, "-other"));
+        assert_eq!(
+            app.model().path(),
+            Some(std::path::Path::new("test-service.sock"))
+        );
+    }
 
     // 5) prefill_share_uri jumps to Management and populates the Share URI field.
     app.prefill_share_uri("l2tunnel://v1/connect?peer=198.51.100.1:24440".into());
