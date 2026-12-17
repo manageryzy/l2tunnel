@@ -9285,3 +9285,13 @@ the repaired development build and the same link transition. The
 `provisional/` receipts in that directory include both directions and
 namespace cleanup. These three checks are separate from the required
 full release matrix on the packaged binaries.
+
+The packaged Linux x86-64 binaries from `8468f71b` passed the full matrix
+with `sudo python3 tools/benchmark_lossy_matrix.py --run --output work/bench-lossy-15pct-20261217-v040-r3 --workers 6 --retries 1`
+inside private network, PID and mount namespaces. Of 304 combinations,
+301 passed on the first attempt and three on the one allowed retry.
+All three protocol checks passed. Every accepted result met the floors
+in both directions. The lab retained the accepted measurements only.
+The local `audit.log` verifies the binary hashes, plan and namespace
+cleanup. The isolated OpenGFW run matched all 288 expected verdicts
+(`work/release-040-20261217/gates4/gfw-audit.txt`).

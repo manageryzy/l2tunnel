@@ -1,7 +1,7 @@
 //! Linux and Android nonblocking TAP/TUN adapter with one isolated ioctl boundary.
 //! `TunTap::attach` changes no routes, bridges, sysctls or persistence flags.
 //! The service-owned device and route operations (CL-22/CL-23) are separate:
-//! `TunTap::create_persistent` and the netlink [`netconf`] module.
+//! `TunTap::create_persistent` and the netlink `netconf` module.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 /// Service-side netlink configuration of links, addresses and routes.
