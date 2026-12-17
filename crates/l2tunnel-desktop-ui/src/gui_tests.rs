@@ -1974,8 +1974,9 @@ fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
 
     // Revoke member on fresh non-busy server model.
     let mut rev_model = server_model();
+    let key_path = std::env::temp_dir().join("member-new.pub");
     let mut rev_ui = UiState {
-        revoke: "/etc/l2tunnel/member-new.pub".into(),
+        revoke: key_path.display().to_string(),
         ..UiState::default()
     };
     let arm_rev = harness.click_button(
@@ -1995,7 +1996,7 @@ fn server_role_sessions_kick_and_revoke_member_clicks() -> Result<(), String> {
         do_rev.iter().any(|c| matches!(
             c,
             Command::Revoke { allow_key, .. }
-                if allow_key == std::path::Path::new("/etc/l2tunnel/member-new.pub")
+                if allow_key == &key_path
         )),
         "expected Command::Revoke, got {do_rev:?}"
     );

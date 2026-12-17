@@ -4096,6 +4096,13 @@ async fn owner_drop_cancelling_pair_setup_releases_uplink_socket() -> io::Result
         .find(|s| s.lane_role == HubLaneRole::PairedUplink)
         .ok_or_else(|| io::Error::other("missing paired uplink"))?
         .remote_addr;
+    // Probe the wildcard address used by ClientSetup::udp. On Windows a
+    // loopback-only bind can coexist with the live wildcard bind.
+    let addr = if addr.is_ipv4() {
+        SocketAddr::from(([0u8; 4], addr.port()))
+    } else {
+        SocketAddr::from(([0u16; 8], addr.port()))
+    };
     assert!(matches!(UdpSocket::bind(addr).await,Err(e) if e.kind()==io::ErrorKind::AddrInUse));
     setup.abort();
     assert!(matches!(setup.await, Err(e) if e.is_cancelled()));

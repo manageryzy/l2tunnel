@@ -2224,6 +2224,15 @@ fn received_length(
 ) -> Result<Option<usize>, Error> {
     match result {
         Ok(length) => Ok(Some(length)),
+        // Winsock reports WSAEMSGSIZE for a consumed, truncated datagram.
+        // The caller already charged the receive quota. Ignore the partial
+        // input without classifying send-side MTU errors as receive loss.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(10040) => {
+            statistics.received_datagrams = statistics.received_datagrams.saturating_add(1);
+            ignored(statistics);
+            Ok(None)
+        }
         Err(error) if path_loss(&error) => {
             statistics.socket_receive_errors = statistics.socket_receive_errors.saturating_add(1);
             Ok(None)

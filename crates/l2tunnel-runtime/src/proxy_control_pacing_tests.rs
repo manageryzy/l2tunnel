@@ -36,9 +36,12 @@ async fn transparent_case(measure: bool, duplex: Duplex, rate: usize, count: usi
     if rate == 16 {
         cfg.timeouts.control_idle = Duration::from_secs(1);
     }
-    // The finite test observer uses the existing configured startup allowance;
-    // protocol startup, heartbeat and drain deadlines remain unchanged.
+    // The fixed actor forwards one packet per tick. Windows can schedule a
+    // 1 ms tick at ~16 ms intervals. Budget for coarse ticks only in the test
+    // observer, preserving the real startup, heartbeat and drain deadlines.
     let transfer_bound = cfg.timeouts.startup;
+    #[cfg(windows)]
+    let transfer_bound = transfer_bound + Duration::from_millis(25) * u32::try_from(count)?;
     let shutdown_bound = cfg.timeouts.shutdown;
     let da = Device::default();
     let db = Device::default();

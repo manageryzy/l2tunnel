@@ -306,10 +306,12 @@ async fn errors_zero_writes_and_checked_exhaustion_never_restart_io() -> R {
     for reading in [false, true] {
         let mut io = exact(frame(b"x"), 99);
         io.stage(b"x")?;
-        io.io.errno = Some(13);
+        // ERROR_ACCESS_DENIED on Windows, EACCES on Unix.
+        let denied = if cfg!(windows) { 5 } else { 13 };
+        io.io.errno = Some(denied);
         let expected = MessageError::Io {
             kind: io::ErrorKind::PermissionDenied,
-            raw_os_error: Some(13),
+            raw_os_error: Some(denied),
         };
         let r = if reading {
             receive(&mut io)

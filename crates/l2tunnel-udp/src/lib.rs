@@ -456,12 +456,21 @@ impl UdpReceiver {
         if output.len() < self.payload_maximum {
             return Err(datagram::Error::OutputTooSmall.into());
         }
-        let (count, source) = bounded_io(
+        let received = bounded_io(
             self.socket.recv_from(&mut self.buffer),
             &self.liveness,
             self.duration,
         )
-        .await?;
+        .await;
+        // Winsock consumes a datagram larger than the sentinel buffer but
+        // reports WSAEMSGSIZE instead of returning its truncated length.
+        #[cfg(windows)]
+        if let Err(Error::Io(error)) = &received
+            && error.raw_os_error() == Some(10040)
+        {
+            return Ok(ReceiveEvent::Discarded(DiscardReason::Oversized));
+        }
+        let (count, source) = received?;
         if source != self.peer {
             return Ok(ReceiveEvent::Discarded(DiscardReason::WrongPeer));
         }

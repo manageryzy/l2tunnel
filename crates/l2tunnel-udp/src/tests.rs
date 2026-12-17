@@ -195,13 +195,18 @@ async fn spoof_replay_integrity_context_and_oversize_preserve_receive_state() ->
             ReceiveEvent::Discarded(DiscardReason::WrongPeer)
         );
         assert_eq!(output, vec![0x5a; profile.max_payload_bytes]);
-        let mut oversized = wire.clone();
-        oversized.extend_from_slice(&[0; 500]);
-        tx.socket.send_to(&oversized, tx.peer_addr()).await?;
-        assert_eq!(
-            rx.receive(&mut output).await?,
-            ReceiveEvent::Discarded(DiscardReason::Oversized)
-        );
+        // Exercise both the exact sentinel length and a truncated datagram.
+        for extra in [1, 500] {
+            let mut oversized = wire.clone();
+            oversized.resize(rx.maximum + extra, 0);
+            tx.socket.send_to(&oversized, tx.peer_addr()).await?;
+            assert_eq!(
+                rx.receive(&mut output).await?,
+                ReceiveEvent::Discarded(DiscardReason::Oversized)
+            );
+            assert_eq!(rx.usage(), Usage::default());
+            assert_eq!(output, vec![0x5a; profile.max_payload_bytes]);
+        }
         for offset in [9 + 5, 9 + 8, 9 + 24, 9 + 28, wire.len() - 1] {
             let mut bad = wire.clone();
             bad[offset] ^= 1;

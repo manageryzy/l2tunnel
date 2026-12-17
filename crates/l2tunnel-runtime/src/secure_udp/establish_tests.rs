@@ -791,6 +791,20 @@ async fn tail_output_preflight_preserves_attempt_and_expiry_retires_wakes() {
     assert!(tail.core.control.is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn winsock_truncation_counts_one_ignored_datagram() {
+    let mut statistics = Statistics::default();
+    let truncated = io::Error::from_raw_os_error(10040);
+    assert_eq!(
+        received_length(Err(truncated), &mut statistics).expect("discard truncated input"),
+        None
+    );
+    assert_eq!(statistics.received_datagrams, 1);
+    assert_eq!(statistics.ignored_datagrams, 1);
+    assert_eq!(statistics.socket_receive_errors, 0);
+}
+
 #[test]
 fn transient_receive_errors_are_counted_and_fatal_socket_errors_stay_errors() {
     let mut statistics = Statistics::default();
