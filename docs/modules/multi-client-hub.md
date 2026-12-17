@@ -739,6 +739,82 @@ EOF on upload. Only `--reverse-pairs` accepts a series of upload receipts.
 The measurements cannot establish that the two endpoint sockets
 share a single transport connection through an intermediary.
 
+### Paired Hub server retry timing
+
+The [RawPacket listener](../../crates/l2tunnel-runtime/src/hub/raw_listener.rs)
+opts its temporary server TCP socket into a 200 ms minimum retransmission
+timeout after an RTT measurement. A paired client opens both lanes within
+one setup deadline. The previous one-second floor could consume most of
+that deadline on a lossy link. The server uses the same bootstrap for a
+single lane. It selects the timing policy before learning the lane role.
+
+The [incremental socket patch](../../third_party/smoltcp-0.14.0-bootstrap-rto.patch)
+keeps the initial one-second timer, RTT and variance estimates, exponential
+backoff and 60-second maximum. The lower bound applies to newly measured
+timeouts until the socket is reset. The server retires this driver at the
+packet handoff. Common, the Hub client, proxy TCP and inner application TCP
+keep their previous policies. Swift settings and the overall setup deadline
+are unchanged.
+
+The [injected-clock test](../../crates/l2tunnel-raw-tcp/src/tests.rs)
+checks initial SYN-ACK timing, the first two data retries and default sockets
+at several RTTs. In [private setup trials](../common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
+with a 15-second deadline, 24 of 36 impaired attempts connected using the
+200 ms candidate, 16 using 400 ms and 10 with the original floor. All 72
+no-loss cases per setting connected. The 200 ms setting repeated data in
+20 of those cases when delay increased. These setup observations do not
+establish sustained download performance or public deployment.
+
+Release verification on December 15 used fresh seeds and the unchanged
+client. Under loss the rebuilt server connected in 16/32 attempts and the
+old server in 11/32. Pooled paired RawPacket download rates differed by
+at most 1.2% in the three private models. One legacy L2 QUIC upload timed
+out in a broader concurrent matrix. All four focused repeats passed.
+Public validation of that server build remains open.
+
+### Paired Hub setup traces
+
+Use [LaneTrace](../../tools/hub_wan_setup.py) on the server of an isolated
+paired trial with one authorized peer and a fresh control socket. Start
+before launching the client. Check for a successful empty baseline. During
+setup, sample the local `peers` response about every 25–50 ms from the
+server worker. Pass the existing absolute monotonic deadline on that host.
+Each poll has a 50 ms maximum budget. Stop when the worker finishes setup
+or reaches its original deadline. Save the summary in the failure path as
+well as on success, before session teardown.
+
+```python
+from tools.hub_wan_setup import LaneTrace
+
+trace = LaneTrace()
+if not trace.poll(control_path, deadline) or trace.summary()["max_active_lanes"] != 0:
+    raise RuntimeError("paired trial needs an empty server")
+try:
+    # In the existing server observation loop, once per sampling interval
+    trace.poll(control_path, deadline)
+finally:
+    server_observation["setup_trace"] = trace.summary()
+```
+
+Use separate client events for connecting, connected, daemon error and
+worker deadline. Only a connected client with verified settings can start
+a transfer. The trace omits addresses, identifiers and raw errors.
+A null maximum means no valid sample. Zero means a successful observation
+of an empty server with no active lane observed throughout the trace.
+Check poll errors, the largest gap including the unsampled tail, and skipped
+transitions before interpreting absence. The trace retains the first 31
+changes and the latest state under churn. Server times are relative to
+trace creation. Avoid subtracting monotonic times across hosts.
+
+In the [private Linux verification](../common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
+on 2026-12-15, four clients connected. The twelve deadline cases included
+eight with zero observed lanes, three with one, and one with both.
+[Parser and timing tests](../../tools/test_hub_wan_setup.py) cover incomplete
+replies, 32-bit peer IDs, 64-bit session generations, deadline expiry,
+lane replacement and bounded output. The earlier
+public transfer receipts lack these setup samples. The local counts cannot
+assign a cause to those failures.
+
 ### Comparing inner TCP progress
 
 Add `--progress-gaps` to `--reverse-pairs` for sessions with complete

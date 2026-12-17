@@ -351,6 +351,11 @@ pub enum TimeWaitResetPolicy {
     IgnoreInTimeWait,
 }
 impl TcpEngine {
+    /// Enable the lower measured RTO minimum for the initial stream.
+    pub fn use_bootstrap_rto_floor(&mut self) {
+        self.endpoint_mut().use_bootstrap_rto_floor();
+    }
+
     /// Validate before allocation and start one maintained client/listener socket.
     pub fn new(config: Config, role: Role, now: Millis) -> Result<Self, Error> {
         Self::new_ip(config.into(), role, now)

@@ -23,6 +23,55 @@ fn pair() -> Result<(TcpEngine, TcpEngine), Error> {
         TcpEngine::new(config(true), Role::Server, Millis(0))?,
     ))
 }
+
+#[test]
+fn server_bootstrap_timer_requires_a_sample_and_respects_backoff() -> ResultTest {
+    for tune in [false, true] {
+        for (rtt, expected) in [(20, 200), (80, 240), (400, 1200)] {
+            let (mut client, mut server) = pair()?;
+            if tune {
+                server.use_bootstrap_rto_floor();
+            }
+            client.poll(Millis(0), 4)?;
+            server.ingest(&client.pop_packet().ok_or("missing SYN")?)?;
+            server.poll(Millis(0), 4)?;
+            client.ingest(&server.pop_packet().ok_or("missing SYN ACK")?)?;
+            client.poll(Millis(rtt / 2), 4)?;
+            server.ingest(&client.pop_packet().ok_or("missing ACK")?)?;
+            server.poll(Millis(rtt), 4)?;
+            assert_eq!(server.status().state, State::Established);
+            assert_eq!(server.write(b"bootstrap")?, 9);
+            server.poll(Millis(rtt), 4)?;
+            let data = server.pop_packet().ok_or("missing initial data")?;
+            assert!(data.ends_with(b"bootstrap"));
+            let timeout = if tune { expected } else { expected.max(1000) };
+            for deadline in [rtt + timeout, rtt + 3 * timeout] {
+                server.poll(Millis(deadline - 1), 4)?;
+                assert!(server.pop_packet().is_none());
+                server.poll(Millis(deadline), 4)?;
+                assert!(
+                    server
+                        .pop_packet()
+                        .ok_or("missing retransmission")?
+                        .ends_with(b"bootstrap")
+                );
+            }
+        }
+        let (mut client, mut server) = pair()?;
+        if tune {
+            server.use_bootstrap_rto_floor();
+        }
+        client.poll(Millis(0), 4)?;
+        server.ingest(&client.pop_packet().ok_or("missing SYN")?)?;
+        server.poll(Millis(0), 4)?;
+        server.pop_packet().ok_or("missing SYN ACK")?;
+        server.poll(Millis(999), 4)?;
+        assert!(server.pop_packet().is_none());
+        server.poll(Millis(1000), 4)?;
+        assert!(server.pop_packet().is_some());
+    }
+    Ok(())
+}
 fn config6(reverse: bool) -> IpConfig {
     let a = SocketAddr::from(([0xfd42, 0x77, 0, 0, 0, 0, 0, 1], 20000));
     let b = SocketAddr::from(([0xfd42, 0x77, 0, 0, 0, 0, 0, 2], 20001));

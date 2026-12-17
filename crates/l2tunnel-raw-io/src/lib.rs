@@ -76,6 +76,12 @@ pub fn bridge<I: PacketIo>(
 }
 
 impl<I: PacketIo> Driver<I> {
+    /// Lower the measured RTO minimum for the initial stream.
+    pub fn with_bootstrap_rto_floor(mut self) -> Self {
+        self.engine.use_bootstrap_rto_floor();
+        self
+    }
+
     /// Drive bounded packet/stream progress until orderly close or failure.
     /// The caller must drop this future when its associated application is dropped.
     pub async fn run(mut self) -> io::Result<Counters> {

@@ -19,7 +19,7 @@
     "src/socket/tcp.rs"
   ],
   "file_manifest": "smoltcp-file-manifest.json",
-  "file_manifest_sha256": "117a509241904952bc681ef5af3707fe41a2129d7dcf716175d52b210f0f23bb",
+  "file_manifest_sha256": "22f0d73149c76bafe467d00fd06546782ce7e573e1fa4a1c19ed5c4274c2d145",
   "upstream_file_count": 134,
   "archive_missing_files": [],
   "unexpected_files_in_source": [],
@@ -40,5 +40,12 @@
     "result_tcp_sha256": "ba2b4b1f1cf9adca3b7e01dbf699058aa01ecbfaa666369c7396605f2887189d",
     "scope": "Read-only current scaled maintained peer receive window, absent before establishment/after closed; two tests. No queue, timer, transition, congestion or window algorithm change.",
     "review": "Root independently reviewed exact patch 83cb38885005a7b294c367facdfc4445262a032fa96b3e2d694a1117aded786b, checker pins, raw Status and measured direction mapping; accepted with no material issue."
+  },
+  "bootstrap_rto_patch": {
+    "file": "smoltcp-0.14.0-bootstrap-rto.patch",
+    "sha256": "13a9604613b0878ececed900f533e7629a8280d2eac21689e32b3554f5831e30",
+    "base_tcp_sha256": "ba2b4b1f1cf9adca3b7e01dbf699058aa01ecbfaa666369c7396605f2887189d",
+    "result_tcp_sha256": "5b8314432ccbb0f6b2b30f69524553de4582e4b6e25c0d217f75c884acc0c1d9",
+    "scope": "Opt-in 200 ms minimum for new measured RTOs on the temporary Hub RawPacket server socket. Initial timeout, backoff, maximum and other socket defaults are unchanged."
   }
 }

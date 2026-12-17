@@ -1,0 +1,43 @@
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -170,6 +170,8 @@
+     rttvar: u32,
+     /// Retransmission Time-Out
+     rto: u32,
++    /// Per-connection floor in milliseconds. Reset reinstates the default.
++    min_rto: u32,
+     timestamp: Option<(Instant, TcpSeqNumber)>,
+     max_seq_sent: Option<TcpSeqNumber>,
+     rto_count: u8,
+@@ -182,6 +184,7 @@
+             srtt: 0,   // ignored, will be overwritten on first measurement.
+             rttvar: 0, // ignored, will be overwritten on first measurement.
+             rto: RTTE_INITIAL_RTO,
++            min_rto: RTTE_MIN_RTO,
+             timestamp: None,
+             max_seq_sent: None,
+             rto_count: 0,
+@@ -214,7 +217,7 @@
+ 
+         // RFC 6298 (2.2), (2.3)
+         let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
+-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
++        self.rto = (self.srtt + margin).clamp(self.min_rto, RTTE_MAX_RTO);
+ 
+         self.rto_count = 0;
+ 
+@@ -832,6 +835,14 @@
+     ///     the specified duration between any two packets it sends.
+     pub fn set_timeout(&mut self, duration: Option<Duration>) {
+         self.timeout = duration
++    }
++
++    /// Apply a 200 ms lower limit to newly measured RTOs for this connection.
++    /// Call after listen or connect, before the first RTT sample. The initial
++    /// timeout, upper limit and exponential backoff remain unchanged. Reset
++    /// restores the standard minimum, including for a reused listener.
++    pub fn use_bootstrap_rto_floor(&mut self) {
++        self.rtte.min_rto = 200;
+     }
+ 
+     /// Set the ACK delay duration.

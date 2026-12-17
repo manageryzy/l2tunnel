@@ -324,7 +324,9 @@ async fn handle_raw_client(
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Server, io_adapter)?;
     let driver_task = helpers.spawn(async move {
-        let _ = driver.run().await;
+        // A paired client has one setup deadline for both lanes. Only this
+        // temporary server stream uses the lower measured timeout floor.
+        let _ = driver.with_bootstrap_rto_floor().run().await;
     });
 
     let cur_allowlist = admission.allowlist()?;

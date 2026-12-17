@@ -211,3 +211,13 @@ and every startup state. The full same-feature vendor suite passes 435 tests;
 an IPv6-only build passes both new tests. Integrity checks pin the original
 archive/patch and incremental patch/base/result hashes. This observation is not
 cwnd, quiescence, migration or native qualification.
+
+## Hub server bootstrap timer
+
+The [third incremental patch](../../third_party/smoltcp-0.14.0-bootstrap-rto.patch)
+lets the [Hub RawPacket listener](multi-client-hub.md#paired-hub-server-retry-timing)
+set a 200 ms minimum for measured retransmission timeouts on its temporary
+server stream. The initial timeout stays at one second. Socket reset
+restores the standard floor. This option does not change the handoff
+snapshot or the proxy's TCP policy. See the [patch replay and local
+checks](../common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17).

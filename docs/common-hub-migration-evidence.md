@@ -8795,3 +8795,53 @@ namespaces behind.
 
 These are local protocol and runtime checks. They do not cover remote
 CI, physical devices, public routes or the 304-cell lossy release gate.
+
+### RawPacket server timing and paired setup traces, 2026-12-17
+
+This FIX-07 checkpoint integrates the [server retry timer and setup
+observer](modules/multi-client-hub.md#paired-hub-server-retry-timing)
+that were present in the [previous Linux build](#atomic-paired-updates-and-common-reconciliation-2026-12-16).
+The December 15 experiments used different binaries. The original local
+receipts under `work/common-hub-migration-20261215/` are
+`vm3925-retry-floor/report.md`, `vm3925-retry-floor/release-results.md`
+and `vm3925-lane-trace/report.md`. Receipts for the current checkpoint
+are under `work/edits-integration-20261217/`.
+
+- Applied `smoltcp-0.14.0-bootstrap-rto.patch` with `patch --fuzz=0` to
+  the previous source at `7731b9e1`. The result matched the checked-in
+  TCP source byte for byte. `python3 tools/check_smoltcp_source.py` verified
+  the three incremental patch identities, all 134 files and local selection
+  (`patch.log`). The standalone `cargo test --manifest-path third_party/smoltcp/Cargo.toml --locked --offline --lib --no-default-features --features std,medium-ip,proto-ipv4,proto-ipv6,socket-tcp,socket-tcp-reno`
+  run passed 435 tests (`vendor.log`).
+- `cargo build --release --locked --offline --bin l2tunneld --bin l2tunnelctl`
+  with 16 codegen units and LTO disabled returned the same SHA-256 hashes
+  as the previous build (`release.sha256`). No timing change was introduced
+  between those two builds.
+- `python3 -m unittest tools.test_hub_wan_setup` passed seven tests. The
+  observer validates the Hub's 32-bit peer IDs and 64-bit generations.
+  Three fresh private Linux RawPacket pairs used the release daemons,
+  TUN, Swift FEC 1/4, 4/4 MUX and MTU 1400 with no injected loss.
+  Each trace observed an empty server, uplink and then both lanes.
+  Client connection events and inner pings confirmed all three sessions
+  independently. All 18 polls succeeded with zero skipped transitions
+  (`traceprobe.py`, `live.log`).
+- `sudo python3 tools/opengfw_lab.py --run-matrix ...` ran in six private
+  groups. All 288 verdicts matched the prior reference on the first pass.
+  The lab recorded 229 SURVIVED, 59 expected BLOCKED, zero errors, 36
+  observation passes and 120 complete Hub snapshots (`gfw-report.txt`).
+- `python3 tools/benchmark_protocol_matrix.py --output ...` passed 13/13
+  Common cases. The isolated `sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output ...`
+  passed 16/16 Hub cases. All reported positive rates.
+  Two metrics fell more than 10% below both prior samples of the same
+  binaries. Each case passed five repeats on the original CPU assignment.
+  Common `udp_quic_like_arq` TUN TCP measured 107.88 Mbps initially and
+  363.62 Mbps at the repeat median. Hub `l3-quic-legacy-clean` upload
+  measured 136.21 and 648.11 Mbps respectively. The clean-only Hub command
+  rejected the loss seed before running, so the five repeats omitted it.
+  Neither drop persisted. The private and host namespace checks found no
+  leaks (`final-audit.log`). These runs cannot estimate a WAN speed gain.
+- `python3 tools/check.py` passed on Linux with 3,371 Rust passes and six
+  ignored tests, 804 Python tooling tests including five skips and 1,895
+  simulator passes with two passing subtests (`check.log`). The Python
+  self-tests still emitted two unclosed-socket warnings. No public route,
+  physical device or release qualification was performed.
