@@ -10,3 +10,7 @@ work/
 /target/
 /tools/__pycache__/
 /.codegraph/
+
+# Local IDE settings and generated field reports with packet captures
+/.idea/
+/report/
