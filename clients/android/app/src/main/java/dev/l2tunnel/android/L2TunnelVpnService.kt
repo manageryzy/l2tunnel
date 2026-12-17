@@ -558,10 +558,15 @@ class L2TunnelVpnService : VpnService() {
                         }
                         val effectiveCarrier = if (connected) c?.currentCarrier ?: st.carrier else null
                         val currentState = _uiState.value
-                        val effectiveDetail = st.terminalReason ?: if (st.phase == "failed") {
-                            "Handshake/admission did not complete — check server address, UDP cover, and client/admission keys (see Stats & Logs)."
+                        val effectiveDetail = st.setupFailure ?: st.terminalReason ?: if (
+                            st.phase == "failed" && st.recovery?.active != true
+                        ) {
+                            "See Stats & Logs for connection events."
                         } else {
                             null
+                        }
+                        if (st.setupFailure != null && st.setupFailure != currentState.detail) {
+                            appendEvent("service", st.setupFailure)
                         }
                         publishState(
                             currentState.copy(
@@ -833,6 +838,7 @@ class L2TunnelVpnService : VpnService() {
         if (rec != null && rec.active) {
             return "Reconnecting (${rec.attempt}/${rec.maxAttempts})…"
         }
+        if (st.setupFailure != null) return "Connection failed"
         return when (st.phase) {
             "connected" -> "Connected"
             "authenticating", "preparing" -> "Connecting…"

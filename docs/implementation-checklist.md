@@ -41,6 +41,9 @@ The parent gates remain open.
 The [desktop and Android walkthrough](common-hub-migration-evidence.md#gui-walkthrough-2026-12-17)
 records FIX-07 repairs under CL-18, CL-31 and CL-33. Native Windows and
 physical Android qualification remain open.
+The [Android Common listener test](common-hub-migration-evidence.md#android-common-listener-rollover-2026-12-17)
+under FIX-07, CL-30 and CL-33 preserves the responder's admission state
+across a listening deadline and checks failed setup diagnostics.
 
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The measured retry floor applies only to

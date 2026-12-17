@@ -86,7 +86,9 @@ the root requirement for TAP from the current root availability.
   over the app-private Unix socket (`filesDir/run/service.sock`, mode `0700`).
   Stats & Logs follows [reconnect and tuning results](../../docs/modules/local-operations.md#android-change-results).
   Pending, cancelled and unknown outcomes remain distinct from confirmed
-  connections and settings.
+  connections and settings. For failed Common setups, Overview and Stats
+  show the verified operation, stage, elapsed time and failure category
+  when the service can still supply the matching result.
 - **Key sealing (`KeystoreSecretStore`):** AES-256-GCM envelope encryption
   under `AndroidKeyStore`; ephemeral runtime staging is zeroed and scrubbed
   immediately upon Rust readiness `R` or tunnel stop.

@@ -88,7 +88,7 @@ object LocalApiV5Codec {
             code = code,
             phase = status?.optString("phase", "unknown") ?: "unknown",
             nextRequestKey = status?.integer("next_request_key")?.takeIf { it in 1L until (1L shl 52) },
-            terminalReason = status?.optString("terminal_reason", "")?.ifEmpty { null },
+            terminalReason = status?.text("terminal_reason"),
             peer = lane?.text("peer") ?: observation?.text("peer"),
             carrier = carrier,
             cover = cover,
@@ -313,6 +313,7 @@ data class ServiceStatusSnapshot(
     val eventCursor: Long = 0L,
     val recovery: RecoverySnapshot?,
     val hubSession: Boolean = false,
+    val setupFailure: String? = null,
 )
 
 data class MetricsSnapshot(
@@ -409,7 +410,11 @@ class LocalApiV5Client(
     private val socketPath: File,
     private val timeoutMs: Int = 4000,
 ) {
-    fun request(action: JSONObject): JSONObject {
+    private val setupFailures = SetupFailureDiagnostics { request(it, minOf(timeoutMs, 750)) }
+
+    fun request(action: JSONObject): JSONObject = request(action, timeoutMs)
+
+    private fun request(action: JSONObject, readTimeoutMs: Int): JSONObject {
         val socket = LocalSocket(LocalSocket.SOCKET_STREAM)
         return socket.use { s ->
             s.connect(
@@ -419,15 +424,19 @@ class LocalApiV5Client(
                 ),
             )
             // Android's LocalSocket only allocates the native FD inside connect().
-            s.soTimeout = timeoutMs
+            s.soTimeout = readTimeoutMs
             val encoded = LocalApiV5Codec.encodeRequest(action)
             LocalApiV5Codec.writeFrame(s.outputStream, encoded)
             LocalApiV5Codec.readFrame(s.inputStream)
         }
     }
 
-    fun status(): ServiceStatusSnapshot =
-        LocalApiV5Codec.parseStatus(request(JSONObject().put("command", "status")))
+    fun status(): ServiceStatusSnapshot {
+        val reply = request(JSONObject().put("command", "status"))
+        val status = LocalApiV5Codec.parseStatus(reply)
+        if (status.phase != "failed" || status.recovery?.active == true || status.hubSession) return status
+        return status.copy(setupFailure = setupFailures.describe(reply))
+    }
 
     fun metrics(): MetricsSnapshot? =
         LocalApiV5Codec.parseMetrics(request(JSONObject().put("command", "metrics")))

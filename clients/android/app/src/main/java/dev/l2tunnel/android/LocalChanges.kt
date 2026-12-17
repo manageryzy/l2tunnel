@@ -4,6 +4,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal val LOCAL_SERVICE_ID = Regex("[0-9a-f]{16}")
+
 internal fun JSONObject.integer(name: String): Long? = when (val value = opt(name)) {
     is Int -> value.toLong()
     is Long -> value
@@ -42,7 +44,7 @@ internal class LocalChanges(
                 checkNotNull(LocalApiV5Codec.parseStatus(it).nextRequestKey)
             }
             val instance = status?.opt("service")
-            check(instance == null || instance is String && SERVICE.matches(instance))
+            check(instance == null || instance is String && LOCAL_SERVICE_ID.matches(instance))
             when (change) {
                 LocalChange.Reconnect -> command.put("command", "reconnect")
                 is LocalChange.Tune -> command.put("command", "tuning_switch").put(
@@ -197,7 +199,6 @@ internal class LocalChanges(
     }
 
     private companion object {
-        val SERVICE = Regex("[0-9a-f]{16}")
         val CODE = Regex("[a-zA-Z0-9_]{1,64}")
         const val WAIT_MS = 2_000L
         const val WATCH_MS = 125_000L

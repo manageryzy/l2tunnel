@@ -206,6 +206,17 @@ for the same active generation. Budget updates remain unkeyed. The
 [shared examples](../../clients/android/app/src/test/resources/local-changes-v5.json)
 exercise the Rust v5 types and the Android reader.
 
+When Android reports a failed Common setup, the
+[diagnostic reader](../../clients/android/app/src/main/java/dev/l2tunnel/android/SetupFailureDiagnostics.kt)
+checks the completion immediately before the failed lifecycle event. It
+reads the retained connect or reconnect result only when both events match
+the current service and cursor with no gap. The Overview and Stats screens
+can then identify the operation, stage, elapsed time and cause. For example,
+`Runtime(AdmissionAttempts)` at the Noise stage means the client exhausted
+admission retries after receiving a challenge. The accompanying
+`permission_denied` error alone cannot identify a VPN permission failure.
+A missing or inconsistent observation leaves the cause unspecified.
+
 #### Android Hub lifecycle
 
 The app-private Hub API shares the [local server](../../crates/l2tunnel-client-core/src/local/transport.rs)

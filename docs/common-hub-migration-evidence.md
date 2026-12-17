@@ -8922,3 +8922,60 @@ and 1,895 simulator passes with two passing subtests. The existing Python
 UDP self-test still emitted unclosed-socket warnings. Android Gradle and
 emulator checks ran separately. No remote CI or public endpoints were used
 for these GUI flows.
+
+## Android Common listener rollover 2026-12-17
+
+FIX-07, CL-30 and CL-33. The original Android failure screenshot lacked a
+retained setup result and a server timeline. A controlled test reproduced
+that screen and identified a failure in the Android lab listener. The cause
+of the historical attempt remains unconfirmed.
+
+The [Android UI lab](../tools/verify_android_real_ui_e2e.py) started a
+30-second Common server operation before the UI finished provisioning.
+Its watchdog reloaded the stored profile on every expiry. A client that
+received a Retry just before expiry could send its Echo to a different
+[admission owner](../crates/l2tunnel-client-core/src/service/owner.rs).
+Cookie issue times use elapsed time on that owner. With a new origin the
+old issue time is in the future, so the
+[gate](../crates/l2tunnel-udp-control/src/gate.rs) correctly ignores the Echo.
+Android was already sending Noise and retrying the Echo. It exhausted its
+admission attempts before its own setup deadline.
+
+The lab now starts both Common listeners just before Connect. After expiry,
+it issues `service connect --detach` on the retained plan, preserving the
+cookie clock and replay history. It checks the daemon identity and skips
+pending operations, active recovery and nonterminal phases. An already
+connected session cannot be replaced. Cookie expiry, retry limits and
+authentication checks are unchanged.
+
+### Reproduction and checks
+
+Local receipts live in `work/android-common-20261217/`. A private Linux
+network namespace contained the Android 15 x86_64 emulator, test TUN and
+Linux Common peer. The local driver held initial datagrams to target
+arrival 100 ms before the server deadline and added 125 ms each way.
+This placed the challenge and reply on opposite sides of listener expiry.
+It preserved packet contents. The server operation trace and the Android
+v5 result distinguish a listening timeout from a client setup failure.
+
+| Listener under test | Runs | Result |
+| --- | --- | --- |
+| Reload profile on expiry | `oldtimer`, `oldagain` | Both failed at Noise with `Runtime(AdmissionAttempts)` after 16.92 and 16.44 seconds |
+| Retain the plan on expiry, same APK | `fixed1`, `fixed2` | Both connected on the first Android operation, five of five pings per run |
+| Retain the plan, final APK | `finaledge` | Connected across listener expiry, five of five pings and clean disconnect |
+| Start after provisioning, no added delay | `direct` | Client setup took 483 ms, five of five pings and clean disconnect |
+| Original listener, no added delay | `timings1`, `timings2` | Both connected and passed five of five pings each |
+
+Overview and Stats now [report the verified setup stage](modules/local-operations.md#android-change-results)
+and failure category. `oldtimer/failed-view.png` matched the observed
+operation. Unavailable or mismatched evidence gives no inferred diagnosis.
+The old listener also succeeded during ordinary startup, so the delayed
+test measures a specific race and does not estimate its field frequency.
+
+`python3 tools/check.py` passed with 3,373 Rust passes and six ignored
+tests, 807 Python tooling tests including five skips, and 1,895 simulator
+passes with two passing subtests. Existing Python UDP self-tests emitted
+unclosed-socket warnings. The offline Android Gradle debug build and
+`:app:testDebugUnitTest` passed all 81 tests. All four device instrumentation
+tests passed on the emulator. Physical-device, WAN and full jumbo matrix
+qualification remain separate.

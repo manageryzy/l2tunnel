@@ -360,6 +360,9 @@ the chosen driver artifact and terms before packaging.
   limits. Test Wi-Fi/mobile transitions and app recreation without duplicate
   tunnels, retained packet descriptors or route loops. Validate always-on/lockdown
   behavior only if included in the declared supported configuration.
+  The [Common listener rollover test](common-hub-migration-evidence.md#android-common-listener-rollover-2026-12-17)
+  covers a late Android connection and verifies stage-specific failure
+  reporting. Physical network transitions remain open.
   Progress (2026-11-26, host/JVM unit-tested and live-verified on Android 12 API 32 +
   Android 15 API 35 MuMu emulators; no physical Android device run yet):
   `l2tunnel-android-service` serves full Local API v5 (`serve_service`) with

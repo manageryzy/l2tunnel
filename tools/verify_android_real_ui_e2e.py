@@ -293,6 +293,22 @@ def verify_app_uid_routing(dev: str) -> dict:
     return out
 
 
+def rearm_common_listener(sock: Path, service: str) -> None:
+    """Reopen the same responder after its bounded listen operation ends."""
+    reply = ctl(sock, "service", "status")
+    if not reply.get("ok") or reply.get("service") != service:
+        return
+    status = reply.get("status") or {}
+    if status.get("phase") not in ("disconnected", "failed") or status.get("operation") is not None:
+        return
+    if (status.get("recovery") or {}).get("active"):
+        return
+    # Loading --profile again creates a new cookie clock and replay history.
+    # An Echo for a just-issued Retry then looks as if it came from the future.
+    # Connect uses the retained plan and cannot displace a concurrent session.
+    ctl(sock, "service", "connect", "--detach")
+
+
 def start_server(
     work: Path,
     sec: Path,
@@ -346,15 +362,20 @@ def start_server(
     deadline = time.monotonic() + 10.0
     while not srv_sock.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert ctl(srv_sock, "profile", "import", "srv", "--file", str(prof_path)).get("ok"), "server profile import failed"
-    ctl(srv_sock, "service", "connect", "--profile", "srv", "--detach")
+    try:
+        if not ctl(srv_sock, "profile", "import", "srv", "--file", str(prof_path)).get("ok"):
+            raise RuntimeError("Server profile import failed")
+        initial = ctl(srv_sock, "service", "connect", "--profile", "srv", "--detach")
+        if not initial.get("ok") or not initial.get("service"):
+            raise RuntimeError("Server did not accept the Common listener")
+    except Exception:
+        proc.terminate()
+        proc.wait(timeout=4)
+        raise
 
     def keep_listening() -> None:
         while proc.poll() is None:
-            st = ctl(srv_sock, "service", "status")
-            phase = (st.get("status") or {}).get("phase")
-            if phase not in ("connected", "authenticating", "preparing"):
-                ctl(srv_sock, "service", "reconnect", "--profile", "srv", "--detach")
+            rearm_common_listener(srv_sock, initial["service"])
             time.sleep(1.5)
 
     threading.Thread(target=keep_listening, daemon=True).start()
@@ -549,12 +570,8 @@ def main() -> int:
             check=False,
         )
 
-        # Phase 1: Start real server (1500/1500 base with live tuning choices) + NetBox HTTP
+        # Prepare the profile before starting the bounded listener.
         port1 = 24471
-        srv_proc, srv_sock, _ = start_server(work, sec, BASE_PLAN, 1500, 1500, port1)
-        ThreadingHTTPServer.allow_reuse_address = True
-        httpd = ThreadingHTTPServer((SRV_IP, HTTP_PORT), NetBoxHandler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
         peer_pub_hex = (sec / "noise-srv.pub").read_bytes().hex()
         adm_hex = (sec / "admission.key").read_bytes().hex()
@@ -616,6 +633,10 @@ def main() -> int:
         print("==> Step 3: Connect via real UI Overview tab", flush=True)
         tap_text(dev, "Overview", exact=True)
         time.sleep(0.6)
+        srv_proc, srv_sock, _ = start_server(work, sec, BASE_PLAN, 1500, 1500, port1)
+        ThreadingHTTPServer.allow_reuse_address = True
+        httpd = ThreadingHTTPServer((SRV_IP, HTTP_PORT), NetBoxHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
         tap_text(dev, "Connect", exact=True)
         # Accept system VPN permission dialog if it pops up (works in any system locale via button1)
         time.sleep(1.0)
@@ -751,7 +772,6 @@ def main() -> int:
             "--repair", "off",
             "--force",
         )
-        srv_proc, srv_sock2, _ = start_server(work, sec, jumbo_plan, 4096, 1300, port2)
 
         # Stage jumbo profile via Share URI + matching common.json
         jumbo_uri = (
@@ -777,6 +797,7 @@ def main() -> int:
         tap_text(dev, "Overview", exact=True)
         time.sleep(0.6)
 
+        srv_proc, srv_sock2, _ = start_server(work, sec, jumbo_plan, 4096, 1300, port2)
         # Capture outer UDP IP packets on Linux host to PROVE wire packets <= 1300 B!
         pcap2 = work / "android_jumbo_outer.pcap"
         td_proc = subprocess.Popen(

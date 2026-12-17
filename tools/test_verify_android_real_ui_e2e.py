@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import call, patch
 
 from tools import verify_android_real_ui_e2e as e2e
@@ -19,6 +20,31 @@ SAMPLE_UI_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class VerifyAndroidRealUiE2eTests(unittest.TestCase):
+    def test_expired_listener_reuses_admission_owner_without_replacing_a_live_peer(self) -> None:
+        sock = Path("srv.sock")
+        for phase in ("failed", "disconnected"):
+            reply = {"ok": True, "service": "a", "status": {"phase": phase, "operation": None}}
+            with self.subTest(phase=phase), patch.object(e2e, "ctl", return_value=reply) as ctl:
+                e2e.rearm_common_listener(sock, "a")
+                self.assertEqual(ctl.call_args_list, [
+                    call(sock, "service", "status"),
+                    call(sock, "service", "connect", "--detach"),
+                ])
+
+    def test_watchdog_does_not_interfere_with_setup_recovery_or_service_changes(self) -> None:
+        sock = Path("srv.sock")
+        failed = {"ok": True, "service": "a", "status": {"phase": "failed"}}
+        for reply in (
+            {}, {**failed, "ok": False}, {**failed, "service": "b"},
+            {**failed, "status": {"phase": "failed", "operation": 8}},
+            {**failed, "status": {"phase": "failed", "recovery": {"active": True}}},
+            *({**failed, "status": {"phase": phase}} for phase in
+              ("preparing", "authenticating", "connected", "applying", "stopping", "closed", "unknown")),
+        ):
+            with self.subTest(reply=reply), patch.object(e2e, "ctl", return_value=reply) as ctl:
+                e2e.rearm_common_listener(sock, "a")
+                ctl.assert_called_once_with(sock, "service", "status")
+
     def test_parse_ui_xml_extracts_resource_ids_and_centers(self) -> None:
         nodes = e2e.parse_ui_xml(SAMPLE_UI_XML)
         self.assertEqual(len(nodes), 2)
