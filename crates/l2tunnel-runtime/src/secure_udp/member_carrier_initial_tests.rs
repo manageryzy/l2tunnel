@@ -2,6 +2,7 @@
 use super::*;
 
 /// Real test provisioning shared with the sole-loop fixture; no public Parts constructor.
+#[cfg(unix)]
 pub(in crate::secure_udp) async fn initial_parts<T>(
     outer_config: openvpn::Config,
     build: impl Fn(&factory::AuthenticatedOuter, bool) -> TestResult<(establish::Config, T)>,

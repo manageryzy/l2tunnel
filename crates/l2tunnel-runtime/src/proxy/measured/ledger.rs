@@ -526,7 +526,7 @@ impl Ledger {
             );
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::proxy) fn retained_physical(&self, id: Id) -> io::Result<Option<PhysicalWrite>> {
         Ok(self.entry(id)?.physical)
     }

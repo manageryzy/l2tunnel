@@ -624,6 +624,7 @@ impl Handle {
         operation
     }
     /// Complete a seeded operation through the actor's own finish path.
+    #[cfg(unix)]
     pub(crate) fn finish_for_test(&self, operation: OperationId, result: Completed) {
         owner::finish(&self.0, operation, result);
     }

@@ -351,9 +351,20 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let client = std::net::TcpStream::connect(addr)?;
-        let (_server, _) = listener.accept()?;
-        silence_tcp_socket(std::os::fd::AsFd::as_fd(&client))?;
-        Ok(())
+        let (server, _) = listener.accept()?;
+        let result = silence_tcp_socket(std::os::fd::AsFd::as_fd(&client));
+        // Some hosted kernels deny even a classic socket filter. Verify that
+        // policy independently on the peer and require the original errno.
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && let Err(probe) = socket2::SockRef::from(&server)
+                .attach_filter(&[socket2::SockFilter::new(0x06, 0, 0, 0)])
+            && probe.raw_os_error() == error.raw_os_error()
+        {
+            eprintln!("socket filter denied on both loopback sockets: {error}");
+            return Ok(());
+        }
+        result
     }
     #[test]
     fn query_ip_mtu_reports_valid_loopback_mtu() -> io::Result<()> {

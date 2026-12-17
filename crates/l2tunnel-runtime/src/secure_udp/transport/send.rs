@@ -3,7 +3,7 @@
 use super::*;
 
 impl Driver {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn handed(
         &mut self,
         socket: &tokio::net::UdpSocket,
@@ -123,7 +123,7 @@ impl Driver {
             Err(error) => Err(error),
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn send(
         &mut self,
         socket: &tokio::net::UdpSocket,
@@ -142,7 +142,7 @@ impl Driver {
         let (raw, send) = socket.sender();
         self.send_udp_sampled_inner(raw, send, now, instant, sample)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn send_sampled(
         &mut self,
         socket: &tokio::net::UdpSocket,

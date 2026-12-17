@@ -182,7 +182,7 @@ impl Plan {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn build_proxy(
         &self,
         connection: ConnectionConfig,

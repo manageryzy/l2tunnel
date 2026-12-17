@@ -107,7 +107,7 @@ impl State {
     }
     // A focused fixture may attach a fresh Controller to an already advanced
     // actual Table; use its retained clock rather than resetting logical time.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::proxy) fn new_at(
         config: Config,
         table: &session::Table,

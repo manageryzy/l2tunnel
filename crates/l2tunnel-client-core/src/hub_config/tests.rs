@@ -11,9 +11,9 @@ use super::schema::{
 use crate::carriers::CARRIER_IDS;
 use l2tunnel_hub::{ActiveCarrier, HubPeerId};
 use l2tunnel_router::ClientToClientMode;
-#[cfg(target_os = "linux")]
-use l2tunnel_runtime::hub::HubServer;
-use l2tunnel_runtime::hub::{HubClient, HubClientConfig, HubFabricMode, HubSessionExitReason};
+use l2tunnel_runtime::hub::{
+    HubClient, HubClientConfig, HubFabricMode, HubServer, HubSessionExitReason,
+};
 use l2tunnel_vxlan::vtep::Mac;
 use std::collections::BTreeMap;
 use std::fs;

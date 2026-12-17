@@ -55,12 +55,12 @@ pub(in crate::secure_udp) struct Observer {
 }
 
 impl Observer {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::secure_udp) fn for_test(path: PathBuf, maximum: usize) -> io::Result<Self> {
         Self::new(path, maximum)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::secure_udp) fn accepted_record_totals_for_test(&self) -> (u128, u128) {
         let records = self.classes.iter().map(|count| u128::from(*count)).sum();
         let bytes = self

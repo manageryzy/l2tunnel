@@ -1275,6 +1275,10 @@ mod tests {
                     .get("--raw-policy")
                     .ok_or_else(|| invalid("missing --raw-policy"))?;
                 let raw = std::fs::read(raw_path)?;
+                let policy: serde_json::Value = serde_json::from_slice(&raw)?;
+                assert_eq!(policy["profile"], "raw-common-carrier-v1");
+                assert_eq!(policy["packet"]["mtu"], 1400);
+                #[cfg(unix)]
                 crate::raw_packet::common::Settings::from_json(&raw)?;
             }
         }

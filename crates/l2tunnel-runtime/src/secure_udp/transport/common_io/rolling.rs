@@ -26,7 +26,7 @@ impl Driver {
 
     /// Service every current owner's bounded maintenance once per sole-loop turn,
     /// with explicit Rolling work when selected; never from per-packet callbacks.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn service_common_rolling(&mut self, now: u64) -> io::Result<()> {
         self.service_common_rolling_sampled(now, || Ok(now))
             .map(|_| ())

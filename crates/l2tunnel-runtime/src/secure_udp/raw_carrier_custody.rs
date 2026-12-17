@@ -421,7 +421,7 @@ impl Observer {
             state.tracker.finish(now);
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn for_test(path: PathBuf, now: Instant) -> io::Result<Self> {
         Self::at_path(path, now)
     }

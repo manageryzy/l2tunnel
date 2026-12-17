@@ -138,7 +138,7 @@ pub(in super::super) struct UdpWrite {
 }
 
 impl UdpWrite {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn plain(bytes: usize) -> Self {
         Self {
             record_bytes: bytes,

@@ -820,7 +820,7 @@ pub(super) struct SelectedWake {
     pub(super) work_ready: bool,
 }
 impl SelectedWake {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn timer(at: Instant) -> Self {
         Self {
             at,

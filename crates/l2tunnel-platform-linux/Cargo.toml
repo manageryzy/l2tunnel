@@ -23,3 +23,6 @@ l2tunnel-device = { path = "../l2tunnel-device" }
 rtnetlink = { version = "=0.24.0", default-features = false, features = ["tokio_socket"] }
 futures-util = { version = "=0.3.34", default-features = false }
 tokio = { version = "=1.53.1", features = ["rt"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+socket2 = { version = "=0.6.5", features = ["all"] }

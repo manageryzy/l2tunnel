@@ -3,7 +3,7 @@
 use super::*;
 
 impl Driver {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn send_common_user(
         &mut self,
         socket: &tokio::net::UdpSocket,
@@ -17,7 +17,7 @@ impl Driver {
             || clock(origin, Instant::now()).map(|time| time.max(now)),
         )
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn send_common_user_with(
         &mut self,
         now: u64,
@@ -36,7 +36,7 @@ impl Driver {
         }
         self.flush_common_wire_sampled(now, &mut send, &mut sample)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn flush_common_wire_with(
         &mut self,
         now: u64,

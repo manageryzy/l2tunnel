@@ -557,7 +557,7 @@ impl<I: PacketIo + Send + 'static> RawAdapter<I> {
         self.geometry = self.carrier.final_geometry().map_err(raw_error)?;
         Ok(self.geometry)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::secure_udp) fn custody_observer_for_test(
         &mut self,
         path: std::path::PathBuf,

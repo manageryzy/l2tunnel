@@ -2521,6 +2521,7 @@ dependencies = [
  "l2tunnel-device",
  "libc",
  "rtnetlink",
+ "socket2",
  "tokio",
 ]
 

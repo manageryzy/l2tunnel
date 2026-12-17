@@ -3,7 +3,7 @@
 use super::*;
 
 impl Driver {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn receive_selected(
         &mut self,
         packet: &[u8],
@@ -12,7 +12,7 @@ impl Driver {
     ) -> io::Result<()> {
         self.receive_selected_at(packet, now, now, instant)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn receive_selected_at(
         &mut self,
         packet: &[u8],
