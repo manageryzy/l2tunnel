@@ -923,6 +923,17 @@ impl Handle {
             _ => None,
         };
         if let Command::Connect(p) | Command::Reconnect(p) = &command {
+            // Publish the name and plan together, only on acceptance. A
+            // retained connect keeps its provenance; a new direct plan has none.
+            if let Fingerprint::ProfileConnect { name, .. } = &fingerprint {
+                state.profile = Some(name.clone());
+            } else if state
+                .plan
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(&old.identity, &p.identity))
+            {
+                state.profile = None;
+            }
             state.plan = Some(p.clone());
         }
         let accepted = Accepted {

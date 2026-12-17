@@ -44,6 +44,9 @@ physical Android qualification remain open.
 The [Android Common listener test](common-hub-migration-evidence.md#android-common-listener-rollover-2026-12-17)
 under FIX-07, CL-30 and CL-33 preserves the responder's admission state
 across a listening deadline and checks failed setup diagnostics.
+The [production listener tests](common-hub-migration-evidence.md#common-profile-reload-and-hub-listener-lifetime-2026-12-17)
+cover valid in-flight UDP replies across same-daemon Common profile
+reloads and the independent Hub handshake deadlines under FIX-07 and CL-24.
 
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The measured retry floor applies only to

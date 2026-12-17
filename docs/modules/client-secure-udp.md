@@ -96,6 +96,17 @@ available for retained transports. `Server` retains the reusable admission gate
 and replay quarantine across failed/cancelled attempts. No extra account,
 multi-device or enrollment workflow is introduced.
 
+For a new v5 request to load the same named Common UDP server profile,
+the service reads the plan and credentials again. A fresh plan can share
+the preceding admission owner when the direct UDP backend, settings,
+peer pins, effective bootstrap configuration, Noise and gate credentials,
+replay policy and masking mode match. The current operation supplies the
+masking key, tuning policy, attachment and deadline. This preserves the
+cookie clock, response quota and replay history while a valid Echo is in
+flight. A changed trust configuration gets an independent owner. Neither a
+process restart nor an exchange already admitted to Noise can resume from
+the cookie alone. See the [listener tests](../common-hub-migration-evidence.md#common-profile-reload-and-hub-listener-lifetime-2026-12-17).
+
 One supplied absolute deadline covers the original socket's admission, Noise and
 membership stages. Neither helper starts a fresh timeout after a successful
 earlier phase. Returned `Session` means completed member authentication, not

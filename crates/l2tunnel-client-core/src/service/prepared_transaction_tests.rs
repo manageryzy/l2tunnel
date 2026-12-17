@@ -510,3 +510,43 @@ fn transaction_server_clone_retains_one_real_admission_owner_and_new_plan_does_n
     assert_eq!(opened.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[test]
+fn profile_reload_only_shares_udp_admission_for_unchanged_trust_and_path() -> Result {
+    let base = plans(Appearance::MediaLike)?;
+    let other = plans(Appearance::MediaLike)?;
+    let opened = Arc::new(AtomicUsize::new(0));
+    let prepare = |profile: &transaction_profile::Profile, admission, cookie| {
+        Prepared::secure_udp_common_server(
+            profile.clone(),
+            credentials::Server::new(
+                noise(22, 11, hs::Profile::Ik)?,
+                credentials::Secret32::new(Zeroizing::new([admission; 32]))?,
+                credentials::Secret32::new(Zeroizing::new([cookie; 32]))?,
+            )?,
+            attachment(&opened, PacketLayer::Ip, true),
+        )
+    };
+    let original = prepare(&base.generic, 44, 55)?;
+    let Endpoint::SecureServer(prior) = &original.data.endpoint else {
+        return Err("missing UDP server".into());
+    };
+    let mut changed_replay = prepare(&base.generic, 44, 55)?;
+    changed_replay.hardening.udp_replay_window_secs = Some(90);
+    for (mut next, shares) in [
+        (prepare(&base.generic, 44, 55)?, true),
+        (prepare(&base.generic, 43, 55)?, false),
+        (prepare(&base.generic, 44, 56)?, false),
+        (prepare(&other.generic, 44, 55)?, false),
+        (changed_replay, false),
+    ] {
+        next.retain_udp_admission(&original);
+        let Endpoint::SecureServer(server) = &next.data.endpoint else {
+            return Err("missing reloaded UDP server".into());
+        };
+        assert_eq!(Arc::ptr_eq(&prior.admission, &server.admission), shares);
+        assert!(!Arc::ptr_eq(&original.identity, &next.identity));
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    Ok(())
+}

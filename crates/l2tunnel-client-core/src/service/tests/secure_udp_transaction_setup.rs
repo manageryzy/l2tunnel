@@ -4,6 +4,140 @@ use super::support::*;
 use super::*;
 use l2tunnel_runtime::secure_udp::{diagnostics, establish, member};
 
+fn attach_listener_profile(
+    server: &Handle,
+    fixture: &TransactionPlans,
+    host: &Arc<Host>,
+) -> Result<ApiDirectory> {
+    use crate::local::{ProfileChange, ProfileDocument, ProfileRole};
+    use crate::service::profiles::ProfileStore;
+
+    let options = TransactionFixtureOptions::baseline();
+    let profile = fixture.profile.clone();
+    let host = Arc::clone(host);
+    let directory = ApiDirectory::new()?;
+    let store = profile_store::FileStore::open(
+        &directory.0,
+        Arc::new(move |_| transaction_server(&profile, &host, options)),
+    )?;
+    store.apply(ProfileChange::Save {
+        name: "listener".into(),
+        document: ProfileDocument {
+            version: local::PROFILE_VERSION,
+            role: ProfileRole::Serve,
+            options: [("--carrier".to_owned(), "quic-like".to_owned())].into(),
+        },
+        expected_revision: None,
+    })?;
+    assert!(server.attach_profiles(store).is_ok());
+    Ok(directory)
+}
+
+#[tokio::test(start_paused = true)]
+async fn profile_reload_tracks_only_the_accepted_named_or_retained_plan() -> Result {
+    let hosts = hosts();
+    let fixture = transaction_plans(l2tunnel_cover::Appearance::QuicLike, &hosts)?;
+    let (server, run) = channel();
+    let mut run = Box::pin(run);
+    let _directory = attach_listener_profile(&server, &fixture, &hosts[1])?;
+    let named = server
+        .connect_profile("listener", false, RequestKey(1))
+        .map_err(|e| format!("named plan: {e:?}"))?;
+    assert!(matches!(
+        server.connect(fixture.plans[1].clone(), RequestKey(2)),
+        Err(SubmitError::Busy)
+    ));
+    assert_eq!(server.0.lock().profile.as_deref(), Some("listener"));
+    server.cancel(named.operation).map_err(submit)?;
+    drive_once(&mut run).await;
+    let retained = server.connect_retained(RequestKey(2)).map_err(submit)?;
+    assert_eq!(server.0.lock().profile.as_deref(), Some("listener"));
+    server.cancel(retained.operation).map_err(submit)?;
+    drive_once(&mut run).await;
+    server
+        .connect(fixture.plans[1].clone(), RequestKey(3))
+        .map_err(submit)?;
+    assert!(server.0.lock().profile.is_none());
+    assert_unopened(&hosts);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn common_udp_profile_reload_accepts_in_flight_retry_echo_after_listener_expiry() -> Result {
+    use crate::local::{OperationAction, OperationRequest};
+
+    let hosts = hosts();
+    let options = TransactionFixtureOptions::baseline();
+    let fixture = transaction_plans_with(l2tunnel_cover::Appearance::QuicLike, &hosts, options)?;
+    let (server, run) = channel();
+    let _directory = attach_listener_profile(&server, &fixture, &hosts[1])?;
+    let mut run = Box::pin(run);
+    let listen = |request_key| {
+        OperationRequest::new(OperationAction::ProfileConnect {
+            request_key,
+            name: "listener".into(),
+            replace: false,
+        })
+    };
+    let first = server.operations_request(listen(1)).await;
+    assert_eq!(first.code, "accepted");
+    let first = server.operation(OperationId(1)).map_err(submit)?.accepted;
+    drive_once(&mut run).await;
+    assert!(server.snapshot().listening.is_some());
+    let original = server
+        .0
+        .lock()
+        .plan
+        .as_ref()
+        .ok_or("missing server plan")?
+        .identity
+        .clone();
+    tokio::time::advance(options.setup_timeout - Duration::from_millis(50)).await;
+    let (client, client_run) = channel();
+    let request = client
+        .connect(fixture.plans[0].clone(), RequestKey(1))
+        .map_err(submit)?;
+    let mut pair = Pair {
+        handles: [client, server],
+        runs: [Some(Box::pin(client_run)), Some(run)],
+        accepted: [request, first],
+        fixture,
+        hosts,
+    };
+
+    // Poll the client then the server. Stop as soon as Retry is on the wire,
+    // before the original client can process it and send Echo.
+    pair.until(|pair| {
+        Ok(observation(&pair.handles[1], first.operation)?
+            .runtime
+            .and_then(|runtime| runtime.bootstrap)
+            .is_some_and(|stats| stats.gate_retries == 1))
+    })
+    .await?;
+    tokio::time::advance(first.deadline.ok_or("missing setup deadline")? - Instant::now()).await;
+    pair.drive_side(1).await?;
+    let server = &pair.handles[1];
+    assert_eq!(server.snapshot().phase, Phase::Failed);
+    assert_eq!(
+        observation(server, first.operation)?.outcome,
+        SetupOutcome::Failed
+    );
+    assert_unopened(&pair.hosts);
+
+    // Re-read the named profile through v5, rather than reconnecting the
+    // retained plan. The fresh listener must honor the still-valid challenge.
+    let second = server.operations_request(listen(2)).await;
+    assert_eq!(second.code, "accepted");
+    let reloaded = server.0.lock().plan.clone().ok_or("missing fresh plan")?;
+    assert!(!Arc::ptr_eq(&original, &reloaded.identity));
+    pair.accepted[1] = server.operation(OperationId(2)).map_err(submit)?.accepted;
+    pair.drive_side(1).await?;
+    assert!(pair.handles[1].snapshot().listening.is_some());
+    pair.ready().await?;
+    pair.exchange(0, 73).await?;
+    pair.close()
+}
+
 #[tokio::test(start_paused = true)]
 async fn generic_queued_exact_expiry_preserves_original_observation_before_socket_work() -> Result {
     for appearance in appearances() {

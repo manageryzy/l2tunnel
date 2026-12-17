@@ -303,9 +303,8 @@ def rearm_common_listener(sock: Path, service: str) -> None:
         return
     if (status.get("recovery") or {}).get("active"):
         return
-    # Loading --profile again creates a new cookie clock and replay history.
-    # An Echo for a just-issued Retry then looks as if it came from the future.
-    # Connect uses the retained plan and cannot displace a concurrent session.
+    # Retain the exact plan, including the cookie clock and replay history,
+    # without rereading credentials or displacing a concurrent session.
     ctl(sock, "service", "connect", "--detach")
 
 

@@ -69,7 +69,7 @@ impl Handle {
             replace,
             reconnect,
         };
-        {
+        let previous_plan = {
             let state = self.0.lock();
             // Retained and future keys never prepare: replay, conflict or
             // refusal is decided before the command is looked at.
@@ -87,21 +87,24 @@ impl Handle {
             if state.backend.is_some() && !replace {
                 return Err(ProfileConnectError::Submit(SubmitError::State));
             }
+            state
+                .plan
+                .clone()
+                .filter(|_| state.profile.as_deref() == Some(name))
+        };
+        let mut plan = store.prepare(name).map_err(ProfileConnectError::Invalid)?;
+        if let Some(previous) = previous_plan {
+            plan.retain_udp_admission(&previous);
         }
-        let plan = store.prepare(name).map_err(ProfileConnectError::Invalid)?;
-        let mut state = self.0.lock();
+        let state = self.0.lock();
         let reconnect = replace && state.backend.is_some();
         let command = if reconnect {
             Command::Reconnect(plan)
         } else {
             Command::Connect(plan)
         };
-        let previous = state.profile.replace(name.to_owned());
-        let accepted = self.submit_locked(state, fingerprint(reconnect), command, key);
-        if accepted.is_err() {
-            self.0.lock().profile = previous;
-        }
-        accepted.map_err(ProfileConnectError::Submit)
+        self.submit_locked(state, fingerprint(reconnect), command, key)
+            .map_err(ProfileConnectError::Submit)
     }
     /// Let `service_stop` end the hosting process: the receiver turns true
     /// after the stop operation disconnected and completed.

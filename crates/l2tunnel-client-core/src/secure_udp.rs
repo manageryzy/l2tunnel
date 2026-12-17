@@ -464,8 +464,6 @@ pub struct Server {
     peers: establish::Peers,
     effective: establish::Config,
     admission: establish::ServerAdmission,
-    // Common plan judging live-tuning proposals; absent for legacy settings.
-    common: Option<Box<common_transaction_profile::Profile>>,
 }
 
 impl Server {
@@ -492,16 +490,14 @@ impl Server {
                 "Common server credentials differ from configured pins",
             ));
         }
-        let mut server = Self::from_effective(
+        Self::from_effective(
             profile.settings(),
             peers,
             profile.establish_config(security::Role::Responder)?,
             admission,
             cookie,
             origin,
-        )?;
-        server.common = Some(Box::new(profile.clone()));
-        Ok(server)
+        )
     }
     fn from_effective(
         settings: Settings,
@@ -519,7 +515,6 @@ impl Server {
             peers,
             effective,
             admission,
-            common: None,
         })
     }
 
@@ -556,6 +551,21 @@ impl Server {
         entropy: &mut (impl hs::Entropy + Send),
         observe: &mut diagnostics::Observer<'_>,
     ) -> io::Result<Session> {
+        self.accept_with_profile(socket, identity, deadline, entropy, observe, None)
+            .await
+    }
+
+    // The admission owner can outlive one profile load. Always judge live
+    // proposals against the current operation's limits.
+    pub(crate) async fn accept_with_profile(
+        &mut self,
+        socket: UdpSocket,
+        identity: establish::Identity,
+        deadline: Instant,
+        entropy: &mut (impl hs::Entropy + Send),
+        observe: &mut diagnostics::Observer<'_>,
+        common: Option<&common_transaction_profile::Profile>,
+    ) -> io::Result<Session> {
         observe(diagnostics::Observation::new(
             diagnostics::Stage::Configuration,
         ));
@@ -584,10 +594,7 @@ impl Server {
             deadline,
             entropy,
             &mut forward,
-            establish::Tuning::Judge(&mut live_tuning::server_judge(
-                self.common.as_deref(),
-                &mut live_catalog,
-            )),
+            establish::Tuning::Judge(&mut live_tuning::server_judge(common, &mut live_catalog)),
         )
         .await
         .map_err(runtime_error)?;

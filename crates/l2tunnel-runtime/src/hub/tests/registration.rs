@@ -216,6 +216,34 @@ async fn stalled_stream_is_closed_on_server_shutdown() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn udp_listener_accepts_fresh_session_after_idle_handshake_timeouts() -> io::Result<()> {
+    let fx = ParityFixture::new()?;
+    let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+    let timeout = Duration::from_millis(500);
+    cfg.handshake_timeout = timeout;
+    let fabric = HubFabric::new(cfg.mode)?;
+    let server = HubServer::start(cfg, fabric).await?;
+    let addr = server
+        .udp_addr()
+        .ok_or_else(|| io::Error::other("missing UDP listener"))?;
+
+    // The listener uses std::time::Instant. Wait through a cache sweep and
+    // several setup windows before the first M1 reaches this same socket.
+    tokio::time::sleep(timeout * 3).await;
+    let offer = HubClientOffer::for_carrier(ActiveCarrier::QuicLike);
+    let client = HubClient::connect(fx.alice_udp_cfg(addr, Some(offer))).await?;
+    let snapshot = server.snapshot().await?;
+    client.close().await;
+    server.shutdown().await;
+
+    assert_eq!(snapshot.active_sessions.len(), 1);
+    assert!(snapshot.udp.m2_sent > 0);
+    assert!(snapshot.udp.s_conf_sent > 0);
+    assert_eq!(snapshot.udp.handshakes_expired, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_setup_deadlines_fail_before_listening() -> io::Result<()> {
     let fx = ParityFixture::new()?;
     for timeout in [Duration::ZERO, Duration::MAX] {

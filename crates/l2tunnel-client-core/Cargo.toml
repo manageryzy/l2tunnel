@@ -23,6 +23,7 @@ l2tunnel-raw-tcp = { path = "../l2tunnel-raw-tcp" }
 l2tunnel-flow-control = { path = "../l2tunnel-flow-control" }
 l2tunnel-tcp-proxy = { path = "../l2tunnel-tcp-proxy" }
 zeroize = "=1.9.0"
+subtle = { version = "=2.6.1", default-features = false }
 l2tunnel-openvpn = { path = "../l2tunnel-openvpn" }
 l2tunnel-udp-control = { path = "../l2tunnel-udp-control" }
 serde = { version = "=1.0.229", features = ["derive"] }

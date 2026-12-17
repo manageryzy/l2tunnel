@@ -166,6 +166,25 @@ impl Server {
     pub(crate) fn admission(&self) -> gate::Secret {
         self.admission.attempt()
     }
+    // Only compare freshly loaded credentials in memory. No persistent key
+    // identifiers or secret bytes leave these provisioning owners.
+    pub(crate) fn same_provisioning(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+
+        let psk_matches = match (&self.noise.psk, &other.noise.psk) {
+            (Some(left), Some(right)) => left.ct_eq(&**right),
+            (None, None) => 1.into(),
+            _ => return false,
+        };
+        self.noise.peer == other.noise.peer
+            && self.noise.profile == other.noise.profile
+            && bool::from(
+                self.noise.private.ct_eq(&*other.noise.private)
+                    & psk_matches
+                    & self.admission.0.ct_eq(&*other.admission.0)
+                    & self.cookie.0.ct_eq(&*other.cookie.0),
+            )
+    }
     pub(crate) fn cookie(&self) -> gate::Secret {
         self.cookie.attempt()
     }

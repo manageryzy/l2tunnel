@@ -172,7 +172,7 @@ fn selected(hosts: &[Arc<Host>; 2]) -> Result<Selected> {
                     credentials,
                     admission,
                 } = *server;
-                assert!(admission.into_inner().is_none());
+                assert!(admission.try_lock()?.is_none());
                 Ok(Prepared::secure_udp_common_server(
                     (*profile).clone(),
                     credentials,

@@ -240,12 +240,6 @@ fn transaction_plans_with(
         options.noise_profile,
         options.psk[0].map(Zeroizing::new),
     )?;
-    let server_noise = credentials::NoiseIdentity::new(
-        Zeroizing::new([22; 32]),
-        peers.initiator,
-        options.noise_profile,
-        options.psk[1].map(Zeroizing::new),
-    )?;
     let client_profile = match options.live {
         Some(live) => profile
             .clone()
@@ -264,15 +258,7 @@ fn transaction_plans_with(
         )?,
         hosts[0].attachment(),
     )?;
-    let server = Prepared::secure_udp_common_server(
-        profile.clone(),
-        credentials::Server::new(
-            server_noise,
-            credentials::Secret32::new(Zeroizing::new(options.admission[1]))?,
-            credentials::Secret32::new(Zeroizing::new([55; 32]))?,
-        )?,
-        hosts[1].attachment(),
-    )?;
+    let server = transaction_server(&profile, &hosts[1], options)?;
     drop(held);
     Ok(TransactionPlans {
         plans: [client, server],
@@ -282,6 +268,28 @@ fn transaction_plans_with(
         target,
         outside,
     })
+}
+
+fn transaction_server(
+    profile: &transaction_profile::Profile,
+    host: &Arc<Host>,
+    options: TransactionFixtureOptions,
+) -> io::Result<Prepared> {
+    let server_noise = credentials::NoiseIdentity::new(
+        Zeroizing::new([22; 32]),
+        profile.peers().initiator,
+        options.noise_profile,
+        options.psk[1].map(Zeroizing::new),
+    )?;
+    Prepared::secure_udp_common_server(
+        profile.clone(),
+        credentials::Server::new(
+            server_noise,
+            credentials::Secret32::new(Zeroizing::new(options.admission[1]))?,
+            credentials::Secret32::new(Zeroizing::new([55; 32]))?,
+        )?,
+        host.attachment(),
+    )
 }
 
 fn v4(action: local::Action) -> local::Request {

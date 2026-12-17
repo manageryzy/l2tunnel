@@ -145,7 +145,7 @@ fn selected_wire(
                     admission,
                 } = *server;
                 assert!(
-                    admission.into_inner().is_none(),
+                    admission.try_lock()?.is_none(),
                     "tag8 setup must use the original unstarted credentials"
                 );
                 Ok(Prepared::secure_udp_common_server(

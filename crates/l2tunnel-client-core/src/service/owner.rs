@@ -346,9 +346,6 @@ async fn authenticate_selected_secure_udp(
                         Instant::now(),
                     )?
                 };
-                if let Some(obfs) = &plan.hardening.udp_obfs {
-                    server_owner.set_udp_obfs(Some(Arc::clone(obfs)));
-                }
                 if let Some(window_secs) = plan.hardening.udp_replay_window_secs {
                     if window_secs == 0 {
                         server_owner.set_replay_policy(None)?;
@@ -360,15 +357,18 @@ async fn authenticate_selected_secure_udp(
                 }
                 *admission = Some(server_owner);
             }
-            admission
+            let owner = admission
                 .as_mut()
-                .ok_or_else(|| io::Error::other("missing retained admission owner"))?
-                .accept_observed(
+                .ok_or_else(|| io::Error::other("missing retained admission owner"))?;
+            owner.set_udp_obfs(plan.hardening.udp_obfs.clone());
+            owner
+                .accept_with_profile(
                     socket,
                     server.credentials.noise().attempt(),
                     deadline,
                     &mut entropy,
                     &mut observe,
+                    common,
                 )
                 .await?
         }

@@ -277,7 +277,7 @@ fn prepare_common_pair(
                     admission,
                 } = *server;
                 assert!(
-                    admission.into_inner().is_none(),
+                    admission.try_lock()?.is_none(),
                     "authentication must not have begun"
                 );
                 Ok(Prepared::secure_udp_common_server(

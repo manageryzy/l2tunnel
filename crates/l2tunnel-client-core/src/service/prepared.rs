@@ -186,7 +186,7 @@ pub(super) enum Endpoint {
 }
 pub(super) struct SecureServer {
     pub credentials: crate::secure_udp::credentials::Server,
-    pub admission: tokio::sync::Mutex<Option<crate::secure_udp::Server>>,
+    pub admission: Arc<tokio::sync::Mutex<Option<crate::secure_udp::Server>>>,
 }
 #[cfg(any(unix, windows))]
 pub(super) struct CommonCarrierServer {
@@ -451,7 +451,7 @@ impl Prepared {
             profile.connection(),
             Endpoint::SecureServer(Box::new(SecureServer {
                 credentials,
-                admission: tokio::sync::Mutex::new(None),
+                admission: Arc::default(),
             })),
             attachment,
             Transport::ProxyCommon(Arc::new(profile)),
@@ -528,7 +528,7 @@ impl Prepared {
             profile.connection(),
             Endpoint::SecureServer(Box::new(SecureServer {
                 credentials,
-                admission: tokio::sync::Mutex::new(None),
+                admission: Arc::default(),
             })),
             attachment,
             Transport::SecureUdpCommon(Arc::new(profile)),
@@ -692,6 +692,42 @@ impl Prepared {
                 opener,
             },
         )
+    }
+    /// Only a fresh, unshared store plan may adopt the prior UDP admission
+    /// owner. Keep its clock, response quota and replay quarantine together.
+    /// The new operation still owns its own plan, attachment and deadline.
+    pub(super) fn retain_udp_admission(&mut self, previous: &Self) {
+        use l2tunnel_security::Role;
+
+        let Some(data) = Arc::get_mut(&mut self.data) else {
+            return;
+        };
+        let (Endpoint::SecureServer(new), Endpoint::SecureServer(old)) =
+            (&mut data.endpoint, &previous.data.endpoint)
+        else {
+            return;
+        };
+        let (profile, prior) = match (&data.transport, &previous.data.transport) {
+            (Transport::SecureUdpCommon(a), Transport::SecureUdpCommon(b)) => (a, b),
+            #[cfg(unix)]
+            (Transport::ProxyCommon(a), Transport::ProxyCommon(b)) => (a, b),
+            _ => return,
+        };
+        if self.hardening.udp_replay_window_secs != previous.hardening.udp_replay_window_secs
+            || self.hardening.udp_obfs.is_some() != previous.hardening.udp_obfs.is_some()
+            || profile.settings() != prior.settings()
+            || profile.peers() != prior.peers()
+            || !new.credentials.same_provisioning(&old.credentials)
+        {
+            return;
+        }
+        if let (Ok(current), Ok(original)) = (
+            profile.establish_config(Role::Responder),
+            prior.establish_config(Role::Responder),
+        ) && current == original
+        {
+            new.admission = Arc::clone(&old.admission);
+        }
     }
     pub(super) fn secure_udp_common(&self) -> bool {
         match &self.data.transport {

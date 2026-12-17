@@ -8979,3 +8979,122 @@ unclosed-socket warnings. The offline Android Gradle debug build and
 `:app:testDebugUnitTest` passed all 81 tests. All four device instrumentation
 tests passed on the emulator. Physical-device, WAN and full jumbo matrix
 qualification remain separate.
+
+## Common profile reload and Hub listener lifetime (2026-12-17)
+
+FIX-07 and CL-24. A v5 request to start listening by profile name
+[prepares a new plan](../crates/l2tunnel-client-core/src/service/profiles.rs).
+A client could receive a valid Common UDP Retry just before the old
+operation expired and send Echo to a listener with a different monotonic
+origin. The unchanged cookie check discarded that apparently future issue
+time. The original client continued to send Echo and Noise until its
+attempts ran out. Reconnecting with the retained plan already preserved
+the owner.
+
+[Request acceptance](../crates/l2tunnel-client-core/src/service.rs) records
+the plan and its stored name together. A refused request leaves both
+untouched. Retaining the plan keeps its name, while a direct replacement
+clears it. This prevents a subsequent named load from inheriting an
+unrelated direct listener's state.
+
+The [reload check](../crates/l2tunnel-client-core/src/service/prepared.rs)
+shares only the reusable admission owner on compatible consecutive loads
+of the same named direct UDP responder, including the Common proxy backend.
+It compares the effective responder contract and peer settings, replay
+policy, masking mode and actual provisioned secrets. A profile name or key
+path alone cannot establish equivalence. The operation still loads current
+masking and live-tuning policy. The original deadline, cookie lifetime,
+endpoint binding, replay quarantine and retry bounds are unchanged.
+There is no automatic relisten, persistence across process exit, or
+resumption of a Noise exchange after Echo has already been accepted.
+
+The [Common service test](../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction_setup.rs)
+uses a file-backed v5 profile, real loopback UDP and paused Tokio time.
+Before the fix, running `cargo test --locked --offline -p l2tunnel-client-core --lib common_udp_profile_reload_accepts_in_flight_retry_echo_after_listener_expiry`
+failed with client `TimedOut`. The same schedule now exchanges a packet.
+Separate tests cover independent plans, named and direct requests, and
+changes to the admission key, cookie key, path and replay policy. The
+three profile reload tests also passed 20 consecutive runs of the final
+workspace test binary. The Hub listener test passed four repeats
+(`work/live-handshake-20261217/stress.log`).
+
+The [Hub UDP regression](../crates/l2tunnel-runtime/src/hub/tests/registration.rs)
+waits through three idle setup windows and a cache sweep, then connects
+a client on the original listener. Hub starts each deadline at the first
+handshake message. Its long-lived listener has no Common Retry cookie
+or corresponding reload to repair. Existing dropped-flight, per-entry
+expiry, generation and paired reconnect tests also passed. Explicitly
+restarting a Hub still discards pending exchanges.
+
+### Linux release binary checks
+
+Final receipts are under `work/live-handshake-20261217/final/`. Rebuilt with
+`cargo build --offline --locked --release --bin l2tunneld --bin l2tunnelctl`
+with LTO disabled and 16 codegen units. The same pre-change client and
+control tool ran against both daemon versions in private Linux network
+and mount namespaces with dynamic UDP, Common QuicLike and TUN. Each
+daemon received an explicit same-profile connect request after the
+original 30-second operation expired. Server-side packet times in
+`asym-*.log` and `symmetric-*.log` place the first reply before expiry
+and the client's Echo and Noise after it.
+
+| Injected delay | Original server | Patched server | Inner pings after both endpoints connected |
+| --- | --- | --- | --- |
+| 350 ms toward server | Client failed, permission denied | 2/2 ready, 490–858 ms after reload | 10/10 |
+| 125 ms each way | Client failed, permission denied | 2/2 ready, 341–346 ms after reload | 10/10 |
+
+An earlier pilot started pings when only the server reported ready.
+Each patched run received four of five replies. A separate timing
+pilot missed the boundary and was excluded. These tests isolate a
+specific ordering with Linux binaries. They do not measure public
+network incidence or qualify a physical Android device.
+
+A second control replaced only the temporary server cookie key at the
+same file path before reloading. The outstanding client failed admission,
+as expected. A fresh client connected to that listener and passed five of
+five pings (`../rotation.log` relative to the final receipts).
+
+The release Hub server used its default 15-second handshake timeout and
+125 ms each way. The first UDP message reached the server at 29.999 s in
+one private pair and 31.296 s in another, measured from observing the bound
+socket. Both original listeners accepted the client and passed five of five
+measured TUN pings each (`hub-across.log`, `hub-idle.log`).
+
+### Regression checks
+
+- `sudo python3 tools/opengfw_lab.py --run-matrix ...` ran in six
+  private groups. Of 288 cells, 280 matched the reference immediately.
+  The lab timed out waiting for eight ping subprocesses during concurrent
+  tests. All eight matched on individual reruns with unchanged limits.
+  Combined results were 229 SURVIVED, 59 expected BLOCKED, zero changed
+  verdicts and 120 complete Hub snapshots (`gfw/`, `serial/`, `audit.log`).
+- `python3 tools/benchmark_protocol_matrix.py --output ...` passed all 13
+  Common cases and `sudo python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output ...`
+  passed all 16 Hub cases on both builds. No Common measurement dropped
+  by more than 10% on the final comparison. Six measurements across five
+  lossy Hub cases crossed that threshold. Each received six matched pairs
+  alternating build order on the same CPUs. Two ping subprocess timeouts
+  interrupted one pair per L2 case, one on each build. The affected
+  comparisons resumed after the filter matrix finished (`two/compare.txt`,
+  `pairs/`, `supplement/`, `recheck.txt`).
+- `python3 tools/check.py` passed with 3,377 Rust tests and six ignored,
+  807 Python tooling tests including five skips, and 1,895 simulator
+  tests plus two subtests. The existing Python UDP self-test emitted
+  unclosed-socket warnings. See `work/live-handshake-20261217/verfinal.log`.
+
+Two Hub download cases were still more than 10% slower at the median of
+the first six pairs. Eight more pairs per case used fresh matched seeds
+alongside eight original-versus-original controls per case. Median paired
+percentage changes are shown below. The last column gives the median
+absolute percentage change between two runs of the original binary.
+
+| Hub case | First six | Next eight | All 14 | Original control variation |
+| --- | ---: | ---: | ---: | ---: |
+| `l3-quic-legacy-70ms-10pct` | −13.08% | −0.74% | −4.34% | 28.50% |
+| `l2-quic-v2-10pct-loss` | −12.75% | +1.15% | −0.79% | 6.20% |
+
+The large drops did not persist. The noisy measurements cannot rule out
+a smaller change or predict WAN throughput. All private namespace cleanup
+checks passed and the host namespace list was empty before and after
+(`variance.txt`, `audit.log`). No external peers or production services
+were used.
