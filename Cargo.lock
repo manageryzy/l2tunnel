@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "arrayvec",
  "l2tunnel-active",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-active"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-flow-control",
  "l2tunnel-pipeline",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-aligned"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-codec",
  "l2tunnel-core",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-android"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel",
  "l2tunnel-client-core",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-auth"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
  "l2tunnel-device",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-client-core"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel",
  "l2tunnel-auth",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-codec"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
  "lz4_flex",
@@ -2351,15 +2351,15 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-core"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-cover"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-datagram"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "ring",
  "zeroize",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-desktop-ui"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "l2tunnel",
@@ -2381,11 +2381,11 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-device"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-fec"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
  "sha2",
@@ -2394,11 +2394,11 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-flow-control"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-handshake"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "clatter",
  "l2tunnel-security",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-https"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "h2",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-hub"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-identity",
  "l2tunnel-vxlan",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-identity"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-security",
  "ring",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-linux"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-client-core",
  "l2tunnel-desktop-ui",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-management"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-codec",
  "l2tunnel-core",
@@ -2462,15 +2462,15 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-meters"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-mux"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-openvpn"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-auth",
  "l2tunnel-core",
@@ -2489,14 +2489,14 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-openvpn-wire"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-recovery",
 ]
 
 [[package]]
 name = "l2tunnel-packet"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
  "l2tunnel-device",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-pipeline"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-flow-control",
  "l2tunnel-mux",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-platform-linux"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "l2tunnel-device",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-platform-vxlan"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-device",
  "l2tunnel-vxlan",
@@ -2534,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-platform-windows"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-device",
  "ring",
@@ -2546,11 +2546,11 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-qos"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-quic"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "l2tunnel-auth",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-raw-io"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-auth",
  "l2tunnel-core",
@@ -2590,18 +2590,18 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-raw-tcp"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "l2tunnel-recovery"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-reliable"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-datagram",
  "l2tunnel-fec",
@@ -2610,14 +2610,14 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-router"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-hub",
 ]
 
 [[package]]
 name = "l2tunnel-runtime"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel",
  "l2tunnel-aligned",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-security"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "aes",
  "ccm",
@@ -2679,28 +2679,28 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-session"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
 ]
 
 [[package]]
 name = "l2tunnel-swift"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "tape-reed-solomon",
 ]
 
 [[package]]
 name = "l2tunnel-switch"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-vxlan",
 ]
 
 [[package]]
 name = "l2tunnel-tcp-proxy"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-flow-control",
  "l2tunnel-raw-tcp",
@@ -2709,21 +2709,21 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-transport"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
 ]
 
 [[package]]
 name = "l2tunnel-tunnel-test"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "l2tunnel-udp"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-auth",
  "l2tunnel-core",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-udp-control"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-recovery",
  "ring",
@@ -2745,11 +2745,11 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-vxlan"
-version = "0.3.4"
+version = "0.4.0"
 
 [[package]]
 name = "l2tunnel-windows"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel",
  "l2tunnel-client-core",
@@ -2765,21 +2765,21 @@ dependencies = [
 
 [[package]]
 name = "l2tunnel-wire"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-core",
 ]
 
 [[package]]
 name = "l2tunnelctl"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-client-core",
 ]
 
 [[package]]
 name = "l2tunneld"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "l2tunnel-client-core",
 ]
