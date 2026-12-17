@@ -12,7 +12,7 @@ pub(super) async fn connect_hub_udp(
         setup,
         remote,
         appearance,
-        |sock, buf, dst| sock.try_send_to(buf, dst),
+        || Ok(UdpSocket::try_send_to),
         HubUdpFlowRecoveryConfig::default(),
     )
     .await
@@ -22,14 +22,15 @@ pub(super) async fn connect_hub_udp_inner<S>(
     setup: ClientSetup,
     remote: SocketAddr,
     appearance: Appearance,
-    send_wire: S,
+    send_wire: impl FnOnce() -> io::Result<S>,
     recovery_cfg: HubUdpFlowRecoveryConfig,
 ) -> io::Result<HubClient>
 where
     S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
 {
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let overall_deadline = setup.budget.end;
+    let budget = setup.budget;
+    let overall_deadline = budget.end;
     let client_cid = u64::from_be_bytes(random_bytes::<8>()?).max(1);
     let client_ssrc = u32::from_be_bytes(random_bytes::<4>()?).max(1);
 
@@ -174,7 +175,6 @@ where
 
     // Stage 2: C_CONF -> S_CONF with bounded deadline-driven retries (recovers dropped C_CONF or S_CONF).
     let mut cconf_attempts: u32 = 0;
-    let mut retry_delay = HUB_UDP_RETRY_INITIAL;
     let established = 'sconf_exchange: loop {
         let now = Instant::now();
         if now >= overall_deadline {
@@ -186,12 +186,13 @@ where
                 ),
             ));
         }
+        let retry_delay = budget.confirmation_delay(cconf_attempts)?;
         cconf_attempts = cconf_attempts.saturating_add(1);
         socket.send_to(&cconf_wire, remote).await.map_err(|e| {
-            io::Error::new(
+            deadline::handshake_error(io::Error::new(
                 e.kind(),
                 format!("hub UDP handshake failed at stage=c_conf_send (remote={remote}, attempt={cconf_attempts}): {e}"),
-            )
+            ))
         })?;
         let step_deadline = (Instant::now() + retry_delay).min(overall_deadline);
         loop {
@@ -210,19 +211,19 @@ where
                     break 'sconf_exchange exchange.finish(assigned, payload)?;
                 }
                 Ok(Err(e)) => {
-                    return Err(io::Error::new(
+                    return Err(deadline::handshake_error(io::Error::new(
                         e.kind(),
                         format!(
                             "hub UDP handshake failed at stage=s_conf_wait (remote={remote}): {e}"
                         ),
-                    ));
+                    )));
                 }
                 Err(_) => break,
             }
         }
-        retry_delay = retry_delay.saturating_mul(2).min(HUB_UDP_RETRY_MAX);
     };
 
+    let send_wire = send_wire()?;
     let server_cid = established.assigned.assigned_cid.0;
     let server_ssrc = established.assigned.assigned_ssrc.0;
 

@@ -8,7 +8,8 @@ pub(super) async fn connect_hub_openvpn(
     remote: SocketAddr,
 ) -> io::Result<HubClient> {
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let overall_deadline = setup.budget.end;
+    let budget = setup.budget;
+    let overall_deadline = budget.end;
     let client_sid = random_bytes::<8>()?;
 
     let (mut exchange, m1_body) = setup.datagram(None)?;
@@ -145,7 +146,6 @@ pub(super) async fn connect_hub_openvpn(
     )?;
 
     let mut cconf_attempts = 0u32;
-    let mut retry_delay = HUB_OVPN_RETRY_INITIAL;
     let established = 'sconf_exchange: loop {
         if Instant::now() >= overall_deadline {
             return Err(io::Error::new(
@@ -155,8 +155,12 @@ pub(super) async fn connect_hub_openvpn(
                 ),
             ));
         }
+        let retry_delay = budget.confirmation_delay(cconf_attempts)?;
         cconf_attempts = cconf_attempts.saturating_add(1);
-        socket.send_to(&cconf_wire, remote).await?;
+        socket
+            .send_to(&cconf_wire, remote)
+            .await
+            .map_err(deadline::handshake_error)?;
         let step_deadline = (Instant::now() + retry_delay).min(overall_deadline);
         loop {
             let remaining = step_deadline.saturating_duration_since(Instant::now());
@@ -178,11 +182,10 @@ pub(super) async fn connect_hub_openvpn(
                     };
                     break 'sconf_exchange exchange.finish(assigned, payload)?;
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => return Err(deadline::handshake_error(e)),
                 Err(_) => break,
             }
         }
-        retry_delay = retry_delay.saturating_mul(2).min(HUB_OVPN_RETRY_MAX);
     };
 
     let peer_id24 = openvpn_carrier::ovpn_peer_id24(established.assigned.assigned_ssrc.0);

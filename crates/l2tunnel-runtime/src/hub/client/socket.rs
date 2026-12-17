@@ -26,7 +26,10 @@ impl ClientSetup {
             ));
         }
         self.budget.remaining()?;
-        let tcp = socket.connect(remote).await?;
+        let tcp = socket
+            .connect(remote)
+            .await
+            .map_err(deadline::connect_error)?;
         tune_tcp_stream(&tcp);
         Ok(tcp)
     }

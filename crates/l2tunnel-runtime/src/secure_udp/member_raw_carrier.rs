@@ -97,26 +97,28 @@ impl<I: PacketIo + Send + 'static> MemberState<RawAdapter<I>> {
     }
 }
 /// Real local member proof and actual protected server acceptance on original raw I/O.
-pub async fn connect_initial<I: PacketIo + Send + 'static>(
+pub async fn connect_initial<'a, 'b: 'a, I: PacketIo + Send + 'static>(
     established: RawInitialEstablished<I>,
     member: &identity::IdentityKey,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<RawInitialAuthenticated<I>> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Client(member), settings, observe)
+    drive_attempt(state, Local::Client(member), settings, observe, budget)
         .await?
         .into_initial_raw(outer)
 }
 /// Real allowlisted member verification through the same existing Joining state machine.
-pub async fn accept_initial<I: PacketIo + Send + 'static>(
+pub async fn accept_initial<'a, 'b: 'a, I: PacketIo + Send + 'static>(
     established: RawInitialEstablished<I>,
     members: identity::Allowlist,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<RawInitialAuthenticated<I>> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Server(members), settings, observe)
+    drive_attempt(state, Local::Server(members), settings, observe, budget)
         .await?
         .into_initial_raw(outer)
 }

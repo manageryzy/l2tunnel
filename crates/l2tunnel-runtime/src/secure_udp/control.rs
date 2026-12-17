@@ -245,9 +245,19 @@ impl Streamed {
     // Profile operations also use this stream. Only a failed Ping/Pong
     // ticket is evidence of peer timeout, including in read-only previews.
     fn time_error(&self, i: usize, now: Duration, error: messages::Error) -> io::Error {
-        if error == messages::Error::Expired
-            && i == index(streams::Stream::Liveness)
-            && let Some(id) = self.owners[i].expired_submission_at(now)
+        if i != index(streams::Stream::Liveness) {
+            return protocol(error);
+        }
+        // A lost peer may exhaust ARQ before the wall-clock ticket deadline.
+        // A concurrent Ping must never turn a failed profile change into a timeout.
+        let submission = match error {
+            messages::Error::Expired => self.owners[i].expired_submission_at(now),
+            messages::Error::Delivery(delivery::Error::Recovery(
+                recovery::RecoveryError::RetryExhausted { source },
+            )) => self.owners[i].submission_for_source(source),
+            _ => None,
+        };
+        if let Some(id) = submission
             && self.outgoing[i].iter().any(|entry| {
                 entry.ping_or_pong
                     && matches!(entry.token.kind,
@@ -1423,7 +1433,7 @@ impl Owner {
                     let i = (streamed.poll_cursor + offset) % streamed.owners.len();
                     if let Some(emission) = streamed.owners[i]
                         .poll(now, available, &mut streamed.raw)
-                        .map_err(protocol)?
+                        .map_err(|error| streamed.time_error(i, now, error))?
                     {
                         let stream = streamed.stream(i)?;
                         let limits = streams::Limits {

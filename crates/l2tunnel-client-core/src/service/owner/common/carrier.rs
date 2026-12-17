@@ -48,63 +48,70 @@ fn authenticate<'a>(
             Endpoint::CommonCarrierServer(_) => Role::Responder,
             _ => return Err(invalid("missing independent outer/common credentials")),
         };
-        let path = requested.settings().gate.path;
-        let (local, peer) = match role {
-            Role::Initiator => (path.client, path.server),
-            Role::Responder => (path.server, path.client),
-        };
-        check(deadline)?;
-        setup::stage(shared, accepted.operation, SetupStage::SocketBind);
-        let socket = tokio::net::UdpSocket::bind(local).await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?;
-        setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-        socket.connect(peer).await.inspect_err(|_| {
-            setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
-        })?;
-        check(deadline)?;
-        if role == Role::Responder {
-            shared.lock().snapshot.listening = Some(Listening {
-                operation: accepted.operation,
-                address: socket.local_addr()?,
-            });
-            shared.changed();
-        }
-        setup::stage(shared, accepted.operation, SetupStage::Configuration);
-        let outer = match &plan.data.endpoint {
-            Endpoint::CommonCarrierClient { outer, .. } => {
-                authentication::carrier::Outer::client(
-                    socket,
-                    outer_config,
-                    wire_carrier::ClientCredentials {
-                        tls: &outer.tls,
-                        server_name: &outer.server_name,
-                        member: &outer.member,
-                    },
-                    deadline,
-                )
-                .await
+        let mut budget = initial::budget(&requested, deadline, role);
+        loop {
+            let path = requested.settings().gate.path;
+            let (local, peer) = match role {
+                Role::Initiator => (path.client, path.server),
+                Role::Responder => (path.server, path.client),
+            };
+            check(deadline)?;
+            setup::stage(shared, accepted.operation, SetupStage::SocketBind);
+            let socket = tokio::net::UdpSocket::bind(local).await.inspect_err(|_| {
+                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+            })?;
+            setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
+            socket.connect(peer).await.inspect_err(|_| {
+                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+            })?;
+            check(deadline)?;
+            if role == Role::Responder {
+                shared.lock().snapshot.listening = Some(Listening {
+                    operation: accepted.operation,
+                    address: socket.local_addr()?,
+                });
+                shared.changed();
             }
-            Endpoint::CommonCarrierServer(server) => {
-                authentication::carrier::Outer::server(
-                    socket,
-                    outer_config,
-                    wire_carrier::ServerCredentials {
-                        tls: &server.outer.tls,
-                        members: &server.outer.members,
-                    },
-                    deadline,
-                )
-                .await
+            setup::stage(shared, accepted.operation, SetupStage::Configuration);
+            let outer = match &plan.data.endpoint {
+                Endpoint::CommonCarrierClient { outer, .. } => {
+                    authentication::carrier::Outer::client(
+                        socket,
+                        outer_config,
+                        wire_carrier::ClientCredentials {
+                            tls: &outer.tls,
+                            server_name: &outer.server_name,
+                            member: &outer.member,
+                        },
+                        deadline,
+                    )
+                    .await
+                }
+                Endpoint::CommonCarrierServer(server) => {
+                    authentication::carrier::Outer::server(
+                        socket,
+                        outer_config,
+                        wire_carrier::ServerCredentials {
+                            tls: &server.outer.tls,
+                            members: &server.outer.members,
+                        },
+                        deadline,
+                    )
+                    .await
+                }
+                _ => return Err(invalid("prepared outer endpoint/backend mismatch")),
             }
-            _ => return Err(invalid("prepared outer endpoint/backend mismatch")),
+            .map_err(authentication_error)?;
+            check(deadline)?;
+            // Only the real completed TLS owner supplies this proof. The original plan
+            // remains immutable; all subsequent validation uses the effective profile.
+            let effective = Arc::new(requested.bind_outer(outer.authenticated())?);
+            let result =
+                initial::carrier(shared, plan, accepted, &mut budget, role, effective, outer).await;
+            if !initial::retry(shared, &mut budget, result.as_ref().err()).await {
+                return result;
+            }
         }
-        .map_err(authentication_error)?;
-        check(deadline)?;
-        // Only the real completed TLS owner supplies this proof. The original plan
-        // remains immutable; all subsequent validation uses the effective profile.
-        let effective = Arc::new(requested.bind_outer(outer.authenticated())?);
-        initial::carrier(shared, plan, accepted, deadline, role, effective, outer).await
     })
 }
 

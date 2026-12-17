@@ -126,13 +126,13 @@ impl Outer {
         validate_shape(self.proof, config, role)
     }
     /// Run the existing initial-only cookie/Noise loop on this same retained owner.
-    pub async fn connect_initial(
+    pub async fn connect_initial<'a, 'b: 'a>(
         self,
         config: Config,
         identity: Identity,
         admission: gate::Secret,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<InitialEstablished, Error> {
         self.validate(config, hs::Role::Initiator)?;
@@ -144,13 +144,18 @@ impl Outer {
             },
             self.proof.requested(),
         )?;
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline();
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         let result = Box::pin(connect_inner(
             SocketBacking::<NoRaw>::Maintained(self.carrier),
             config,
             identity,
             admission,
-            self.proof.deadline(),
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,
@@ -166,12 +171,12 @@ impl Outer {
         })
     }
     /// Server counterpart retaining the same original admission/quarantine owner.
-    pub async fn accept_initial(
+    pub async fn accept_initial<'a, 'b: 'a>(
         self,
         identity: Identity,
         admission: &mut InitialServerAdmission,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<InitialEstablished, Error> {
         self.validate(admission.inner.config(), hs::Role::Responder)?;
@@ -180,13 +185,18 @@ impl Outer {
                 "maintained admission belongs to another original owner",
             ));
         }
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline();
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         report.server(admission.inner.statistics());
         let result = Box::pin(accept_inner(
             SocketBacking::<NoRaw>::Maintained(self.carrier),
             identity,
             &mut admission.inner,
-            self.proof.deadline(),
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,

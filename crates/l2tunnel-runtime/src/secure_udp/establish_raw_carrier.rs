@@ -232,24 +232,29 @@ impl<I: PacketIo + Send + 'static> RawOuter<I> {
     }
 
     /// Actual initial-only maintained Noise, on the same original raw packet owner.
-    pub async fn connect_initial(
+    pub async fn connect_initial<'a, 'b: 'a>(
         self,
         config: Config,
         identity: Identity,
         admission: gate::Secret,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<RawInitialEstablished<I>, Error> {
         validate_config(self.proof, config, hs::Role::Initiator)?;
         let adapter = RawAdapter::new(self.carrier)?;
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline;
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         let result = Box::pin(connect_inner(
             SocketBacking::Raw(adapter),
             config,
             identity,
             admission,
-            self.proof.deadline,
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,
@@ -265,12 +270,12 @@ impl<I: PacketIo + Send + 'static> RawOuter<I> {
         })
     }
     /// Same cookie/quarantine/Noise state machine with an original retained cap.
-    pub async fn accept_initial(
+    pub async fn accept_initial<'a, 'b: 'a>(
         self,
         identity: Identity,
         admission: &mut RawInitialServerAdmission,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<RawInitialEstablished<I>, Error> {
         validate_config(self.proof, admission.inner.config(), hs::Role::Responder)?;
@@ -280,13 +285,18 @@ impl<I: PacketIo + Send + 'static> RawOuter<I> {
             ));
         }
         let adapter = RawAdapter::new(self.carrier)?;
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline;
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         report.server(admission.inner.statistics());
         let result = Box::pin(accept_inner(
             SocketBacking::Raw(adapter),
             identity,
             &mut admission.inner,
-            self.proof.deadline,
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,

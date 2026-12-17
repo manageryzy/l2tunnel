@@ -47,67 +47,75 @@ pub(in crate::service::owner) fn authenticate<'a>(
             Endpoint::CommonRawServer(_) => Role::Responder,
             _ => return Err(invalid("missing independent outer/common credentials")),
         };
-        check(deadline)?;
-        setup::stage(shared, accepted.operation, SetupStage::SocketBind);
-        let original = raw
-            .open(
-                if role == Role::Initiator {
-                    RawRole::Client
-                } else {
-                    RawRole::Server
-                },
-                deadline,
-                &opener,
-            )
-            .inspect_err(|_| {
-                setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo)
-            })?;
-        if role == Role::Responder {
-            shared.lock().snapshot.listening = Some(Listening {
+        let mut budget = initial::budget(&requested, deadline, role);
+        loop {
+            check(deadline)?;
+            setup::stage(shared, accepted.operation, SetupStage::SocketBind);
+            let original = raw
+                .open(
+                    if role == Role::Initiator {
+                        RawRole::Client
+                    } else {
+                        RawRole::Server
+                    },
+                    deadline,
+                    &opener,
+                )
+                .inspect_err(|_| {
+                    setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo)
+                })?;
+            if role == Role::Responder {
+                shared.lock().snapshot.listening = Some(Listening {
+                    operation: accepted.operation,
+                    address: raw.forward().0.into(),
+                });
+                shared.changed();
+            }
+            check(deadline)?;
+            setup::stage(shared, accepted.operation, SetupStage::Configuration);
+            let phase = raw.phase(&requested)?;
+            let factory = match &plan.data.endpoint {
+                Endpoint::CommonRawClient { outer, .. } => packet::begin_packet_client(
+                    original,
+                    &outer.tls,
+                    &outer.server_name,
+                    &outer.member,
+                    phase,
+                ),
+                Endpoint::CommonRawServer(server) => packet::begin_packet_server(
+                    original,
+                    &server.outer.tls,
+                    &server.outer.members,
+                    phase,
+                ),
+                _ => return Err(invalid("prepared raw outer endpoint mismatch")),
+            }
+            .map_err(|failure| raw_setup_error("factory", failure.error))?;
+            let mut factory = ObservedRawSetup {
+                factory,
                 operation: accepted.operation,
-                address: raw.forward().0.into(),
-            });
-            shared.changed();
+                trace: std::env::var_os("L2TUNNEL_TRACE_FAILURE").is_some(),
+                finished: false,
+            };
+            // timeout_at polls its inner future before its timer. The original service
+            // cap must forbid another actual PacketIo poll even when the factory began
+            // later and therefore retains a later internal setup deadline.
+            let carrier = std::future::poll_fn(|cx| factory.poll(cx, deadline)).await?;
+            drop(factory);
+            check(deadline)?;
+            let outer = authentication::raw_carrier::RawOuter::from_packet(carrier)
+                .and_then(|owner| owner.restrict_setup_deadline(deadline))
+                .map_err(authentication_error)?;
+            // Only the real completed TLS owner supplies this proof. The original plan
+            // remains immutable; all subsequent validation uses the effective profile.
+            let effective = Arc::new(requested.bind_raw(outer.authenticated())?);
+            let result =
+                initial::raw_carrier(shared, plan, accepted, &mut budget, role, effective, outer)
+                    .await;
+            if !initial::retry(shared, &mut budget, result.as_ref().err()).await {
+                return result;
+            }
         }
-        check(deadline)?;
-        setup::stage(shared, accepted.operation, SetupStage::Configuration);
-        let phase = raw.phase(&requested)?;
-        let factory = match &plan.data.endpoint {
-            Endpoint::CommonRawClient { outer, .. } => packet::begin_packet_client(
-                original,
-                &outer.tls,
-                &outer.server_name,
-                &outer.member,
-                phase,
-            ),
-            Endpoint::CommonRawServer(server) => packet::begin_packet_server(
-                original,
-                &server.outer.tls,
-                &server.outer.members,
-                phase,
-            ),
-            _ => return Err(invalid("prepared raw outer endpoint mismatch")),
-        }
-        .map_err(|failure| raw_setup_error("factory", failure.error))?;
-        let mut factory = ObservedRawSetup {
-            factory,
-            operation: accepted.operation,
-            trace: std::env::var_os("L2TUNNEL_TRACE_FAILURE").is_some(),
-            finished: false,
-        };
-        // timeout_at polls its inner future before its timer. The original service
-        // cap must forbid another actual PacketIo poll even when the factory began
-        // later and therefore retains a later internal setup deadline.
-        let carrier = std::future::poll_fn(|cx| factory.poll(cx, deadline)).await?;
-        drop(factory);
-        check(deadline)?;
-        let outer = authentication::raw_carrier::RawOuter::from_packet(carrier)
-            .and_then(|owner| owner.restrict_setup_deadline(deadline))
-            .map_err(authentication_error)?;
-        // Only the real completed TLS owner supplies this proof. The original plan
-        // remains immutable; all subsequent validation uses the effective profile.
-        let effective = Arc::new(requested.bind_raw(outer.authenticated())?);
-        initial::raw_carrier(shared, plan, accepted, deadline, role, effective, outer).await
     })
 }
 

@@ -142,12 +142,20 @@ impl ClientSetup {
             offer.as_ref().map_or(&[][..], |o| o.as_slice()),
             &mut m1,
         )?;
-        write_framed(io, &m1[..len]).await?;
-        let m2 = read_framed(io, 512).await?;
+        write_framed(io, &m1[..len])
+            .await
+            .map_err(deadline::handshake_error)?;
+        let m2 = read_framed(io, 512)
+            .await
+            .map_err(deadline::handshake_error)?;
         let mut confirm = [0u8; 256];
         let (assigned, len) = exchange.response(&m2, &mut confirm)?;
-        write_framed(io, &confirm[..len]).await?;
-        let sconf = read_framed(io, 256).await?;
+        write_framed(io, &confirm[..len])
+            .await
+            .map_err(deadline::handshake_error)?;
+        let sconf = read_framed(io, 256)
+            .await
+            .map_err(deadline::handshake_error)?;
         exchange.finish(assigned, &sconf)
     }
 

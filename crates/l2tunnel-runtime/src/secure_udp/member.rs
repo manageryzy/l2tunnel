@@ -434,9 +434,27 @@ pub async fn connect_observed(
     settings: Settings,
     observe: &mut diagnostics::Observer<'_>,
 ) -> io::Result<Authenticated> {
-    drive_observed(established.into(), Local::Client(member), settings, observe)
-        .await?
-        .into_legacy()
+    let fixed = established.deadline;
+    connect_attempt(established, member, settings, observe, fixed.into()).await
+}
+
+/// Prove membership with the operation's remaining direct UDP setup budget.
+pub async fn connect_attempt(
+    established: establish::Established,
+    member: &identity::IdentityKey,
+    settings: Settings,
+    observe: &mut diagnostics::Observer<'_>,
+    attempt: establish::SetupDeadline<'_>,
+) -> io::Result<Authenticated> {
+    drive_attempt(
+        established.into(),
+        Local::Client(member),
+        settings,
+        observe,
+        attempt.budget,
+    )
+    .await?
+    .into_legacy()
 }
 
 /// Verify membership with observations; no secret or provider error text is published.
@@ -446,11 +464,24 @@ pub async fn accept_observed(
     settings: Settings,
     observe: &mut diagnostics::Observer<'_>,
 ) -> io::Result<Authenticated> {
-    drive_observed(
+    let fixed = established.deadline;
+    accept_attempt(established, members, settings, observe, fixed.into()).await
+}
+
+/// Verify membership with the operation's remaining direct UDP setup budget.
+pub async fn accept_attempt(
+    established: establish::Established,
+    members: identity::Allowlist,
+    settings: Settings,
+    observe: &mut diagnostics::Observer<'_>,
+    attempt: establish::SetupDeadline<'_>,
+) -> io::Result<Authenticated> {
+    drive_attempt(
         established.into(),
         Local::Server(members),
         settings,
         observe,
+        attempt.budget,
     )
     .await?
     .into_legacy()
@@ -462,13 +493,23 @@ async fn drive_observed<R: RawBacking>(
     settings: Settings,
     observe: &mut diagnostics::Observer<'_>,
 ) -> io::Result<MemberState<R>> {
+    drive_attempt(established, local, settings, observe, None).await
+}
+
+async fn drive_attempt<R: RawBacking>(
+    established: establish::EstablishedState<R>,
+    local: Local<'_>,
+    settings: Settings,
+    observe: &mut diagnostics::Observer<'_>,
+    budget: Option<&mut establish::UdpSetupBudget>,
+) -> io::Result<MemberState<R>> {
     let mut report = Reporter::at(observe, Stage::Membership);
     report.bootstrap(
         established.tail.statistics(),
         established.tail.control_statistics(),
     );
     // Setup-only storage is bounded independently of the embedding task's stack.
-    let result = Box::pin(drive(established, local, settings, &mut report)).await;
+    let result = Box::pin(drive(established, local, settings, &mut report, budget)).await;
     if result.is_err() {
         report.fail(Reason::Unknown);
     }
@@ -513,6 +554,7 @@ async fn drive<R: RawBacking>(
     local: Local<'_>,
     settings: Settings,
     report: &mut Reporter<'_, '_>,
+    mut budget: Option<&mut establish::UdpSetupBudget>,
 ) -> io::Result<MemberState<R>> {
     let role = if matches!(&local, Local::Client(_)) {
         security::Role::Initiator
@@ -639,11 +681,20 @@ async fn drive<R: RawBacking>(
     let mut attempts = 0u32;
     report.member(attempts);
     let mut retry = now;
+    let restart_at = budget
+        .as_deref()
+        .and_then(|limits| limits.restart_at(now, joining_deadline));
     loop {
         report.bootstrap(tail.statistics(), tail.control_statistics());
         let now = Instant::now();
         observed_before(report, now, deadline)?;
         observed_before(report, now, joining_deadline)?;
+        if restart_at.is_some_and(|at| now >= at)
+            && let Some(limits) = budget.as_deref_mut()
+            && limits.can_restart()
+        {
+            return Err(limits.stall());
+        }
         if let Some(length) = tail
             .poll(
                 now,
@@ -668,7 +719,11 @@ async fn drive<R: RawBacking>(
         let now = Instant::now();
         observed_before(report, now, deadline)?;
         if client_member.is_some() && now >= retry {
-            if attempts >= settings.max_attempts {
+            if attempts >= settings.max_attempts
+                || budget
+                    .as_deref()
+                    .is_some_and(|limits| limits.member_left == 0)
+            {
                 report.reason(Reason::JoiningAttempts);
                 return Err(timed_out("Joining attempt allowance exhausted"));
             }
@@ -684,6 +739,9 @@ async fn drive<R: RawBacking>(
                 })?;
             advance(&mut next_outer)?;
             attempts += 1;
+            if let Some(limits) = budget.as_deref_mut() {
+                limits.member_left -= 1;
+            }
             report.member(attempts);
             report.bootstrap(tail.statistics(), tail.control_statistics());
             handoff_observed(
@@ -704,6 +762,11 @@ async fn drive<R: RawBacking>(
             .unwrap_or(deadline)
             .min(deadline)
             .min(joining_deadline);
+        if let Some(at) = restart_at
+            && at > now
+        {
+            wake = wake.min(at);
+        }
         if client_member.is_some() {
             wake = wake.min(retry);
         }

@@ -53,6 +53,27 @@ class LocalChangesTest {
     private fun reconnect() = Trace(JSONObject(examples.getJSONObject("reconnect").toString()))
 
     @Test
+    fun wakeReconnectRequiresTheSameIdleServiceGenerationAndRequestKey() {
+        fun attempt(mutate: (JSONObject) -> Unit): List<String> {
+            val trace = reconnect()
+            trace.status.getJSONObject("status").put("phase", "connected")
+            val expected = LocalApiV5Codec.parseStatus(trace.status)
+            mutate(trace.status)
+            trace.client.reconnectIfCurrent(expected, { true }, trace.messages::add)
+            return trace.commands
+        }
+        assertEquals(listOf("status", "reconnect", "operation_wait"), attempt {})
+        assertEquals(listOf("status"), attempt { it.put("service", "eeeeeeeeeeeeeeee") })
+        assertEquals(listOf("status"), attempt { it.getJSONObject("status").put("generation", 9) })
+        assertEquals(listOf("status"), attempt { it.getJSONObject("status").put("next_request_key", 999) })
+        assertEquals(listOf("status"), attempt { it.getJSONObject("status").put("operation", 7) })
+        assertEquals(listOf("status"), attempt { it.getJSONObject("status").put("phase", "failed") })
+        assertEquals(listOf("status"), attempt {
+            it.getJSONObject("status").put("recovery", JSONObject().put("active", true))
+        })
+    }
+
+    @Test
     fun reconnectFollowsSameKeyAcrossTimeoutAndIdleConnect() {
         for (kind in listOf("connect", "reconnect")) {
             val trace = reconnect()

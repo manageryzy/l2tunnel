@@ -270,7 +270,7 @@ impl Driver {
                         &self.buffers.plain[..opened.bytes],
                         duration(now),
                     )
-                    .map_err(protocol)?;
+                    .map_err(control_error)?;
                 self.delivered_selected_control(now)?;
             }
             Class::User => {

@@ -62,6 +62,17 @@ pub(super) struct Challenge {
     negotiated: Option<HubNegotiatedProfile>,
 }
 
+impl Challenge {
+    pub(super) fn targets(&self, key: LaneKey) -> bool {
+        self.lease.id == key.peer_id
+            && self
+                .negotiated
+                .map_or(HubLaneRole::FullDuplex, |n| n.lane_role)
+                .lane_id()
+                == key.lane_id
+    }
+}
+
 pub(super) struct Confirmed {
     pub pipeline: HubSessionPipeline,
     pub crypto: HubDataCrypto,

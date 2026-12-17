@@ -18,6 +18,8 @@ mod command_failures;
 pub(super) mod common_service;
 #[path = "secure_udp_transaction_lifecycle.rs"]
 mod lifecycle_failures;
+#[path = "secure_udp_transaction_restart.rs"]
+mod restart;
 #[path = "secure_udp_transaction_setup.rs"]
 mod setup_failures;
 #[path = "secure_udp_transaction_support.rs"]
@@ -139,6 +141,8 @@ fn transaction_plans_with(
     let mut settings = legacy.settings();
     settings.application = l2tunnel_core::ConfigDigest([31; 32]);
     settings.profile = options.noise_profile;
+    // The fixture's three-second gate must not shorten production-length setup.
+    settings.gate.handshake_timeout = settings.gate.handshake_timeout.max(options.setup_timeout);
     let mut connection = legacy.connection();
     connection.handshake_timeout = options.setup_timeout;
     let mut initiator = streamed(legacy.runtime(Role::Initiator));

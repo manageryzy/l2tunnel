@@ -4,23 +4,28 @@ use super::*;
 impl Outer {
     /// Consume the real outer owner into the existing initial-only Noise loop.
     /// No later refresh capability or fresh-key age timer is selected.
-    pub async fn connect_initial(
+    pub async fn connect_initial<'a, 'b: 'a>(
         self,
         config: Config,
         identity: Identity,
         admission: gate::Secret,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<InitialEstablished, Error> {
         self.validate(config, hs::Role::Initiator)?;
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline;
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         let result = Box::pin(connect_inner(
             SocketBacking::<NoRaw>::Carrier(self.socket),
             config,
             identity,
             admission,
-            self.proof.deadline,
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,
@@ -37,12 +42,12 @@ impl Outer {
     }
 
     /// Server counterpart using the same cookie, quarantine and Noise state machine.
-    pub async fn accept_initial(
+    pub async fn accept_initial<'a, 'b: 'a>(
         self,
         identity: Identity,
         admission: &mut InitialServerAdmission,
         entropy: &mut (impl hs::Entropy + Send),
-        observe: &mut diagnostics::Observer<'_>,
+        setup: impl Into<InitialSetup<'a, 'b>> + Send,
         tuning: Tuning<'_>,
     ) -> Result<InitialEstablished, Error> {
         self.validate(admission.inner.config(), hs::Role::Responder)?;
@@ -51,13 +56,18 @@ impl Outer {
                 "retained initial admission belongs to another outer proof",
             ));
         }
+        let InitialSetup { observe, budget } = setup.into();
+        let end = self.proof.deadline;
+        let end = budget
+            .as_ref()
+            .map_or(end, |limits| end.min(limits.deadline()));
         let mut report = Reporter::new(observe);
         report.server(admission.inner.statistics());
         let result = Box::pin(accept_inner(
             SocketBacking::<NoRaw>::Carrier(self.socket),
             identity,
             &mut admission.inner,
-            self.proof.deadline,
+            SetupDeadline { end, budget },
             entropy,
             &mut report,
             None,

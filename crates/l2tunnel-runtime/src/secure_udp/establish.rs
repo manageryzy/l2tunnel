@@ -37,6 +37,10 @@ pub mod raw_carrier;
 #[path = "establish_maintained.rs"]
 pub mod maintained;
 
+#[path = "establish_attempt.rs"]
+mod attempt;
+pub use attempt::{InitialSetup, SetupDeadline, UdpSetupBudget};
+
 /// Connected or dynamic UDP socket optionally wrapped with full-packet [`l2tunnel_security::udp_obfs::UdpObfs`] masking.
 pub(in crate::secure_udp) struct UdpBacking {
     pub(in crate::secure_udp) socket: UdpSocket,
@@ -1204,12 +1208,12 @@ pub async fn connect_tuned(
 
 /// [`connect_tuned`] with optional full-packet [`security::udp_obfs::UdpObfs`] wire masking.
 #[allow(clippy::too_many_arguments)]
-pub async fn connect_tuned_with_obfs(
+pub async fn connect_tuned_with_obfs<'a>(
     socket: UdpSocket,
     config: Config,
     identity: Identity,
     admission: gate::Secret,
-    deadline: Instant,
+    deadline: impl Into<SetupDeadline<'a>> + Send,
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
     tuning: Tuning<'_>,
@@ -1236,17 +1240,21 @@ pub async fn connect_tuned_with_obfs(
 }
 
 #[allow(clippy::too_many_arguments)] // Same bounded setup inputs plus a borrowed observation sink.
-async fn connect_inner<R: RawBacking>(
+async fn connect_inner<'a, R: RawBacking>(
     mut socket: SocketBacking<R>,
     config: Config,
     identity: Identity,
     admission: gate::Secret,
-    deadline: Instant,
+    deadline: impl Into<SetupDeadline<'a>> + Send,
     entropy: &mut (impl hs::Entropy + Send),
     report: &mut Reporter<'_, '_>,
     selection: Option<hs::refresh::Selection>,
     tuning: Tuning<'_>,
 ) -> Result<EstablishedState<R>, Error> {
+    let SetupDeadline {
+        end: deadline,
+        mut budget,
+    } = deadline.into();
     let peers = Peers {
         initiator: identity.local.public_key(),
         responder: identity.peer,
@@ -1274,11 +1282,29 @@ async fn connect_inner<R: RawBacking>(
     let mut quota = Quota::new(config, origin)?;
     let mut input = vec![0; socket.receive_capacity(config.cover.limits().max_packet_bytes)?];
     let mut output = vec![0; config.cover.limits().max_packet_bytes];
+    // A verified outer is pinned to the lost peer. Ordinary direct UDP can
+    // continue accepting Hello/Retry on the same socket until the caller's cap.
+    let admission_restart = if matches!(socket, SocketBacking::Udp(_)) {
+        None
+    } else {
+        budget
+            .as_deref()
+            .and_then(|b| b.restart_at(Instant::now(), deadline))
+    };
     let ticket = loop {
         report.bootstrap(statistics, None);
         let now = Instant::now();
         before(now, deadline)?;
+        if admission_restart.is_some_and(|at| now >= at)
+            && let Some(limits) = budget.as_deref_mut()
+            && limits.can_restart()
+        {
+            return Err(limits.stall().into());
+        }
         if let Some(frame) = client.poll(elapsed(origin, now)?)? {
+            if let Some(limits) = budget.as_deref_mut() {
+                limits.charge_gate()?;
+            }
             let length = gate_packet(setup, &frame, next_outer, &mut output)?;
             report.bootstrap(statistics, None);
             let accepted = send_backing(&mut socket, &output[..length], deadline).await?;
@@ -1318,7 +1344,7 @@ async fn connect_inner<R: RawBacking>(
         next_outer,
         client: Some(client),
     }
-    .run(entropy, None, report, selection, tuning)
+    .run(entropy, None, report, selection, tuning, budget)
     .await
 }
 
@@ -1357,11 +1383,11 @@ pub async fn accept_observed(
 
 /// [`accept_observed`] that judges a carried live-tuning proposal
 /// (docs/modules/live-tuning.md); `Tuning::Off` refuses any proposal.
-pub async fn accept_tuned(
+pub async fn accept_tuned<'a>(
     socket: UdpSocket,
     identity: Identity,
     admission: &mut ServerAdmission,
-    deadline: Instant,
+    deadline: impl Into<SetupDeadline<'a>> + Send,
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
     tuning: Tuning<'_>,
@@ -1388,16 +1414,20 @@ pub async fn accept_tuned(
 }
 
 #[allow(clippy::too_many_arguments)] // Same bounded setup inputs plus the live-tuning hook.
-async fn accept_inner<R: RawBacking>(
+async fn accept_inner<'a, R: RawBacking>(
     mut socket: SocketBacking<R>,
     identity: Identity,
     admission: &mut ServerAdmission,
-    deadline: Instant,
+    deadline: impl Into<SetupDeadline<'a>> + Send,
     entropy: &mut (impl hs::Entropy + Send),
     report: &mut Reporter<'_, '_>,
     selection: Option<hs::refresh::Selection>,
     tuning: Tuning<'_>,
 ) -> Result<EstablishedState<R>, Error> {
+    let SetupDeadline {
+        end: deadline,
+        mut budget,
+    } = deadline.into();
     let peers = Peers {
         initiator: identity.peer,
         responder: identity.local.public_key(),
@@ -1434,17 +1464,29 @@ async fn accept_inner<R: RawBacking>(
     } else {
         setup.gate.path.client
     };
+    // A verified outer is pinned to the lost peer. Ordinary direct UDP can
+    // continue accepting Hello/Retry on the same socket until the caller's cap.
+    let admission_restart = if matches!(socket, SocketBacking::Udp(_)) {
+        None
+    } else {
+        budget
+            .as_deref()
+            .and_then(|b| b.restart_at(Instant::now(), deadline))
+    };
     let ticket = loop {
         report.bootstrap(statistics, None);
         let now = Instant::now();
         before(now, deadline)?;
+        if admission_restart.is_some_and(|at| now >= at)
+            && let Some(limits) = budget.as_deref_mut()
+            && limits.can_restart()
+        {
+            return Err(limits.stall().into());
+        }
         report.bootstrap(statistics, None);
         let ready = quota.ready(now)?;
-        let wake = if ready {
-            deadline
-        } else {
-            quota.refill.min(deadline)
-        };
+        let cap = admission_restart.unwrap_or(deadline);
+        let wake = if ready { cap } else { quota.refill.min(cap) };
         let received_peer: Option<(io::Result<usize>, SocketAddr)> = if unconnected_udp {
             tokio::select! {
                 received = socket.recv_from_udp(&mut input), if ready => {
@@ -1527,7 +1569,7 @@ async fn accept_inner<R: RawBacking>(
         next_outer,
         client: None,
     }
-    .run(entropy, Some(admission), report, selection, tuning)
+    .run(entropy, Some(admission), report, selection, tuning, budget)
     .await;
     admission
         .gate
@@ -1555,6 +1597,7 @@ impl<R: RawBacking> Exchange<R> {
         report: &mut Reporter<'_, '_>,
         selection: Option<hs::refresh::Selection>,
         mut tuning: Tuning<'_>,
+        mut budget: Option<&mut UdpSetupBudget>,
     ) -> Result<EstablishedState<R>, Error> {
         report.stage(Stage::Noise);
         let role = if self.client.is_some() {
@@ -1630,6 +1673,9 @@ impl<R: RawBacking> Exchange<R> {
             )?
         ];
         let mut output = vec![0; self.setup.config.cover.limits().max_packet_bytes];
+        let mut restart_at = budget
+            .as_deref()
+            .and_then(|limits| limits.restart_at(Instant::now(), core.end));
         let mut server_nonce = if server.is_some() {
             Some(nonce(entropy)?)
         } else {
@@ -1646,6 +1692,13 @@ impl<R: RawBacking> Exchange<R> {
             let now = Instant::now();
             if let Err(error) = before(now, core.end) {
                 return Err(refused.map_or(error, Error::Tuning));
+            }
+            if refused.is_none()
+                && restart_at.is_some_and(|at| now >= at)
+                && let Some(limits) = budget.as_deref_mut()
+                && limits.can_restart()
+            {
+                return Err(limits.stall().into());
             }
             loop {
                 if pending_sent == pending_len {
@@ -1686,6 +1739,9 @@ impl<R: RawBacking> Exchange<R> {
             if let Some(client) = &mut self.client
                 && let Some(frame) = client.poll(elapsed(self.origin, now)?)?
             {
+                if let Some(limits) = budget.as_deref_mut() {
+                    limits.charge_gate()?;
+                }
                 let length = gate_packet(self.setup, &frame, self.next_outer, &mut output)?;
                 report.bootstrap(
                     core.statistics,
@@ -1769,6 +1825,11 @@ impl<R: RawBacking> Exchange<R> {
             let now = Instant::now();
             let ready = quota.ready(now)?;
             let mut wake = core.deadline().unwrap_or(core.end).min(core.end);
+            if let Some(at) = restart_at
+                && at > now
+            {
+                wake = wake.min(at);
+            }
             if self.client.is_some() {
                 wake = wake.min(
                     now.checked_add(self.setup.gate.interval)
@@ -1808,7 +1869,11 @@ impl<R: RawBacking> Exchange<R> {
                         .peer_addr()
                         .unwrap_or_else(|_| peer(self.setup.gate.path, role));
                     if decoded.protected.first() == Some(&GATE_TAG) {
-                        if let Some(server) = server.as_deref_mut()
+                        // An admitted direct UDP exchange cannot service another
+                        // ticket. Leave new Hellos for the next listening attempt
+                        // rather than issuing a Retry whose Echo would be discarded.
+                        if budget.is_none()
+                            && let Some(server) = server.as_deref_mut()
                             && decoded.protected.len() == 1 + gate::GATE_BYTES {
                                 let fresh_nonce = server_nonce.ok_or(Error::Protocol)?;
                                 match server.gate.receive(actual_peer, &decoded.protected[1..], fresh_nonce, elapsed(self.origin, now)?)? {
@@ -1843,6 +1908,7 @@ impl<R: RawBacking> Exchange<R> {
                             peer_confirmation_len = frame.length;
                         }
                         if outcome == hs::ReadOutcome::Accepted {
+                            restart_at = budget.as_deref().and_then(|limits| limits.restart_at(now, core.end));
                             refused = refused.or(judge(&mut handshake, &mut tuning, role, frame.kind)?);
                         }
                         if outcome == hs::ReadOutcome::Duplicate { core.statistics.noise_duplicates = core.statistics.noise_duplicates.saturating_add(1); }

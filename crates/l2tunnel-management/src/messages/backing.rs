@@ -59,6 +59,12 @@ pub(super) enum Sources<'a> {
     Reserved(&'a SourceFifo),
 }
 impl<'a> Sources<'a> {
+    pub(super) fn contains(&self, source: u64) -> bool {
+        match self {
+            Self::Legacy(values) => values.contains(&source),
+            Self::Reserved(values) => values.ids[values.consumed..].contains(&source),
+        }
+    }
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Legacy(values) => values.len(),

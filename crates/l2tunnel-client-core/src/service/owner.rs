@@ -249,8 +249,36 @@ async fn authenticate_selected_secure_udp(
     selected: crate::secure_udp::Settings,
     common: Option<&crate::secure_udp::common_transaction_profile::Profile>,
 ) -> io::Result<crate::secure_udp::Session> {
+    let mut budget = l2tunnel_runtime::secure_udp::establish::UdpSetupBudget::new(
+        deadline,
+        selected.gate,
+        selected.membership.max_attempts,
+        matches!(&plan.data.endpoint, Endpoint::SecureServer(_)),
+    );
+    loop {
+        let result =
+            authenticate_udp_attempt(shared, plan, accepted, &mut budget, selected, common).await;
+        if result.is_ok() || !budget.take_restart() {
+            return result;
+        }
+        // The old socket, Noise secrets and member proof have been dropped.
+        // Binding again also unpins a dynamic responder's previous NAT peer.
+        shared.lock().snapshot.listening = None;
+        shared.changed();
+    }
+}
+
+async fn authenticate_udp_attempt(
+    shared: &Arc<Shared>,
+    plan: &Prepared,
+    accepted: Accepted,
+    budget: &mut l2tunnel_runtime::secure_udp::establish::UdpSetupBudget,
+    selected: crate::secure_udp::Settings,
+    common: Option<&crate::secure_udp::common_transaction_profile::Profile>,
+) -> io::Result<crate::secure_udp::Session> {
     use l2tunnel_runtime::secure_udp::establish;
     use l2tunnel_security::Role;
+    let deadline = budget.deadline();
     let role = match &plan.data.endpoint {
         Endpoint::SecureClient(_) => Role::Initiator,
         Endpoint::SecureServer(_) => Role::Responder,
@@ -302,7 +330,7 @@ async fn authenticate_selected_secure_udp(
                     credentials.noise().attempt(),
                     credentials.member(),
                     credentials.admission(),
-                    deadline,
+                    budget.into(),
                     &mut entropy,
                     &mut observe,
                     plan.hardening.udp_obfs.clone(),
@@ -365,7 +393,7 @@ async fn authenticate_selected_secure_udp(
                 .accept_with_profile(
                     socket,
                     server.credentials.noise().attempt(),
-                    deadline,
+                    budget.into(),
                     &mut entropy,
                     &mut observe,
                     common,

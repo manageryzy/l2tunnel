@@ -84,11 +84,14 @@ impl Workers<'_> {
         payload: &[u8],
         now: u64,
     ) {
-        let Some(pending) = cache.confirm(request).await else {
+        let Some((pending, created)) = cache.confirm(request).await else {
             return;
         };
         match self.activate(pending, request, payload, now).await {
-            Ok((wire, key)) => cache.complete(request, wire, key).await,
+            Ok((wire, key)) => {
+                cache.retire_older(created, |older| older.challenge.targets(key));
+                cache.complete(request, wire, key).await;
+            }
             Err(_) => {
                 self.stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
             }

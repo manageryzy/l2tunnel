@@ -1841,6 +1841,8 @@ mod tests {
     #[tokio::test]
     async fn hub_owner_keeps_manual_failure_across_recovery_or_exhaustion() -> io::Result<()> {
         use l2tunnel_client_core::hub_config::HubServerFileConfig;
+        // Hub protects the initial socket and each retry after 100, 250, 500 and 1000 ms.
+        const SOCKETS_PER_REFUSAL: usize = 5;
         for restart in [false, true] {
             let (dir, telemetry) = hub_api_fixture()?;
             let (hub, profile) = loopback_profile(&dir, true).await?;
@@ -1873,11 +1875,19 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(3), rx)
                 .await?
                 .map_err(io::Error::other)?;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
             hub.shutdown().await;
             let command = serde_json::json!({"command":"reconnect","request_key":1});
             let submitted = call(&path, command.clone()).await?;
             assert_eq!(submitted["code"], "accepted", "{submitted}");
-            let done=call(&path,serde_json::json!({"command":"operation_wait","operation":1,"service":submitted["service"],"timeout_ms":2000})).await?;
+            let done = call(
+                &path,
+                serde_json::json!({
+                    "command":"operation_wait", "operation":1,
+                    "service":submitted["service"], "timeout_ms":4000
+                }),
+            )
+            .await?;
             assert_eq!(done["operation"]["result"]["outcome"], "failed", "{done}");
             let during = call(&path, serde_json::json!({"command":"status"})).await?;
             assert_eq!(during["status"]["recovery"]["active"], true, "{during}");
@@ -1886,7 +1896,8 @@ mod tests {
             } else {
                 None
             };
-            let settled = tokio::time::timeout(Duration::from_secs(4), async {
+            // Two refused attachments take at least 2 × 1.85 s plus 0.2 + 0.4 s of service backoff.
+            let settled = tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     let response = call(&path, serde_json::json!({"command":"status"})).await?;
                     let status = &response["status"];
@@ -1902,7 +1913,7 @@ mod tests {
                 assert_eq!(settled["phase"], "connected", "{settled}");
                 assert_eq!(settled["recovery"]["total_recoveries"], 1);
                 assert!(settled["generation"].as_u64().is_some_and(|id| id > 2));
-                assert_eq!(calls.load(Ordering::Relaxed), 3);
+                assert_eq!(calls.load(Ordering::Relaxed), 1 + SOCKETS_PER_REFUSAL + 1);
                 let original = handle
                     .snapshot()
                     .generation
@@ -1947,10 +1958,12 @@ mod tests {
                 );
                 assert_eq!(settled["recovery"]["attempt"], 2);
                 assert!(settled["generation"].is_null());
-                assert_eq!(calls.load(Ordering::Relaxed), 4);
+                assert_eq!(calls.load(Ordering::Relaxed), 1 + 3 * SOCKETS_PER_REFUSAL);
             }
+            let protected_before_replay = calls.load(Ordering::Relaxed);
             let replay = call(&path, command).await?;
             assert_eq!(replay["operation"]["result"], done["operation"]["result"]);
+            assert_eq!(calls.load(Ordering::Relaxed), protected_before_replay);
             drop(monitor);
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await?

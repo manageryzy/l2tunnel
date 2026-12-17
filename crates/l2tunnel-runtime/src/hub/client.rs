@@ -95,7 +95,11 @@ impl HubClient {
         }
         let budget = Budget::new(uplink.handshake_timeout.min(downlink.handshake_timeout))?;
         budget
-            .connect(Self::open_pair(uplink, downlink, protector, budget))
+            .connect(move |attempt| {
+                #[cfg(unix)]
+                let protector = protector.clone();
+                Self::open_pair(uplink.clone(), downlink.clone(), protector, attempt)
+            })
             .await
     }
 
@@ -200,28 +204,37 @@ impl HubClient {
         S: FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<usize> + Send + 'static,
     {
         let budget = Budget::new(config.handshake_timeout)?;
-        let (carrier, setup) = ClientSetup::split(config, Default::default(), budget);
-        let HubClientCarrier::Udp { remote, appearance } = carrier else {
+        let HubClientCarrier::Udp { remote, appearance } = config.carrier else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "connect_udp_with_sender requires HubClientCarrier::Udp",
             ));
         };
+        // The caller's non-cloneable sender moves only into the established worker.
+        let sender = Mutex::new(Some(send_wire));
         budget
-            .connect(connect_hub_udp_inner(
-                setup,
-                remote,
-                appearance,
-                send_wire,
-                recovery_cfg,
-            ))
+            .connect(|attempt| {
+                let (_, setup) = ClientSetup::split(config.clone(), Default::default(), attempt);
+                let send = || {
+                    sender
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.take())
+                        .ok_or_else(|| io::Error::other("Hub UDP sender unavailable"))
+                };
+                connect_hub_udp_inner(setup, remote, appearance, send, recovery_cfg)
+            })
             .await
     }
 
     async fn connect_inner(config: HubClientConfig, protector: MaybeProtector) -> io::Result<Self> {
         let budget = Budget::new(config.handshake_timeout)?;
         budget
-            .connect(Self::open_lane(config, protector, budget))
+            .connect(move |attempt| {
+                #[cfg(unix)]
+                let protector = protector.clone();
+                Self::open_lane(config.clone(), protector, attempt)
+            })
             .await
     }
 

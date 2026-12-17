@@ -47,6 +47,9 @@ across a listening deadline and checks failed setup diagnostics.
 The [production listener tests](common-hub-migration-evidence.md#common-profile-reload-and-hub-listener-lifetime-2026-12-17)
 cover valid in-flight UDP replies across same-daemon Common profile
 reloads and the independent Hub handshake deadlines under FIX-07 and CL-24.
+[Handshake and Android wake tests](common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17)
+cover interrupted authentication, Doze and service recreation under FIX-07,
+CL-30, CL-33 and CL-38. Delivery continuity and physical device tests remain open.
 
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The measured retry floor applies only to

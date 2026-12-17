@@ -79,27 +79,29 @@ impl MemberState {
 }
 
 /// Prove membership through the existing initial-only protected Joining state machine.
-pub async fn connect_initial(
+pub async fn connect_initial<'a, 'b: 'a>(
     established: establish::carrier::InitialEstablished,
     member: &identity::IdentityKey,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<InitialAuthenticated> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Client(member), settings, observe)
+    drive_attempt(state, Local::Client(member), settings, observe, budget)
         .await?
         .into_initial_carrier(outer)
 }
 
 /// Accept the actual allowlisted initial proof and retain the original carrier/root.
-pub async fn accept_initial(
+pub async fn accept_initial<'a, 'b: 'a>(
     established: establish::carrier::InitialEstablished,
     members: identity::Allowlist,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<InitialAuthenticated> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Server(members), settings, observe)
+    drive_attempt(state, Local::Server(members), settings, observe, budget)
         .await?
         .into_initial_carrier(outer)
 }

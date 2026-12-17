@@ -27,6 +27,42 @@ async fn protected_control(fixture: &mut Fixture, side: usize) -> Result<Vec<u8>
     Ok(packet)
 }
 
+#[tokio::test]
+async fn prepare_control_preserves_expired_ping_and_pong_for_peer_recovery() -> Result {
+    let mut fixture = Fixture::new(cover::Appearance::QuicLike)?.await?;
+    protected_control(&mut fixture, 0).await?;
+    let now = fixture.now;
+    let [client, server] = &mut fixture.endpoints;
+    let ping_deadline = client
+        .driver
+        .challenge
+        .as_ref()
+        .ok_or("missing Ping")?
+        .deadline;
+    server.driver.service_selected_control(now)?;
+    let pong_deadline = server.driver.pong_deadline.ok_or("missing Pong")?;
+    // Isolate the unacknowledged Pong from the responder's own Ping timer.
+    server.driver.next_ping = server.driver.lease;
+    server.driver.bucket.refill(now)?;
+    server.driver.submit_control(now)?;
+    assert!(server.driver.prepare_control(now)?.is_some());
+    assert!(server.driver.check_expiry(pong_deadline)?);
+    for (endpoint, deadline) in [(client, ping_deadline), (server, pong_deadline)] {
+        let error = endpoint
+            .driver
+            .prepare_control(deadline)
+            .err()
+            .ok_or("unacknowledged liveness ticket did not expire")?;
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<control_owner::LivenessExpired>())
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn same_flow_retry_retains_actual_packed_token_native_debt_and_leased_operation() -> Result {
     // Avoid an extra by-value copy of this large fixture future in block_on.

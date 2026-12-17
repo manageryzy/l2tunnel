@@ -92,9 +92,21 @@ the root requirement for TAP from the current root availability.
 - **Key sealing (`KeystoreSecretStore`):** AES-256-GCM envelope encryption
   under `AndroidKeyStore`; ephemeral runtime staging is zeroed and scrubbed
   immediately upon Rust readiness `R` or tunnel stop.
-- **Network transitions (`NetworkChangeCoordinator`):** Debounced (`1.5 s`),
-  battery-aware sliding-window capped (`6` / `5 min`) Local API v5 reconnect on
-  default-network changes (`ConnectivityManager.NetworkCallback`).
+- **Sleep and network changes** — The VPN watches non-VPN networks,
+  Doze and the difference between elapsed time and uptime. After wake, incoming
+  packets on the same generation keep a healthy tunnel in place. The existing
+  status poll allows 6 seconds for Common and 18 seconds for Hub before asking
+  Local API v5 to reconnect a stalled tunnel. It defers to native recovery,
+  checks the service and generation again before submission, and limits automatic
+  requests to six per five minutes with at least 1.5 seconds between requests.
+  This adds no permanent wake lock.
+- **Service recreation** — When Android restarts the foreground service with
+  a null intent, it can restore the last connected profile even if the editor
+  has another profile selected. A one-use profile ID in app-private, no-backup
+  storage contains no keys. The service waits up to 30 seconds for a usable
+  network before setup. Disconnect and VPN permission revocation disarm restore.
+  A force-stop, reboot or device policy that prevents service restart requires
+  manual intervention.
 - **Privilege engine (`PrivilegeManager` / `RootRunnerUserService`):**
   - Unprivileged L3 TUN and driverless VXLAN L2 launch directly as the app UID.
   - Root-required L2 TAP and Fake TCP (`raw-packet`) profiles launch

@@ -17,11 +17,12 @@ macro_rules! initial_handshake {
             shared: &Arc<Shared>,
             plan: &Prepared,
             accepted: Accepted,
-            deadline: Instant,
+            budget: &mut authentication::UdpSetupBudget,
             role: Role,
             effective: Arc<CommonProfile>,
             outer: $outer,
         ) -> io::Result<Authenticated<$parts>> {
+            let deadline = budget.deadline();
             let config = effective.establish_config(role)?;
             let mut entropy = authentication::RuntimeEntropy::new();
             let mut observe = |value| setup::runtime(shared, accepted.operation, value);
@@ -34,7 +35,7 @@ macro_rules! initial_handshake {
                             inner.noise().attempt(),
                             inner.admission(),
                             &mut entropy,
-                            &mut observe,
+                            authentication::InitialSetup::new(&mut observe, budget),
                             live_tuning::client_tuning(proposal.as_ref()),
                         )
                         .await;
@@ -64,7 +65,7 @@ macro_rules! initial_handshake {
                             server.inner.noise().attempt(),
                             &mut admission,
                             &mut entropy,
-                            &mut observe,
+                            authentication::InitialSetup::new(&mut observe, budget),
                             authentication::Tuning::Judge(&mut live_tuning::server_judge(
                                 Some(&effective),
                                 &mut catalog,
@@ -84,14 +85,24 @@ macro_rules! initial_handshake {
             );
             let session = match membership {
                 Membership::Prove(key) => {
-                    member::$module::connect_initial(established, key, settings, &mut observe)
-                        .await?
+                    member::$module::connect_initial(
+                        established,
+                        key,
+                        settings,
+                        authentication::InitialSetup::new(&mut observe, budget),
+                    )
+                    .await?
                 }
                 Membership::Verify => {
                     let members = l2tunnel_identity::Allowlist::new(&[effective.settings().member])
                         .map_err(io::Error::other)?;
-                    member::$module::accept_initial(established, members, settings, &mut observe)
-                        .await?
+                    member::$module::accept_initial(
+                        established,
+                        members,
+                        settings,
+                        authentication::InitialSetup::new(&mut observe, budget),
+                    )
+                    .await?
                 }
             };
             check(deadline)?;
@@ -130,3 +141,36 @@ initial_handshake!(
     RawInitialServerAdmission,
     authentication::raw_carrier::RawOuter<PacketOwner> => member::raw_carrier::RawInitialParts<PacketOwner>
 );
+
+/// Once TLS or the raw carrier has supplied a proof, that proof and all inner
+/// state must be replaced together. Never put device handoff in this loop.
+pub(super) fn budget(
+    requested: &CommonProfile,
+    deadline: Instant,
+    role: Role,
+) -> authentication::UdpSetupBudget {
+    let settings = requested.settings();
+    authentication::UdpSetupBudget::new(
+        deadline,
+        settings.gate,
+        settings.membership.max_attempts,
+        role == Role::Responder,
+    )
+}
+
+pub(super) async fn retry(
+    shared: &Shared,
+    budget: &mut authentication::UdpSetupBudget,
+    error: Option<&io::Error>,
+) -> bool {
+    let Some(error) = error else { return false };
+    budget.interrupted(error);
+    if !budget.take_restart() {
+        return false;
+    }
+    shared.lock().snapshot.listening = None;
+    shared.changed();
+    // Let the dropped carrier's background owner release its socket.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    true
+}

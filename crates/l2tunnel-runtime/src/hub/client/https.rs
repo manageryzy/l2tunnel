@@ -22,7 +22,8 @@ pub(super) async fn connect_hub_https(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPS server_name"))?;
     let setup_deadline = setup.budget.end;
     let sess = l2tunnel_https::client_full(tcp, &tls, verify_name, &member, h2_cfg, setup_deadline)
-        .await?;
+        .await
+        .map_err(deadline::handshake_error)?;
     let (mut h2_io, info) = sess.into_full_stream()?;
     let session_id = SessionId(info.session_id);
 

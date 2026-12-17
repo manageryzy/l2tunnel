@@ -129,7 +129,7 @@ impl Driver {
                     self.bucket.allowance(),
                     &mut self.buffers.control_wire,
                 )
-                .map_err(protocol)?
+                .map_err(control_error)?
             else {
                 return Ok(None);
             };

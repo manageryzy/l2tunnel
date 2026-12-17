@@ -38,7 +38,7 @@ async fn cached_bytes_replay_only_for_matching_request_source_and_generation() -
     assert_eq!(received(&client).await?, [0, 42, 255]);
     assert_eq!(cache.pending[&req.id].created, created);
     let second = Request::new(req.id, addr, b"C_CONF");
-    assert_eq!(cache.confirm(second).await, Some(17));
+    assert_eq!(cache.confirm(second).await, Some((17, created)));
 
     let activate = || -> io::Result<LaneKey> {
         let mut table = sessions.lock().map_err(|_| io::Error::other("sessions"))?;

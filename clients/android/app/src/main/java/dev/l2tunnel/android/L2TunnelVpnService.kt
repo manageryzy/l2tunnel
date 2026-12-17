@@ -12,7 +12,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -39,6 +41,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+// A VpnService can receive its own VPN as the default callback even when its UID is excluded.
+internal fun physicalNetworkRequest(): NetworkRequest = NetworkRequest.Builder()
+    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    .build()
 
 /** One bounded chart sample for the Overview/Stats live throughput & RTT plots. */
 data class TelemetrySample(
@@ -103,7 +111,7 @@ class L2TunnelVpnService : VpnService() {
     private val sessionToken = AtomicLong(0L)
     private val lastStartId = AtomicInteger(-1)
     private val lastRustOutput = AtomicReference<String?>(null)
-    private val networkCoordinator = NetworkChangeCoordinator()
+    private val stickyProfile by lazy { StickyProfile(File(noBackupFilesDir, "profiles")) }
     private val secretStore = KeystoreSecretStore()
 
     private var broker: FdBrokerServer? = null
@@ -128,7 +136,17 @@ class L2TunnelVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId.set(startId)
-        when (intent?.action) {
+        if (intent == null) {
+            if (active.get()) return START_STICKY
+            val runningProfile = stickyProfile.take()
+            if (runningProfile == null) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            startTunnel(runningProfile, restoring = true)
+            return START_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 requestStopTunnel("Disconnected", failed = false, detail = null)
                 return START_NOT_STICKY
@@ -174,8 +192,8 @@ class L2TunnelVpnService : VpnService() {
                 if (id > 0L) triggerTestCancel(id)
                 return START_STICKY
             }
-            ACTION_START, null -> {
-                val dirPath = intent?.getStringExtra(EXTRA_PROFILE_DIR)
+            ACTION_START -> {
+                val dirPath = intent.getStringExtra(EXTRA_PROFILE_DIR)
                     ?: File(noBackupFilesDir, "profiles/default").absolutePath
                 startTunnel(File(dirPath))
                 return START_STICKY
@@ -209,17 +227,58 @@ class L2TunnelVpnService : VpnService() {
             OsConstants.S_ISSOCK(entry.st_mode) && file.delete()
     }
 
-    private fun startTunnel(profileDir: File) {
+    private fun NetworkCapabilities.canCarryTunnel(): Boolean =
+        hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+
+    private fun restoreNetworkAvailable(): Boolean {
+        if (getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true) return false
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        return try {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }?.canCarryTunnel() == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun startTunnel(profileDir: File, restoring: Boolean = false) {
         // Android requires startForeground() synchronously on every startForegroundService()
         // entry path (even if we abort immediately), otherwise API 26+ throws
         // ForegroundServiceDidNotStartInTimeException and kills the app process.
-        startForegroundServiceNotification("Starting l2tunnel…")
+        startForegroundServiceNotification(if (restoring) "Restoring l2tunnel…" else "Starting l2tunnel…")
         if (active.get()) {
             Log.i(TAG, "Ignoring duplicate start request while tunnel is active")
             return
         }
         val token = sessionToken.incrementAndGet()
+        stickyProfile.clear()
         serviceScope.launch {
+            if (restoring) {
+                fun current() = isActive && sessionToken.get() == token
+                if (!current()) return@launch
+                val waiting = VpnUiState(
+                    running = true,
+                    phase = "preparing",
+                    headline = "Restoring VPN",
+                    detail = "Waiting for a network connection.",
+                    profileName = profileDir.name,
+                )
+                publishState(waiting)
+                if (!awaitRestoreNetwork(::current, ::restoreNetworkAvailable, SystemClock::elapsedRealtime)) {
+                    if (current()) {
+                        publishState(
+                            waiting.copy(
+                                running = false,
+                                phase = "failed",
+                                headline = "VPN restore timed out",
+                                detail = "No network was available. Connect again when online.",
+                            ),
+                        )
+                        stopForegroundIfCurrent(token)
+                    }
+                    return@launch
+                }
+            }
             startTunnelLocked(profileDir, token)
         }
     }
@@ -392,8 +451,9 @@ class L2TunnelVpnService : VpnService() {
                         effectivePrivilege = managed.backendLabel,
                     ),
                 )
-                registerNetworkCallback()
-                startSupervisionLoops(managed, profile, token)
+                val network = NetworkChangeCoordinator(bestOnly = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                registerNetworkCallback(network)
+                startSupervisionLoops(managed, profile, token, network)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start Rust Android service: ${e.message}")
                 val headline = if (profile.requiresRoot && e is SecurityException) {
@@ -444,35 +504,44 @@ class L2TunnelVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun registerNetworkCallback() {
+    private fun registerNetworkCallback(coordinator: NetworkChangeCoordinator) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        networkCoordinator.reset()
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (!active.get()) return
-                if (networkCoordinator.onNetworkAvailable(network.networkHandle, SystemClock.elapsedRealtime())) {
-                    Log.i(TAG, "Default network changed; scheduling bounded Local API v5 reconnect")
-                    appendEvent("android", "Default network changed; triggering bounded reconnect")
-                    triggerReconnect("network change")
-                }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                coordinator.onCapabilities(
+                    network.networkHandle,
+                    capabilities.canCarryTunnel(),
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                )
             }
 
             override fun onLost(network: Network) {
-                networkCoordinator.onNetworkLost(network.networkHandle)
+                coordinator.onNetworkLost(network.networkHandle)
+            }
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                coordinator.onBlocked(network.networkHandle, blocked)
             }
         }
-        networkCallback = cb
         try {
-            cm.registerNetworkCallback(request, cb)
+            val request = physicalNetworkRequest()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                cm.registerBestMatchingNetworkCallback(request, cb, Handler(mainLooper))
+            } else {
+                cm.registerNetworkCallback(request, cb)
+            }
+            networkCallback = cb
         } catch (e: Exception) {
             Log.w(TAG, "Could not register NetworkCallback: ${e.message}")
         }
     }
 
-    private fun startSupervisionLoops(proc: ManagedNativeProcess, profile: AndroidVpnProfile, token: Long) {
+    private fun startSupervisionLoops(
+        proc: ManagedNativeProcess,
+        profile: AndroidVpnProfile,
+        token: Long,
+        network: NetworkChangeCoordinator,
+    ) {
         pollJob?.cancel()
         pollJob = serviceScope.launch {
             fun flushOutput() {
@@ -498,6 +567,8 @@ class L2TunnelVpnService : VpnService() {
                     )
                 }
             }
+            val power = getSystemService(PowerManager::class.java)
+            fun current() = isActive && active.get() && sessionToken.get() == token
             var pollFailures = 0
             var pollTick = 0
             var previous: MetricsSnapshot? = null
@@ -508,6 +579,7 @@ class L2TunnelVpnService : VpnService() {
                     try {
                         val st = client.status()
                         val connected = st.ok && st.phase == "connected"
+                        stickyProfile.observe(profile.profileDir, st, ::current)
                         val m = if (connected) try { client.metrics() } catch (_: Exception) { null } else null
                         val c = try { client.carrierShow() } catch (_: Exception) { null }
                         val tuning = when {
@@ -551,6 +623,22 @@ class L2TunnelVpnService : VpnService() {
                         }
                         val headline = formatHeadline(st)
                         if (sessionToken.get() != token || !active.get()) return@launch
+                        val now = SystemClock.elapsedRealtime()
+                        val received = m?.takeIf { it.service == st.service && it.generation == st.generation }
+                            ?.wireReceivedPackets
+                        if (network.shouldReconnect(
+                                st, now, now - SystemClock.uptimeMillis(), power?.isDeviceIdleMode == true, received,
+                            )
+                        ) {
+                            serviceScope.launch {
+                                client.changes.reconnectIfCurrent(st, {
+                                    isActive && current() && apiClient === client && network.online() &&
+                                        power?.isDeviceIdleMode != true
+                                }) { message ->
+                                    if (current()) appendEvent("android", "Reconnect (network or wake) $message")
+                                }
+                            }
+                        }
                         val effectiveCover = when {
                             !connected -> null
                             c != null -> c.currentCover
@@ -724,6 +812,7 @@ class L2TunnelVpnService : VpnService() {
         // Advance token immediately so any concurrent start or exit watcher yields,
         // and run process/broker teardown off the main thread to avoid UI stalls.
         val stopToken = sessionToken.incrementAndGet()
+        stickyProfile.clear()
         serviceScope.launch {
             teardownSessionSync(
                 expectedToken = stopToken,
@@ -770,6 +859,7 @@ class L2TunnelVpnService : VpnService() {
             return
         }
         val wasActive = active.getAndSet(false)
+        if (stopService) stickyProfile.clear()
         pollJob?.cancel()
         pollJob = null
 
@@ -780,7 +870,6 @@ class L2TunnelVpnService : VpnService() {
             }
         }
         networkCallback = null
-        networkCoordinator.reset()
 
         // Closing the FD broker closes the 'M' monitor socket and the owned TUN FD,
         // signaling l2tunnel-android-service to shut down cleanly with zero leaked FDs.

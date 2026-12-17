@@ -9098,3 +9098,165 @@ a smaller change or predict WAN throughput. All private namespace cleanup
 checks passed and the host namespace list was empty before and after
 (`variance.txt`, `audit.log`). No external peers or production services
 were used.
+
+## Handshake restart and Android wake (2026-12-17)
+
+Under FIX-07, CL-30, CL-33 and CL-38, the surviving client or listener
+can replace a stalled authentication within the operation it already
+accepted. A restarted daemon must still load the matching profile and
+start listening. A successful replacement has a new authenticated session.
+These tests make no claim about retaining in-flight delivery across sessions.
+
+### Common and Hub setup
+
+- Common first reproduced three failed service tests on real loopback UDP
+  with a paused clock. A responder that had issued Retry or accepted Echo
+  could disappear. A client could also disappear while the responder was
+  waiting for Noise. In each case the survivor was still trying to finish
+  the old exchange. The service now bounds lack of progress, drops the
+  attempt and creates one fresh exchange. The original deadline, remaining
+  gate and Joining attempts, pins and socket protection still apply. A
+  live responder keeps its admission and replay state. Direct UDP listeners
+  have no extra timeout before admitting a ticket.
+- The [five service tests](../crates/l2tunnel-client-core/src/service/tests/secure_udp_transaction_restart.rs)
+  also replace either peer before membership completes. They require the
+  original operation on the survivor, exactly one device attachment per
+  endpoint and data transfer in both directions. A fresh outer connection
+  is required when a verified carrier loses its inner exchange. The
+  [maintained socket tests](../crates/l2tunnel-client-core/src/service/owner/common/maintained_socket_tests.rs)
+  exercise refused TCP, interrupted TLS on loopback and an HTTPS transport
+  closing over a Tokio duplex stream. No new test kills a QUIC or raw
+  packet peer in its outer setup. Provider errors without a distinguishable
+  transport cause remain terminal.
+- Hub replays an unanswered confirmation on the original lane before
+  allowing one fresh handshake. A paired client replaces both lanes under
+  the earlier of their deadlines. A closed stream during setup can use the
+  same allowance. Connect refusal has four bounded delays of 100, 250, 500
+  and 1,000 ms. The client protects each new socket. Explicit authentication
+  and configuration errors cannot grant a retry. Successful UDP activation
+  retires older pending challenges for that peer and lane. The
+  [listener replacement tests](../crates/l2tunnel-runtime/src/hub/tests/registration/restart.rs)
+  include a delayed confirmation, paired UDP downlink, OpenVPN-like and
+  masked UDP, and TCP/TLS interruption before and after the server reply.
+
+### Android sleep and link loss
+
+A disposable x86_64 Android 15 emulator used its own network namespace
+with a loopback uplink to temporary Linux peers. All checks below used
+the app's unprivileged TUN path. The initial forced-idle check reached
+ACTIVE because the image shipped with idle disabled. Subsequent sleep
+checks verified Asleep and IDLE on the disposable emulator.
+
+- With Wi-Fi off and mobile data disabled, Common incorrectly reported
+  a protocol failure. A diagnostic build captured retry exhaustion for
+  a control source before the heartbeat deadline. The runtime now matches
+  that source to its outstanding Ping or Pong and preserves the typed peer
+  timeout through control I/O. A profile message exhausting retries in
+  the same stream stays a protocol failure even with a concurrent Ping.
+- During a Hub peer restart the app's default-network callback followed
+  its own VPN. Receive counts stayed flat and Android never submitted a
+  reconnect. Native recovery finally restored traffic about 75 seconds
+  after waking. The revised callback requests an Internet-capable
+  non-VPN network explicitly. Devices before API 31 use passive callbacks
+  with standby tracking. After wake, receive progress on the same service
+  and generation suppresses replacement. Recovery checks cannot race an
+  already reported operation or native recovery.
+- Android can restart the foreground service with a null intent. A
+  one-shot marker identifies the last connected profile independently
+  of editor selection. A cold restore waits up to 30 seconds for a usable
+  link and starts a single login. A disconnect or revocation clears the
+  marker. Activity recreation also no longer reopens a consumed import URI.
+  This does not cover reboot, user force-stop, device-specific power
+  management or a physical Wi-Fi to cellular handover.
+
+### Verification and limits
+
+Local receipts live under `work/handshake-restart-20261217/`. All network
+checks ran locally. No production listener or public peer participated.
+
+- `before3.log` records the original three failures. `focus4.log` records
+  five Common service restart passes and three TLS/HTTPS and policy passes.
+  `live2.log` covers remaining deadlines, exhausted allowances, Ping/Pong
+  expiry and ARQ exhaustion alongside a profile change.
+- Built `l2tunneld` and `l2tunnelctl` with `cargo build --locked --offline
+  --release --bin l2tunneld --bin l2tunnelctl`, LTO disabled and 16 codegen
+  units. In a private Linux network namespace the test withheld the first
+  Noise reply, verified a pending handshake with only loopback present,
+  killed the real server and started another with matching credentials.
+  The original client connected on its first operation about 5.2 seconds
+  after interruption. All three processes and temporary credentials were
+  removed. See `process/attempt3.log` and `process/cleanup.log`. Two earlier
+  attempts used an unsupported dynamic bind address and stopped before
+  sending packets.
+- `scripts/build-android-rust.sh` and the Gradle tasks
+  `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest`
+  passed. Both ARM64 and x86_64 libraries in the APK matched their built
+  bytes. All 98 JVM tests and four Android instrumentation tests passed
+  (`verified-apk.log`, `lab/final-instrumentation.log`). The app APK hash
+  begins with `bd0e5010a92a`. Final peers used daemon `08fbf7baf29c` and CLI
+  `46f791253f66` (`final/release.sha256`, `lab/final.sha256`).
+- The final emulator lost the Linux peer during deep idle. Common completed
+  fresh authentication during idle and returned five replies on the
+  replacement TUN within a second of the first wake observation. Hub lost
+  four groups of five probes while waiting for its heartbeat, authenticated
+  generation 2 after 18.0 seconds and returned five replies by 18.8 seconds.
+  The failed probes record the interruption during recovery.
+- After killing the Android app process, the replacement service restored
+  the previously connected profile in both modes while a different profile
+  was selected in the editor. All five probes succeeded by 7.4 seconds for
+  Common and 6.0 seconds for Hub. See `lab/final-common-peersticky.log` and
+  `lab/final-hub-peersticky.log`.
+- With the peer still running, both modes kept the same generation through
+  Doze and passed five probes before sleep and five after. With cellular
+  disabled, switching Wi-Fi off then lost all five probes in each mode.
+  Switching it back on restored five out of five without an operator
+  command. Common moved from tun0 to tun1 after peer timeout. Hub recovered
+  from an I/O error on tun0. Disconnect cleared the TUN and marker in all
+  four sessions. The final suite did not include a separate on-device failed
+  login. See [four emulator sessions](../work/handshake-restart-20261217/lab/final-verified.json)
+  and [emulator cleanup](../work/handshake-restart-20261217/lab/cleanup-checks.log).
+- `sudo python3 tools/opengfw_lab.py --run-matrix` ran across six isolated
+  groups. Two ping subprocesses timed out. The identical cases
+  (`hub-quic-like` with `block-wireguard`, `quic-blocked` with
+  `allow-only-google-sni`) passed separately. All 288 outcomes matched the
+  previous matrix, with 229 surviving and 59 expected blocks, all 36
+  observation cases passing, all 120 Hub snapshots populated and no
+  remaining cell errors (`final/audit.log`, `final/serial/`).
+- `python3 tools/check.py` passed with 3,397 Rust tests and six ignored,
+  807 Python tooling tests including five skips, and 1,895 simulator
+  tests plus two subtests (`check4.log`). The existing Python UDP
+  self-test still emitted unclosed-socket warnings. An earlier overlapping
+  build invalidated two doctest dependencies. The completed check ran all
+  doctests successfully.
+
+### Speed checks
+
+Compared the final release binaries to the preceding local build
+(`original.sha256`) using `python3 tools/benchmark_protocol_matrix.py --output …`
+and `python3 tools/benchmark_hub_speed.py --duration 4 --netem-seed 31248 --output …`.
+Both builds passed all 13 Common cases. On the first Hub matrix both lost
+the same legacy L2 case to a ping subprocess timeout. A complete repeat with
+the CPU assignments exchanged passed 13/13 Common and 16/16 Hub on each
+build. Median per-case changes on that repeat were −0.4% for Common's tunnel
+test, +0.6% for Common TCP, −4.6% for Hub download and −6.0% for Hub upload
+(`final/one/compare.txt`, `final/two/compare.txt`).
+
+Ten cases showed a drop greater than 10% on at least one metric in either
+matrix. Each received four additional control and candidate pairs with
+alternating order. For `l3-quic-legacy-70ms-10pct`, upload still varied
+substantially. Four additional pairs brought the median change across ten
+pairs to −11.1%. Four original-versus-original pairs had a median absolute
+change of 45.5%. The final check added eight more pairs for each comparison
+using fresh matched seeds.
+
+Across all 18 matched pairs, that upload was 9.9% slower at the median.
+The 12 original-versus-original controls had a median absolute difference
+of 26.1%. The variation leaves a possible slowdown unresolved. Across the
+matrix, taking each case's median paired change first, then the median of
+those case values, gave +4.44% and +1.07% for Common tunnel and TCP,
+−0.07% and −0.25% for Hub download and upload. Only the flagged cases
+received additional runs. These local measurements do not estimate WAN
+performance. See `final/validation.txt`, `final/cleanup.log` and
+`final/end_audit.log`. All namespace checks passed. The private emulator,
+ADB server, temporary profiles, SDK and test credentials were removed.
+No release was cut or published.

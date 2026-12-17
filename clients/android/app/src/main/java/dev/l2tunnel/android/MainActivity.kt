@@ -68,6 +68,16 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
+/** Android can recreate a task with another copy of its original provisioning intent. */
+internal fun takeIncomingShareUri(intent: Intent?, restored: Boolean): String? {
+    val data = intent?.data ?: return null
+    if (intent.action != Intent.ACTION_VIEW || !data.scheme.equals("l2tunnel", ignoreCase = true)) return null
+    // Do not retain a full provisioning URI on the activity or in saved instance state.
+    intent.setData(null)
+    if (restored || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+    return data.toString()
+}
+
 /**
  * Jetpack Compose + Material 3 (Material You) Android client host (CL-28..CL-31).
  *
@@ -157,7 +167,7 @@ class MainActivity : ComponentActivity() {
             legacyDefaultDir = File(filesDir, "profiles/default"),
         )
         reloadProfiles()
-        captureDeepLink(intent)
+        pendingIncomingUri = takeIncomingShareUri(intent, restored = savedInstanceState != null)
         try {
             Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
             Shizuku.addBinderDeadListener(shizukuDeadListener)
@@ -182,14 +192,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        captureDeepLink(intent)
-    }
-
-    private fun captureDeepLink(intent: Intent?) {
-        val data = intent?.data ?: return
-        if (data.scheme.equals("l2tunnel", ignoreCase = true)) {
-            pendingIncomingUri = data.toString()
-        }
+        takeIncomingShareUri(intent, restored = false)?.let { pendingIncomingUri = it }
     }
 
     override fun onResume() {

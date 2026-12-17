@@ -388,6 +388,51 @@ fn three_streams_share_the_original_packet_and_byte_quota() -> Result {
 }
 
 #[test]
+fn only_the_failed_ping_or_pong_source_proves_retry_exhaustion() -> Result {
+    for first in [
+        sc::Body::Ping { nonce: 1 },
+        sc::Body::Pong { nonce: 1 },
+        sc::Body::ProfileControl {
+            tag: sc::ProfileTag::MetersV1,
+            bytes: b"meters",
+        },
+    ] {
+        let mut config = base();
+        config.recovery.max_retries = 1;
+        let [mut client, _] = pair(config, true)?;
+        for body in [first, sc::Body::Ping { nonce: 2 }] {
+            client
+                .submit(scope(1), body, Duration::ZERO, Duration::from_secs(2), true)?
+                .ok_or("missing submission")?;
+        }
+        let mut packet = [0; 4096];
+        let error = (0..60)
+            .find_map(|tick| {
+                let now = Duration::from_millis(tick * 10);
+                client.poll(now, 4096, &mut packet).err()
+            })
+            .ok_or("expected ARQ failure before ticket deadline")?;
+        let heartbeat = !matches!(first, sc::Body::ProfileControl { .. });
+        assert_eq!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<LivenessExpired>()),
+            heartbeat,
+            "{error:?}"
+        );
+        assert_eq!(
+            error.kind(),
+            if heartbeat {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::InvalidData
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn only_the_failed_ping_or_pong_ticket_proves_liveness_timeout() -> Result {
     for first in [
         sc::Body::Ping { nonce: 1 },

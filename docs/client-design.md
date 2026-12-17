@@ -193,7 +193,9 @@ complete it.
   `l2tunnel-client-core::service::recovery` for the daemon and Android.
   [Android Hub operations and recovery](common-hub-migration-evidence.md#android-hub-operations-and-recovery-2026-12-13)
   cover fresh authentication, exhaustion and manual result replay on Linux
-  loopback. In-flight delivery across outages and authenticated continuity
+  loopback. [Handshake and Android wake tests](common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17)
+  cover fresh Common and Hub authentication inside the original setup deadline.
+  In-flight delivery across outages and authenticated continuity
   remain open.
 - [ ] [CL-39] Validate carrier continuity and cover limits through identical CLI/
   GUI service operations: carrier handshake, inner authentication, user data and
@@ -360,6 +362,8 @@ the chosen driver artifact and terms before packaging.
   limits. Test Wi-Fi/mobile transitions and app recreation without duplicate
   tunnels, retained packet descriptors or route loops. Validate always-on/lockdown
   behavior only if included in the declared supported configuration.
+  [Handshake and Android wake tests](common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17)
+  cover service recreation and forced idle on a disposable Android emulator.
   The [Common listener rollover test](common-hub-migration-evidence.md#android-common-listener-rollover-2026-12-17)
   covers a late Android connection and verifies stage-specific failure
   reporting. Physical network transitions remain open.
@@ -372,7 +376,7 @@ the chosen driver artifact and terms before packaging.
   `NetworkChangeCoordinator` + `ConnectivityManager.NetworkCallback` debounce
   transitions (`1.5 s`, max `6` reconnects per `5 min`) and `L2TunnelVpnService`
   enforces single-tunnel `AtomicBoolean` guarding. Physical Wi-Fi/cellular transitions,
-  permission revocation and app/process recreation need native lifecycle receipts.
+  permission revocation and app/process recreation on physical hardware still need lifecycle receipts.
 - [ ] [CL-31] Add Android credential-provider integration and a UI using the
   same configuration/operation contracts as desktop. Select supported key types
   and storage behavior after provider capability testing; never assume that a

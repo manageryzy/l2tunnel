@@ -88,6 +88,9 @@ object LocalApiV5Codec {
             code = code,
             phase = status?.optString("phase", "unknown") ?: "unknown",
             nextRequestKey = status?.integer("next_request_key")?.takeIf { it in 1L until (1L shl 52) },
+            service = (reply.opt("service") as? String)?.takeIf(LOCAL_SERVICE_ID::matches),
+            generation = status?.integer("generation"),
+            operationPending = status?.isNull("operation") == false,
             terminalReason = status?.text("terminal_reason"),
             peer = lane?.text("peer") ?: observation?.text("peer"),
             carrier = carrier,
@@ -314,6 +317,9 @@ data class ServiceStatusSnapshot(
     val recovery: RecoverySnapshot?,
     val hubSession: Boolean = false,
     val setupFailure: String? = null,
+    val service: String? = null,
+    val generation: Long? = null,
+    val operationPending: Boolean = false,
 )
 
 data class MetricsSnapshot(

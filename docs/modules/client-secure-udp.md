@@ -107,8 +107,19 @@ flight. A changed trust configuration gets an independent owner. Neither a
 process restart nor an exchange already admitted to Noise can resume from
 the cookie alone. See the [listener tests](../common-hub-migration-evidence.md#common-profile-reload-and-hub-listener-lifetime-2026-12-17).
 
-One supplied absolute deadline covers the original socket's admission, Noise and
-membership stages. Neither helper starts a fresh timeout after a successful
+The Common service can discard an unconfirmed exchange and start one fresh
+authentication inside the accepted operation. After a verified outer connection,
+a stall during inner admission also replaces that connection and its proof. On
+direct UDP an idle listener keeps its original wait for Hello and Echo. With
+default settings the responder reopens after three seconds without Noise or
+membership progress and the initiator allows five seconds. A short remaining
+deadline or exhausted gate or Joining allowance prevents another attempt.
+The replacement binds a new socket, runs any required socket protection and
+creates fresh session material. Credentials, admission policy and the original
+operation deadline stay in force. The plain fixed-deadline runtime helpers
+remain single-attempt. See the [restart tests](../common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17).
+
+One supplied absolute deadline covers admission, Noise and membership. Neither helper starts a fresh timeout after a successful
 earlier phase. Returned `Session` means completed member authentication, not
 native runtime readiness or the service actor's `Connected` state. Requested
 settings and effective role-specific bootstrap configuration remain observable,

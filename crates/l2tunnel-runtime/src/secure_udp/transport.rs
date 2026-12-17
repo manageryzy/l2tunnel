@@ -337,6 +337,19 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 fn protocol(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
+// The stream owner verifies which expired ticket actually carried a Ping
+// or Pong. Preserve that evidence through poll and receive so the driver
+// can distinguish a lost peer from a failed profile or control operation.
+fn control_error(error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<control_owner::LivenessExpired>())
+    {
+        error
+    } else {
+        protocol(error)
+    }
+}
 fn envelope_scope(scope: Scope) -> control::Scope {
     control::Scope {
         epoch: core::Epoch(scope.epoch.0),

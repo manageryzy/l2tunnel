@@ -989,6 +989,18 @@ impl Owner {
         Ok(())
     }
 
+    /// Map a terminal ARQ retry failure to its exact outstanding submission.
+    /// A receipt or a retired source cannot identify an outbound message.
+    pub fn submission_for_source(
+        &self,
+        source: l2tunnel_recovery::SourceId,
+    ) -> Option<SubmissionId> {
+        self.outbound
+            .iter()
+            .find(|entry| !entry.confirmed && entry.sources.contains(source.0))
+            .map(|entry| entry.ticket.submission())
+    }
+
     /// Identify an outbound deadline at this exact time check. A sticky failure
     /// keeps its original cause, even if other tickets have since expired.
     pub fn expired_submission_at(&self, now: Duration) -> Option<SubmissionId> {

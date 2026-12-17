@@ -24,6 +24,11 @@ cover record bytes, loss, expiry and processing cost. Swift packing still
 differs. Live adapter replacement and native performance qualification
 remain open.
 
+[Handshake restart and Android wake](common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17)
+covers fresh authentication during Common and Hub setup, Android 15
+emulator recovery after peer restart and the limits of service recreation.
+The original setup deadline and explicit authentication failures still apply.
+
 ## Implemented subsystems
 
 | Subsystem | Status | Scope & key references |

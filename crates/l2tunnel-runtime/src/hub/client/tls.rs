@@ -18,7 +18,10 @@ impl ClientSetup {
             self.budget.remaining()?,
         )
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:?}")))
+        .map_err(|error| match error {
+            l2tunnel_auth::Error::Io(error) => deadline::handshake_error(error),
+            other => io::Error::new(io::ErrorKind::PermissionDenied, format!("{other:?}")),
+        })
     }
 }
 

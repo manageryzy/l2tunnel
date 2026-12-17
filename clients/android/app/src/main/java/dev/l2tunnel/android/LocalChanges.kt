@@ -25,7 +25,18 @@ internal class LocalChanges(
 ) {
     private val watching = AtomicBoolean(false)
 
-    fun run(change: LocalChange, current: () -> Boolean, report: (String) -> Unit) {
+    fun run(change: LocalChange, current: () -> Boolean, report: (String) -> Unit) =
+        runChecked(change, current, null, report)
+
+    fun reconnectIfCurrent(expected: ServiceStatusSnapshot, current: () -> Boolean, report: (String) -> Unit) =
+        runChecked(LocalChange.Reconnect, current, expected, report)
+
+    private fun runChecked(
+        change: LocalChange,
+        current: () -> Boolean,
+        expected: ServiceStatusSnapshot?,
+        report: (String) -> Unit,
+    ) {
         if (!current()) return
         // Do not let repeated taps fill the service with long polls.
         // Inline rate updates do not reserve a key or hold a watch.
@@ -41,7 +52,15 @@ internal class LocalChanges(
             if (!current()) return
             val key = status?.let {
                 check(it.opt("version") == LocalApiV5Codec.VERSION && it.opt("ok") == true)
-                checkNotNull(LocalApiV5Codec.parseStatus(it).nextRequestKey)
+                val snapshot = LocalApiV5Codec.parseStatus(it)
+                // A wake signal can be stale by the time this IO job runs.
+                if (expected != null && (
+                        !snapshot.canReconnectAutomatically() || snapshot.service != expected.service ||
+                            snapshot.generation != expected.generation || snapshot.phase != expected.phase ||
+                            snapshot.nextRequestKey != expected.nextRequestKey
+                        )
+                ) return
+                checkNotNull(snapshot.nextRequestKey)
             }
             val instance = status?.opt("service")
             check(instance == null || instance is String && LOCAL_SERVICE_ID.matches(instance))

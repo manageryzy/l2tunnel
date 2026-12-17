@@ -13,7 +13,8 @@ pub(super) async fn connect_hub_udp_obfs(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?,
     );
     let (socket, protect_socket) = setup.udp(remote).await?;
-    let overall_deadline = setup.budget.end;
+    let budget = setup.budget;
+    let overall_deadline = budget.end;
     let (mut exchange, m1_body) = setup.datagram(None)?;
     const RETRY_INITIAL: Duration = Duration::from_millis(250);
     const RETRY_MAX: Duration = Duration::from_secs(2);
@@ -55,7 +56,7 @@ pub(super) async fn connect_hub_udp_obfs(
         retry_delay = retry_delay.saturating_mul(2).min(RETRY_MAX);
     };
 
-    retry_delay = RETRY_INITIAL;
+    let mut cconf_attempts = 0u32;
     let established = 'sconf_exchange: loop {
         if Instant::now() >= overall_deadline {
             return Err(io::Error::new(
@@ -63,8 +64,13 @@ pub(super) async fn connect_hub_udp_obfs(
                 format!("hub udp-obfs handshake timed out at stage=s_conf_wait (remote={remote})"),
             ));
         }
+        let retry_delay = budget.confirmation_delay(cconf_attempts)?;
+        cconf_attempts = cconf_attempts.saturating_add(1);
         let cconf_wire = obfs_carrier::seal_obfs_handshake(&obfs, &cconf_body)?;
-        socket.send_to(&cconf_wire, remote).await?;
+        socket
+            .send_to(&cconf_wire, remote)
+            .await
+            .map_err(deadline::handshake_error)?;
         let step_deadline = (Instant::now() + retry_delay).min(overall_deadline);
         loop {
             let remaining = step_deadline.saturating_duration_since(Instant::now());
@@ -83,11 +89,10 @@ pub(super) async fn connect_hub_udp_obfs(
                     };
                     break 'sconf_exchange exchange.finish(assigned, payload)?;
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => return Err(deadline::handshake_error(e)),
                 Err(_) => break,
             }
         }
-        retry_delay = retry_delay.saturating_mul(2).min(RETRY_MAX);
     };
 
     let server_cid = established.assigned.assigned_cid.0;

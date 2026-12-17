@@ -100,26 +100,28 @@ impl MemberState {
     }
 }
 /// Prove the original member through the existing protected Joining state machine.
-pub async fn connect_initial(
+pub async fn connect_initial<'a, 'b: 'a>(
     established: establish::maintained::InitialEstablished,
     member: &identity::IdentityKey,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<InitialAuthenticated> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Client(member), settings, observe)
+    drive_attempt(state, Local::Client(member), settings, observe, budget)
         .await?
         .into_initial_maintained(outer)
 }
 /// Accept only an actual allowlisted proof and retain the same original owners.
-pub async fn accept_initial(
+pub async fn accept_initial<'a, 'b: 'a>(
     established: establish::maintained::InitialEstablished,
     members: identity::Allowlist,
     settings: Settings,
-    observe: &mut diagnostics::Observer<'_>,
+    setup: impl Into<establish::InitialSetup<'a, 'b>> + Send,
 ) -> io::Result<InitialAuthenticated> {
+    let establish::InitialSetup { observe, budget } = setup.into();
     let (state, outer) = established.into_state();
-    drive_observed(state, Local::Server(members), settings, observe)
+    drive_attempt(state, Local::Server(members), settings, observe, budget)
         .await?
         .into_initial_maintained(outer)
 }

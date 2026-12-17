@@ -1,5 +1,6 @@
 use super::*;
 
+mod restart;
 mod setup;
 
 #[tokio::test]

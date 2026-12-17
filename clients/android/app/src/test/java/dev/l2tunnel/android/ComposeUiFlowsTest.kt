@@ -1,5 +1,8 @@
 package dev.l2tunnel.android
 
+import android.content.Intent
+import android.net.NetworkCapabilities
+import android.net.Uri
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -27,6 +30,7 @@ import dev.l2tunnel.android.ui.UiTestTags
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -124,6 +128,36 @@ class ComposeUiFlowsTest {
             noise = "ik",
             serverPub = ByteArray(32) { 0x55 },
         ).encode()
+
+    @Test
+    fun tunnelNetworkRequestExcludesTheVpnAndAllowsUnvalidatedPhysicalLinks() {
+        val request = physicalNetworkRequest()
+        assertTrue(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+        assertTrue(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+        assertFalse(request.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+    }
+
+    @Test
+    fun provisioningLinksAreConsumedOnceAndNeverReplayedByTaskRestoration() {
+        val uri = hubTunShareUri(includeSecrets = true)
+        val launch = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+        val original = Intent(launch)
+        assertEquals(uri, takeIncomingShareUri(launch, restored = false))
+        assertNull(launch.data)
+        assertNull(takeIncomingShareUri(launch, restored = false))
+
+        // The system owns a separate copy of the initial intent after process death.
+        val restored = Intent(original)
+        assertNull(takeIncomingShareUri(restored, restored = true))
+        assertNull(restored.data)
+        val history = Intent(original).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+        assertNull(takeIncomingShareUri(history, restored = false))
+        assertNull(history.data)
+
+        // A fresh ACTION_VIEW may deliberately supply that same URI again.
+        assertEquals(uri, takeIncomingShareUri(Intent(original), restored = false))
+        assertNull(takeIncomingShareUri(Intent(Intent.ACTION_MAIN, Uri.parse(uri)), restored = false))
+    }
 
     @Test
     fun overviewScreenTriggersConnectDisconnectReconnectAndDisplaysInlineError() {

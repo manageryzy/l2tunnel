@@ -377,7 +377,16 @@ pub async fn connect_observed(
         .runtime(security::Role::Initiator, peers)
         .inspect_err(|_| configuration_failure(observe))?;
     connect_effective_observed(
-        socket, settings, effective, identity, member, admission, deadline, entropy, observe, None,
+        socket,
+        settings,
+        effective,
+        identity,
+        member,
+        admission,
+        deadline.into(),
+        entropy,
+        observe,
+        None,
         None,
     )
     .await
@@ -390,7 +399,7 @@ pub(crate) async fn connect_common_observed_with_obfs(
     identity: establish::Identity,
     member: &identity::IdentityKey,
     admission: gate::Secret,
-    deadline: Instant,
+    deadline: establish::SetupDeadline<'_>,
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
     udp_obfs: Option<std::sync::Arc<security::udp_obfs::UdpObfs>>,
@@ -430,7 +439,7 @@ async fn connect_effective_observed(
     identity: establish::Identity,
     member: &identity::IdentityKey,
     admission: gate::Secret,
-    deadline: Instant,
+    mut deadline: establish::SetupDeadline<'_>,
     entropy: &mut (impl hs::Entropy + Send),
     observe: &mut diagnostics::Observer<'_>,
     proposal: Option<live_tuning::Proposal>,
@@ -438,16 +447,25 @@ async fn connect_effective_observed(
 ) -> io::Result<Session> {
     let tuning = live_tuning::client_tuning(proposal.as_ref());
     let established = establish::connect_tuned_with_obfs(
-        socket, effective, identity, admission, deadline, entropy, observe, tuning, udp_obfs,
+        socket,
+        effective,
+        identity,
+        admission,
+        deadline.reborrow(),
+        entropy,
+        observe,
+        tuning,
+        udp_obfs,
     )
     .await
     .map_err(runtime_error)?;
     let context = proof_context(&established);
-    let authenticated = member::connect_observed(
+    let authenticated = member::connect_attempt(
         established,
         member,
         settings.membership.runtime(context),
         observe,
+        deadline,
     )
     .await?;
     Ok(Session {
@@ -551,7 +569,7 @@ impl Server {
         entropy: &mut (impl hs::Entropy + Send),
         observe: &mut diagnostics::Observer<'_>,
     ) -> io::Result<Session> {
-        self.accept_with_profile(socket, identity, deadline, entropy, observe, None)
+        self.accept_with_profile(socket, identity, deadline.into(), entropy, observe, None)
             .await
     }
 
@@ -561,7 +579,7 @@ impl Server {
         &mut self,
         socket: UdpSocket,
         identity: establish::Identity,
-        deadline: Instant,
+        mut deadline: establish::SetupDeadline<'_>,
         entropy: &mut (impl hs::Entropy + Send),
         observe: &mut diagnostics::Observer<'_>,
         common: Option<&common_transaction_profile::Profile>,
@@ -591,7 +609,7 @@ impl Server {
             socket,
             identity,
             &mut self.admission,
-            deadline,
+            deadline.reborrow(),
             entropy,
             &mut forward,
             establish::Tuning::Judge(&mut live_tuning::server_judge(common, &mut live_catalog)),
@@ -605,11 +623,12 @@ impl Server {
             forward(observation);
             invalid(error)
         })?;
-        let authenticated = member::accept_observed(
+        let authenticated = member::accept_attempt(
             established,
             members,
             self.settings.membership.runtime(context),
             &mut forward,
+            deadline,
         )
         .await?;
         Ok(Session {

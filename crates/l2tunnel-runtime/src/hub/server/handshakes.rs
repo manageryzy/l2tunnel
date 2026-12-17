@@ -152,7 +152,7 @@ impl<'a, T> Handshakes<'a, T> {
         );
     }
 
-    pub async fn confirm(&mut self, req: Request) -> Option<T> {
+    pub async fn confirm(&mut self, req: Request) -> Option<(T, Instant)> {
         self.expire(Instant::now());
         self.stats.c_conf_received.fetch_add(1, Ordering::Relaxed);
         if let Some(done) = self.completed.get(&req.id) {
@@ -172,10 +172,17 @@ impl<'a, T> Handshakes<'a, T> {
         } else if let Some(entry) = self.pending.remove(&req.id) {
             // Only the responder's cryptographic confirmation may authorize
             // a new session. Its caller still verifies the entire message.
-            return Some(entry.state);
+            return Some((entry.state, entry.created));
         }
         self.stats.c_conf_rejected.fetch_add(1, Ordering::Relaxed);
         None
+    }
+
+    // A delayed C_CONF from an abandoned attempt must not replace its
+    // successor. Preserve newer handshakes and the other lane of a pair.
+    pub fn retire_older(&mut self, created: Instant, same_lane: impl Fn(&T) -> bool) {
+        self.pending
+            .retain(|_, p| p.created >= created || !same_lane(&p.state));
     }
 
     pub async fn complete(&mut self, request: Request, wire: Vec<u8>, state: LaneKey) {

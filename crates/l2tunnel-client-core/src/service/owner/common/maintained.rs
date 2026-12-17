@@ -68,12 +68,22 @@ pub(in crate::service::owner) fn authenticate<'a>(
             Endpoint::CommonMaintainedServer(_) => Role::Responder,
             _ => return Err(invalid("missing independent outer/common credentials")),
         };
-        let outer = establish_outer(shared, plan, accepted, deadline, &requested).await?;
-        check(deadline)?;
-        // Only the real completed TLS/QUIC owner supplies this proof. The original plan
-        // remains immutable; all subsequent validation uses the effective profile.
-        let effective = Arc::new(requested.bind_maintained(outer.authenticated())?);
-        initial::maintained(shared, plan, accepted, deadline, role, effective, outer).await
+        let mut retries = OuterRetries::default();
+        let mut budget = initial::budget(&requested, deadline, role);
+        loop {
+            let outer =
+                establish_outer(shared, plan, accepted, deadline, &requested, &mut retries).await?;
+            check(deadline)?;
+            // Only the real completed TLS/QUIC owner supplies this proof. The original plan
+            // remains immutable; all subsequent validation uses the effective profile.
+            let effective = Arc::new(requested.bind_maintained(outer.authenticated())?);
+            let result =
+                initial::maintained(shared, plan, accepted, &mut budget, role, effective, outer)
+                    .await;
+            if !initial::retry(shared, &mut budget, result.as_ref().err()).await {
+                return result;
+            }
+        }
     })
 }
 
@@ -108,12 +118,78 @@ fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
         .filter(|value| !value.is_zero())
         .ok_or_else(expired)
 }
+
+// Mark interruptions at the transport boundary only. A matching error kind
+// from binding a local socket or checking a proof must not reopen the lanes.
+#[derive(Debug)]
+struct InterruptedOuter(io::Error);
+
+impl std::fmt::Display for InterruptedOuter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for InterruptedOuter {}
+
+fn transport_error(error: io::Error) -> io::Error {
+    use io::ErrorKind::*;
+    match error.kind() {
+        ConnectionRefused | ConnectionAborted | ConnectionReset | UnexpectedEof | BrokenPipe => {
+            io::Error::new(error.kind(), InterruptedOuter(error))
+        }
+        _ => error,
+    }
+}
+
+fn tls_error(error: l2tunnel_auth::Error) -> io::Error {
+    match error {
+        l2tunnel_auth::Error::Io(error) => transport_error(error),
+        error => io::Error::other(error),
+    }
+}
+
+// One allowance across both directions and any later fresh inner handshake.
+#[derive(Default)]
+struct OuterRetries {
+    used: usize,
+}
+
+impl OuterRetries {
+    async fn open<T, F: std::future::Future<Output = io::Result<T>>>(
+        &mut self,
+        deadline: Instant,
+        clear_listener: impl Fn(),
+        mut open: impl FnMut() -> F,
+    ) -> io::Result<T> {
+        const BACKOFF_MS: [u64; 4] = [100, 250, 500, 1000];
+        loop {
+            check(deadline)?;
+            let interrupted = match open().await {
+                Ok(link) => return Ok(link),
+                Err(error) => error.downcast::<InterruptedOuter>()?,
+            };
+            let Some(&ms) = BACKOFF_MS.get(self.used) else {
+                return Err(interrupted.0);
+            };
+            let delay = std::time::Duration::from_millis(ms);
+            if remaining(deadline)? <= delay {
+                return Err(interrupted.0);
+            }
+            self.used += 1;
+            clear_listener();
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
 async fn establish_outer(
     shared: &Arc<Shared>,
     plan: &Prepared,
     accepted: Accepted,
     deadline: Instant,
     profile: &crate::secure_udp::common_transaction_profile::Profile,
+    retries: &mut OuterRetries,
 ) -> io::Result<authentication::maintained::Outer> {
     let settings = profile
         .maintained_settings()
@@ -122,14 +198,27 @@ async fn establish_outer(
     let base = profile.maintained_session()?;
     let capacity = profile.parameters().retained_bytes;
     setup::stage(shared, accepted.operation, SetupStage::SocketBind);
+    let clear_listener = || {
+        if matches!(&plan.data.endpoint, Endpoint::CommonMaintainedServer(_)) {
+            shared.lock().snapshot.listening = None;
+            shared.changed();
+        }
+    };
     let owner = match settings.transport {
         Transport::Tls(limits) => {
-            let link = tls_lanes(shared, plan, accepted, deadline, settings, base).await?;
+            let link = retries
+                .open(deadline, clear_listener, || {
+                    tls_lanes(shared, plan, accepted, deadline, settings, base)
+                })
+                .await?;
             maintained_io::Carrier::tls(link, limits, request, base, capacity)?
         }
         Transport::Https(limits) => {
-            let (link, lane_cfg) =
-                https_lane(shared, plan, accepted, deadline, settings, base).await?;
+            let (link, lane_cfg) = retries
+                .open(deadline, clear_listener, || {
+                    https_lane(shared, plan, accepted, deadline, settings, base)
+                })
+                .await?;
             maintained_io::Carrier::https(link, limits, request, base, lane_cfg, capacity)?
         }
         Transport::Quic(profiles) => {
@@ -182,9 +271,13 @@ async fn tls_lanes(
                     trace_socket_error("client-bind", path.client, path.server, error);
                 })?;
                 setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-                let stream = socket.connect(path.server).await.inspect_err(|error| {
-                    trace_socket_error("client-connect", path.client, path.server, error);
-                })?;
+                let stream = socket
+                    .connect(path.server)
+                    .await
+                    .inspect_err(|error| {
+                        trace_socket_error("client-connect", path.client, path.server, error);
+                    })
+                    .map_err(transport_error)?;
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 let peer_addr = stream.peer_addr()?;
@@ -206,7 +299,7 @@ async fn tls_lanes(
                     remaining(deadline)?,
                 )
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(tls_error)?;
                 check(deadline)?;
                 let mut link = retained_tls::Link::full_generic(
                     connection,
@@ -229,9 +322,13 @@ async fn tls_lanes(
                     trace_socket_error("client-bind", path.client, path.server, error);
                 })?;
                 setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-                let stream = socket.connect(path.server).await.inspect_err(|error| {
-                    trace_socket_error("client-connect", path.client, path.server, error);
-                })?;
+                let stream = socket
+                    .connect(path.server)
+                    .await
+                    .inspect_err(|error| {
+                        trace_socket_error("client-connect", path.client, path.server, error);
+                    })
+                    .map_err(transport_error)?;
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 let peer_addr = stream.peer_addr()?;
@@ -253,7 +350,7 @@ async fn tls_lanes(
                     remaining(deadline)?,
                 )
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(tls_error)?;
                 check(deadline)?;
                 lanes.push(connection);
             }
@@ -280,9 +377,13 @@ async fn tls_lanes(
             });
             shared.changed();
             for (listener, path) in listeners {
-                let (stream, peer) = listener.accept().await.inspect_err(|error| {
-                    trace_socket_error("server-accept", path.server, path.client, error);
-                })?;
+                let (stream, peer) = listener
+                    .accept()
+                    .await
+                    .inspect_err(|error| {
+                        trace_socket_error("server-accept", path.server, path.client, error);
+                    })
+                    .map_err(transport_error)?;
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 if !path.matches_observed(peer, local_addr) {
@@ -304,7 +405,7 @@ async fn tls_lanes(
                     remaining(deadline)?,
                 )
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(tls_error)?;
                 check(deadline)?;
                 lanes.push(connection);
             }
@@ -365,7 +466,7 @@ async fn https_lane(
             setup::stage(shared, accepted.operation, SetupStage::SocketBind);
             socket.bind(path.client)?;
             setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
-            let stream = socket.connect(path.server).await?;
+            let stream = socket.connect(path.server).await.map_err(transport_error)?;
             check(deadline)?;
             let local_addr = stream.local_addr()?;
             let peer_addr = stream.peer_addr()?;
@@ -391,7 +492,8 @@ async fn https_lane(
                 .map_err(|_| invalid("invalid HTTPS server_name"))?;
             let sess =
                 l2tunnel_https::client_full(stream, tls, verify_name, member, h2_cfg, deadline)
-                    .await?;
+                    .await
+                    .map_err(transport_error)?;
             let (h2_io, _) = sess.into_full_stream()?;
             check(deadline)?;
             let link =
@@ -431,7 +533,8 @@ async fn https_lane(
                 check(deadline)?;
                 let (stream, peer) = tokio::time::timeout_at(deadline, listener.accept())
                     .await
-                    .map_err(|_| expired())??;
+                    .map_err(|_| expired())?
+                    .map_err(transport_error)?;
                 check(deadline)?;
                 let local_addr = stream.local_addr()?;
                 stream.set_nodelay(true)?;
@@ -476,7 +579,7 @@ async fn https_lane(
                         // Unauthenticated decoy probe from same IP — keep listening until deadline.
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(transport_error(e)),
                 }
             }
         }
