@@ -7,7 +7,7 @@ impl Driver {
     pub(in super::super) fn wake_common(&self, now: u64) -> io::Result<Instant> {
         Ok(self.wake_common_with_custody(now, false, false)?.at)
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) fn wake_common_with_custody(
         &self,
         now: u64,

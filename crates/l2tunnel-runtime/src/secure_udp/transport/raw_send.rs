@@ -3,7 +3,7 @@ use super::*;
 use raw_carrier::RawBacking;
 
 impl Driver {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn send_raw_services<R: RawBacking>(
         &mut self,
         socket: &mut carrier::IoOwner<R>,
@@ -101,7 +101,7 @@ impl Driver {
         Ok(true)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn prepare_raw_management<R: RawBacking>(
         &mut self,
         socket: &mut carrier::IoOwner<R>,
