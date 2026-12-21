@@ -245,10 +245,19 @@ mod tests {
         let owner = PendingCommonImport::create(&std::env::temp_dir().canonicalize()?)?;
         let base = &owner.0.path;
         let link = link("tcp", 4)?;
-        assert!(
-            link.to_profile_document(Some(&base.join("dir/../other")))
-                .is_err()
-        );
+        // PathBuf::join resolves ".." on verbatim Windows paths. Preserve the
+        // original components so the importer itself must reject the input.
+        let mut input = base.as_os_str().to_owned();
+        for part in ["dir", "..", "other"] {
+            input.push(std::path::MAIN_SEPARATOR_STR);
+            input.push(part);
+        }
+        let path = Path::new(&input);
+        assert!(path.components().any(|c| c == Component::ParentDir));
+        assert!(matches!(
+            link.to_profile_document(Some(path)),
+            Err(ShareUriError(reason)) if reason == "invalid Common import directory"
+        ));
         assert_eq!(fs::read_dir(base)?.count(), 0);
         #[cfg(unix)]
         {
