@@ -23,7 +23,9 @@ const PER_CHANNEL_MUX: usize = 8;
 /// Registers per inner flow (`tx` + `rx` + `state`).
 const PER_FLOW_MUX: usize = 6;
 /// Registers per Swift recovery channel (`swift.sender`, `swift.receiver`, `recovery.arq`).
-const PER_RECOVERY_CHANNEL: usize = 34;
+// 17 sender tuning gauges with RawPacket, adaptive FEC and pacing enabled,
+// 9 other sender counters and 11 receiver counters.
+const PER_RECOVERY_CHANNEL: usize = 17 + 9 + 11;
 /// Registers per collector key outside its wait blocks: samples, three
 /// gauges per unit and three refusal totals.
 const PER_KEY: usize = 16;

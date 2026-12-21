@@ -25,6 +25,48 @@ fn pair() -> Result<(TcpEngine, TcpEngine), Error> {
 }
 
 #[test]
+fn large_receive_limit_is_narrow_and_does_not_expand_send_storage() -> ResultTest {
+    let mut cfg = IpConfig::from(config(false));
+    cfg.mtu = 1500;
+    cfg.receive_bytes = MAX_RECEIVE_BYTES;
+    cfg.packet_slots = 4096;
+    cfg.validate()?;
+    for bad in [
+        IpConfig { mtu: 1279, ..cfg },
+        IpConfig { mtu: 1501, ..cfg },
+        IpConfig {
+            packet_slots: 4097,
+            ..cfg
+        },
+        IpConfig {
+            receive_bytes: 1_048_576,
+            ..cfg
+        },
+        IpConfig {
+            receive_bytes: MAX_RECEIVE_BYTES + 1,
+            ..cfg
+        },
+        IpConfig {
+            send_bytes: 4_194_305,
+            ..cfg
+        },
+        IpConfig {
+            mtu: 1500,
+            receive_bytes: MAX_RECEIVE_BYTES,
+            ..config6(false)
+        },
+        IpConfig {
+            mtu: 1500,
+            packet_slots: 4096,
+            ..config6(false)
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn server_bootstrap_timer_requires_a_sample_and_respects_backoff() -> ResultTest {
     for tune in [false, true] {
         for (rtt, expected) in [(20, 200), (80, 240), (400, 1200)] {

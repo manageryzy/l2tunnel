@@ -46,6 +46,15 @@ pub fn inv(a: u8) -> Option<u8> {
     (1..=255u8).find(|candidate| mul(a, *candidate) == 1)
 }
 
+/// Add the two-byte length prefix of a source symbol. This operation is
+/// always scalar, including for a payload that takes the vector path.
+#[inline]
+pub(super) fn add_length(destination: &mut [u8], length: usize, factor: u8) {
+    let [hi, lo] = (length as u16).to_be_bytes();
+    destination[0] ^= mul(factor, hi);
+    destination[1] ^= mul(factor, lo);
+}
+
 /// `destination[i] ^= factor * source[i]` over the common prefix.
 pub fn mul_add(destination: &mut [u8], source: &[u8], factor: u8) {
     let count = destination.len().min(source.len());

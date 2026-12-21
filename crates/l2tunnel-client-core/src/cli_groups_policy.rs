@@ -53,6 +53,7 @@ pub(super) fn accepted(
                 "--device-mtu",
                 "--path-mtu",
                 "--repair",
+                "--swift-flow-sources",
                 "--overhead-bytes",
                 "--layer",
             ],
@@ -89,6 +90,7 @@ pub(super) enum LocalToolCommand {
         device_mtu: u16,
         path_mtu: u16,
         repair: Option<Repair>,
+        swift_flow_sources: Option<usize>,
         overhead_bytes: Option<u16>,
         tap_layer: bool,
         force: bool,
@@ -187,6 +189,15 @@ pub(super) fn parse(
                 ),
                 None => None,
             };
+            let swift_flow_sources = options
+                .get("--swift-flow-sources")
+                .map(|raw| {
+                    raw.parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=4096).contains(n))
+                        .ok_or_else(|| usage("--swift-flow-sources must be in 1..=4096"))
+                })
+                .transpose()?;
             let overhead_bytes = match options.get("--overhead-bytes") {
                 Some(raw) => Some(
                     raw.parse::<u16>()
@@ -213,6 +224,7 @@ pub(super) fn parse(
                 device_mtu,
                 path_mtu,
                 repair,
+                swift_flow_sources,
                 overhead_bytes,
                 tap_layer,
                 force: flag("--force"),
@@ -454,6 +466,7 @@ fn run_inner(command: LocalToolCommand, json: bool, out: &mut dyn Write) -> Resu
             device_mtu,
             path_mtu,
             repair,
+            swift_flow_sources,
             overhead_bytes,
             tap_layer,
             force,
@@ -463,6 +476,7 @@ fn run_inner(command: LocalToolCommand, json: bool, out: &mut dyn Write) -> Resu
             device_mtu,
             path_mtu,
             repair,
+            swift_flow_sources,
             overhead_bytes,
             tap_layer,
             force,
@@ -482,6 +496,7 @@ pub fn tune_common_plan_file(
     device_mtu: u16,
     path_mtu: u16,
     repair: Option<Repair>,
+    swift_flow_sources: Option<usize>,
     overhead_bytes: Option<u16>,
     tap_layer: bool,
     force: bool,
@@ -521,17 +536,27 @@ pub fn tune_common_plan_file(
     };
     let mut tuned =
         live_tuning::tune(&base, target).map_err(|e| format!("plan tune failed: {e}"))?;
-    if let Some(ovh) = overhead_bytes {
-        let datagram = usize::from(path_mtu)
-            .checked_sub(usize::from(ovh))
-            .ok_or_else(|| "path_mtu smaller than --overhead-bytes".to_owned())?;
+    let datagram = overhead_bytes
+        .map(|ovh| {
+            usize::from(path_mtu)
+                .checked_sub(usize::from(ovh))
+                .ok_or_else(|| "path_mtu smaller than --overhead-bytes".to_owned())
+        })
+        .transpose()?;
+    if datagram.is_some() || swift_flow_sources.is_some() {
         if let Profile::Swift {
             mut forward,
             mut reverse,
         } = *tuned.profile()
         {
-            forward.codec.datagram_bytes = datagram;
-            reverse.codec.datagram_bytes = datagram;
+            if let Some(datagram) = datagram {
+                forward.codec.datagram_bytes = datagram;
+                reverse.codec.datagram_bytes = datagram;
+            }
+            if let Some(sources) = swift_flow_sources {
+                forward.codec.flow_sources = sources;
+                reverse.codec.flow_sources = sources;
+            }
             tuned = Descriptor::new(
                 tuned.path_mtu(),
                 tuned.duplex(),
@@ -539,13 +564,23 @@ pub fn tune_common_plan_file(
                 *tuned.direction(Role::Server).common(),
                 Profile::Swift { forward, reverse },
             )
-            .map_err(|e| format!("overhead adjustment failed: {e}"))?;
+            .map_err(|e| format!("Swift geometry adjustment failed: {e}"))?;
+        } else if swift_flow_sources.is_some() {
+            return Err("--swift-flow-sources requires a Swift plan".to_owned());
         }
     }
     if tap_layer {
         tuned = tuned
             .with_tap_layer()
             .map_err(|e| format!("TAP layer adjustment failed: {e}"))?;
+    }
+    if swift_flow_sources.is_some() {
+        let limit = doc["transaction"]["retained_bytes"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| "invalid transaction.retained_bytes".to_owned())?;
+        crate::secure_udp::common_transaction_profile::check_swift_storage(&tuned, limit)
+            .map_err(|e| e.to_string())?;
     }
     let mut tuned_bytes = [0u8; DESCRIPTOR_BYTES];
     tuned
@@ -635,4 +670,55 @@ fn encode_hex(bytes: &[u8]) -> String {
 fn write_json(out: &mut dyn Write, value: &serde_json::Value) -> Result<(), String> {
     let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
     writeln!(out, "{line}").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tune_bounds_swift_sources_for_both_directions() -> Result<(), String> {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../clients/android/app/src/main/res/raw/default_common_plan.json");
+        let output = std::env::temp_dir().join(format!(
+            "l2t-swift-plan-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos()
+        ));
+        let parse_with = |n: &str| {
+            let opts = [
+                ("--input".to_owned(), input.display().to_string()),
+                ("--output".to_owned(), output.display().to_string()),
+                ("--device-mtu".into(), "1500".into()),
+                ("--path-mtu".into(), "1500".into()),
+                ("--overhead-bytes".into(), "66".into()),
+                ("--swift-flow-sources".into(), n.to_owned()),
+            ]
+            .into();
+            parse("plan", "tune", &[], &opts, |_| false)
+        };
+        for bad in ["", "0", "-1", "4097", "one", "65536"] {
+            assert!(parse_with(bad).is_err());
+        }
+        let oversized = parse_with("4096").map_err(|_| "4096 must parse")?;
+        assert!(matches!(run_inner(oversized, true, &mut Vec::new()),
+            Err(message) if message.contains("Swift alone requires at least")));
+        assert!(!output.exists());
+        let command = parse_with("2048").map_err(|_| "valid Swift source option")?;
+        run_inner(command, true, &mut Vec::new())?;
+        let plan = crate::secure_udp::common_cli::Plan::read(&output);
+        fs::remove_file(output).map_err(|e| e.to_string())?;
+        let descriptor = plan.map_err(|e| e.to_string())?.initial();
+        let Profile::Swift { forward, reverse } = *descriptor.profile() else {
+            return Err("expected a Swift descriptor".into());
+        };
+        for dir in [forward, reverse] {
+            assert_eq!(dir.codec.flow_sources, 2048);
+            assert_eq!(dir.codec.datagram_bytes, 1434);
+        }
+        Ok(())
+    }
 }

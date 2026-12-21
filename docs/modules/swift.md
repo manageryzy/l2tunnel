@@ -94,8 +94,9 @@ A new floor or record epoch restarts observation.
 For positive ratios the controller checks at most every 250 ms. It uses
 256 new sources per ordinary sample, or 24 when at least six retries have
 already occurred. A retry fraction of at least 12% raises protection by
-two tiers. Percentages describe sender retries, including copies. Repeated
-reports and retransmits cannot measure physical packet loss.
+two tiers. The ordinary policy counts sender retries, including copies.
+RawPacket uses the distinct-source rule below. Neither measure estimates
+physical packet loss directly.
 
 The runtime keeps ordinary cooldown. A threshold of eight clean samples
 reduces protection one tier. An increase after a reduction can extend
@@ -146,6 +147,57 @@ Internet throughput. Local [single event](../../work/live-swift-20261216/stable/
 [replay comparison](../../work/live-swift-20261216/stable/verified.txt)
 receipts are retained separately.
 
+### RawPacket flight and recovery
+
+SW-01 and FIX-07, implemented for Common RawPacket and the Hub RawPacket
+Swift sender. A new record epoch starts fresh. Full and Half Common use
+the authenticated plan. Hub uses its lane settings. The outer data path
+here is the packet protocol, separate from kernel TCP/TLS.
+
+The [flight controller](../../crates/l2tunnel-swift/src/sender/flight.rs)
+limits how many unconfirmed sources the sender can hold before admitting
+another new symbol. It does not set the inner TCP congestion window. It
+cannot enlarge the negotiated source storage, override Common receiver
+credit or bypass wire pacing. Reductions leave retained symbols, requested
+retransmissions and control service intact.
+
+- Start at half the configured source capacity, clamped to 512–1024 and
+  capped by capacity. Use fresh authenticated reports about sources sent
+  once and accepted by the carrier. An old or repeated report cannot grow
+  the flight. Refresh the RTT minimum every ten seconds.
+- Over rounds based on the minimum RTT, double a half-full flight up to
+  capacity when delay is low. Three loaded rounds whose minimum delay
+  exceeds the baseline by both 50% and 10 ms reduce flight by one eighth,
+  down to 128 or the smaller allocation. Four rounds below one quarter
+  utilization halve a large flight down to 512. A sparse reverse ACK
+  stream cannot force a lower limit through that rule.
+- A requested head, a group of newly eligible holes or an ARQ-only gap
+  can cost one or two extra copies. Each copy uses the existing scheduler
+  and budget. Duplicate requests share one queue entry. After recent
+  loss, an ARQ-only sender can send one earlier tail equation per RTT.
+  This also covers the last lost symbol when no following packet reveals
+  the gap. Ordinary timeout backoff still applies during silence.
+- Count only the first carrier-accepted retry of each source for RawPacket
+  repair pressure. At a ratio of 1/3 or higher, a progressing sender
+  requires two consecutive moderate-pressure samples to increase
+  protection. Qualifying samples include a newly eligible request older
+  than the receiver's coding window or at least 2.5 unsolved symbols per
+  report across four or more reports. A quiet interval can otherwise
+  turn short ACK traffic into early requests for symbols still covered by
+  repairs in flight. Keep servicing those retries.
+- For light RawPacket traffic, the next repair may take longer to form
+  than a loss request takes to return. Allow two consecutive samples
+  with at least 1.5% first retries to raise 1/3 protection to 1/2 even
+  for recent requests. The exception requires fewer than 256 sources
+  per measured RTT, RTT of at least 15 ms, four or more reports and a
+  sample no longer than one second. It uses local counters and never
+  inspects the inner packet type. Severe pressure (at least 12%) can
+  still raise protection immediately. Fixed-repair profiles remain fixed.
+
+See [sender and storage tests](../../crates/l2tunnel-swift/src/sender_storage_tests.rs),
+the [Common horizon and tuning rules](raw-common-carrier.md#large-window-rawpacket-plans)
+and [isolated Linux evidence](../common-hub-migration-evidence.md#rawpacket-adaptive-flight-and-recovery-2026-12-21).
+
 ### Reading the decision
 
 Use `l2tunnelctl meters read swift.sender` or inspect the same prefix
@@ -156,7 +208,11 @@ also report `sample_us` (interval duration), `sample_sources`,
 `acknowledged`, `reports`, `missing` and `retry_permille` for the last
 eligible sample. These gauges can remain unchanged during idle time.
 The local Hub listener JSON reports `swift_fec` separately for each
-peer, lane and generation. The existing peer meter wire payload is unchanged.
+peer, lane and generation. RawPacket senders expose the local
+`flight_limit` in source symbols and `source_retry_permille` for the
+distinct-source pressure sample. `retry_permille` still includes copies.
+The Hub listener groups these extra fields under `swift_fec.raw_recovery`.
+The existing peer meter wire payload is unchanged.
 
 | Decision gauge | Meaning |
 | ---: | --- |

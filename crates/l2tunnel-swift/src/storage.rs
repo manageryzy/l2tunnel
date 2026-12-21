@@ -130,6 +130,7 @@ pub struct Plan {
     send: records::Config,
     receive: records::Config,
     adaptive: bool,
+    raw_recovery: bool,
     capacity_bytes: usize,
 }
 
@@ -141,6 +142,7 @@ impl Plan {
             send,
             receive,
             adaptive: false,
+            raw_recovery: false,
             capacity_bytes,
         })
     }
@@ -160,8 +162,18 @@ impl Plan {
         Ok(self)
     }
 
+    /// Enable per-channel RawPacket flight control. All state is inline
+    /// in the already accounted Sender allocation.
+    pub fn with_raw_recovery(mut self) -> Self {
+        self.raw_recovery = true;
+        self
+    }
+
     fn build_engine(self, allocation: &mut Allocation) -> Result<records::Engine, records::Error> {
         let mut engine = records::Engine::new_reserved(self.send, self.receive, allocation)?;
+        if self.raw_recovery {
+            engine.enable_raw_recovery();
+        }
         if self.adaptive {
             engine.reserve_adaptation(allocation)?;
         }

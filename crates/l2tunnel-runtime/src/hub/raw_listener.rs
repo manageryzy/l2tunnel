@@ -335,8 +335,8 @@ async fn handle_raw_client(
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Server, io_adapter)?;
     let driver_task = helpers.spawn(async move {
-        // A paired client has one setup deadline for both lanes. Only this
-        // temporary server stream uses the lower measured timeout floor.
+        // Both temporary streams share the measured bootstrap policy. The
+        // initial SYN timer and the paired setup deadline remain unchanged.
         let _ = driver.with_bootstrap_rto_floor().run().await;
     });
 
@@ -571,7 +571,9 @@ pub(super) async fn connect_hub_raw_packet(
     let (stream, driver) =
         l2tunnel_raw_io::bridge(tcp_cfg, l2tunnel_raw_tcp::Role::Client, io_adapter)?;
     let driver_task = workers.spawn(async move {
-        let _ = driver.run().await;
+        // A lost client flight can consume the same shared setup deadline
+        // as a lost server flight. This driver retires at packet handoff.
+        let _ = driver.with_bootstrap_rto_floor().run().await;
     });
 
     setup.clamp_mtu(observed_route_mtu);

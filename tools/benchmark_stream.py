@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -18,9 +19,10 @@ import time
 
 
 if __package__:
-    from . import common_native_netem_seed as netem
+    from . import common_native_netem_seed as netem, throughput_probe
 else:
     import common_native_netem_seed as netem
+    import throughput_probe
 
 
 def loss_pair(loss_pct: float | tuple[float, float], delay_ms: float, seed: int | None) -> tuple[float, float]:
@@ -154,11 +156,14 @@ class Pair:
         match = re.search(r"min/avg/max/mdev = [\d.]+/([\d.]+)/", result.stdout)
         return float(match.group(1)) if match else None
 
-    def measure(self, direction: str, port: int, duration: float, *, streams: int = 1) -> dict:
+    def measure(self, direction: str, port: int, duration: float, *, streams: int = 1,
+                check_content: bool = False) -> dict:
         """Wait for a ready listener, then verify every flow at both endpoints."""
         _validate(direction, duration, streams)
         worker = (sys.executable, str(Path(__file__).resolve()), direction, self.server_inner,
                   str(port), str(duration), str(streams))
+        if check_content:
+            worker += ("--check-content",)
         with ExitStack() as stack:
             server = stack.enter_context(subprocess.Popen(
                 ns_cmd(self.server, *worker, "server"), stdout=subprocess.PIPE,
@@ -181,7 +186,7 @@ class Pair:
             if server.returncode:
                 raise RuntimeError(f"server TCP meter exited {server.returncode}: {error[-240:]}")
             tx, rx = (client.stdout, output) if direction == "upload" else (output, client.stdout)
-            return verify_streams(json.loads(tx), json.loads(rx), streams, duration)
+            return verify_streams(json.loads(tx), json.loads(rx), streams, duration, check_content=check_content)
 
 
 class Trial:
@@ -266,7 +271,7 @@ class Trial:
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             observations["device_error"] = str(error)[:512]
 
-    def measure(self, direction, port, duration, streams=1):
+    def measure(self, direction, port, duration, streams=1, *, check_content=False):
         _validate(direction, duration, streams)
         devices = self.device_snapshot()
         seeds = self.reset_loss() if self.seed is not None else {}
@@ -274,7 +279,8 @@ class Trial:
         if egress:
             before = self.snapshot(egress)
         try:
-            sample = self.pair.measure(direction, port, duration, streams=streams)
+            kwargs = {"check_content": True} if check_content else {}
+            sample = self.pair.measure(direction, port, duration, streams=streams, **kwargs)
         except TransferError as error:
             # Preserve the meter failure even when the final link read fails too.
             self.finish_devices(devices, error.observations)
@@ -409,7 +415,8 @@ class TransferError(ValueError):
         self.observations = {"sender": sent, "receiver": received}
 
 
-def verify_streams(sent: list, received: list, streams: int, duration: float) -> dict:
+def verify_streams(sent: list, received: list, streams: int, duration: float, *,
+                   check_content: bool = False) -> dict:
     """Match each flow by client TCP port, independent of accept order."""
     try:
         requested_ns = math.ceil(duration * 1_000_000_000)
@@ -436,6 +443,9 @@ def verify_streams(sent: list, received: list, streams: int, duration: float) ->
                 raise ValueError(f"TCP sender port {port} stopped before the requested duration")
             if sink["start_ns"] < source["start_ns"] or sink["end_ns"] < due:
                 raise ValueError(f"TCP receiver port {port} timing contradicts the sender")
+            if check_content and (not re.fullmatch("[0-9a-f]{64}", source.get("sha256", ""))
+                                  or source["sha256"] != sink.get("sha256")):
+                raise ValueError(f"TCP stream content mismatch at port {port}")
             verify_transfer(source["bytes"], {"bytes": sink["bytes"],
                                              "elapsed_ns": sink["end_ns"] - sink["start_ns"]})
         # A blocked send or slow shutdown cannot make serial send windows overlap.
@@ -451,9 +461,11 @@ def verify_streams(sent: list, received: list, streams: int, duration: float) ->
         raise TransferError(str(error), sent, received) from error
 
 
-def _transfer(stream, direction, server, duration, deadline, barrier, row):
+def _transfer(stream, direction, server, duration, deadline, barrier, row, check_content=False):
+    digest = hashlib.sha256() if check_content else None
     if server == (direction == "download"):
-        payload = (b"B" if server else b"A") * (131072 if barrier else 65536)
+        chunk = 131072 if barrier else 65536
+        payload = bytearray(os.urandom(chunk)) if check_content else (b"B" if server else b"A") * chunk
         if barrier:
             stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             barrier.wait(timeout=_remaining(deadline))
@@ -461,22 +473,42 @@ def _transfer(stream, direction, server, duration, deadline, barrier, row):
         end_ns = row["start_ns"] + math.ceil(duration * 1_000_000_000)
         while time.monotonic_ns() < end_ns:
             stream.settimeout(_remaining(deadline))
+            if digest is not None:
+                # Distinguish writes even if a whole block is duplicated or reordered.
+                payload[:8] = row["bytes"].to_bytes(8, "big")
             size = stream.send(payload)
+            if digest is not None:
+                digest.update(memoryview(payload)[:size])
             if not size:
                 raise ConnectionError("TCP sender made no progress")
             row["bytes"] += size
         stream.shutdown(socket.SHUT_WR)
     else:
         buf = bytearray(262144 if barrier else 65536)
+        if check_content:
+            row["rx_per_second"] = {}
+            row["max_read_gap_ns"] = 0
+            last = None
         while True:
             stream.settimeout(_remaining(deadline))
             size = stream.recv_into(buf)
             if not size:
                 break
+            if digest is not None:
+                received = time.monotonic_ns()
+                bucket = received // 1_000_000_000
+                counts = row["rx_per_second"]
+                counts[bucket] = counts.get(bucket, 0) + size
+                if last is not None:
+                    row["max_read_gap_ns"] = max(row["max_read_gap_ns"], received - last)
+                last = received
+                digest.update(memoryview(buf)[:size])
             if not row["bytes"]:
-                row["start_ns"] = time.monotonic_ns()
+                row["start_ns"] = received if check_content else time.monotonic_ns()
             row["bytes"] += size
     row["end_ns"] = time.monotonic_ns()
+    if digest is not None:
+        row["sha256"] = digest.hexdigest()
 
 
 def _remaining(deadline):
@@ -486,7 +518,7 @@ def _remaining(deadline):
     return left
 
 
-def _worker(direction, host, port, duration, server, streams):
+def _worker(direction, host, port, duration, server, streams, check_content=False):
     _validate(direction, duration, streams)
     with ExitStack() as stack:
         if server:
@@ -511,12 +543,21 @@ def _worker(direction, host, port, duration, server, streams):
             peer = stream.getpeername() if server else stream.getsockname()
             row = {"port": peer[1], "bytes": 0}
             try:
-                _transfer(stream, direction, server, duration, deadline, barrier, row)
+                _transfer(stream, direction, server, duration, deadline, barrier, row, check_content)
             except (OSError, threading.BrokenBarrierError) as error:
                 if barrier:
                     barrier.abort()
                 row["end_ns"] = time.monotonic_ns()
                 row["error"] = f"{type(error).__name__}: {error}"
+            if check_content:
+                # Snapshot after timing, even on timeout. This is the inner
+                # application's socket, never the tunnel flight or credit.
+                try:
+                    info = throughput_probe.tcp_info(stream)
+                    del info["raw_hex"]
+                    row["inner_tcp_final"] = info
+                except (AttributeError, OSError) as exc:
+                    row["inner_tcp_error"] = type(exc).__name__
             return row
 
         if streams == 1:
@@ -526,5 +567,8 @@ def _worker(direction, host, port, duration, server, streams):
 
 
 if __name__ == "__main__":
-    _, direction, host, port, duration, streams, role = sys.argv
-    print(json.dumps(_worker(direction, host, int(port), float(duration), role == "server", int(streams))))
+    _, direction, host, port, duration, streams, *flags, role = sys.argv
+    if flags not in ([], ["--check-content"]):
+        raise ValueError("unexpected TCP meter flags")
+    print(json.dumps(_worker(direction, host, int(port), float(duration), role == "server",
+                             int(streams), check_content=bool(flags))))

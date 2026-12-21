@@ -714,6 +714,7 @@ pub struct HubSessionPipeline {
     peer_max_bps: u64,
     negotiated: Option<HubNegotiatedProfile>,
     record_epoch: u32,
+    raw_recovery: bool,
     swift_sender: Option<SwiftSender>,
     swift_receiver: Option<SwiftReceiver>,
     swift_seed: u64,
@@ -835,6 +836,7 @@ impl HubSessionPipeline {
             peer_max_bps,
             negotiated,
             record_epoch,
+            raw_recovery: false,
             adaptive_fec: adaptive_fec(now_micros, negotiated, swift_sender.as_ref()),
             swift_sender,
             swift_receiver,
@@ -1951,9 +1953,19 @@ impl HubSessionPipeline {
         }
     }
 
+    pub(super) fn enable_raw_recovery(&mut self) {
+        self.raw_recovery = true;
+        if let Some(sender) = &mut self.swift_sender {
+            sender.enable_raw_recovery();
+        }
+    }
+
     fn install_staged_epoch(&mut self, now_micros: u64, next_epoch: u32, staged: StagedEpochState) {
         self.record_epoch = next_epoch;
         self.swift_sender = staged.swift_sender;
+        if self.raw_recovery {
+            self.enable_raw_recovery();
+        }
         self.swift_receiver = staged.swift_receiver;
         self.record_owner = staged.record_owner;
         self.mux_scheduler = staged.mux_scheduler;
@@ -2827,6 +2839,36 @@ mod tests {
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_flight_follows_new_hub_epoch_without_enabling_proportional_fec() -> io::Result<()> {
+        let offer = HubClientOffer::for_carrier(ActiveCarrier::RawPacket);
+        let mut profile = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &HubServerTransportPolicy::default(),
+            0,
+            ActiveCarrier::RawPacket,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+        profile.mode = HubDataPlaneMode::SwiftArq;
+        let mut tx =
+            HubSessionPipeline::new_with_role(PacketLayer::Ip, Some(profile), 0, false, 0)?;
+        assert!(
+            tx.swift_observation()
+                .is_some_and(|s| s.flight_limit.is_none())
+        );
+        tx.enable_raw_recovery();
+        let next = build_epoch_state(PacketLayer::Ip, &profile, 2, false)?;
+        tx.install_staged_epoch(10, 2, next);
+        let state = tx
+            .swift_observation()
+            .ok_or_else(|| io::Error::other("no Swift sender"))?;
+        assert_eq!(state.flight_limit, Some(1024));
+        assert_eq!(state.repair_ratio.0, 0);
+        assert!(state.adaptation.is_none());
         Ok(())
     }
 

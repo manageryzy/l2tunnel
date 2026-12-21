@@ -141,6 +141,17 @@ whenever the receiver has headroom. `min_rtt` is the minimum of this endpoint's
 RTT samples (see [Sender](#sender)) over the last 10 s. Before any sample it is
 zero, so the grant is `allowance`, clamped by floor and ceiling.
 
+Common RawPacket adds a bounded margin for missed grants (MOD-RCREDIT-02).
+After at least 64 received datagrams in completed bins, a net packet-number
+deficit of at least 1% adds one credit period to the drain calculation.
+At 5% it adds two periods. The extra time is capped at one quarter of the
+minimum RTT. Without a measured RTT the margin is zero. This changes neither
+the socket allowance nor the configured ceiling, and native backpressure
+still freezes grants. A packet-number gap is a local scheduling hint.
+Only netem counters in a controlled experiment measure imposed link loss.
+The estimator reuses completed-bin results until the next bin boundary.
+See the [state tests](../../crates/l2tunnel-flow-control/src/session_credit/tests.rs).
+
 (At decision 5 the owner was offered `min(socket buffer, drain × SRTT × 2)`.
 Packets in flight do not occupy the receive buffer, so capping the window at the
 socket buffer would cap throughput at about `buffer / RTT`. The formula above

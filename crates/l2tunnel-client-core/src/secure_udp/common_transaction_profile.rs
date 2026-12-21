@@ -16,6 +16,29 @@ mod maintained;
 #[path = "common_transaction_profile_raw.rs"]
 mod raw;
 
+/// Catch impossible window sizes before allocating a device or authenticating.
+/// The runtime still accounts for the complete local bank and native buffers.
+pub(crate) fn check_swift_storage(descriptor: &common::Descriptor, limit: usize) -> io::Result<()> {
+    let common::Profile::Swift { forward, reverse } = *descriptor.profile() else {
+        return Ok(());
+    };
+    for (send, receive) in [(forward, reverse), (reverse, forward)] {
+        let required = l2tunnel_swift::storage::Plan::for_engine(send, receive)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .capacity_bytes();
+        if required > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Swift alone requires at least {required} bytes before native queues and control. \
+                     The plan allows {limit} bytes. Reduce --swift-flow-sources or the channel count."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Complete common plan; settings() uses the maintained admission/Noise/member factories.
 #[derive(Clone, Debug)]
 pub struct Profile {

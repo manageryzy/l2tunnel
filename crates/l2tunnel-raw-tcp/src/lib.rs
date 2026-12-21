@@ -61,6 +61,10 @@ pub struct Config<A = SocketAddrV4> {
 /// Explicit IPv4 or IPv6 same-family tuple; scoped/mapped IPv6 is unsupported.
 pub type IpConfig = Config<SocketAddr>;
 
+/// Upper bound for the explicit large-window IPv4 bootstrap geometry.
+/// Pair setup also charges both packet queues and all descriptors before I/O.
+pub const MAX_RECEIVE_BYTES: usize = 5 * 1024 * 1024;
+
 impl From<Config> for IpConfig {
     fn from(value: Config) -> Self {
         Self {
@@ -193,12 +197,22 @@ impl IpConfig {
             }
         }
         let minimum_mtu = if self.local.is_ipv6() { 1280 } else { 576 };
+        // The larger queues are for MTU-sized IPv4 packets only. Increasing the
+        // generic slot limit would also admit 4096 jumbo datagrams per side.
+        let large_window = self.local.is_ipv4()
+            && (1280..=1500).contains(&self.mtu)
+            && self.receive_bytes > 1024 * 1024;
+        let (max_receive, max_slots) = if large_window {
+            (MAX_RECEIVE_BYTES, 4096)
+        } else {
+            (4_194_304, 1024)
+        };
         if self.local == self.peer
             || self.local.is_ipv4() != self.peer.is_ipv4()
             || !(minimum_mtu..=65_535).contains(&self.mtu)
             || !(self.mtu..=4_194_304).contains(&self.send_bytes)
-            || !(self.mtu..=4_194_304).contains(&self.receive_bytes)
-            || !(1..=1024).contains(&self.packet_slots)
+            || !(self.mtu..=max_receive).contains(&self.receive_bytes)
+            || !(1..=max_slots).contains(&self.packet_slots)
             || self.random_seed == 0
             || self.ack_delay_millis > 200
             || self.keepalive_millis == 0

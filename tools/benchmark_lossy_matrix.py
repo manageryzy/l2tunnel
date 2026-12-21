@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import secrets
 import shutil
 import signal
@@ -1678,6 +1679,26 @@ def _invoke_isolated_cell(spec: dict[str, Any], timeout_s: float) -> dict[str, A
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def _pin_cell(cpu: int) -> None:
+    """Narrow this isolated worker's mask before starting any of its children."""
+    if cpu not in os.sched_getaffinity(0):
+        raise ValueError("cell CPU outside caller's affinity")
+    os.sched_setaffinity(0, {cpu})
+    if os.sched_getaffinity(0) != {cpu}:
+        raise RuntimeError("could not pin the cell to one CPU")
+
+
+def _attempt_summary(row: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the reason and the measurements, without exporting raw child logs."""
+    fields = ("attempts", "cpu", "authenticated", "login_s", "elapsed_s",
+              "forward_mbps", "reverse_mbps", "forward_rx", "reverse_rx",
+              "server_exit_pre_stop", "client_exit_pre_stop")
+    result = {k: row[k] for k in fields if k in row}
+    result["worker_error"] = bool(row.get("error"))
+    result["fail_reasons"] = [s for s in row["fail_reasons"] if s != row.get("error")]
+    return result
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     meta = report["meta"]
     summary = report["summary"]
@@ -1689,6 +1710,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Burst duration:** `{meta['duration_s']:g} s` per direction (+ `{meta['drain_s']:g} s` drain), offered `{meta['rate_mbit']:g} Mbps`, `{METER_PAYLOAD_BYTES} B` UDP payload",
         f"- **Common plan repair:** `{meta['repair']}` | **Post-login netns move:** `{meta['move_dev_after_login']}`",
         f"- **Host TCP congestion control:** `{meta.get('tcp_congestion_control', 'unknown')}` | **Workers:** `{meta['workers']}` | **Wall time:** `{summary['wall_seconds']:.1f} s`",
+        f"- **Single CPU per isolated worker:** `{meta.get('pin_workers', False)}`",
         f"- **Release binaries:** `l2tunneld` SHA-256 `{meta['daemon_sha256']}`, `l2tunnelctl` SHA-256 `{meta['ctl_sha256']}`",
         f"- **Verdict:** `{summary['passed_cells']}/{summary['total_cells']}` matrix cells PASS (`{summary.get('first_pass_cells', summary['passed_cells'])}/{summary['total_cells']}` on first attempt), `{summary['failed_cells']}` FAIL, `{summary['passed_contracts']}/{summary['total_contracts']}` contract checks PASS",
         "",
@@ -1742,6 +1764,19 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{min(revs):.2f} / {statistics.median(revs):.2f} / {max(revs):.2f} |"
         )
 
+    retried = [(r, a) for r in report["cells"] for a in r.get("prior_attempts", [])]
+    if retried:
+        lines.extend([
+            "", "## Earlier Failed Attempts", "",
+            "| ID | Attempt | Runtime | Layer | Carrier | Fwd / Rev Mbps | Reasons |",
+            "| --- | ---: | --- | --- | --- | ---: | --- |",
+        ])
+        for r, a in retried:
+            reasons = (["worker error"] if a["worker_error"] else []) + a["fail_reasons"]
+            lines.append(
+                f"| `{r['id']}` | {a['attempts']} | `{r['runtime']}` | `{r['layer']}` | `{r['carrier']}` | "
+                f"{a['forward_mbps']:.3f} / {a['reverse_mbps']:.3f} | {', '.join(reasons)} |"
+            )
     failed = [r for r in report["cells"] if not r["ok"]]
     if failed:
         lines.extend(
@@ -1792,6 +1827,7 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "attempts",
         "elapsed_s",
         "fail_reasons",
+        "cpu",
     ]
     with path.open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
@@ -1819,6 +1855,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--login-timeout", type=float, default=32.0, help="Session authentication wait timeout in seconds (default: 32.0).")
     ap.add_argument("--repair", default="1/4", help="Common plan repair setting ('default' keeps wizard bundle plan; default: '1/4').")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 4)), help="Parallel isolated-netns workers.")
+    ap.add_argument("--pin-workers", action="store_true",
+                    help="Give each isolated cell one distinct logical CPU, including both daemons and generators.")
     ap.add_argument("--retries", type=int, default=0, help="Optional retry count for failed cells (default: 0).")
     ap.add_argument("--skip-contract-checks", action="store_true", help="Skip the 3 focused protocol-contract checks.")
     ap.add_argument("--no-move-dev", action="store_true", help="Skip post-login netns move of inner TAP/TUN devices.")
@@ -1838,9 +1876,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.internal_run_cell:
         spec = json.loads(sys.stdin.read())
-        print(json.dumps(_run_cell_inside_isolated_netns(spec), separators=(",", ":")), flush=True)
+        if "cpu" in spec:
+            _pin_cell(spec["cpu"])
+        result = _run_cell_inside_isolated_netns(spec)
+        if "cpu" in spec:
+            result["cpu"] = spec["cpu"]
+        print(json.dumps(result, separators=(",", ":")), flush=True)
         return 0
     if args.internal_run_contracts:
+        if args.pin_workers:
+            _pin_cell(min(os.sched_getaffinity(0)))
         out = _run_contract_checks_inside_netns(args.daemon, args.ctl)
         print(json.dumps(out, separators=(",", ":")), flush=True)
         return 0
@@ -1867,6 +1912,7 @@ def main(argv: list[str] | None = None) -> int:
             "rate_mbit": args.rate_mbit,
             "repair": args.repair,
             "contract_checks": 0 if args.skip_contract_checks else 3,
+            "pin_workers": args.pin_workers,
             "floors_mbps": floors,
             "cells": [c.to_plan_dict() for c in cells],
         }
@@ -1893,6 +1939,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: binary not found: {bin_path} (build release first)", file=sys.stderr)
             return 2
 
+    cpus: SimpleQueue[int] = SimpleQueue()
+    if args.pin_workers:
+        available = sorted(os.sched_getaffinity(0))
+        if not 1 <= args.workers <= len(available):
+            print("error: --pin-workers needs one allowed CPU per worker", file=sys.stderr)
+            return 2
+        for cpu in available[:args.workers]:
+            cpus.put(cpu)
     args.output.mkdir(parents=True, exist_ok=True)
     wall_start = time.monotonic()
 
@@ -1909,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.executable,
                 str(Path(__file__).resolve()),
                 "--internal-run-contracts",
+                *(["--pin-workers"] if args.pin_workers else []),
                 "--daemon",
                 str(args.daemon),
                 "--ctl",
@@ -1932,7 +1987,7 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
-    def run_with_retries(cell: MatrixCell) -> dict[str, Any]:
+    def run_with_retries(cell: MatrixCell, cpu: int | None) -> dict[str, Any]:
         spec = {
             **cell.to_plan_dict(),
             "daemon": str(args.daemon.resolve()),
@@ -1947,9 +2002,14 @@ def main(argv: list[str] | None = None) -> int:
             "repair": args.repair,
             "move_dev_after_login": not args.no_move_dev,
         }
+        if cpu is not None:
+            spec["cpu"] = cpu
         cell_timeout = args.login_timeout + 2.0 * (args.duration + args.drain) + 40.0
         last_res: dict[str, Any] = {}
+        prior: list[dict[str, Any]] = []
         for attempt in range(1, args.retries + 2):
+            if last_res:
+                prior.append(_attempt_summary(last_res))
             try:
                 r = _invoke_isolated_cell(spec, cell_timeout)
             except subprocess.TimeoutExpired:
@@ -1971,13 +2031,23 @@ def main(argv: list[str] | None = None) -> int:
             last_res = r
             if ok:
                 break
+        if prior:
+            last_res["prior_attempts"] = prior
         return last_res
+
+    def run_cell(cell: MatrixCell) -> dict[str, Any]:
+        cpu = cpus.get_nowait() if args.pin_workers else None
+        try:
+            return run_with_retries(cell, cpu)
+        finally:
+            if cpu is not None:
+                cpus.put(cpu)
 
     results: list[dict[str, Any]] = []
     done = 0
     failed_count = 0
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futs = [pool.submit(run_with_retries, cell) for cell in cells]
+        futs = [pool.submit(run_cell, cell) for cell in cells]
         for fut in as_completed(futs):
             r = fut.result()
             results.append(r)
@@ -2018,6 +2088,7 @@ def main(argv: list[str] | None = None) -> int:
             "repair": args.repair,
             "move_dev_after_login": not args.no_move_dev,
             "workers": args.workers,
+            "pin_workers": args.pin_workers,
             "retries": args.retries,
             "tcp_congestion_control": tcp_cc,
             "daemon": str(args.daemon),

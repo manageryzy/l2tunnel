@@ -573,6 +573,8 @@ pub const ROOTS: &[Root] = &[
                 gauge("sample_us", Unit::Micros),
                 gauge("sample_sources", Unit::Count),
                 gauge("retry_permille", Unit::Count),
+                gauge("source_retry_permille", Unit::Count),
+                gauge("flight_limit", Unit::Count),
                 gauge("pacing_ceiling_bps", Unit::BitsPerSecond),
                 gauge("pacing_bps", Unit::BitsPerSecond),
                 gauge("pacing_base_us", Unit::Micros),

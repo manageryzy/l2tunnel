@@ -120,7 +120,7 @@ pub(super) const HELP: &str =
        detach. Hub waits for peer confirmation and has no operation ID.)
   tune budget --symmetric MBPS | --upload MBPS --download MBPS   (1..=10000 Mbit/s;
       live authenticated wire speed-budget update on both peers without reconnecting)
-  plan tune --input BASE.json --output OUT.json --device-mtu N --path-mtu M [--repair off|N/D] [--force]
+  plan tune --input BASE.json --output OUT.json --device-mtu N --path-mtu M [--repair off|N/D] [--swift-flow-sources N] [--force]
       (offline: generate a Common plan with custom Internal/Device MTU and Capsule/Path MTU,
        supporting Internal MTU > Capsule MTU segmentation, e.g. --device-mtu 4096 --path-mtu 1300)
   policy presets

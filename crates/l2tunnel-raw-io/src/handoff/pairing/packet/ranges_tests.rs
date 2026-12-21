@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn every_other_byte_in_maximum_horizon_is_representable_without_allocation() -> Result<(), Error> {
-    let horizon = 1_048_576u32;
+    let horizon = l2tunnel_raw_tcp::MAX_RECEIVE_BYTES as u32;
     let mut ranges = Ranges::new(horizon)?;
     let pointer = ranges.words.as_ptr();
     let capacity = ranges.capacity_bytes();
-    assert_eq!(capacity, 131_072);
+    assert_eq!(capacity, l2tunnel_raw_tcp::MAX_RECEIVE_BYTES / 8);
     assert_eq!(capacity, Ranges::planned_capacity_bytes(horizon)?);
     for start in (0..u64::from(horizon)).step_by(2) {
         ranges.commit(start, start + 1, start + 1, u64::from(horizon))?;
@@ -127,7 +127,7 @@ fn replay_floor_does_not_move_backward_when_horizon_or_end_changes() -> Result<(
 
 #[test]
 fn checked_configuration_and_extents_near_integer_limit() -> Result<(), Error> {
-    for horizon in [0, 1_048_577, u32::MAX] {
+    for horizon in [0, l2tunnel_raw_tcp::MAX_RECEIVE_BYTES as u32 + 1, u32::MAX] {
         assert!(matches!(Ranges::new(horizon), Err(Error::Configuration)));
     }
     for horizon in [1, 63, 64, 65, 127, 128, 1_048_576] {

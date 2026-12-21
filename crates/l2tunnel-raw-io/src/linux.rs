@@ -297,8 +297,19 @@ fn prepare_socket(config: Config, role: Role, mark: Option<NonZeroU32>) -> io::R
     }
     raw.set_header_included_v4(true)?;
     raw.set_nonblocking(true)?;
-    raw.set_recv_buffer_size((config.mtu * config.packet_slots).min(4_194_304))?;
-    raw.set_send_buffer_size((config.mtu * config.packet_slots).min(4_194_304))?;
+    let requested = config.mtu.saturating_mul(config.packet_slots).min(4 << 20);
+    raw.set_recv_buffer_size(requested)?;
+    #[cfg(target_os = "linux")]
+    if config.packet_slots > 1024
+        && let Ok(granted) = raw.recv_buffer_size()
+        && let Some(size) = receive_buffer_retry(requested, granted)
+    {
+        // Only an explicit large IPv4 receive window can exceed 1024 slots.
+        // Like Hub, retry on this owned socket only. CAP_NET_RAW alone does
+        // not allow the retry. In that case retain the ordinary grant.
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size_force(&raw, size);
+    }
+    raw.set_send_buffer_size(requested)?;
     raw.bind(&SockAddr::from(SocketAddr::V4(SocketAddrV4::new(
         *config.local.ip(),
         0,
@@ -310,6 +321,12 @@ fn prepare_socket(config: Config, role: Role, mark: Option<NonZeroU32>) -> io::R
         ports: (config.local.port(), config.peer.port()),
         _reservation: reservation,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn receive_buffer_retry(requested: usize, granted: usize) -> Option<usize> {
+    // Linux reports twice the SO_RCVBUF request, including skb accounting.
+    (granted / 2 < requested).then_some(requested)
 }
 
 fn reserve_port(local: SocketAddrV4) -> io::Result<Socket> {
@@ -451,6 +468,13 @@ fn validate_marked_policy(text: &str, target: &str, mark: NonZeroU32) -> io::Res
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_readback_includes_double_the_buffer_request() {
+        assert_eq!(receive_buffer_retry(4 << 20, 425_984), Some(4 << 20));
+        assert_eq!(receive_buffer_retry(4 << 20, 8 << 20), None);
+        assert_eq!(receive_buffer_retry(2 << 20, 8 << 20), None);
+    }
     const RULE: &str = "-A OUTPUT -s 192.0.2.2/32 -d 192.0.2.6/32 -p tcp -m tcp --sport 24440 --dport 24441 --tcp-flags RST RST -m mark ! --mark 0x12aa0001 -j DROP";
     fn check(text: &str) -> io::Result<()> {
         let mark = NonZeroU32::new(0x12aa0001).ok_or_else(|| io::Error::other("test mark"))?;

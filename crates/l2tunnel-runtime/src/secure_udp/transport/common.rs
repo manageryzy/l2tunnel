@@ -1316,6 +1316,7 @@ impl Driver {
             let credit_range = config.security.packets_per_key.min(u64::from(
                 contract.compact_wire().limits.max_forward_packets,
             ));
+            let raw = contract.raw_outer().is_some();
             let common = owner::StateCell::new(Runtime {
                 wire_metrics,
                 buffer_metrics,
@@ -1337,16 +1338,19 @@ impl Driver {
                 parked: None,
                 unsealed: None,
                 raw_control: None,
-                credit: Some(super::credit::State::new(
-                    config
-                        .credit
-                        .ok_or_else(|| invalid("common data requires session receiver credit"))?,
-                    config.path_mtu,
-                    send_rate,
-                    local_policy.receive().common().bytes_per_second(),
-                    u64::try_from(burst).map_err(invalid)?,
-                    credit_range,
-                )?),
+                credit: Some(
+                    super::credit::State::new(
+                        config.credit.ok_or_else(|| {
+                            invalid("common data requires session receiver credit")
+                        })?,
+                        config.path_mtu,
+                        send_rate,
+                        local_policy.receive().common().bytes_per_second(),
+                        u64::try_from(burst).map_err(invalid)?,
+                        credit_range,
+                    )?
+                    .with_raw_recovery(raw),
+                ),
                 raw_control_turn: false,
                 raw_final_geometry: None,
                 wire,

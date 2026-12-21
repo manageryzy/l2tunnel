@@ -168,6 +168,7 @@ impl Profile {
             establish::raw_carrier::validate_requested(config, self.peers, policy)
                 .map_err(io::Error::other)?;
         }
+        check_swift_storage(&self.catalog.initial(), self.parameters.retained_bytes)?;
         let base = self.settings.configuration(self.peers)?;
         let covers = [
             self.settings.cover.config(security::Role::Initiator)?,

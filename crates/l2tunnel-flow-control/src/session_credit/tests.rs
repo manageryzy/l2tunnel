@@ -731,3 +731,68 @@ fn receiver_set_allowance_updates_future_grants_without_resetting_state() -> Tes
     assert_eq!(receiver.status(ms(60)).allowance_bytes, MAX_CEILING_BYTES);
     Ok(())
 }
+
+#[test]
+fn raw_grant_covers_measured_gaps_and_respects_rtt_freeze_and_ceilings() -> TestResult {
+    let allowance = 100 * DATAGRAM;
+    let mut standard = Receiver::new(config(), DATAGRAM, allowance)?;
+    let mut raw = Receiver::new(config(), DATAGRAM, allowance)?;
+    raw.enable_raw_recovery();
+    let rtt = Some(ms(60));
+    for number in 0..400 {
+        if number % 8 != 1 {
+            for r in [&mut standard, &mut raw] {
+                r.processed(number, DATAGRAM, ms(number / 4))?;
+            }
+        }
+    }
+    assert_eq!(raw.grant(ms(100), None), standard.grant(ms(100), None));
+    assert_eq!(raw.drain(ms(100)), standard.drain(ms(100)));
+    let (count, bytes) = standard.grant(ms(100), rtt);
+    let issued = raw.issue(ms(100), rtt)?;
+    // The period is 10 ms. Two replacement periods are capped at 60/4 ms.
+    assert_eq!(issued.limit, count + 60);
+    assert_eq!(issued.bytes_above, bytes + 60 * DATAGRAM);
+    raw.set_frozen(true);
+    assert_eq!(
+        raw.grant(ms(101), Some(ms(10_000))),
+        (issued.limit, issued.bytes_above)
+    );
+    raw.set_frozen(false);
+    assert_eq!(
+        raw.grant(ms(101), Some(ms(10_000))),
+        (400 + config().ceiling_datagrams, config().ceiling_bytes)
+    );
+    for number in 400..1200 {
+        for r in [&mut standard, &mut raw] {
+            r.processed(number, DATAGRAM, ms(number / 4))?;
+        }
+    }
+    assert_eq!(raw.grant(ms(300), rtt), standard.grant(ms(300), rtt));
+    assert_eq!(raw.drain(ms(500)), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn credit_estimate_cache_matches_fresh_scan_through_rollover_and_allowance_changes() -> TestResult {
+    let mut r = Receiver::new(config(), DATAGRAM, 100 * DATAGRAM)?;
+    r.enable_raw_recovery();
+    let rtt = Some(ms(60));
+    for number in 0..5000 {
+        let now = ms(number / 8);
+        if number % 19 != 17 {
+            r.processed(number, if number % 2 == 0 { 96 } else { DATAGRAM }, now)?;
+        }
+        if number % 26 == 0 {
+            r.issue(now, rtt)?;
+        }
+        if number % 51 == 0 {
+            r.set_allowance(150_000 + number);
+        }
+        let cached = (r.drain(now), r.due(now, rtt), r.grant(now, rtt));
+        let previous = r.estimate.take();
+        assert_eq!(cached, (r.drain(now), r.due(now, rtt), r.grant(now, rtt)));
+        r.estimate = previous;
+    }
+    Ok(())
+}

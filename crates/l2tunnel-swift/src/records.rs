@@ -479,6 +479,11 @@ impl Engine {
         ))
     }
 
+    pub(crate) fn enable_raw_recovery(&mut self) {
+        for sender in &mut self.senders {
+            sender.enable_raw_recovery();
+        }
+    }
     pub(crate) fn reserve_adaptation(
         &mut self,
         allocation: &mut crate::storage::Allocation,
@@ -594,6 +599,13 @@ impl Engine {
     pub fn has_room(&self) -> bool {
         let queued: usize = self.senders.iter().map(Sender::queued).sum();
         queued + self.send.codec.max_packet + crate::FRAME_PREFIX <= self.send.codec.queue_bytes
+    }
+
+    /// Bound speculative admission work by the same worst-case credit
+    /// as has_room. A smaller encoded record can leave room for a later turn.
+    pub fn packing_prefill(&self, batch: usize) -> usize {
+        let (queued, limit) = self.packing_buffer_snapshot();
+        batch.min(limit.saturating_sub(queued) / (self.send.codec.max_packet + crate::FRAME_PREFIX))
     }
 
     /// Reserve one maximum frame for a sibling even while another sender is

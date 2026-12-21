@@ -271,6 +271,29 @@ pub struct ReceiverStatus {
     pub frozen: bool,
 }
 
+// Completed bins cannot change while the clock stays in this bin. The
+// packet path can ask for due/allowance many times before the next Credit.
+#[derive(Clone, Copy, Debug)]
+struct Estimate {
+    index: u64,
+    bytes: u64,
+    datagrams: u64,
+    mean_size: u64,
+    missing_periods: u32,
+}
+
+impl Estimate {
+    fn empty(index: u64) -> Self {
+        Self {
+            index,
+            bytes: 0,
+            datagrams: 0,
+            mean_size: ALLOWANCE_BYTES_PER_DATAGRAM,
+            missing_periods: 0,
+        }
+    }
+}
+
 /// Receiver of data datagrams: counts processed data and issues credit.
 #[derive(Debug)]
 pub struct Receiver {
@@ -279,6 +302,8 @@ pub struct Receiver {
     processed: u64,
     data_since_issue: bool,
     bins: [Bin; BINS],
+    estimate: Option<Estimate>,
+    raw_recovery: bool,
     first_bin: Option<u64>,
     serial: u64,
     issued: Option<Issued>,
@@ -302,6 +327,8 @@ impl Receiver {
             processed: 0,
             data_since_issue: false,
             bins: [Bin::default(); BINS],
+            estimate: None,
+            raw_recovery: false,
             first_bin: None,
             serial: 0,
             issued: None,
@@ -349,6 +376,11 @@ impl Receiver {
         bin.advance = bin.advance.saturating_add(advance);
         Ok(())
     }
+    /// Allow RawPacket grants to cover short gaps between credit messages.
+    /// Storage, flow-control limits and the reported RTT stay unchanged.
+    pub fn enable_raw_recovery(&mut self) {
+        self.raw_recovery = true;
+    }
     /// Freeze or release grant growth while the native queue is full.
     pub fn set_frozen(&mut self, frozen: bool) {
         self.frozen = frozen;
@@ -381,13 +413,22 @@ impl Receiver {
     /// completed-bin average and the best contiguous two-bin (50 ms) rate while
     /// still returning `(0, 0)` once all completed bins are empty.
     pub fn drain(&self, now: Duration) -> (u64, u64) {
+        let sample = self.estimate(now);
+        (sample.bytes, sample.datagrams)
+    }
+    fn estimate(&self, now: Duration) -> Estimate {
         let current = Self::bin_index(now);
+        if let Some(cached) = self.estimate
+            && cached.index == current
+        {
+            return cached;
+        }
         let Some(observed) = self.first_bin else {
-            return (0, 0);
+            return Estimate::empty(current);
         };
         let first = current.saturating_sub(BINS as u64 - 1).max(observed);
         if first >= current {
-            return (0, 0);
+            return Estimate::empty(current);
         }
         let scale_bytes = |received_bytes: u64, received: u64, advance: u64| -> u64 {
             if received == 0 {
@@ -412,7 +453,7 @@ impl Receiver {
                 )
             });
         if received == 0 {
-            return (0, 0);
+            return Estimate::empty(current);
         }
         let bytes = scale_bytes(received_bytes, received, datagrams);
         let span = u128::from(current - first) * BIN.as_micros();
@@ -444,32 +485,28 @@ impl Receiver {
                 }
             }
         }
-        (best_bytes, best_datagrams)
-    }
-    fn allowance_datagrams(&self, now: Duration) -> u64 {
-        let current = Self::bin_index(now);
-        let bytes_per_datagram = match self.first_bin {
-            Some(observed) => {
-                let first = current.saturating_sub(BINS as u64 - 1).max(observed);
-                let (received_bytes, received) = self
-                    .bins
-                    .iter()
-                    .filter(|bin| bin.index >= first && bin.index < current)
-                    .fold((0_u64, 0_u64), |(b, r), bin| {
-                        (b.saturating_add(bin.bytes), r.saturating_add(bin.datagrams))
-                    });
-                if received == 0 {
-                    ALLOWANCE_BYTES_PER_DATAGRAM
-                } else {
-                    (received_bytes / received).clamp(
-                        MIN_ALLOWANCE_BYTES_PER_DATAGRAM,
-                        ALLOWANCE_BYTES_PER_DATAGRAM,
-                    )
-                }
-            }
-            None => ALLOWANCE_BYTES_PER_DATAGRAM,
+        // Packet numbers include lost positions. Count only a net deficit
+        // across completed bins so ordinary reordering cancels out.
+        let lost = datagrams.saturating_sub(received);
+        let missing_periods = if received < 64 || lost == 0 {
+            0
+        } else if lost.saturating_mul(20) >= datagrams {
+            2
+        } else if lost.saturating_mul(100) >= datagrams {
+            1
+        } else {
+            0
         };
-        (self.allowance_bytes / bytes_per_datagram).saturating_add(1)
+        Estimate {
+            index: current,
+            bytes: best_bytes,
+            datagrams: best_datagrams,
+            mean_size: (received_bytes / received).clamp(
+                MIN_ALLOWANCE_BYTES_PER_DATAGRAM,
+                ALLOWANCE_BYTES_PER_DATAGRAM,
+            ),
+            missing_periods,
+        }
     }
     /// Current grant: (limit, bytes_above). The limit never decreases.
     pub fn grant(&self, now: Duration, min_rtt: Option<Duration>) -> (u64, u64) {
@@ -478,16 +515,25 @@ impl Receiver {
         {
             return (issued.limit.max(self.processed), issued.bytes_above);
         }
-        let (drain_bytes, drain_datagrams) = self.drain(now);
-        // The sender sees `processed` up to one Credit period late.
-        let rtt = min_rtt
-            .unwrap_or(Duration::ZERO)
-            .saturating_add(self.config.period);
-        let bytes = rate_times(drain_bytes, rtt)
+        let sample = self.estimate(now);
+        // An unreliable grant can arrive one or two periods late. Budget
+        // the measured drain for at most 1/4 RTT extra on a lossy raw path.
+        // This grants no unmeasured startup burst or extra socket allowance.
+        let rtt = min_rtt.unwrap_or(Duration::ZERO);
+        let extra = if self.raw_recovery {
+            self.config
+                .period
+                .saturating_mul(sample.missing_periods)
+                .min(rtt / 4)
+        } else {
+            Duration::ZERO
+        };
+        let span = rtt.saturating_add(self.config.period).saturating_add(extra);
+        let bytes = rate_times(sample.bytes, span)
             .saturating_add(self.allowance_bytes)
             .clamp(self.config.floor_bytes, self.config.ceiling_bytes);
-        let datagrams = rate_times(drain_datagrams, rtt)
-            .saturating_add(self.allowance_datagrams(now))
+        let datagrams = rate_times(sample.datagrams, span)
+            .saturating_add((self.allowance_bytes / sample.mean_size).saturating_add(1))
             .clamp(self.config.floor_datagrams, self.config.ceiling_datagrams);
         let limit = self.processed.saturating_add(datagrams);
         (
@@ -542,6 +588,7 @@ impl Receiver {
     pub fn issue(&mut self, now: Duration, min_rtt: Option<Duration>) -> Result<Credit, Error> {
         self.advance(now)?;
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
+        self.estimate = Some(self.estimate(now));
         let (limit, bytes_above) = self.grant(now, min_rtt);
         let (drain_bytes, drain_datagrams) = self.drain(now);
         let credit = Credit {

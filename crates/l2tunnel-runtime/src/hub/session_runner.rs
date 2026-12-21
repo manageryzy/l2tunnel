@@ -2691,6 +2691,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
 
     let origin = Instant::now();
     let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
+    pipeline.enable_raw_recovery();
     let prefix = raw_payload_offset(tls_like_cover);
     let mut plain_buf = vec![0u8; 4096];
     let mut pkt_buf = Vec::with_capacity(4096);

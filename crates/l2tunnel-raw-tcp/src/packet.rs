@@ -66,7 +66,8 @@ pub fn encode(
     let source = IpAddress::Ipv4(*config.local.ip());
     let destination = IpAddress::Ipv4(*config.peer.ip());
     let checksum = ChecksumCapabilities::default();
-    output[..length].fill(0);
+    // TcpRepr overwrites the entire payload before computing the checksum.
+    output[..40].fill(0);
     Ipv4Repr {
         src_addr: *config.local.ip(),
         dst_addr: *config.peer.ip(),

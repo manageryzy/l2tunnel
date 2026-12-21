@@ -228,6 +228,106 @@ No new timer, packet loop, queue, key budget, horizon or lease is introduced.
 Carrier retirement remains separate from recovery acknowledgment and native
 write completion.
 
+## Large-window RawPacket plans
+
+FIX-07, SW-01 and MOD-RAWPHASE-06..09. The RawPacket horizon, session
+credit and Swift source capacity have different units and independent
+limits. A larger value in just one place may leave the other two binding.
+The traffic endpoints continue to own inner TCP congestion control.
+
+- `packet.horizon_bytes` is the requested raw byte horizon on both
+  sides. At MTU 1500, a 5 MiB request uses a 5,242,880-byte receive ring
+  and 3,693 slots. The IPv4 large-window bootstrap accepts at most 4,096
+  slots for MTUs 1280 through 1500. The [range bitmap](../../crates/l2tunnel-raw-io/src/handoff/pairing/packet/ranges.rs)
+  uses one bit per byte. At 5 MiB that costs 655,360 bytes per lane.
+  Two such bitmaps alone exceed the existing 1 MiB metadata limit for a
+  pair. Use the role-local preflight and inspect both effective windows.
+  The 5 MiB lab uses one full-duplex lane.
+- On Linux, the Common IPv4 backend requests a socket receive buffer
+  of at most 4 MiB. When an explicit large window needs more than 1,024
+  packet slots, it checks the actual grant and can retry the same request
+  with `SO_RCVBUFFORCE` on that socket. Linux includes accounting space
+  in the readback, so a 4 MiB request can read back as 8 MiB.
+  Without `CAP_NET_ADMIN`, the ordinary socket grant remains in effect.
+  This does not modify host limits, the authenticated receive window,
+  or the peer's byte credit. No additional privilege is required to
+  retain the previous behavior.
+- `l2tunnelctl plan tune --swift-flow-sources N` sets the bounded
+  source capacity per channel in both Swift directions of the selected
+  descriptor. The CLI accepts 1 through 4,096 subject to codec validation
+  and the storage limit. Omission preserves the plan. Tuning and RawPacket
+  selection reject a Swift heap alone exceeding `transaction.retained_bytes`.
+  The full runtime still charges native queues, control, security and
+  concurrent protocol storage before activation. A setup that fits one
+  epoch may have insufficient room to stage a second one.
+- For the lab's MTU 1500 four-channel plan, 2,048 sources per channel
+  require 56,463,559 bytes of Swift heap on Linux x86-64 before the optional adaptive FEC
+  controller and external charges. The same configuration with 4,096
+  sources requires 109,613,255 bytes, exceeding its 64 MiB plan.
+- `runtime.credit` governs [receiver credit](receiver-credit.md). The
+  high-throughput test requests a 2 MiB byte floor, a 2,048-datagram
+  floor and a 2 ms period. These are explicit test settings. Small
+  existing plans retain their requested floors and ceilings.
+
+Swift [adaptive flight and recovery](swift.md#rawpacket-flight-and-recovery)
+runs inside those limits. A failed turn-quota request yields to a new turn,
+without granting an extra operation or treating exhaustion as network loss.
+Open a fresh matching pair to change raw geometry. Editing one running
+peer's file does not change the authenticated contract.
+
+### Reproduce the Linux large-window test
+
+Build `l2tunneld` and `l2tunnelctl` from the same source tree. The
+ordinary release build needs no profile or changes to the host kernel.
+Use a new output name for every run. The following commands run on a
+Linux machine with at least eight available logical CPUs, TUN, iproute2,
+netem, taskset and noninteractive sudo for the separate-link lab.
+Each daemon, including all worker threads, gets one logical CPU. The lab
+reserves the other CPUs for load generation, measurement, and the
+emulated link. `--shared-core` puts both endpoints on the same CPU.
+In both cases, the lab checks every live thread before and after each
+transfer and samples affinity every half second during the transfer.
+It also records per-socket Linux drops separately from netem loss.
+
+```sh
+cargo build --release --locked -p l2tunneld -p l2tunnelctl
+python3 tools/benchmark_raw_windows.py --run --mode common --link bridge \
+  --loss 15 --seconds 20 --fec 1/3 --adaptive-fec --horizon-mib 5 \
+  --sources 2048 --credit-kib 2048 --period-us 2000 --output work/common-loss.json
+python3 tools/benchmark_raw_windows.py --run --mode hub --link bridge \
+  --loss 15 --seconds 20 --fec 1/3 --output work/hub-loss.json
+```
+
+Use `--direction download --step --seconds 30` to change both directions
+from clean to 15% loss and back on the original connections. The unmodified
+pair topology uses `--link pair`. Omitting `--run` only shows the request.
+The result field `end_to_end_mbps` includes the time to drain the sender.
+The final `inner_tcp_final` observations refer to the application sockets.
+The `daemon_cpus` and `daemon_samples` fields describe the enforced
+CPU placement and observed threads. The sender and receiver costs in
+`cpu_seconds_per_gb` include system time charged to each daemon.
+They exclude standalone traffic generators and kernel work on other CPUs.
+
+To check a rolling upgrade, pass `--server-daemon /path/to/other/l2tunneld`.
+The lab still uses the CLI and client daemon from `--folder`. It records
+both daemon digests, checks the running executables against the respective
+files, and verifies the same socket inodes after each transfer. Reverse
+the builds for the other upgrade order. Use a plan and horizon admitted
+by both versions. The high-throughput plan above needs compatible peers.
+
+For an optional profile-guided build, use the
+[Linux x86-64 builder](../../scripts/build-linux-raw-pgo.sh) with a fresh
+directory visible inside the lab. For example, from the repository root
+with a compatible LLVM tool installed, run
+`LLVM_PROFDATA=llvm-profdata-20 scripts/build-linux-raw-pgo.sh --run work/raw-pgo`.
+Repeat the measurements above with `--folder work/raw-pgo/bin` and new
+output names. The training example invokes the same CLI with a separate
+exit marker so LLVM can write counters when the Common service remains
+available after disconnect. The builder requires both endpoint profiles
+from every session. Its final binaries use the regular entry points.
+Keep training runs separate from measurements. Profile-guided optimization
+is specific to the compiler, target and traffic mix.
+
 ## Selected raw liveness retry correction
 
 The 2026-11-17 source audit found that an outstanding selected Ping suppressed

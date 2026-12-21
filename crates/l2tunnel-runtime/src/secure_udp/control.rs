@@ -1558,7 +1558,6 @@ impl Owner {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn drained(&self) -> bool {
         match &self.backend {
             Backend::Legacy(legacy) => legacy.service.drained(),

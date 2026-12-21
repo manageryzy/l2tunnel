@@ -1048,6 +1048,9 @@ impl Driver {
         self.performance.counters.send_calls =
             self.performance.counters.send_calls.saturating_add(1);
         self.performance.checked(now);
+        // This synchronous batch cannot receive or submit management input.
+        // Forget the idle proof before the next driver turn can do either.
+        let mut raw_idle_until = Duration::ZERO;
         for _ in 0..self.config.work.send_batch {
             let instant = sample().max(instant);
             let now = clock(self.origin, instant)?.max(now);
@@ -1085,7 +1088,7 @@ impl Driver {
                     {
                         continue;
                     }
-                    if self.send_raw_services(socket, now)? {
+                    if self.send_raw_services_in_batch(socket, now, &mut raw_idle_until)? {
                         continue;
                     }
                 } else if let Some(bytes) = self.prepare_control(now)? {
@@ -1150,6 +1153,12 @@ impl Driver {
         }
         if let Some(physical) = socket.physical_wake()? {
             wake.at = wake.at.min(physical);
+        }
+        if let IoOwner::Raw(values) = socket
+            && values[0].work_deferred()?
+        {
+            wake.work_ready = true;
+            wake.at = wake.at.min(Instant::now());
         }
         if let Some(at) = socket.admission_wake(Instant::now()) {
             wake.at = wake.at.min(at);

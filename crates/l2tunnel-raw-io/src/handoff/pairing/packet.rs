@@ -54,7 +54,8 @@ pub struct PacketPolicy {
     pub protection: Protection,
     /// Per-lane incoming/outgoing data-record slots, 1..=64.
     pub queue_packets: u16,
-    /// Finite byte reorder/window horizon, at most one MiB.
+    /// Requested byte horizon. The authenticated peer, SYN scale and pair
+    /// resource limits can further restrict the effective capacity.
     pub horizon_bytes: u32,
     /// Minimum remaining post-transition useful wire-byte budget.
     pub minimum_transfer_bytes: u32,
@@ -93,7 +94,7 @@ impl PacketPolicy {
         if !(576..=1500).contains(&self.mtu)
             || !(1..=64).contains(&self.queue_packets)
             || self.horizon_bytes < 9 * (m - 40)
-            || self.horizon_bytes > 1_048_576
+            || self.horizon_bytes > l2tunnel_raw_tcp::MAX_RECEIVE_BYTES as u32
             || self.minimum_transfer_bytes == 0
             || self.bytes_per_second == 0
             || self.bytes_per_second > 1 << 40

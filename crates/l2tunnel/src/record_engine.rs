@@ -1252,6 +1252,17 @@ impl Engine {
         };
         u16::try_from(owner.engine().packing_excluded_channel()?.index()).ok()
     }
+    /// Maximum complete native records guaranteed to fit before the next
+    /// physical RawPacket send. A full Swift packer cannot admit any head.
+    pub fn raw_prefill(&self, batch: usize) -> usize {
+        let Owner::Swift(owner) = &self.owner else {
+            return batch;
+        };
+        if self.queue_usage().packets == 0 {
+            return 0;
+        }
+        owner.engine().packing_prefill(batch)
+    }
 
     /// Bound a record-bundle preparation batch across parked sender changes.
     /// Leave a maximum-sized packing credit available even if every admission

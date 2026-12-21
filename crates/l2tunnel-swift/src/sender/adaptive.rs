@@ -61,6 +61,7 @@ fn fec_step_down(cur: Ratio, base: Ratio) -> Ratio {
 struct Sample {
     sources: u64,
     retransmits: u64,
+    retried_sources: u64,
     reports: u64,
     missing: u64,
     acked: u64,
@@ -73,6 +74,7 @@ impl Sample {
         Self {
             sources: stats.sources,
             retransmits: stats.retransmits,
+            retried_sources: sender.flight.map_or(0, |flight| flight.retried_sources),
             acked: sender.acked,
             reports,
             missing,
@@ -114,6 +116,9 @@ pub struct FecObservation {
     pub sources: u64,
     /// Retransmissions per thousand sources.
     pub retry_permille: u64,
+    /// RawPacket only. First accepted retries per thousand new sources.
+    /// Retries and sources may fall in different measurement windows.
+    pub source_retry_permille: Option<u64>,
     /// Accepted feedback blocks.
     pub reports: u64,
     /// Sum of missing counts across those blocks.
@@ -187,9 +192,15 @@ impl AdaptiveFec {
         let sample = Sample::read(sender);
         let sources = sample.sources.saturating_sub(self.last.sources);
         let retries = sample.retransmits.saturating_sub(self.last.retransmits);
+        let first_retries = sender.flight.as_ref().map(|_| {
+            sample
+                .retried_sources
+                .saturating_sub(self.last.retried_sources)
+        });
+        let pressure = first_retries.unwrap_or(retries);
         let minimum = if cur.0 == 0 {
             48
-        } else if retries >= 6 {
+        } else if pressure >= 6 {
             24
         } else {
             256
@@ -204,6 +215,10 @@ impl AdaptiveFec {
         self.sampled_at = now_micros;
         self.last = sample;
         let gaps = reports >= 4 && u128::from(missing) * 2 >= u128::from(reports) * 5;
+        let past_window = sender
+            .flight
+            .as_mut()
+            .is_some_and(|flight| std::mem::take(&mut flight.past_window_request));
         let residual = retries.saturating_mul(1000) / sources;
         let mut window = FecObservation {
             sources,
@@ -212,12 +227,14 @@ impl AdaptiveFec {
             acknowledged,
             interval_us,
             retry_permille: residual,
+            source_retry_permille: first_retries.map(|n| n.saturating_mul(1000) / sources),
             decision: FecDecision::Hold,
         };
         let next = self.decide(
             cur,
-            retries,
+            pressure,
             gaps,
+            past_window,
             sender.stats().smoothed_rtt_micros,
             &mut window,
         );
@@ -233,10 +250,12 @@ impl AdaptiveFec {
         cur: Ratio,
         retries: u64,
         gaps: bool,
+        past_window: bool,
         rtt: u64,
         w: &mut FecObservation,
     ) -> Ratio {
         let progressing = w.reports > 0 && w.acknowledged > 0;
+        let residual = w.source_retry_permille.unwrap_or(w.retry_permille);
         // Do not interpret an idle interval, repeated ACKs or a lost feedback
         // direction as recovery. Upward retry pressure remains actionable.
         let pristine = self.recovery_probes
@@ -245,6 +264,7 @@ impl AdaptiveFec {
             && w.acknowledged >= 64
             && w.missing == 0
             && retries == 0
+            && w.retry_permille == 0
             && w.interval_us <= 1_000_000;
         // Keep the ordinary cooldown through an initial quiet period. Short
         // respites between bursts can have perfect ACKs. Only continuous
@@ -265,7 +285,7 @@ impl AdaptiveFec {
                 self.downstep_threshold = 16;
                 w.decision = FecDecision::Rollback;
                 // Severe renewed loss must still be able to jump two tiers.
-                return if w.retry_permille >= 120 {
+                return if residual >= 120 {
                     fec_step_up(cur, 2)
                 } else {
                     previous
@@ -275,7 +295,7 @@ impl AdaptiveFec {
                 self.probe_from = None;
             }
         }
-        if !progressing && w.retry_permille < 5 {
+        if !progressing && residual < 5 {
             self.clean_windows = 0;
             self.lossy_windows = 0;
             w.decision = FecDecision::NoProgress;
@@ -299,7 +319,31 @@ impl AdaptiveFec {
                 return fec_step_down(cur, self.base);
             }
         }
-        let next = self.select(cur, retries, w.retry_permille, gaps, rtt);
+        // Raw traffic changing direction can finish a flight of retransmits
+        // in a window with very few new sources. Once at 1/3, ask for a
+        // second pressured sample before adding more repair traffic. A
+        // stalled receiver or severe loss still warrants an immediate jump.
+        let confirm = w.source_retry_permille.is_some() && progressing && fec_ratio_ge(cur, (1, 3));
+        // Recent requests can race a repair already in flight. Hold the
+        // bulk rate in that case. At less than half a warm flight per
+        // measured RTT, a repair may take longer to form than to return a
+        // NACK. Let two consecutive such samples buy one tier up to 1/2.
+        // This uses only the local send rate, never inner packet contents.
+        let sparse = rtt >= 15_000
+            && w.interval_us <= 1_000_000
+            && w.reports >= 4
+            && !fec_ratio_ge(cur, (1, 2))
+            && u128::from(w.sources) * u128::from(rtt)
+                < u128::from(w.interval_us) * (super::flight::WARM_SOURCES / 2) as u128;
+        if confirm && !past_window && !gaps && !sparse && (15..120).contains(&residual) {
+            self.clean_windows = 0;
+            self.lossy_windows = 0;
+            return cur;
+        }
+        if confirm && w.interval_us > 1_000_000 {
+            self.lossy_windows = 0;
+        }
+        let next = self.select(cur, retries, residual, gaps, rtt, confirm);
         if next != cur {
             self.pristine = 0;
             w.decision = if fec_ratio_gt(next, cur) {
@@ -320,6 +364,7 @@ impl AdaptiveFec {
         residual_permille: u64,
         gaps: bool,
         rtt: u64,
+        confirm: bool,
     ) -> Ratio {
         let base = self.base;
         // Require at least 3 retransmits before leaving 0/8 so an isolated stray drop
@@ -350,7 +395,7 @@ impl AdaptiveFec {
             self.clean_windows = 0;
             self.lossy_windows = 0;
             fec_step_up(cur, 2)
-        } else if residual_permille >= 35 {
+        } else if residual_permille >= 35 && !confirm {
             // Sustained residual ARQ despite active FEC: step up monotonically
             // (never slash FEC downward while ARQ loss persists).
             self.clean_windows = 0;
@@ -460,6 +505,85 @@ mod tests {
         tx.acked += advance;
         policy.update(policy.checked_at + 250_000, tx);
         policy.observation().decision
+    }
+
+    #[test]
+    fn raw_repairs_confirm_transient_pressure_after_reaching_one_third() -> Result<(), crate::Error>
+    {
+        let (mut policy, mut tx) = fixture()?;
+        tx.enable_raw_recovery();
+        let mut sample = |retries, advance| {
+            if let Some(flight) = tx.flight.as_mut() {
+                flight.retried_sources += retries;
+                flight.past_window_request = retries > 0;
+            }
+            let action = window(&mut policy, &mut tx, 2 * retries, advance, 0);
+            (action, tx.repair_ratio())
+        };
+        assert_eq!(sample(12, 300), (FecDecision::Increase, (1, 3)));
+        assert_eq!(sample(12, 300), (FecDecision::Hold, (1, 3)));
+        assert_eq!(sample(0, 300), (FecDecision::Hold, (1, 3)));
+        assert_eq!(sample(12, 300), (FecDecision::Hold, (1, 3)));
+        assert_eq!(sample(12, 300), (FecDecision::Increase, (1, 2)));
+        assert_eq!(sample(36, 300), (FecDecision::Increase, (3, 4)));
+        assert_eq!(sample(12, 0), (FecDecision::Increase, (1, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_active_coding_does_not_ratchet_up_on_sparse_repeats() -> Result<(), crate::Error> {
+        let (mut policy, mut tx) = fixture()?;
+        tx.enable_raw_recovery();
+        let mut sample = |old, missing, retries| {
+            if let Some(flight) = tx.flight.as_mut() {
+                flight.retried_sources += retries;
+                flight.past_window_request |= old;
+            }
+            let action = window(&mut policy, &mut tx, 2 * retries, 300, missing);
+            assert!(!tx.flight.is_some_and(|flight| flight.past_window_request));
+            (action, tx.repair_ratio())
+        };
+        assert_eq!(sample(false, 0, 12), (FecDecision::Increase, (1, 3)));
+        assert_eq!(sample(true, 0, 12), (FecDecision::Hold, (1, 3)));
+        for _ in 0..12 {
+            assert_eq!(sample(false, 1, 12), (FecDecision::Hold, (1, 3)));
+        }
+        // Sustained unsolved gaps or a severe burst still warrant an increase.
+        assert_eq!(sample(false, 20, 12), (FecDecision::Gaps, (1, 3)));
+        assert_eq!(sample(false, 20, 12), (FecDecision::Increase, (1, 2)));
+        assert_eq!(sample(false, 1, 36), (FecDecision::Increase, (3, 4)));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_raw_retries_need_confirmation_and_stop_at_half() -> Result<(), crate::Error> {
+        let (mut policy, mut tx) = fixture()?;
+        tx.enable_raw_recovery();
+        tx.stats.smoothed_rtt_micros = 60_000;
+        let mut sample = |sources, first| {
+            tx.stats.sources += sources;
+            tx.stats.retransmits += first * 2;
+            tx.acked += sources;
+            tx.feedback_samples += 8;
+            tx.feedback_missing_sum += 1;
+            if let Some(flight) = tx.flight.as_mut() {
+                flight.retried_sources += first;
+            }
+            policy.update(policy.checked_at + 250_000, &mut tx);
+            (policy.observation().decision, tx.repair_ratio())
+        };
+        assert_eq!(sample(300, 12), (FecDecision::Increase, (1, 3)));
+        assert_eq!(sample(300, 6), (FecDecision::Hold, (1, 3)));
+        // At 60 ms, 1,067 sources per 250 ms exceed half the warm flight.
+        for _ in 0..3 {
+            assert_eq!(sample(1067, 22), (FecDecision::Hold, (1, 3)));
+        }
+        assert_eq!(sample(300, 6), (FecDecision::Hold, (1, 3)));
+        assert_eq!(sample(300, 6), (FecDecision::Increase, (1, 2)));
+        for _ in 0..4 {
+            assert_eq!(sample(300, 6), (FecDecision::Hold, (1, 2)));
+        }
+        Ok(())
     }
 
     #[test]

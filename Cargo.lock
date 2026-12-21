@@ -2581,6 +2581,7 @@ dependencies = [
  "l2tunnel-runtime",
  "rcgen",
  "ring",
+ "rustix 1.1.4",
  "rustls",
  "serde_json",
  "socket2",

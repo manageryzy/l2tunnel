@@ -206,8 +206,12 @@ impl<I: PacketIo> Detached<I> {
     }
     fn expire_controls(&mut self) -> Result<(), Error> {
         let retire_bootstrap = {
-            let state = lock(&self.io.state)?;
-            state.final_context.is_some() && Instant::now() >= state.deadline
+            let mut state = lock(&self.io.state)?;
+            if Instant::now() < state.deadline {
+                return Ok(());
+            }
+            state.old_reply = None;
+            state.final_context.is_some()
         };
         if retire_bootstrap {
             self.sealer = None;
@@ -220,23 +224,18 @@ impl<I: PacketIo> Detached<I> {
                     return Err(Error::Expired);
                 }
                 self.pending = None;
-                self.io.cancel_pending();
             }
         }
-        if Instant::now() >= lock(&self.io.state)?.deadline {
-            if self.pending.as_ref().is_some_and(|p| {
-                matches!(
-                    p.kind,
-                    wire::Kind::Hello | wire::Kind::Commit | wire::Kind::CommitAck
-                )
-            }) {
-                self.pending = None;
-                self.io.cancel_pending();
-            }
-            lock(&self.io.state)?.old_reply = None;
-            if self.pending.is_none() {
-                self.io.cancel_pending();
-            }
+        if self.pending.as_ref().is_some_and(|p| {
+            matches!(
+                p.kind,
+                wire::Kind::Hello | wire::Kind::Commit | wire::Kind::CommitAck
+            )
+        }) {
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            self.io.cancel_pending();
         }
         Ok(())
     }
@@ -247,7 +246,7 @@ impl<I: PacketIo> Detached<I> {
         };
         match self.io.send(&p.bytes) {
             Ok(()) => {
-                let mut p = self.pending.take().ok_or(Error::Proof)?;
+                let p = self.pending.take().ok_or(Error::Proof)?;
                 // A staged header cannot grant physical report credit. Retain
                 // the exact snapshot until this same packet is accepted.
                 self.retirement_reported = self.retirement_reported.max(p.retired);
@@ -289,7 +288,8 @@ impl<I: PacketIo> Detached<I> {
                     self.last_transition = Some(Instant::now());
                     self.last_transition_kind = Some(p.kind);
                 }
-                p.bytes.clear();
+                // The next compact encoder sets the exact length and
+                // overwrites the entire packet. Keep initialized storage.
                 self.send_buf = p.bytes;
                 Ok(true)
             }
@@ -998,7 +998,7 @@ impl<I: PacketIo + Send + 'static> PacketSetup<'_, I> {
     }
     fn turn(&mut self, cx: &mut Context<'_>) -> Result<Option<PacketCarrier<I>>, Error> {
         self.check()?;
-        lock(&self.budget)?.quota = 32;
+        lock(&self.budget)?.begin_turn();
         if self.stage == 0 {
             let setup = self.setup.as_mut().ok_or(Error::Proof)?;
             if let Poll::Ready(result) = Pin::new(setup).poll(cx) {
@@ -1854,9 +1854,15 @@ impl<I: PacketIo + Send + 'static> PacketCarrier<I> {
         };
         Ok(SentRecordObservation { sent, failure })
     }
+    /// An actual gate operation ran out of work units before reaching PacketIo.
+    /// After a cooperative yield the driver can retry without waiting for the
+    /// physical tick. Pacing and socket WouldBlock never set this hint.
+    pub fn work_deferred(&self) -> Result<bool, Error> {
+        Ok(lock(&self.budget)?.deferred)
+    }
     /// Bounded fair physical progress, transition replies and authenticated liveness.
     pub fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if let Err(e) = lock(&self.budget).map(|mut b| b.quota = 32) {
+        if let Err(e) = lock(&self.budget).map(|mut b| b.begin_turn()) {
             return Poll::Ready(Err(self.fail(e)));
         }
         self.poll_progress_remaining(cx)

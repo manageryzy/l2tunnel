@@ -180,6 +180,62 @@ async fn progress_owner(socket: &mut RawIo, driver: &mut Driver) -> Result {
 }
 
 #[tokio::test(start_paused = true)]
+async fn raw_idle_management_cache_expires_at_the_batch_boundary() -> Result {
+    let mut pair = Box::pin(selected_runtime_pair(
+        false,
+        security::compact::Protection::Aes128Ccm4,
+    ))
+    .await?;
+    for _ in 0..4 {
+        progress_owner(&mut pair.a, &mut pair.ad).await?;
+        progress_owner(&mut pair.b, &mut pair.bd).await?;
+    }
+    let now = clock(pair.ad.origin, Instant::now())?;
+    pair.ad.bucket.refill(now)?;
+    // A final setup reply may still own Full's only output slot. Settle
+    // genuine bootstrap traffic before testing an idle management batch.
+    let waker = std::task::Waker::noop();
+    for _ in 0..4 {
+        pair.ad
+            .send_selected_io_sampled(&mut pair.a, now, Instant::now(), waker, Instant::now)?;
+        if !pair.a.control_pending() {
+            break;
+        }
+        progress_owner(&mut pair.a, &mut pair.ad).await?;
+    }
+    assert!(!pair.a.control_pending());
+    assert_eq!(pair.ad.records.next_number(Class::Control).0, 0);
+    let mut idle = Duration::ZERO;
+    for _ in 0..2 {
+        assert!(
+            !pair
+                .ad
+                .send_raw_services_in_batch(&mut pair.a, now, &mut idle)?
+        );
+        assert!(idle > duration(now));
+    }
+    let scope = pair.ad.records.control_scope();
+    assert!(
+        pair.ad
+            .submit(
+                now,
+                scope,
+                control::Body::Pong { nonce: 9 },
+                now + 1_000_000,
+                true
+            )?
+            .is_some()
+    );
+    // The next batch must see new work even at the same clock tick.
+    pair.ad
+        .send_selected_io_sampled(&mut pair.a, now, Instant::now(), waker, Instant::now)?;
+    assert_eq!(pair.ad.records.next_number(Class::Control).0, 1);
+    progress_owner(&mut pair.a, &mut pair.ad).await?;
+    assert_eq!(pair.probes[0].final_management.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn selected_compact_raw_services_alternate_management_and_both_half_lanes() -> Result {
     let mut pair = Box::pin(selected_runtime_pair(
         true,

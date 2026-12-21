@@ -210,13 +210,17 @@ fn local_swift_opt_in_is_directional_and_arq_stays_fixed() -> Result {
             },
         )?,
     )?;
-    for (role, enable, expected) in [
-        (Role::Client, false, false),
-        (Role::Client, true, true),
-        (Role::Server, true, false),
+    for (role, enable, expected, raw) in [
+        (Role::Client, false, false, false),
+        (Role::Client, true, true, false),
+        (Role::Server, true, false, false),
+        (Role::Client, false, false, true),
+        (Role::Client, true, true, true),
+        (Role::Server, true, false, true),
     ] {
         let mut s = settings();
         s.swift_adaptive_fec = enable;
+        s.raw_recovery = raw;
         let plan = s.bank_plan(c, identity(role), Epoch(10), EXTERNAL)?;
         let bank = Bank::new(
             &plan,
@@ -232,6 +236,7 @@ fn local_swift_opt_in_is_directional_and_arq_stays_fixed() -> Result {
         let senders = channels.iter().filter_map(|c| c.send).collect::<Vec<_>>();
         assert_eq!(senders.len(), if role == Role::Client { 3 } else { 2 });
         assert!(senders.iter().all(|s| s.adaptation.is_some() == expected));
+        assert!(senders.iter().all(|s| s.flight_limit.is_some() == raw));
     }
     Ok(())
 }
@@ -246,6 +251,7 @@ fn settings() -> EngineSettings {
         compact_feedback_overhead: None,
         rolling_wait_diagnostics: false,
         swift_adaptive_fec: false,
+        raw_recovery: false,
     }
 }
 pub(in crate::secure_udp::transport) fn initial_plan(role: Role) -> Result<BankPlan> {

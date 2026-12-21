@@ -415,6 +415,7 @@ mod tests {
         let local = build_hub_meter_table(&m, 0, 2, 51);
         let sample = l2tunnel_swift::SenderObservation {
             repair_ratio: (3, 2),
+            flight_limit: Some(1024),
             pacing: Some(l2tunnel_swift::pacing::Observation {
                 effective_bps: 30_000_000,
                 ceiling_bps: 40_000_000,
@@ -424,6 +425,7 @@ mod tests {
             adaptation: Some(l2tunnel_swift::FecObservation {
                 decision: l2tunnel_swift::FecDecision::Probe,
                 acknowledged: 511,
+                source_retry_permille: Some(12),
                 ..Default::default()
             }),
             ..Default::default()
@@ -441,6 +443,11 @@ mod tests {
         assert_eq!(paired.get("swift.sender.ch1.pacing_decision"), Some(2));
         assert_eq!(paired.get("swift.sender.ch0.decision"), Some(5));
         assert_eq!(paired.get("swift.sender.ch1.acknowledged"), Some(511));
+        assert_eq!(paired.get("swift.sender.ch0.flight_limit"), Some(1024));
+        assert_eq!(
+            paired.get("swift.sender.ch1.source_retry_permille"),
+            Some(12)
+        );
         for (path, _) in paired.matching("swift.sender", None) {
             assert!(l2tunnel_meters::catalog::lookup(path).is_some(), "{path}");
         }

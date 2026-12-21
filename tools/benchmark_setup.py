@@ -51,11 +51,13 @@ OVERHEAD_BYTES = {
 
 
 def common_plan(ctl: Path, base: Path, path: Path, carrier: str, device_mtu: int, path_mtu: int,
-                repair: str, *, rates: tuple[float, float] | None = None) -> None:
+                repair: str, *, rates: tuple[float, float] | None = None,
+                swift_sources: int | None = None) -> None:
     """Tune a fresh Common plan. Only the asymmetric lab supplies (download, upload) Mbps."""
     run(str(ctl), "plan", "tune", "--input", str(base), "--output", str(path),
         "--device-mtu", str(device_mtu), "--path-mtu", str(path_mtu), "--repair", repair,
-        "--overhead-bytes", str(OVERHEAD_BYTES[carrier]), "--force")
+        "--overhead-bytes", str(OVERHEAD_BYTES[carrier]), "--force",
+        *(["--swift-flow-sources", str(swift_sources)] if swift_sources is not None else []))
     if rates is None and carrier != "openvpn-like":
         return
     doc = json.loads(path.read_text())
@@ -269,13 +271,18 @@ def common_commands(daemon: Path, pair: stream.Pair, cdir: Path, sec: Path, *, c
 
 def hub_commands(ctl: Path, daemon: Path, pair: stream.Pair, tmp: Path, *, carrier: str, layer: str,
                  engine: str, fec: str | None, device_mtu: int, port: int, tcp_raw_capsule: bool,
-                 raw_mark: int | None = None, size_tap_frames: bool = False) -> tuple[list[str], list[str]]:
+                 raw_mark: int | None = None, size_tap_frames: bool = False,
+                 per_peer_tun: bool = False) -> tuple[list[str], list[str]]:
     """Provision the same peer for both Hub speed labs with their explicit transport choices."""
     mode = "l2-switch" if layer == "tap" else "l3-shared-tun"
+    if per_peer_tun:
+        if layer != "tun":
+            raise ValueError("per-peer TUN requires an IP-layer benchmark")
+        mode = "l3-per-peer-tun"
     init_cmd = [str(ctl), "hub", "init", "--mode", mode, "--output", str(tmp)]
     if layer == "tap":
         init_cmd.extend(["--domain", "1::tun0"])
-    else:
+    elif not per_peer_tun:
         init_cmd.extend(["--host-tun", "0:tun0"])
 
     if carrier in ("quic-like", "media-like", "tls-like", "openvpn-like"):
@@ -313,6 +320,8 @@ def hub_commands(ctl: Path, daemon: Path, pair: stream.Pair, tmp: Path, *, carri
     if layer == "tap":
         peer_cmd.extend(["--domain-id", "1"])
     else:
+        if per_peer_tun:
+            peer_cmd.extend(["--per-peer-device", "tun0"])
         peer_cmd.extend(["--allowed-ips", f"{pair.client_inner}/32", "--assigned-ipv4", pair.client_inner])
     run(*peer_cmd)
 

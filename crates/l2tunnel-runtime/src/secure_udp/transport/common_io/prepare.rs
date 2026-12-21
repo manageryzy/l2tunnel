@@ -68,9 +68,12 @@ impl Driver {
             // Existing queued originals are serviced after new native ingress has
             // stopped, before Stage can capture its immutable admitted fence.
             let mut batch = self.config.work.native_read_batch;
-            if reorder && state.peer().operation().is_none() && state.peer().active_epoch() == epoch
-            {
-                batch = state.engine(epoch)?.swift_bundle_prefill(batch);
+            if state.peer().operation().is_none() && state.peer().active_epoch() == epoch {
+                if reorder {
+                    batch = state.engine(epoch)?.swift_bundle_prefill(batch);
+                } else if raw.is_some() {
+                    batch = state.engine(epoch)?.raw_prefill(batch);
+                }
             }
             for _ in 0..batch {
                 let Some(admitted) = state

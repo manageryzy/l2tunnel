@@ -100,6 +100,7 @@ pub(super) struct EngineSettings {
     pub(super) compact_feedback_overhead: Option<usize>,
     pub(super) rolling_wait_diagnostics: bool,
     pub(super) swift_adaptive_fec: bool,
+    pub(super) raw_recovery: bool,
 }
 
 /// Keep the admitted inventory and the settings for later generations together.
@@ -171,6 +172,11 @@ impl EngineSettings {
                 fragments,
             ),
         }?;
+        let plan = if self.raw_recovery {
+            plan.with_raw_recovery()
+        } else {
+            plan
+        };
         let plan = if self.swift_adaptive_fec {
             plan.with_adaptive_swift()?
         } else {

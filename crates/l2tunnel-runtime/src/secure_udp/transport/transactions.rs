@@ -502,6 +502,12 @@ impl CommonState {
     ) -> io::Result<Progress> {
         self.check_owner(owner)?;
         let mut advanced = self.observe_due(owner, now)?;
+        if !advanced && self.quiescent() {
+            // Advance the leased Peer's clock even on the hot path. Idle
+            // cannot emit, and there is no retained work to service twice.
+            self.peer.poll(tick(now)?).map_err(protocol)?;
+            return Ok(Progress::Idle);
+        }
         advanced |= self.service_outputs(owner, now)?;
         advanced |= self.transfer_effect(owner, now)?;
         advanced |= self.accept(owner, now)?;
@@ -1203,6 +1209,17 @@ impl CommonState {
                 Err(error)
             }
         }
+    }
+    pub(super) fn quiescent(&self) -> bool {
+        self.operation.is_none()
+            && self.peer.can_admit_data()
+            && self.physical_terminal.is_none()
+            && self.work.is_none()
+            && self.effect.is_none()
+            && self.pending_admission.is_none()
+            && self.acceptance.is_none()
+            && self.prepared.is_none()
+            && self.outputs.iter().all(Option::is_none)
     }
     fn cleanup_operation(&mut self) {
         if self.peer.operation().is_none()

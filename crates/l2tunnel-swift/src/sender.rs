@@ -6,6 +6,7 @@ use super::{
 use std::collections::VecDeque;
 
 mod adaptive;
+mod flight;
 pub use adaptive::{AdaptiveFec, FecDecision, FecObservation};
 
 /// Kind selected at the actual sender emission branch.
@@ -65,6 +66,8 @@ pub struct Observation {
     pub queued_bytes: usize,
     /// Retained sources not yet confirmed by the peer.
     pub unconfirmed: usize,
+    /// Adaptive RawPacket limit on new source symbols, within allocated storage.
+    pub flight_limit: Option<usize>,
     /// Current retransmission estimate, without changing any timer.
     pub rto_micros: u64,
     /// Explicit retransmission queue entries awaiting polling.
@@ -88,6 +91,7 @@ pub struct Observation {
 /// One direction's sending engine.
 pub struct Sender {
     config: Config,
+    flight: Option<flight::Flight>,
     reserved: bool,
     /// Packed native bytes not yet cut into a source symbol.
     queue: VecDeque<u8>,
@@ -180,6 +184,7 @@ impl Sender {
     ) -> Self {
         Self {
             config,
+            flight: None,
             reserved,
             queue,
             queue_since: 0,
@@ -261,6 +266,17 @@ impl Sender {
     pub const fn repair_ratio(&self) -> (u32, u32) {
         (self.config.repair_numerator, self.config.repair_denominator)
     }
+    /// Select sender-local RawPacket recovery once. Does not alter the wire
+    /// profile, proportional repair floor or storage reservation.
+    pub fn enable_raw_recovery(&mut self) {
+        self.flight
+            .get_or_insert_with(|| flight::Flight::new(self.config.flow_sources));
+    }
+    fn flight_limit(&self) -> usize {
+        self.flight
+            .as_ref()
+            .map_or(self.config.flow_sources, |flight| flight.limit)
+    }
     fn heavy_fec(&self) -> bool {
         self.config.repair_numerator.saturating_mul(2) >= self.config.repair_denominator
     }
@@ -280,6 +296,11 @@ impl Sender {
     }
 
     fn install_repair_ratio(&mut self, numerator: u32, denominator: u32) {
+        if numerator > 0
+            && let Some(flight) = self.flight.as_mut()
+        {
+            flight.early_due = None;
+        }
         self.config.repair_numerator = numerator;
         self.config.repair_denominator = denominator;
         self.credit %= denominator;
@@ -294,6 +315,7 @@ impl Sender {
             pacing: None,
             queued_bytes: self.queue.len(),
             unconfirmed: self.sources.len(),
+            flight_limit: self.flight.as_ref().map(|flight| flight.limit),
             rto_micros: self.rto(),
             retransmit_pending: self.retransmit.len(),
             repairs_due: self.repairs_due,
@@ -376,7 +398,8 @@ impl Sender {
     }
     /// Schedule the idle probe one quiet period from now. Before the path is
     /// measured that is the configured tail time; afterwards it is at least a
-    /// retransmission interval, so a probe never races feedback in flight.
+    /// retransmission interval. A newly accepted RawPacket ARQ tail can
+    /// advance the first probe after confirmed loss.
     fn rearm_probe(&mut self, now: u64) {
         self.probe_interval = if self.smoothed_rtt == 0 {
             self.config.tail_micros
@@ -397,7 +420,7 @@ impl Sender {
         } else {
             self.probe_at
         };
-        let flush = (!self.queue.is_empty() && self.sources.len() < self.config.flow_sources)
+        let flush = (!self.queue.is_empty() && self.sources.len() < self.flight_limit())
             .then(|| self.queue_since.saturating_add(self.config.flush_micros));
         match (probe, flush) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -423,7 +446,7 @@ impl Sender {
     }
     /// A full symbol is ready, or a partial one has waited long enough.
     fn can_send_source(&self, now: u64) -> bool {
-        self.sources.len() < self.config.flow_sources
+        self.sources.len() < self.flight_limit()
             && (self.queue.len() >= self.config.symbol_bytes()
                 || (!self.queue.is_empty()
                     && now >= self.queue_since.saturating_add(self.config.flush_micros)))
@@ -631,6 +654,7 @@ impl Sender {
     /// an older copy. Newer feedback, including equal-tick observations, wins.
     pub(crate) fn confirm_prepared(&mut self, accepted: u64, prepared: PreparedData) {
         let mut first_retained = false;
+        let mut first_retry = false;
         if let PreparedData::Source {
             sequence,
             first,
@@ -643,20 +667,36 @@ impl Sender {
                 source.accepted = true;
                 first_retained = true;
             } else {
+                first_retry = !source.retransmitted;
                 source.retransmitted = true;
             }
             source.last_sent = accepted;
             source.queued = keep_queued;
+        }
+        if first_retry && let Some(flight) = &mut self.flight {
+            // Extra copies and later retries of this source remain visible
+            // in the wire statistics but do not create additional losses.
+            flight.retried_sources = flight.retried_sources.saturating_add(1);
         }
         if self.sources.is_empty() || self.last_probe_feedback.is_some_and(|at| at >= accepted) {
             return;
         }
         if first_retained {
             self.rearm_probe(accepted);
+            if self.config.repair_numerator == 0
+                && let Some(flight) = &mut self.flight
+                && let Some(due) =
+                    flight.arm_tail(accepted, self.smoothed_rtt, self.config.tail_micros)
+            {
+                self.probe_at = self.probe_at.map(|at| at.min(due));
+            }
         } else if let PreparedData::Repair {
             tail_interval: Some(interval),
         } = prepared
         {
+            if let Some(flight) = self.flight.as_mut() {
+                flight.tail_sent(accepted, self.smoothed_rtt);
+            }
             self.probe_interval = interval;
             self.probe_at = Some(accepted.saturating_add(interval));
         }
@@ -683,8 +723,7 @@ impl Sender {
         let start = self.next - count as u64;
         for (offset, source) in self.sources.range(first..).enumerate() {
             let factor = gf::coefficient(seed, (start + offset as u64) as u32);
-            let length = (source.payload.len() as u16).to_be_bytes();
-            gf::mul_add(&mut output[body..body + 2], &length, factor);
+            gf::add_length(&mut output[body..body + 2], source.payload.len(), factor);
             gf::mul_add(&mut output[body + 2..], &source.payload, factor);
         }
         true
@@ -745,22 +784,25 @@ impl Sender {
             .and_then(|sequence| sequence.checked_sub(self.acked))
             .and_then(|index| usize::try_from(index).ok())
             .and_then(|index| self.sources.get(index));
-        let sampled = if fresh
+        let raw_rtt = if fresh
             && let Some(source) = sample_source
             && source.accepted
             && !source.retransmitted
         {
             let sample = now.saturating_sub(source.first_sent).max(1);
-            // Track the path's floor: fall at once, rise slowly. Lost or
-            // delayed feedback only ever inflates a sample.
-            Some(if self.smoothed_rtt == 0 || sample < self.smoothed_rtt {
-                sample
-            } else {
-                self.smoothed_rtt + (sample - self.smoothed_rtt) / 16
-            })
+            Some(sample)
         } else {
             None
         };
+        let sampled = raw_rtt.map(|sample| {
+            // Track the path's floor: fall at once, rise slowly. Lost or
+            // delayed feedback only ever inflates a sample.
+            if self.smoothed_rtt == 0 || sample < self.smoothed_rtt {
+                sample
+            } else {
+                self.smoothed_rtt + (sample - self.smoothed_rtt) / 16
+            }
+        });
         let rto = self.rto_with(sampled.unwrap_or(self.smoothed_rtt));
         let mut enqueue = [0; MAX_REQUESTS];
         let mut enqueue_count = 0;
@@ -798,6 +840,9 @@ impl Sender {
         {
             return Err(Error::Storage);
         }
+        if let (Some(flight), Some(rtt)) = (&mut self.flight, raw_rtt) {
+            flight.sample(now, rtt, self.sources.len(), self.config.flow_sources);
+        }
         self.sampled_end = self.sampled_end.max(end);
         if let Some(sample) = sampled {
             self.smoothed_rtt = sample;
@@ -809,6 +854,14 @@ impl Sender {
             // again, and the next one starts from the short interval.
             self.last_probe_feedback = Some(now);
             self.rearm_probe(now);
+            // Older feedback does not prove that the latest tail arrived.
+            if let Some(flight) = &mut self.flight {
+                if end == self.next {
+                    flight.early_due = None;
+                } else if let Some(at) = flight.early_due {
+                    self.probe_at = self.probe_at.map(|new| new.min(at));
+                }
+            }
         }
         let spare_limit = if self.reserved {
             self.config.flow_sources
@@ -840,8 +893,23 @@ impl Sender {
             self.last_probe_feedback = None;
         }
         let unconfirmed = self.sources.len();
-        let high_pressure = unconfirmed >= self.config.flow_sources / 2;
-        let critical_pressure = unconfirmed >= (self.config.flow_sources * 3) / 4;
+        let high_pressure = unconfirmed >= self.flight_limit() / 2;
+        let critical_pressure = unconfirmed >= (self.flight_limit() * 3) / 4;
+        let raw = self.flight.is_some();
+        let arq = self.config.repair_numerator == 0;
+        if enqueue_count > 0
+            && let Some(flight) = self.flight.as_mut()
+        {
+            if arq {
+                flight.gap(now, self.smoothed_rtt);
+            } else {
+                // Use the receiver's authenticated end. More sources may
+                // already be in flight but still unseen by that receiver.
+                flight.past_window_request |= enqueue[..enqueue_count]
+                    .iter()
+                    .any(|&seq| end - seq > self.config.window as u64);
+            }
+        }
         let heavy = self.heavy_fec();
         for sequence in enqueue[..enqueue_count].iter().copied() {
             // First requests are immediate; repeats use the prospective RTT
@@ -854,7 +922,18 @@ impl Sender {
                 self.head_retry_batches = self.head_retry_batches.saturating_add(1);
             }
             let source = self.source(sequence).ok_or(Error::Storage)?;
-            source.extra_copies = if heavy && offset == 0 {
+            // Charge every copy through the ordinary scheduler. Protect a
+            // missing head and multiple confirmed holes before waiting another
+            // full RTT. One queue entry still owns all attempts for a source.
+            // Count distinct eligible gaps, never duplicates in a report or
+            // requests already protected by the RTO.
+            source.extra_copies = if raw && (offset == 0 || arq || enqueue_count > 1) {
+                if source.retransmitted || (arq && enqueue_count > 1) {
+                    2
+                } else {
+                    1
+                }
+            } else if heavy && offset == 0 {
                 if source.retransmitted { 2 } else { 1 }
             } else if (source.retransmitted
                 && (high_pressure || (offset < 64 && unconfirmed >= 256) || (heavy && offset < 16)))

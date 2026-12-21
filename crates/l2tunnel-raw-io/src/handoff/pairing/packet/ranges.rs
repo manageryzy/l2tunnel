@@ -15,7 +15,7 @@ pub(super) struct Ranges {
 
 impl Ranges {
     pub(super) fn planned_capacity_bytes(horizon: u32) -> Result<usize, Error> {
-        if !(1..=1_048_576).contains(&horizon) {
+        if !(1..=l2tunnel_raw_tcp::MAX_RECEIVE_BYTES as u32).contains(&horizon) {
             return Err(Error::Configuration);
         }
         usize::try_from(horizon)
@@ -85,7 +85,10 @@ impl Ranges {
         if retired - self.retired >= capacity {
             self.words.fill(0);
         } else {
-            self.set(self.retired, retired, false);
+            // The new packet overwrites its own stale bits. Only clear
+            // actual holes on either side, including a jump past its end.
+            self.set(self.retired, start, false);
+            self.set(self.retired.max(end), retired, false);
         }
         self.set(start, end, true);
         self.retired = retired;
@@ -105,7 +108,17 @@ impl Ranges {
     }
 
     fn set(&mut self, mut start: u64, end: u64, occupied: bool) {
+        let bits = u64::from(u64::BITS);
         while start < end {
+            // A full-MTU extent normally spans over twenty words. Locate
+            // each contiguous run once, splitting only at the ring end.
+            if start.is_multiple_of(bits) && end - start >= bits {
+                let index = (start / bits % self.words.len() as u64) as usize;
+                let words = (((end - start) / bits) as usize).min(self.words.len() - index);
+                self.words[index..index + words].fill(if occupied { u64::MAX } else { 0 });
+                start += words as u64 * bits;
+                continue;
+            }
             let (index, mask, count) = self.word(start, end);
             if occupied {
                 self.words[index] |= mask;

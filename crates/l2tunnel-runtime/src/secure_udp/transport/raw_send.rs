@@ -3,11 +3,21 @@ use super::*;
 use raw_carrier::RawBacking;
 
 impl Driver {
-    /// Alternate the existing raw and upper management services when both are due.
+    #[cfg(test)]
     pub(super) fn send_raw_services<R: RawBacking>(
         &mut self,
         socket: &mut carrier::IoOwner<R>,
         now: u64,
+    ) -> io::Result<bool> {
+        self.send_raw_services_in_batch(socket, now, &mut Duration::default())
+    }
+
+    /// Alternate the existing raw and upper management services when both are due.
+    pub(super) fn send_raw_services_in_batch<R: RawBacking>(
+        &mut self,
+        socket: &mut carrier::IoOwner<R>,
+        now: u64,
+        idle_until: &mut Duration,
     ) -> io::Result<bool> {
         let raw_first = self
             .common
@@ -17,7 +27,9 @@ impl Driver {
         for raw in [raw_first, !raw_first] {
             let sent = if raw {
                 self.send_raw_carrier_control(socket, now)?
-            } else if let Some((bytes, cap)) = self.prepare_raw_management(socket, now)? {
+            } else if let Some((bytes, cap)) =
+                self.prepare_raw_management_in_batch(socket, now, idle_until)?
+            {
                 self.stage_carrier_control(socket, bytes, cap, performance::WireKind::Control)?;
                 true
             } else {
@@ -89,12 +101,22 @@ impl Driver {
         Ok(true)
     }
 
-    /// Retain one actual management body while raw output is busy, without repolling
-    /// management, consuming another nonce, or renewing its original deadline.
+    #[cfg(test)]
     pub(super) fn prepare_raw_management<R: RawBacking>(
         &mut self,
         socket: &mut carrier::IoOwner<R>,
         now: u64,
+    ) -> io::Result<Option<(usize, Instant)>> {
+        self.prepare_raw_management_in_batch(socket, now, &mut Duration::default())
+    }
+
+    /// Retain one actual management body while raw output is busy, without repolling
+    /// management, consuming another nonce, or renewing its original deadline.
+    fn prepare_raw_management_in_batch<R: RawBacking>(
+        &mut self,
+        socket: &mut carrier::IoOwner<R>,
+        now: u64,
+        idle_until: &mut Duration,
     ) -> io::Result<Option<(usize, Instant)>> {
         let runtime = self
             .common
@@ -122,6 +144,12 @@ impl Driver {
             });
         }
         if runtime.raw_control.is_none() {
+            // A drained owner cannot suddenly use a larger bucket allowance.
+            // Never skip independent credit, carrier control, a retained body
+            // or the earliest control timer. The first poll is unconditional.
+            if duration(now) < *idle_until {
+                return Ok(None);
+            }
             let Some(emission) = self
                 .control
                 .poll(
@@ -131,6 +159,9 @@ impl Driver {
                 )
                 .map_err(control_error)?
             else {
+                if self.control.drained() {
+                    *idle_until = self.control.deadline().min(self.control.expiry());
+                }
                 return Ok(None);
             };
             runtime.raw_control = Some(common::PendingRawControl {

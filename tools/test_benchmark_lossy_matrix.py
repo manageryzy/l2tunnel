@@ -5,11 +5,39 @@ import contextlib
 import io
 import json
 import unittest
+from unittest.mock import patch
 
 from tools import benchmark_lossy_matrix as blm
 
 
 class BenchmarkLossyMatrixTests(unittest.TestCase):
+    def test_retry_summary_keeps_the_failed_measurements_without_child_output(self) -> None:
+        row = dict(attempts=2, cpu=5, authenticated=True, forward_mbps=38.1, reverse_mbps=8.2,
+                   reverse_rx=401, perf_class="common_datagram", error="unstructured log")
+        row["ok"], row["fail_reasons"] = blm.evaluate_cell(row, {"common_datagram": 30}, 1)
+        self.assertFalse(row["ok"])
+        saved = blm._attempt_summary(row)
+        self.assertEqual((saved["attempts"], saved["cpu"], saved["reverse_mbps"]), (2, 5, 8.2))
+        self.assertEqual(saved["fail_reasons"], ["reverse_mbps 8.200 < floor 30.000"])
+        self.assertTrue(saved["worker_error"])
+        self.assertNotIn(row["error"], json.dumps(saved))
+        self.assertIn(row["error"], row["fail_reasons"])
+
+    def test_one_cpu_requires_allowed_id_and_singleton_readback(self) -> None:
+        self.assertFalse(blm.parse_args([]).pin_workers)
+        self.assertTrue(blm.parse_args(["--pin-workers"]).pin_workers)
+        with patch.object(blm.os, "sched_setaffinity", create=True) as bind, \
+                patch.object(blm.os, "sched_getaffinity", create=True) as read:
+            read.return_value = {2, 5}
+            with self.assertRaises(ValueError):
+                blm._pin_cell(6)
+            bind.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                blm._pin_cell(5)
+            read.side_effect = [{2, 5}, {5}]
+            blm._pin_cell(5)
+            bind.assert_called_with(0, {5})
+
     def test_full_matrix_covers_all_runtimes_layers_carriers_and_interop(self) -> None:
         cells = blm.build_matrix("full")
         self.assertEqual(len(cells), 304)

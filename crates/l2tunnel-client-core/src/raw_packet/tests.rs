@@ -192,11 +192,51 @@ fn current_raw_capacity_planner_covers_unscaled_receive_horizon() -> R {
 }
 
 #[test]
+fn large_raw_full_accepts_an_explicit_request_but_half_still_checks_both_lanes() -> R {
+    for half in [false, true] {
+        let mut value = document(half);
+        value["packet"]["mtu"] = 1500.into();
+        value["packet"]["horizon_bytes"] = l2tunnel_raw_tcp::MAX_RECEIVE_BYTES.into();
+        let endpoints = serde_json::from_value(value["forward"].clone())?;
+        let packet = serde_json::from_value(value["packet"].clone())?;
+        let cfg = raw_config(endpoints, packet)?;
+        assert_eq!(cfg.packet_slots, 3693);
+        assert_eq!(cfg.receive_bytes, 5 * 1024 * 1024);
+        let settings = Settings::from_json(&serde_json::to_vec(&value)?)?;
+        let reverse: Option<Endpoints> = serde_json::from_value(value["reverse"].clone())?;
+        let phase = PacketPhaseConfig {
+            pair: PairConfig {
+                session: l2tunnel_auth::SessionConfig {
+                    layer: l2tunnel_device::PacketLayer::Ip,
+                    digest: l2tunnel_core::ConfigDigest([8; 32]),
+                },
+                messages: MessageLimits::default(),
+                driver: SwitchLimits::default(),
+                timeout: Duration::from_secs(10),
+            },
+            packet: settings.packet_policy(),
+        };
+        let result = phase.preflight::<common::PacketOwner>(
+            cfg,
+            reverse
+                .map(|endpoints| raw_config(endpoints, packet))
+                .transpose()?,
+        );
+        if half {
+            assert!(result.is_err());
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn current_raw_capacity_planner_refuses_unrepresentable_ring_or_packet_count() -> R {
     for half in [false, true] {
         for (mtu, horizon) in [
             (576_u16, 1_048_576_u32),
-            (1500, 4_194_305),
+            (1500, l2tunnel_raw_tcp::MAX_RECEIVE_BYTES as u32 + 1),
             (1500, u32::MAX),
         ] {
             let mut value = document(half);

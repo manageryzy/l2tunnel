@@ -15,6 +15,7 @@ pub(super) struct Budget {
     byte_remainder: u128,
     packet_remainder: u128,
     pub quota: usize,
+    pub deferred: bool,
 }
 pub(super) type SharedBudget = Arc<Mutex<Budget>>;
 impl Budget {
@@ -27,10 +28,16 @@ impl Budget {
             byte_remainder: 0,
             packet_remainder: 0,
             quota: 32,
+            deferred: false,
         }
+    }
+    pub fn begin_turn(&mut self) {
+        self.quota = 32;
+        self.deferred = false;
     }
     fn take(&mut self, units: usize) -> bool {
         if self.quota < units {
+            self.deferred = true;
             return false;
         }
         self.quota -= units;
@@ -666,7 +673,9 @@ impl<I: PacketIo> GateIo<I> {
     pub fn original(self) -> I {
         self.io
     }
-    fn observe(&mut self) -> io::Result<()> {
+    // Preflight the counter increment under this same lock. Drop it before
+    // acquiring the shared turn budget or entering the packet adapter.
+    fn observe(&self) -> io::Result<std::sync::MutexGuard<'_, GateState>> {
         let mut s = lock(&self.state).map_err(io::Error::other)?;
         if let Some(e) = &s.fault {
             return Err(io::Error::other(e.to_string()));
@@ -674,11 +683,14 @@ impl<I: PacketIo> GateIo<I> {
         if s.opener.is_some() {
             s.installed = true;
         }
-        if s.final_context.is_some() && Instant::now() >= s.deadline {
+        if s.final_context.is_some()
+            && (s.opener.is_some() || s.bootstrap_filter.is_some())
+            && Instant::now() >= s.deadline
+        {
             s.opener = None;
             s.bootstrap_filter = None;
         }
-        Ok(())
+        Ok(s)
     }
     pub fn cancel_pending(&mut self) {
         let retained = self.pending.take().is_some();
@@ -696,14 +708,8 @@ impl<I: PacketIo> GateIo<I> {
 }
 impl<I: PacketIo> PacketIo for GateIo<I> {
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-        self.observe()?;
-        // Reserve the maximum one receive + one authentication combination before
-        // entering caller I/O. There is never a hidden receive loop.
-        if !lock(&self.budget).map_err(io::Error::other)?.take(2) {
-            return Ok(None);
-        }
         let received = {
-            let state = lock(&self.state).map_err(io::Error::other)?;
+            let state = self.observe()?;
             (
                 state
                     .received_packets
@@ -715,6 +721,10 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
                     .ok_or_else(|| io::Error::other(Error::Exhausted))?,
             )
         };
+        // Reserve a receive and authentication before entering caller I/O.
+        if !lock(&self.budget).map_err(io::Error::other)?.take(2) {
+            return Ok(None);
+        }
         let result = self.io.receive(out)?;
         let Some(n) = result else {
             return Ok(None);
@@ -768,7 +778,19 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
         Ok(Some(n))
     }
     fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.observe()?;
+        let sent = {
+            let state = self.observe()?;
+            (
+                state
+                    .sent_packets
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other(Error::Exhausted))?,
+                state
+                    .sent_bytes
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| io::Error::other(Error::Exhausted))?,
+            )
+        };
         if bytes.get(33).is_some_and(|flags| flags & 0xc0 != 0) {
             return Err(io::Error::other("raw profile forbids ECN"));
         }
@@ -790,19 +812,6 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         drop(b);
-        let sent = {
-            let state = lock(&self.state).map_err(io::Error::other)?;
-            (
-                state
-                    .sent_packets
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other(Error::Exhausted))?,
-                state
-                    .sent_bytes
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| io::Error::other(Error::Exhausted))?,
-            )
-        };
         self.send_observations.packet_io_attempts =
             self.send_observations.packet_io_attempts.saturating_add(1);
         match self.io.send(bytes) {

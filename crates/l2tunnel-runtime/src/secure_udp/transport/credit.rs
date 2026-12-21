@@ -163,6 +163,12 @@ impl State {
         self.counters.allowance_readback = true;
         Ok(())
     }
+    pub(super) fn with_raw_recovery(mut self, raw: bool) -> Self {
+        if raw {
+            self.receiver.enable_raw_recovery();
+        }
+        self
+    }
     fn sender_for(&mut self, number: u64) -> io::Result<&mut sc::Sender> {
         let restart = self.last_sent.is_some_and(|last| number <= last);
         if self.sender.is_none() || restart {

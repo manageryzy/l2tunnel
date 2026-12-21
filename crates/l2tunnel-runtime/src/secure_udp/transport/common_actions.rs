@@ -318,7 +318,7 @@ impl Driver {
                 }
             }
         }
-        if self.terminal.is_none() {
+        if self.terminal.is_none() && !self.transaction.quiescent() {
             self.service_common_state(now)?;
         }
         self.validate_common_fence()?;

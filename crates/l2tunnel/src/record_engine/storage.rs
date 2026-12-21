@@ -606,6 +606,14 @@ impl Plan {
             .ok_or(Error::Layout)?;
         Ok(self)
     }
+    /// Select RawPacket recovery on Swift channels without growing the
+    /// already accounted sender storage or changing the descriptor.
+    pub fn with_raw_recovery(mut self) -> Self {
+        if let RecordPlan::Swift(plan) = self.record {
+            self.record = RecordPlan::Swift(plan.with_raw_recovery());
+        }
+        self
+    }
     /// Attach only sender-local Swift FEC controllers, accounting for their
     /// exact per-channel state in both initial and replacement engines.
     pub fn with_adaptive_swift(mut self) -> Result<Self, Error> {

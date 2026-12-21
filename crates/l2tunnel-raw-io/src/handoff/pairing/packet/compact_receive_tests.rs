@@ -55,6 +55,7 @@ async fn compact_final_raw_receive_burst_spends_only_remaining_quota() -> R {
     assert_eq!(reads, initial_reads + 1);
     assert!(receiver.final_input(lane)?.is_none());
     let quota = lock(&receiver.budget)?.quota;
+    assert!(!receiver.work_deferred()?);
     assert!(quota > 2 && quota % 2 == 1);
     assert!(matches!(
         receiver.try_receive_final(PairLane::Second),
@@ -74,6 +75,7 @@ async fn compact_final_raw_receive_burst_spends_only_remaining_quota() -> R {
     }
     assert_eq!(Instant::now(), before);
     assert_eq!(lock(&receiver.budget)?.quota, 1);
+    assert!(receiver.work_deferred()?);
     assert_eq!(probe.sent.load(Ordering::SeqCst), sends);
     assert!(receiver.take_sent_record(lane)?.is_none());
     assert!(receiver.final_input(lane)?.is_none());
@@ -85,6 +87,8 @@ async fn compact_final_raw_receive_burst_spends_only_remaining_quota() -> R {
     assert_eq!(lock(&receiver.budget)?.quota, 0);
     receiver.try_receive_final(lane)?;
     assert_eq!(probe.received.load(Ordering::SeqCst), reads + quota / 2);
+    let _ = receiver.poll_progress(&mut Context::from_waker(std::task::Waker::noop()));
+    assert!(!receiver.work_deferred()?);
     Ok(())
 }
 

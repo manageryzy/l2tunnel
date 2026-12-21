@@ -101,7 +101,12 @@ Cancelling setup after the first lane connects requests its shutdown.
      userspace 3-way TCP + TLS 1.3 + Noise v2 over a non-listening `SO_MARK`
      raw socket transitioning into ACK-independent Fake TCP packet phase with
      optional `tls-like` cover, automatic Linux route-MTU clamping, and reactive
-     `EMSGSIZE` `path_mtu` clamping).
+     `EMSGSIZE` `path_mtu` clamping). Both Hub bootstrap roles use the
+     measured retry floor once an RTT is available. The initial timeout
+     and overall setup deadline are unchanged. The subsequent packet
+     phase enables [Swift flight and loss recovery](swift.md#rawpacket-flight-and-recovery)
+     for SwiftArq and SwiftFec senders on both ends, including replacement
+     record epochs. Direct and conventional TCP/TLS are separate paths.
    - **Hub v2 Transport Negotiation & Unified P2P Data/Control Plane (`l2tunnel-hub::transport_profile`, `l2tunnel-runtime::hub::session_pipeline`):**
      - Backward-compatible M1 `HubClientOffer` (`L2HC`, 36 B v1 / 52 B v2 with
        replay timestamp + salt + directional lane role + logical MUX config)

@@ -343,6 +343,32 @@ class StreamTest(unittest.TestCase):
         sample = meter.verify_streams(sent, received, 1, 1)
         self.assertEqual(sample["elapsed_ns"], 999_950_000)
 
+    def test_mismatched_content_with_equal_byte_counts(self):
+        sent = [dict(port=19001, start_ns=10, end_ns=1_010_000_010, bytes=100, sha256="0" * 64)]
+        received = [dict(port=19001, start_ns=50010, end_ns=1_020_000_010, bytes=100, sha256="a" * 64)]
+        with self.assertRaisesRegex(meter.TransferError, "content mismatch"):
+            meter.verify_streams(sent, received, 1, 1, check_content=True)
+        del sent[0]["sha256"]
+        with self.assertRaisesRegex(meter.TransferError, "content mismatch"):
+            meter.verify_streams(sent, received, 1, 1, check_content=True)
+
+    def test_checked_multistream_loopback(self):
+        with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
+            for direction in ("upload", "download"):
+                with socket.create_server(("127.0.0.1", 0)) as sock:
+                    port = sock.getsockname()[1]
+                result = PAIR.measure(direction, port, 0.1, streams=4, check_content=True)
+                tx = result["observations"]["sender"]
+                self.assertEqual(len({r["sha256"] for r in tx}), 4)
+                for sender in tx:
+                    info = sender["inner_tcp_final"]
+                    self.assertEqual(info["domain"], "application endpoint kernel TCP")
+                    self.assertGreaterEqual(info["read_begin_ns"], sender["end_ns"])
+                    self.assertNotIn("raw_hex", info)
+                for receiver in result["observations"]["receiver"]:
+                    self.assertEqual(sum(receiver["rx_per_second"].values()), receiver["bytes"])
+                    self.assertGreaterEqual(receiver["max_read_gap_ns"], 0)
+
     def test_loopback_both_directions(self):
         with patch.object(meter, "ns_cmd", side_effect=lambda ns, *cmd: list(cmd)):
             for direction in ("upload", "download"):

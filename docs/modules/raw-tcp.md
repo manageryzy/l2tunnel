@@ -11,6 +11,14 @@ because raw sockets can emit TCP headers.
 
 ## Ownership and implementation stages
 
+The [IPv4 bootstrap planner](../../crates/l2tunnel-raw-tcp/src/lib.rs)
+allows an explicit receive capacity above 1 MiB at MTU 1280 through
+1500 to use up to 5 MiB and 4,096 slots. Other geometries retain the
+4 MiB and 1,024-slot upper bounds. The send ring cap stays at 4 MiB.
+Common also validates the [complete pair](raw-common-carrier.md#large-window-rawpacket-plans)
+before opening any device. These limits apply to owned storage and do
+not promise a particular scaled window or link throughput.
+
 Use maintained `smoltcp` 0.14.0 for TCP state, checksums, retransmission, receive
 windows and congestion control. Its MSRV 1.91 fits this workspace. Enable only
 std, medium-ip, IPv4, TCP and Reno initially. A pure wrapper owns one fixed IPv4

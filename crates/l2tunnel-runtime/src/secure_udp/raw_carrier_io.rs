@@ -149,6 +149,9 @@ pub(in crate::secure_udp) trait RawBacking: Send {
     fn capacity_bytes(&self) -> io::Result<usize>;
     fn allocations(&self) -> usize;
     fn next_wake(&self) -> io::Result<Instant>;
+    fn work_deferred(&self) -> io::Result<bool> {
+        Ok(false)
+    }
     fn check_failure(&self) -> io::Result<()>;
     fn begin_turn(&mut self);
     fn user_pending(&self) -> bool;
@@ -1023,6 +1026,9 @@ impl<I: PacketIo + Send + 'static> RawBacking for RawAdapter<I> {
     }
     fn next_wake(&self) -> io::Result<Instant> {
         self.carrier.next_wake().map_err(raw_error)
+    }
+    fn work_deferred(&self) -> io::Result<bool> {
+        self.carrier.work_deferred().map_err(raw_error)
     }
     fn check_failure(&self) -> io::Result<()> {
         self.fail()

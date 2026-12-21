@@ -232,6 +232,21 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                         "missing": w.missing, "acknowledged": w.acknowledged,
                     })),
                 });
+                if let Some(limit) = sender.flight_limit {
+                    session["swift_fec"]["raw_recovery"] = serde_json::json!({
+                        "flight_limit": limit,
+                        "source_retry_permille": sender.adaptation.and_then(|w| w.source_retry_permille),
+                        "unconfirmed": sender.unconfirmed,
+                        "queued_bytes": sender.queued_bytes,
+                        "retransmit_pending": sender.retransmit_pending,
+                        "ack_base": sender.ack_base,
+                        "feedback_reports": sender.feedback_reports,
+                        "head_requests": sender.head_requests,
+                        "head_retry_batches": sender.head_retry_batches,
+                        "tail_repairs": sender.stats.tail_repairs,
+                        "rto_us": sender.rto_micros,
+                    });
+                }
             }
             if let Some(sample) = snap.quic_lanes.get(&(s.peer_id, s.lane_id, s.generation)) {
                 let mut fields = serde_json::Map::new();

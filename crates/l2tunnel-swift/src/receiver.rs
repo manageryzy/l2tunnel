@@ -517,8 +517,7 @@ impl Receiver {
                     if payload.len() + 2 > row.data.len() {
                         return Err(Error::Malformed);
                     }
-                    let length = (payload.len() as u16).to_be_bytes();
-                    gf::mul_add(&mut row.data[..2], &length, factor);
+                    gf::add_length(&mut row.data[..2], payload.len(), factor);
                     gf::mul_add(&mut row.data[2..], payload, factor);
                 } else {
                     push_term(
@@ -679,7 +678,6 @@ impl Receiver {
     }
     /// Record a directly received source and substitute it into held rows.
     fn learn(&mut self, sequence: u64, payload: Vec<u8>) -> Result<(), Error> {
-        let length = (payload.len() as u16).to_be_bytes();
         let mut payload = Some(payload);
         // Moving the preallocated metadata vector does not allocate. Every exit
         // restores it, including errors while reinserting earlier pivot rows.
@@ -695,7 +693,7 @@ impl Receiver {
                         vec_room(self.reserved, &row.data, needed - row.data.len())?;
                         row.data.resize(needed, 0);
                     }
-                    gf::mul_add(&mut row.data[..2], &length, factor);
+                    gf::add_length(&mut row.data[..2], source.len(), factor);
                     gf::mul_add(&mut row.data[2..], source, factor);
                     row.terms.remove(position);
                     if row.terms.is_empty() {

@@ -1552,18 +1552,28 @@ mod transition_reservation {
 
 #[tokio::test(start_paused = true)]
 async fn actual_pair_hello_loss_accepts_a_stale_smaller_window_view() -> R {
-    actual_pair_hello_loss_with_adjusted_window_view(false).await
+    actual_pair_hello_loss_with_adjusted_window_view(false, 1_048_576, 5).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn actual_pair_hello_loss_reports_a_larger_window_view_without_weakening_authentication() -> R
 {
-    actual_pair_hello_loss_with_adjusted_window_view(true).await
+    actual_pair_hello_loss_with_adjusted_window_view(true, 1_048_576, 5).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_ring_keeps_original_scaled_horizon_and_hello_checks() -> R {
+    actual_pair_hello_loss_with_adjusted_window_view(false, 5 * 1_048_576, 7).await?;
+    actual_pair_hello_loss_with_adjusted_window_view(true, 5 * 1_048_576, 7).await
 }
 
 /// Freeze the client's accepted window five scaled units below or one unit
 /// above the server's advertisement, then lose and retry an encrypted Hello.
-async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
+async fn actual_pair_hello_loss_with_adjusted_window_view(
+    larger: bool,
+    horizon: usize,
+    scale: u8,
+) -> R {
     let (c, s, member, allow) = support::fixture()?;
     let (a_input, b_input, _) = support::inputs(false);
     let af = Arc::new(Fault::default());
@@ -1576,15 +1586,15 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
     // original 16-slot fixture clipped the receive window to 16 * 536.
     let wide = |mut input: RawInputs<Link>| {
         if let RawInputs::Full(lane) = &mut input {
-            lane.config.mtu = 1400;
-            lane.config.receive_bytes = 1_048_576;
-            lane.config.packet_slots = 1_048_576_usize.div_ceil(1400 - 80);
+            lane.config.mtu = if horizon > 1_048_576 { 1500 } else { 1400 };
+            lane.config.receive_bytes = horizon;
+            lane.config.packet_slots = horizon.div_ceil(lane.config.mtu - 80);
         }
         input
     };
     let mut cfg = config();
-    cfg.packet.mtu = 1400;
-    cfg.packet.horizon_bytes = 1_048_576;
+    cfg.packet.mtu = if horizon > 1_048_576 { 1500 } else { 1400 };
+    cfg.packet.horizon_bytes = horizon as _;
     let mut a = begin_packet_client(
         wide(wrap(a_input, af.clone())),
         &c,
@@ -1622,7 +1632,7 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
         lane.proof.peer_scale
     };
     let actual_peer_window = lane.proof.peer_window;
-    assert_eq!((shift, actual_peer_window), (5, 1_048_576));
+    assert_eq!((shift, actual_peer_window), (scale, horizon as u32));
     // Fault injection models a frozen peer observation preceding a legal TCP
     // window update. This fixture proves branch attribution after real encrypted
     // Hello loss/retry; it does not claim to reproduce smoltcp's window timing.
@@ -1675,7 +1685,7 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
             assert_eq!(gate.proof_failure, None);
             assert!(!gate.faulted);
         }
-        assert_eq!(stale_peer_window, 1_048_416);
+        assert_eq!(stale_peer_window, horizon as u32 - (5u32 << scale));
         let mut client = ready[0].take().ok_or("client carrier")?;
         let mut server = ready[1].take().ok_or("server carrier")?;
         let limits = client.lane_limits()?[0].ok_or("client limits")?;

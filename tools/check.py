@@ -35,7 +35,8 @@ def main() -> None:
         ast.parse(path.read_text(), filename=str(path))
     print(f'Validated {len(modes)} mode entries and Python tool syntax.', flush=True)
     if sys.platform == 'linux':
-        run(sys.executable, '-m', 'unittest', 'tools.test_benchmark_stream', 'tools.test_path_bundle_netns_observe', '-v')
+        run(sys.executable, '-m', 'unittest', 'tools.test_benchmark_stream', 'tools.test_benchmark_raw_windows',
+            'tools.test_path_bundle_netns_observe', '-v')
         run(sys.executable, 'tools/check_simulator.py', '--check-dependencies')
         run(sys.executable, '-m', 'unittest', 'tools.test_generic_cli_native', 'tools.test_common_carrier_cli_native', 'tools.test_common_native_matrix', 'tools.test_common_native_cell', 'tools.test_common_native_switch_plans', 'tools.test_common_native_outer_tcp', 'tools.test_common_native_campaign', 'tools.test_native_perf_profile', 'tools.test_kcp_native_reference', 'tools.test_common_python_reference', 'tools.test_common_matrix_report', '-v')
     run(sys.executable, 'tools/check_checklists.py')

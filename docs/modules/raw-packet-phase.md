@@ -371,6 +371,11 @@ Proposed first lab limits, all checked and digest-bound before authentication:
 | Key/sequence use | Existing datagram packet/byte usage ceilings; wire SEQ/ACK wrap modulo `2^32` with serial recovery below `2^31`; exhaustion never resets nonce/counters |
 | Close | 30-second absolute application-drain deadline; fixed bounded close-tail retention and retries, separately negotiated before use |
 
+The current Common policy requires at least nine maximum segments, leaving
+room for the eight reserved control cells. The explicit large-window IPv4
+profile can request up to 5 MiB. The [planner and storage checks](raw-common-carrier.md#large-window-rawpacket-plans)
+still apply. The original proposal above records the earlier 1 MiB bound.
+
 These are proposal bounds, not measured safe values for arbitrary paths. Exact
 MTU accounting subtracts IPv4/TCP headers, negotiated TCP options, datagram
 cover/common/tag, phase header and chosen recovery/FEC wrappers before native

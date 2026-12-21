@@ -330,6 +330,11 @@ impl Service {
         }
         self.last_now = now;
         self.shared_allowance = shared_wire_allowance;
+        // Keep expiry, time, quota and allowance observations even for an
+        // empty service. There is no ACK or source to select in this case.
+        if self.recovery.drained() {
+            return Ok(None);
+        }
         let feedback = if self.can_feedback() {
             self.recovery.poll_feedback(now, output)?
         } else {

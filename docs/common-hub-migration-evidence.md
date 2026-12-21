@@ -10436,3 +10436,437 @@ Passing class floors does not demonstrate a throughput gain.
 The saved local harnesses, individual observations and comparison tables
 are under `work/raw400`. No public WAN, physical path migration, release
 qualification or production deployment was performed.
+
+### RawPacket adaptive flight and recovery, 2026-12-21
+
+The [final six sessions](#serial-30-second-confirmation) exceeded
+350 Mbps in every direction with one CPU per endpoint, four TCP
+streams and the profile-guided binary. See [compatibility and scope](#linux-verification-of-e)
+for different CPU budgets, one-stream rates and first-attempt failures.
+
+This follow-up covers FIX-07, SW-01, CH-25, MOD-RCREDIT-02 and
+MOD-RAWPHASE-06..09. The [RawPacket lab](../tools/benchmark_raw_windows.py)
+checks the actual daemon executables, protocol-6 raw socket inodes and
+namespace identities on both ends. TCP sockets belong to the four inner
+application streams. No TCP/TLS outer socket, UDP substitution, Internet
+route or production service participates.
+
+#### Method
+
+- Use independent Linux network, PID and mount namespaces. Each fresh
+  session runs upload then download, with both TUN and path MTU 1500.
+  Give each direction 30 ms of netem delay and independent random loss.
+  Report actual per-direction drops and bytes at the affected egress.
+- Keep the endpoint-pair lab for comparison with the historical regression.
+  The separate-link lab puts netem in a third namespace and uses dedicated
+  receive CPUs for the link and TUN devices. This moves emulation work off the
+  endpoints and changes CPU placement. Compare versions within one topology.
+- In the single-core series, bind each daemon to a single logical CPU
+  before startup. Exclude those CPUs from the benchmark drivers. The
+  stricter shared-core series binds both daemons to one CPU. Reject runs
+  if any live daemon thread has a different mask at a check, if there is
+  no in-transfer sample, or if an owned raw socket changes. The lab
+  reads Linux socket drop counters before and after the transfer. Those
+  counters measure additional local drops outside the configured netem loss.
+- Require per-stream byte counts, SHA-256, EOF, unchanged live sockets
+  and successful cleanup. Aggregate delivered bytes over the time from
+  first sender start to final receiver EOF. This includes startup and drain.
+  For a change in loss, only full one-second receive buckets entirely
+  inside a phase count toward its rate. Both checks retain failed runs.
+- The [Common large-window profile](modules/raw-common-carrier.md#large-window-rawpacket-plans)
+  uses one full-duplex lane, four Swift channels, 2,048 source slots per
+  channel, a 5 MiB horizon, 2 MiB and 2,048 datagram credit floors, a
+  2 ms credit period and 1,000 Mbps symmetric application budget.
+  Hub uses per-peer L3 TUN, one Swift channel per direction and no speed cap.
+  [Adaptive source flight](modules/swift.md#rawpacket-flight-and-recovery),
+  receiver credit and endpoint TCP windows have different owners.
+
+#### Controls and one-core diagnosis
+
+Each speed pair below is **upload / download in decimal Mbps** from the
+client's perspective. The dated receipts are local under `work/raw350`.
+The short hashes identify the daemon executable. Each raw session also
+records the CLI digest and live executable checks. All traffic stayed
+inside the Linux lab. A logical CPU on this KVM guest is a vCPU.
+
+| Label | Daemon SHA-256 prefix | Build |
+| --- | --- | --- |
+| Previous | `f81273afe6aa` | `c0c5116f` |
+| Control | `412304243baa` | `2557aff5`, the raw400 release build |
+| R16 | `e6b5214f5176` | Adaptive flight and recovery before socket grant retry |
+| R17 | `33b04a643748` | Ordinary release, socket grant retry and merged Rustls pin |
+| D | `af3dd3dc38ee` | Same code as R17, profile-guided release |
+| R18 | `f3951e901698` | Ordinary release, sparse sender protection |
+| E | `453ca63520cf` | Same code as R18, profile-guided release |
+
+**Hub with Swift ARQ, per-endpoint netem.** Three fresh runs per cell
+in rotating order, four streams, 12 seconds each way. All 27 sessions
+completed and cleaned up. This tests retransmission recovery without a
+proportional repair floor. See `coreAR17.csv` and `coreAR17.sha256`.
+
+| Loss each way | Previous | Control | R17 |
+| --- | ---: | ---: | ---: |
+| 0% | 537.18 / 584.89 | 530.02 / 553.63 | 536.77 / 559.13 |
+| 1% | 93.55 / 142.84 | 120.45 / 152.53 | 175.96 / 213.09 |
+| 15% | 26.50 / 28.78 | 28.48 / 31.80 | 72.10 / 88.49 |
+
+**Hub download regression in the earlier matrix.** Repeat the distinct
+100 Mbps RawPacket UDP application workload with TUN MTU 1400, 30 ms
+per direction and 1/4 repair. Bind the entire cell, including traffic
+generators, to one CPU. Run the control and R17 in ABBA order for both
+RawPacket options per runtime. The four-sample medians below include
+both options. All 48 cells passed on the first attempt. Compare only
+within this workload. The Common 1% medians were slightly lower.
+See `ud17-*/results.csv` and `ud17.log`.
+
+| Loss | Hub control | Hub R17 | Common control | Common R17 |
+| --- | ---: | ---: | ---: | ---: |
+| 0% | 41.79 / 41.21 | 50.65 / 50.78 | 70.03 / 70.20 | 70.27 / 70.00 |
+| 1% | 39.82 / 38.65 | 48.73 / 48.57 | 70.68 / 70.47 | 68.88 / 69.67 |
+| 15% | 48.88 / 47.93 | 71.61 / 72.55 | 63.92 / 65.85 | 66.83 / 68.28 |
+
+**Common socket grant.** On the separate link with 15% loss and a
+1/3 adaptive floor, alternate R16 and R17 for four sessions each, 20
+seconds per direction. The receiving sockets lost another 20,060
+packets on upload and 12,814 on download with R16. Both counts were
+zero with R17. Median rates rose from 296.19 / 314.11 to 351.66 / 328.65.
+The worst per-stream read gaps fell from 404 / 336 ms to 188 / 212 ms.
+The inner device and netem counters are separate. Socket success does
+not rule out TUN queue loss. See `buffer17.csv` and `buffer17.sha256`.
+
+**Profile-guided comparison.** Four streams, 24 seconds per direction,
+1/3 repair floor, 15% loss per direction, one CPU per daemon on the
+separate-link lab. Use BAABABBA order with D as B. The conventional
+release for Common used identical large-window settings. The Hub
+comparison used the previous raw400 control. Training used separate
+sessions and no training rate enters the results.
+
+| Mode | Reference median | D median | D observed range | D complete |
+| --- | ---: | ---: | ---: | ---: |
+| Common | R17 353.61 / 326.03 | 399.88 / 360.82 | 378.6–420.5 / 310.1–367.9 | 4/4 |
+| Hub | Control 631.26 / 626.46 | 461.99 / 479.33 | 442.3–510.4 / 464.0–672.3 | 3/4 |
+
+See `one17C.csv`, `one17H.csv` and their receipt manifests. The Hub
+setup failure happened before delivery. The harness had only its
+setup error category. All 30 fresh setup-only attempts (`setup17D-*`)
+then connected within 5.27 seconds. The failed attempt remains counted.
+Host load varied, including parallel matrix work on other CPUs.
+A four-stream median above 350 does not guarantee a minimum rate,
+nor does it make a slower Hub result equivalent to the control.
+
+**Changes on an established session.** Eight 36-second runs
+(`steps17.csv`) kept the original streams through 0%, 15% and 0% loss,
+12 seconds each. All delivered exact bytes without replacing the raw
+sockets. The two D Common downloads averaged 409.0 and 388.8 Mbps in
+the lossy phase. Hub averaged 626.3 and 517.9. In the last Hub trial
+the following clean phase delivered only 327.4 Mbps. Its send repair
+ratio was 1/3 at each boundary. Neither a clean link nor unchanged
+outer settings imply that the inner TCP windows have recovered.
+
+**Additional measurements.** In the instrumented Hub sessions
+(`x17-*`), a slow 257 Mbps download had a 4,096-source limit in 71 of
+76 samples. Median occupied slots were only 1,510. The four application
+TCP windows together had a median of 1,434 packets. The TUN transmitted
+with 1,326 local drops, while raw socket drops were zero. The reverse
+Swift sender often stayed at 1/3 in the new code. The control frequently
+used 1/2 or 2/3 for that direction. A 1/2 floor in both directions
+(`half17-*`) delivered 627–636 Mbps down in three trials. This motivates
+testing a smaller change for light reverse traffic. It does not isolate
+the effect of ACK protection from other timing and loss differences.
+
+Earlier exploratory runs remain separate, including failed transfers
+in `rc15`, `reA`, `reB`, `ar16` and `coC16`. Some coincided with
+multi-second gaps in an independent 100 ms scheduling check. No clock
+correction, time subtraction or replacement of a failed run was applied.
+
+**Compatibility of D.** The isolated Linux carrier matrix offers UDP
+traffic at 100 Mbps, 70 ms RTT and independent 15% loss in each direction.
+It tests ten carriers for both Common and Hub, covering TAP, TUN and
+selected wire combinations. It has separate class floors, a minimum
+packet count for streams and three protocol checks. It cannot qualify
+350 Mbps. Each pinned matrix worker shares one logical CPU across its
+two endpoints and traffic generators. Independent cells can run in parallel.
+
+| Daemon and receipt | Workers | First attempt | After retries | Protocol checks |
+| --- | ---: | ---: | ---: | ---: |
+| Control, `matrixRef` | 12 | 297/304 | Disabled | 3/3 |
+| D, `matrixD` | 12 | 300/304 | Disabled | 3/3 |
+| D, `matrixDAll` | 8 | 291/304 | 304/304 | 3/3 |
+
+All 16 RawPacket cases passed first try in each 12-worker run.
+D's four misses were Common TAP QUIC cases. All four passed individually
+on fresh sessions. In the separate eight-worker run ten cases took two
+attempts and three took three. Those 13 included three Common TAP
+RawPacket cases. The first-attempt failures in that run were not saved
+by the original harness. Later receipts keep the earlier measurements
+and classified failures under `prior_attempts` in `results.json`.
+
+**Scope of the speed result.** Each row below is a single separate
+20-second-per-direction session using D (`scopeD.csv`). Keep the
+1/3 floor, 15% impairment and MTU 1500 except on the clean row.
+The shared CPU variant still uses independent load generators. The
+direct pair places netem on the endpoints. Both topologies use Linux
+namespaces, with no external host in the data path.
+
+| Change from four streams on the separate link | Common up / down | Hub up / down |
+| --- | ---: | ---: |
+| One application stream | 205.76 / 253.43 | 307.03 / 292.48 |
+| Both daemons share one logical CPU | 205.40 / 184.84 | 327.46 / 375.96 |
+| Direct veth pair with endpoint netem | 255.36 / 218.47 | 245.97 / 363.70 |
+| Clean, proportional FEC off | 566.61 / 543.44 | 702.12 / 697.80 |
+
+**Light reverse traffic.** R18 (`f3951e901698`) and its profile-guided
+build E (`453ca63520cf`) allow a limited increase in repair protection
+for repeated recent requests on low-rate RawPacket senders. The test
+uses measured activity on the sending channel. It requires no packet
+inspection, new frame type or peer upgrade.
+
+In six instrumented, 20-second Hub sessions, the R17 download median
+was 427.87 Mbps, R18 reached 524.00 and the control reached 592.92.
+There were only two sessions per build. In eight separate Common
+sessions the R17 and R18 medians were 337.40 / 301.63 and
+315.38 / 292.63. All bytes passed. The last R18 Hub download and
+an R18 Common upload had zero delivered bytes during the same four
+whole monotonic seconds (1189691 through 1189694) in distinct
+namespaces on disjoint CPU sets. The slowest Hub read gap was 4.96 s.
+That coincidence limits causal conclusions. See `hub18trace.csv`
+and `common18trace.csv`. Both series include these pauses.
+
+**Mixed versions.** With the control and R18 at opposite ends, test
+both upgrade orders, Common and Hub, and 0% and 15% loss. The eight
+sessions each transferred four TCP streams for six seconds up and six
+seconds down at MTU 1500 and 60 ms RTT. Common used the existing 1 MiB
+horizon and the client build's stock storage settings. All 16 transfers
+passed the byte, executable, raw socket and cleanup checks. See
+`mix18.csv` and the eight `mix18-*` receipts under `receipts/`. This
+checks interoperability on the shared plan, without claiming that older
+clients can request a new large-window configuration.
+
+#### Linux verification of E
+
+The build used Rust 1.92.0 for `x86_64-unknown-linux-gnu`, the
+[profile-guided builder](../scripts/build-linux-raw-pgo.sh) and eight
+separate training sessions. The ordinary and profile-guided builds had
+identical Rust source, Cargo inputs and build script. All subsequent
+measurements used uninstrumented binaries. SHA-256 values for E follow.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `l2tunneld` | `453ca63520cf2c0c0b619df436c1f61853bd656aa1627e5844be9fb994072ad6` |
+| `l2tunnelctl` | `d9a6f43cc72fcb6080014cf5b4f30a3bc1d43a58f9f2b6c52b8cdce279a2ca5e` |
+| Training profile | `fd90b2a7f5b60bf79b075607a277dbc45fd8e9081a5447cd7f90eb495f021777` |
+
+**All-carrier checks.** In `matrixE`, the full Linux 70 ms RTT,
+15% per-direction loss and 100 Mbps matrix passed 304/304 and 3/3
+contracts. Run with `--pin-workers --workers 12 --retries 2`, one CPU
+per cell. All 16 RawPacket cells passed first try. Overall 302/304
+passed first try. Hub TUN QUIC cells 126 and 127 received 28.138 and
+26.736 Mbps in reverse, below their unchanged 30 Mbps floor. Both
+passed on the second attempt. In six additional isolated tests with
+one worker and no retries, both passed three times each with reverse
+rates of 51.74–64.17 Mbps. See `checkE126-*` and `checkE127-*`.
+This does not rule out intermittent failures. For each performance
+class the medians across matching passing cells were at least as high
+as the control in both directions. Individual cells varied.
+
+For an independent test with retries disabled, run the same 304 cells
+again (`matrixEOnce`). The result was 297/304 and 3/3 contracts.
+All 16 RawPacket cells passed again. Six Hub TAP cases (001–006)
+fell below 30 Mbps in one direction and Common TAP TCP case 168 failed
+during authentication. These seven passed when repeated serially,
+using the same binaries, settings and thresholds, one attempt each.
+The 13 individual rechecks of nine distinct cases across the two
+matrices are recorded alongside the two matrix reports in
+`coverageE.sha256`. The no-retry control also passed 297/304, with
+different failures. The data do not establish that the misses are
+caused by the changed code or by host scheduling.
+
+To repeat these checks, select the same release binaries and use a
+fresh output path for each invocation. The lab runs inside private
+network, PID and mount namespaces. For the second pass use `--retries 0`.
+For an individual recheck add `--filter cell-126 --skip-contract-checks`
+and use one worker with zero retries.
+
+```sh
+sudo unshare --net --mount --pid --fork --kill-child --mount-proc \
+  --propagation private /usr/bin/python3 -IB tools/benchmark_lossy_matrix.py \
+  --run --pin-workers --workers 12 --retries 2 --output work/raw-full
+```
+
+**Loss changes on live streams.** Start at 0%, set independent 15%
+loss in both directions, then clear loss. Each row below uses a separate
+session. Use the three equal-length phases in `--step`. The phase
+means use receiver buckets completely within the stated interval.
+The trace sessions added sender reads about every 200 ms. All eight
+sessions retained their streams and raw sockets through both changes
+and passed content verification.
+
+| Mode | Direction | FEC floor | Seconds per phase | Before | During | After |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Common | Up | 1/3 | 12 | 301.9 | 381.2 | 362.4 |
+| Common | Down | 1/3 | 12 | 310.4 | 387.3 | 362.3 |
+| Hub | Up | 1/3 | 12 | 500.4 | 520.4 | 587.3 |
+| Hub | Down | 1/3 | 12 | 623.7 | 580.4 | 660.1 |
+| Common | Down | 1/8 | 15 | 424.1 | 450.5 | 449.6 |
+| Hub | Down | 1/8 | 15 | 671.4 | 552.7 | 629.2 |
+| Common, traced | Down | 1/8 | 15 | 456.7 | 433.5 | 452.6 |
+| Hub, traced | Down | 1/8 | 15 | 702.7 | 502.3 | 458.0 |
+
+The first completed sample showing an increase from 1/8 to 1/6 arrived
+439 ms after the loss change in all four Common channels and 287 ms
+after the change in Hub. Both reached 1/4. One Common channel briefly
+used 1/3. After clearing loss, Common was back at 1/8 within 3.28–4.35 s
+depending on channel and Hub within 4.37 s. The largest sampling
+intervals were 468 and 235 ms respectively. These are observation
+times relative to completion of the respective netem change. Even with
+protection back at 1/8, the last Hub download did not recover its
+initial speed. See `steps18.csv`, `adaptE.csv`, `traceE.csv` and their
+receipt manifests.
+
+**Rerun of the original regression.** Repeat the 100 Mbps TUN MTU
+1400 workload, four seconds in each direction plus one second of
+drain, same worker placement and ABBA order as `ud17`. Record both
+RawPacket options per runtime and include all four values in each
+median. All 24 E cells passed without retries. The control passed
+23/24. Its final 15% Hub download without cover measured 28.937 Mbps,
+below the 30 Mbps floor. See `ud18-*/results.json`.
+
+| Loss | Hub control | Hub E | Common control | Common E |
+| --- | ---: | ---: | ---: | ---: |
+| 0% | 42.00 / 44.08 | 72.32 / 51.57 | 70.15 / 70.45 | 70.32 / 69.93 |
+| 1% | 40.44 / 36.75 | 49.95 / 49.79 | 70.83 / 70.88 | 70.53 / 71.04 |
+| 15% | 49.02 / 43.51 | 75.49 / 78.11 | 66.52 / 65.74 | 67.54 / 69.14 |
+
+**Paired 24-second comparison.** Repeat the D test at a 1/3 floor,
+now with E as B. Use the same CPU assignments, 60 ms RTT, MTU 1500,
+four application streams and independent 15% loss per direction.
+Every completed stream matched its SHA-256 digest. No completed
+transfer recorded extra raw socket drops. See `one18C.csv`,
+`one18H.csv` and their receipt manifests.
+
+| Mode | Reference median | E median | E range | E complete |
+| --- | ---: | ---: | ---: | ---: |
+| Common | R18 347.34 / 330.29 | 404.49 / 370.34 | 375.1–427.3 / 285.6–385.3 | 4/4 |
+| Hub | Control 588.86 / 598.98 | 593.93 / 640.69 | 469.3–614.4 / 617.9–655.1 | 3/4 |
+
+One E Hub client logged `hub_connected`, then a readiness ping
+subprocess exceeded its timeout before throughput measurement. Both
+daemons were still running. The failed trial is counted separately and
+has no throughput sample. All 20 fresh Hub setup-only checks then
+passed in 2.10–6.66 seconds (median 2.73, `setup18E.sha256`). The
+lowest E Common download included a
+3.65-second read gap. Two whole seconds of that gap also had zero
+bytes in a concurrent, independent Common pair lab. No interval was
+removed. This is insufficient evidence to attribute the two pauses
+to a particular component.
+
+**Changing the Common repair floor.** At the same loss, delay, MTU and
+duration, run fresh sessions in 1/8, 1/4, 1/4, 1/8 order on a separate
+CPU pair. Keep adaptive repair enabled. Both 1/8 runs reached at least
+1/4 on all four active channels. The 1/8 median was 384.38 / 383.06 and
+the 1/4 median was 408.55 / 384.12. All four runs exceeded 350 Mbps
+in both directions. The largest flow read gap was 1.096 seconds. These
+small samples do not establish a universally better floor. See
+`ratios18C.csv`.
+
+**Limits of that result.** Repeat the one-session sensitivity checks
+on E. These eight sessions all transferred the correct bytes. Several
+operating points were well below 350 Mbps. See `scopeE.csv`.
+
+| Change from four streams on the separate link | Common up / down | Hub up / down |
+| --- | ---: | ---: |
+| One application stream | 253.17 / 262.44 | 158.12 / 330.60 |
+| Both daemons share one logical CPU | 196.01 / 176.72 | 320.64 / 353.77 |
+| Direct veth pair with endpoint netem | 243.30 / 191.59 | 307.87 / 385.12 |
+| Clean, proportional FEC off | 525.09 / 561.64 | 701.38 / 700.17 |
+
+The corresponding 1/4 tests in `strictE.csv` measured 231.73 / 291.80
+for one Common stream and 239.36 / 312.03 for one Hub stream. With
+four streams and both daemons sharing one CPU they measured
+208.42 / 201.58 and 331.59 / 252.23 respectively. All four Hub streams
+had no delivered bytes in seconds 1191087 through 1191091 of the
+shared-CPU download. The largest gap lasted 5.744 seconds. An independent
+process pinned to the same CPU, 168, took 5.777 seconds between two
+100 ms timer checks spanning those five seconds (`jitter18-cpu168.jsonl`).
+This confirms that delays affected work outside the daemon. The cause
+of the delay and the fraction attributable to the transport remain open.
+All measured times and bytes are retained.
+
+With proportional FEC disabled and endpoint netem at 15% loss each
+way, the Hub ARQ comparison (`coreARE.csv`) measured 26.42 / 29.68
+for the control and 68.02 / 93.02 for E. Both completed three sessions.
+The earlier `c0c5116f` binary completed two of three sessions with
+29.45 / 36.81. Its other client exited during setup. The ARQ-only
+profile did not approach the 350 Mbps goal.
+
+#### Local checks and scripted regressions
+
+- `python3 tools/check.py` passed with 3,630 Rust tests and six ignored,
+  823 Python unit tests, 1,895 simulator tests and two simulator subtests.
+  The first E check stopped on the clock uncertainty bound for the
+  measured proxy loopback test. That exact test and the subsequent full
+  suite passed with the same timing bounds. The checklist validator
+  found 1,916 unique tasks and 49 parity gates. See `check18.log`,
+  `clock18.log` and `check18b.log`.
+- Use `sudo python3 tools/opengfw_lab.py --run-matrix` split into 12
+  isolated groups of three carrier profiles and eight rulesets. Each
+  group runs on one logical CPU. The first two E runs had 12 and five
+  subprocess timeouts respectively. The failed cases did not overlap.
+  Both runs retained their failures in `regression/short48` and
+  `regression/recheck/short48`. The third run on CPUs 212–223 kept
+  the same cases and deadlines. It completed all 288 with zero errors
+  and matched every control verdict (229 survived and 59 blocked).
+  Independent timers on those CPUs had no interval above 111.4 ms
+  for a requested 100 ms wait. All 24 RawPacket verdicts matched the
+  control in all three runs. Each run logged 288 topology cleanups.
+  See `regression/independent/short48` and
+  `regression/independent/comparison.txt`. These results concern only
+  this isolated lab's rules.
+- On CPU 192, `python3 tools/benchmark_protocol_matrix.py --output
+  work/raw-protocol` passed 13/13 with the control and E. This clean,
+  zero-added-delay suite uses a different timer from the 60 ms lab.
+  The median of the per-case TCP throughput ratios was 1.20. One case
+  (`mtu_9000_over_1400`) fell from 306.71 to 243.87 Mbps. Repeat just
+  that case with `--case mtu_9000_over_1400` and fresh output paths,
+  keeping its original ports and 3.5-second duration. In ABBA BAAB
+  order with A as control and B as E, the TCP medians were 286.25
+  and 340.32 Mbps respectively. The associated tunnel download medians
+  were 340.57 and 394.44. The original slowdown did not repeat. Each
+  pair of binaries was verified before and after use. See
+  `regression/control`, `regression/protocol48` and `regression/mtu9k`.
+
+#### Serial 30-second confirmation
+
+Use the release pair in `target/release` on the separate emulated
+link. Run Common, Hub, Hub, Common, Common and Hub in that order.
+Each session uses a fresh pair of daemons and transfers four TCP
+streams up for 30 seconds and then down for 30 seconds. Keep MTU 1500,
+60 ms RTT and independent 15% loss in both directions. Use the
+[large-window commands](modules/raw-common-carrier.md#reproduce-the-linux-large-window-test)
+with `--seconds 30`, `--fec 1/4` for Common and `--fec 1/3` for Hub.
+These are starting repair floors. One logical CPU was assigned to each
+daemon, using the same CPU pair in every run. No other project test
+or build ran concurrently.
+
+| Mode | Median up / down | Upload range | Download range | Longest read gap | TUN TX drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Common | 407.14 / 380.74 | 391.42–407.68 | 380.36–403.51 | 306 ms | 4,056 |
+| Hub | 439.74 / 586.31 | 379.91–513.37 | 583.13–651.11 | 408 ms | 5,230 |
+
+All 12 directions exceeded 350 Mbps, with a minimum of 379.91 Mbps.
+The actual loss fractions on the emulated paths ranged from 14.92% to
+15.14%. The 48 streams delivered 20,933,853,904 bytes with exact byte
+counts and matching SHA-256 hashes. The raw sockets dropped zero packets.
+The TUN TX counts in the table are totals over six transfers per mode.
+They refer to the sending TUN device and exclude reverse-path ACKs.
+The highest drop fraction for one such transfer was 0.1613%. Independent
+100 ms checks on the two daemon CPUs had a longest interval of 109.9 ms.
+See `serial18.csv`, `serial18-counters.csv` and `serial18.sha256`.
+
+Across all the E-only RawPacket speed experiments, including the
+sensitivity and loss-change cases, 40 of 41 sessions completed.
+The failed setup is included in the 41. All 264 completed TCP streams
+matched across 72 directional transfers. The 20 setup-only checks and
+mixed-version experiments are separate. The host namespace inventory
+was empty before and after testing. No production changes, public WAN
+measurements, mobile qualification or release publication were made.

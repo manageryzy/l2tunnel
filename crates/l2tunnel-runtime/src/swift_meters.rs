@@ -15,6 +15,9 @@ pub fn publish_swift_tuning(
         format_args!("{prefix}.adaptive"),
         u64::from(sender.adaptation.is_some()),
     )?;
+    if let Some(limit) = sender.flight_limit {
+        table.put(format_args!("{prefix}.flight_limit"), limit as u64)?;
+    }
     if let Some(p) = sender.pacing {
         for (name, value) in [
             ("pacing_ceiling_bps", p.ceiling_bps),
@@ -27,6 +30,9 @@ pub fn publish_swift_tuning(
         }
     }
     if let Some(w) = sender.adaptation {
+        if let Some(value) = w.source_retry_permille {
+            table.put(format_args!("{prefix}.source_retry_permille"), value)?;
+        }
         for (name, value) in [
             ("decision", w.decision as u64),
             ("sample_us", w.interval_us),

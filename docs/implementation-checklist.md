@@ -66,6 +66,12 @@ covers bounded Common receive bursts, Swift header reconstruction and
 in-place Hub sealing under FIX-07, CH-25 and SW-01. The measurements
 qualify local four-stream Linux TUN traffic only.
 
+[RawPacket adaptive flight and recovery](common-hub-migration-evidence.md#rawpacket-adaptive-flight-and-recovery-2026-12-21)
+tracks the follow-up under FIX-07, SW-01, CH-25, MOD-RCREDIT-02 and
+MOD-RAWPHASE-06..09. Common and Hub use the same Swift sender rules.
+The Common receive horizon and plan storage limits are separate. The
+isolated Linux results do not qualify a public path, TAP or mobile devices.
+
 [CH-25](modules/carrier-hardening.md) raises the Linux Hub RawPacket client
 bootstrap receive buffer from 2 to 4 MiB. The SYN test uses the runtime
 constant and checks scale 7 on Linux and 6 elsewhere. The server keeps

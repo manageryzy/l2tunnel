@@ -801,3 +801,248 @@ fn new_flight_at_final_ack_tick_still_probes_a_lost_source() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn raw_flight_uses_only_fresh_physical_samples_and_never_exceeds_storage() -> TestResult {
+    let cfg = Config {
+        flow_sources: 700,
+        ..config()
+    };
+    let mut sender = reserved(cfg)?;
+    assert_eq!(sender.observation().flight_limit, None);
+    sender.enable_raw_recovery();
+    fill(&mut sender, 512)?;
+    assert_eq!(sender.observation().flight_limit, Some(512));
+    assert!(sender.push_packet(0, &[7; 122])?);
+    assert!(!sender.ready(0));
+    let before = sender.flight;
+    assert!(
+        sender
+            .on_feedback(60_000, &feedback(1, 512, &[511]))
+            .is_err()
+    );
+    assert_eq!(sender.flight, before);
+    assert_eq!(sender.acked, 0);
+    sender.on_feedback(60_000, &feedback(128, 512, &[]))?;
+    assert_eq!(sender.observation().flight_limit, Some(700));
+    assert!(sender.ready(60_000));
+    let after = sender.flight;
+    sender.on_feedback(200_000, &feedback(128, 512, &[]))?;
+    sender.on_feedback(240_000, &feedback(64, 511, &[]))?;
+    sender.enable_raw_recovery();
+    assert_eq!(sender.flight, after);
+    assert_eq!(sender.unconfirmed(), 384);
+    assert_eq!(sender.buffer_snapshot().source_capacity_records, 700);
+    sender.check_storage()?;
+    Ok(())
+}
+
+#[test]
+fn raw_flight_downshift_preserves_pending_sources_and_retries() -> TestResult {
+    let mut sender = reserved(Config {
+        flow_sources: 1024,
+        ..config()
+    })?;
+    sender.enable_raw_recovery();
+    fill(&mut sender, 512)?;
+    sender.on_feedback(60_000, &feedback(0, 1, &[]))?;
+    assert_eq!(sender.flight_limit(), 1024);
+    fill(&mut sender, 512)?;
+    for (end, now) in [(2, 120_000), (3, 180_000), (4, 240_000)] {
+        sender.on_feedback(now, &feedback(0, end, &[]))?;
+    }
+    assert_eq!(sender.flight_limit(), 896);
+    assert_eq!(sender.unconfirmed(), 1024);
+    assert!(sender.push_packet(240_000, &[7; 122])?);
+    assert!(!sender.ready(240_001));
+    sender.on_feedback(240_002, &feedback(0, 4, &[0, 0, 1]))?;
+    assert_eq!(sender.retransmit.len(), 2);
+    let mut out = Vec::with_capacity(sender.config.datagram_bytes);
+    for id in [0, 0, 0, 1, 1, 1] {
+        assert!(sender.poll(240_003, 42, &mut out)?);
+        assert_eq!(out[0], KIND_SOURCE);
+        assert_eq!(read_u32(&out[1..]), Some(id));
+    }
+    assert_eq!(sender.stats().repairs, 0);
+    assert!(!sender.ready(240_004));
+    sender.on_feedback(240_005, &feedback(0, 4, &[0]))?;
+    assert!(!sender.urgent());
+    sender.on_feedback(240_006, &feedback(1024, 1024, &[]))?;
+    assert!(sender.ready(240_006));
+    assert_eq!(sender.unconfirmed(), 0);
+    sender.check_storage()?;
+    Ok(())
+}
+
+#[test]
+fn raw_fec_uses_distinct_accepted_retries_but_reports_all_copies() -> TestResult {
+    for gaps in [5_u16, 10, 31] {
+        let mut sender = reserved(Config {
+            flow_sources: 512,
+            repair_numerator: 1,
+            repair_denominator: 3,
+            ..config()
+        })?;
+        sender.enable_raw_recovery();
+        let mut control = crate::AdaptiveFec::new(0, &sender);
+        let payload = vec![1; sender.config.symbol_bytes() - FRAME_PREFIX];
+        let mut out = Vec::with_capacity(sender.config.datagram_bytes);
+        let mut seed = 0;
+        for _ in 0..256 {
+            assert!(sender.push_packet(0, &payload)?);
+            while sender.ready(0) {
+                assert!(sender.poll(0, seed, &mut out)?);
+                seed += 1;
+            }
+        }
+        let requests: Vec<_> = (0..gaps).collect();
+        sender.on_feedback(60_000, &feedback(16, 256, &requests))?;
+        assert_eq!(sender.flight.ok_or("raw")?.retried_sources, 0);
+        for _ in 0..2 * gaps {
+            assert!(sender.poll(60_001, seed, &mut out)?);
+            assert_eq!(out[0], KIND_SOURCE);
+            seed += 1;
+        }
+        control.update(250_000, &mut sender);
+        let sample = control.observation();
+        assert_eq!(sample.sources, 256);
+        assert_eq!(sample.retry_permille, u64::from(gaps) * 2000 / 256);
+        assert_eq!(
+            sample.source_retry_permille,
+            Some(u64::from(gaps) * 1000 / 256)
+        );
+        assert_eq!(
+            sender.repair_ratio(),
+            if gaps == 31 { (2, 3) } else { (1, 3) }
+        );
+        // A second RTO for the same missing head is still the same source.
+        sender.on_feedback(300_000, &feedback(16, 256, &[0]))?;
+        assert!(sender.poll(300_000, seed, &mut out)?);
+        assert_eq!(sender.flight.ok_or("raw")?.retried_sources, u64::from(gaps));
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_gap_evidence_uses_authenticated_receiver_window_and_valid_enqueues() -> TestResult {
+    let mut sender = reserved(config())?;
+    sender.enable_raw_recovery();
+    fill(&mut sender, 12)?;
+    sender.set_repair_ratio(1, 3)?;
+    // End 4 includes source 0. The sender's own end (12) is irrelevant.
+    sender.on_feedback(60_000, &feedback(0, 4, &[0]))?;
+    assert!(!sender.flight.ok_or("raw")?.past_window_request);
+    assert_eq!(sender.retransmit.len(), 1);
+    // A duplicate request for the already queued source is not new evidence.
+    sender.on_feedback(61_000, &feedback(0, 5, &[0]))?;
+    assert!(!sender.flight.ok_or("raw")?.past_window_request);
+    assert_eq!(
+        sender.on_feedback(62_000, &feedback(0, 6, &[1, 6])),
+        Err(Error::Malformed)
+    );
+    assert!(!sender.flight.ok_or("raw")?.past_window_request);
+    sender.on_feedback(63_000, &feedback(0, 6, &[1]))?;
+    assert!(sender.flight.ok_or("raw")?.past_window_request);
+    assert_eq!(sender.retransmit.len(), 2);
+    sender.check_storage()?;
+    Ok(())
+}
+
+#[test]
+fn raw_duplicate_requests_cannot_increase_the_copy_budget() -> TestResult {
+    for (ratio, expected) in [(0, 1), (1, 0)] {
+        let mut sender = reserved(config())?;
+        sender.enable_raw_recovery();
+        fill(&mut sender, 4)?;
+        sender.set_repair_ratio(ratio, 3)?;
+        sender.on_feedback(60_000, &feedback(0, 4, &[1; MAX_REQUESTS]))?;
+        assert_eq!(sender.retransmit.len(), 1);
+        assert_eq!(sender.sources[1].extra_copies, expected);
+        // The first hole is already queued. The second is the only new gap.
+        sender.on_feedback(60_001, &feedback(0, 4, &[1, 2, 1, 2]))?;
+        assert_eq!(sender.retransmit.len(), 2);
+        assert_eq!(sender.sources[2].extra_copies, expected);
+        sender.check_storage()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_sparse_rounds_keep_a_warm_window_for_a_direction_change() -> TestResult {
+    let mut sender = reserved(Config {
+        flow_sources: 2048,
+        ..config()
+    })?;
+    sender.enable_raw_recovery();
+    assert_eq!(sender.flight_limit(), 1024);
+    let packet = vec![0x39; sender.config.symbol_bytes() - FRAME_PREFIX];
+    let mut output = Vec::with_capacity(sender.config.datagram_bytes);
+    for end in 1..=8 {
+        let start = (end - 1) * 60_000;
+        assert!(sender.push_packet(start, &packet)?);
+        assert!(sender.poll(start, end, &mut output)?);
+        sender.on_feedback(start + 60_000, &feedback(end, end, &[]))?;
+        assert_eq!(sender.flight_limit(), if end < 4 { 1024 } else { 512 });
+        assert_eq!(sender.unconfirmed(), 0);
+    }
+    sender.check_storage()?;
+    Ok(())
+}
+
+#[test]
+fn raw_arq_recent_gap_advances_one_lost_tail_with_ordinary_feedback() -> TestResult {
+    let cfg = config();
+    let mut sender = reserved(cfg)?;
+    let mut peer = Receiver::new(cfg)?;
+    let mut wire = Vec::with_capacity(cfg.datagram_bytes);
+    let mut data = Vec::new();
+    sender.enable_raw_recovery();
+    for i in 0..2 {
+        assert!(sender.push_packet(0, &[i; 118])?);
+        assert!(sender.poll(0, u64::from(i), &mut wire)?);
+        if i == 1 {
+            peer.on_datagram(1, &wire)?;
+        }
+    }
+    sender.on_feedback(60_000, &feedback(0, 2, &[0]))?;
+    assert_eq!(sender.observation().rto_micros, 72_500);
+    for seed in 2..4 {
+        assert!(sender.poll(60_001, seed, &mut wire)?);
+        peer.on_datagram(seed, &wire)?;
+    }
+    for i in 0..2 {
+        assert!(peer.pop_packet(&mut data)?);
+        assert_eq!(data, [i; 118]);
+    }
+    // Drop the only remaining source. A valid report for the previous
+    // burst arrives in the meantime and must not postpone its tail.
+    assert!(sender.push_packet(120_000, &[7; 118])?);
+    assert!(sender.poll(120_000, 4, &mut wire)?);
+    assert!(peer.feedback(92_001, &mut wire));
+    sender.on_feedback(122_001, &wire)?;
+    assert_eq!(sender.deadline(), Some(130_000));
+    assert!(!sender.poll(129_999, 5, &mut wire)?);
+    assert!(sender.poll(130_000, 5, &mut wire)?);
+    assert_eq!(wire[0], KIND_REPAIR);
+    assert_eq!(sender.stats.tail_repairs, 1);
+    assert_eq!(sender.deadline(), Some(275_000));
+    peer.on_datagram(5, &wire)?;
+    assert!(peer.pop_packet(&mut data)?);
+    assert_eq!(data, [7; 118]);
+    assert!(!peer.pop_packet(&mut data)?);
+    // A second burst cannot trigger another early probe in the same RTT.
+    assert!(sender.push_packet(131_000, &[9; 118])?);
+    assert!(sender.poll(131_000, 6, &mut wire)?);
+    assert_eq!(sender.deadline(), Some(190_000));
+    peer.on_datagram(6, &wire)?;
+    assert!(peer.feedback(163_000, &mut wire));
+    sender.on_feedback(193_000, &wire)?;
+    assert_eq!(sender.deadline(), None);
+    assert_eq!(sender.unconfirmed(), 0);
+    // A stale loss episode cannot impose continuing probe overhead.
+    assert!(sender.push_packet(1_000_000, &[1; 118])?);
+    assert!(sender.poll(1_000_000, 9, &mut wire)?);
+    assert_eq!(sender.deadline(), Some(1_000_000 + sender.rto()));
+    sender.check_storage()?;
+    Ok(())
+}
