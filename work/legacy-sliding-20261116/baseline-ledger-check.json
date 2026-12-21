@@ -1,0 +1,18 @@
+{
+  "base": {
+    "status": "failed",
+    "error": "checked item lacks an evidence link: RRP-01"
+  },
+  "current": {
+    "status": "failed",
+    "error": "checked item lacks an evidence link: RRP-01"
+  },
+  "targeted_parity_rows": "Both original full P-* gates remain unchecked, with additive component evidence links; catalog unchanged",
+  "protected_paths": "No tracked changes to Research, rolling_records, simulator, config or Common",
+  "shared_baseline_sha256": {
+    "crates/l2tunnel-fec/src/rolling/decoder.rs": "254dd40b581029dcedeed2b0edcd677cb8bf719cdacaf6ee48bc69aed7844f16",
+    "crates/l2tunnel-fec/src/rolling/encoder.rs": "bd1b8bdba49689940ea9e7649a49aee87e60d958581bb0f8c247001c17e83d02",
+    "crates/l2tunnel-fec/src/rolling/mod.rs": "1110fe6e52a9dd6cff549493df05432b775ec16af6a640e299aed7d962497657",
+    "crates/l2tunnel-fec/src/lib.rs": "8036e6be977e0ec2a185375721f0863f602233938df8c0ac6a2b553101052c54"
+  }
+}

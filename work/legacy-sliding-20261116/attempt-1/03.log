@@ -1,0 +1,22 @@
+   Compiling l2tunnel-fec v0.1.0 (/home/mana/.codex/worktrees/recursive-fec-protocol/l2tunnel/crates/l2tunnel-fec)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.42s
+     Running unittests src/lib.rs (/tmp/l2tunnel-recursive-target/debug/deps/l2tunnel_fec-ef6ae4e7e379a216)
+
+running 14 tests
+test legacy_sliding::sender::tests::invalid_coefficients_fail_closed_after_physical_source_without_losing_completion ... ok
+test legacy_sliding::sender::tests::feedback_m_holes_emits_m_frozen_rows_and_rearms_only_feedback_repair ... ok
+test legacy_sliding::sender::tests::acknowledged_history_stays_pinned_until_every_spaced_frozen_equation_sends ... ok
+test legacy_sliding::sender::tests::first_admission_timer_and_completion_credit_survive_local_output_backpressure ... ok
+test legacy_sliding::sender::tests::invalid_feedback_batch_coefficients_do_not_commit_receipts_or_early_guards ... ok
+test legacy_sliding::sender::tests::queued_periodic_repair_never_suppresses_constant_rto_retry_or_attempt_cap ... ok
+test legacy_sliding::sender::tests::original_creation_and_queued_job_expiry_survive_backpressure_and_acknowledgment ... ok
+test legacy_sliding::sender::tests::reordered_selective_receipts_merge_without_replacing_the_latest_fingerprint ... ok
+test legacy_sliding::receiver::receiver_tests::legacy_dependent_repair_does_not_reack_known_span_beyond_forward_window ... ok
+test legacy_sliding::tests::legacy_feedback_capacity_backpressure_preserves_original_and_snapshot ... ok
+test legacy_sliding::tests::legacy_selective_cumulative_feedback_retains_reverse_custody_and_reacks_source ... ok
+test legacy_sliding::tests::legacy_actual_python_periodic_schedule_and_acknowledged_history ... ok
+test legacy_sliding::tests::legacy_wire_failures_scope_and_original_expiry_preserve_committed_state ... ok
+test legacy_sliding::tests::legacy_actual_python_payload_vectors_recover_missing_original_without_sender ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 0.01s
+

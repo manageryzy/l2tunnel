@@ -1,0 +1,27 @@
+{
+  "base": "a8da1e2154c58c9da652630da3049708a9db8a06",
+  "protocol_validation": "passed",
+  "global_checklist": "pre-existing RRP-01 evidence-link failure reproduced at base",
+  "rust_python_fixture_bytes_match_tested_snapshot": true,
+  "final_file_sha256": {
+    "crates/l2tunnel-fec/src/legacy_sliding/mod.rs": "89b9c0c1626341b0dd1e701c5d1677d586250a90fe56b3e4f87798e41f058bfb",
+    "crates/l2tunnel-fec/src/legacy_sliding/receiver.rs": "eab87b7105caf18662364c448442bc86cc5c3d87e0e772a1ec8b654fe4c1b48b",
+    "crates/l2tunnel-fec/src/legacy_sliding/receiver_tests.rs": "e965d9e046f27de3029d4df11494c3178ff95904f3a95bd384d68b85b1db5e90",
+    "crates/l2tunnel-fec/src/legacy_sliding/sender.rs": "bbf77ec2f53c7ca35c3579d83a4b32531954d244d38943b0b33055448e502efa",
+    "crates/l2tunnel-fec/src/legacy_sliding/sender_tests.rs": "5069e85b970d8b5d83b217cc0ddd2b0749389c4a4a09382ec7f7a09b7d304a0a",
+    "crates/l2tunnel-fec/src/legacy_sliding/storage.rs": "c9bcc7b786722d0dcf38e6365224e2fab03075d093561cf56f473a3408b18e80",
+    "crates/l2tunnel-fec/src/legacy_sliding/tests.rs": "0c9d5794f1635eeea37f5a54e791cab5266af2ed9e4d1fe1f7bf9e1ec58c3e57",
+    "crates/l2tunnel-fec/src/legacy_sliding/wire.rs": "cc80f50d8878ca3c3f8893d7535120bfd22b1ef3bf5a71539eff6b102b359aed",
+    "crates/l2tunnel-fec/src/lib.rs": "1d6b967d72d9067556aeb5c27dd080fda2c02db81116788225f8e81ebc7d122a",
+    "crates/l2tunnel-fec/src/rolling/decoder.rs": "50e4b3d72806647265f7e0519626d461edf1b7f159afa3e5698b3c8bfd9e58ae",
+    "crates/l2tunnel-fec/src/rolling/encoder.rs": "148485d178f5f96687bced800663b640d279cf3f522d0fa91031310a16f44920",
+    "crates/l2tunnel-fec/src/rolling/explicit.rs": "7c6070579b420c144e17ff353117845a75c5a92d7c0669c2a488d1fde18b8995",
+    "crates/l2tunnel-fec/src/rolling/explicit/tests.rs": "cc07bd4079f194a4f9f340bb8d5455d304df5309f1d83473f671f4f4d5bf2fa4",
+    "crates/l2tunnel-fec/src/rolling/mod.rs": "c6825c6301c88d3dc9f28bd46142e21516806d1e45bca661becab0f19d37b802",
+    "crates/l2tunnel-fec/tests/fixtures/legacy-sliding-policy.txt": "6567f7d1afb584e950c7d28d84eb0f84067a6b0a04ea67e8bc06d7e54e12f2e0",
+    "crates/l2tunnel-fec/tests/generate_legacy_sliding_vectors.py": "918e6e16c0b97e434456f8b2011b370488487d75ca2a60cf62c4fac03953c5c6",
+    "docs/implementation-checklist.md": "a638bfe9e97518b8b4be29b50301e774c5d52d3508615c1c4e0f33cb196743d5",
+    "docs/mode-parity.md": "ed41feee318c4bcae7b3a4e1c784704f180e571d476057c494ce36b38766a10b",
+    "docs/modules/legacy-sliding.md": "fd19f0adf8411294a19fb25673344d82503d3ecbd73b257a4eac1f6df234b3fd"
+  }
+}
