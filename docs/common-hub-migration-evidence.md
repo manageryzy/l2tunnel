@@ -9355,3 +9355,75 @@ and the simulator. The isolated protocol matrix passed 13/13. The OpenGFW
 audit recorded 229 surviving and 59 blocked cases, zero harness errors and
 288 namespace cleanups. The totals match the earlier run. Release acceptance
 and real Internet measurements remain separate.
+
+### RawPacket setup window recovery, 2026-12-21
+
+FIX-07 and MOD-RAWTRANS-07. This checkpoint covers Common's userspace TCP
+bootstrap and the transition to authenticated packets. The Hub listener
+already selected the measured retransmission floor. The separate Hub
+client, the kernel TCP/TLS carrier and inner TCP policies are unchanged.
+
+The original [paired test](../crates/l2tunnel-raw-io/src/handoff/pairing/packet/transaction_tests.rs)
+adjusted the Hello proof without adjusting the local send limit. Its small
+packet ring also clipped the window. With a 1 MiB window, scale 5 and a
+consistent local snapshot, the old receiver expired after a lost Hello.
+The local sender had accepted 1,048,416 bytes while the peer advertised
+1,048,576. The gate compared the incoming window with the smaller send
+limit before the existing complementary proof could accept the difference.
+
+The [receive gate](../crates/l2tunnel-raw-io/src/handoff/pairing/packet/gate.rs)
+now uses the authenticated peer advertisement for incoming geometry.
+It retains the conservative send limit. Tests cover early arrival, a
+lost and retried Hello, changed outer headers, a second internally
+consistent but conflicting Hello, bidirectional compact data and feedback
+retirement. An accepted window above the advertisement still fails.
+
+Both roles of the Common Full and Half pairing engine now select the
+existing 200 ms floor after an RTT sample. The one-second initial retry,
+exponential backoff and original deadline remain in place. An
+[injected-clock test](../crates/l2tunnel-raw-tcp/src/tests.rs) drops a
+prefix, three retries and the first confirmation at 60 ms RTT. Only the
+measured bootstrap option met a 30-second deadline. Both delivered the
+same stream when allowed to finish. This schedule is a controlled model
+of an earlier failure before Hello. The observed headers do not identify
+every dropped transmission.
+
+#### Local Linux comparison
+
+[Results and receipts](../work/raw-recovery-20261221/trace/RESULTS.md)
+compare `a818fedc36ad` with `7baeb231f48c`. All network benchmarks used
+private namespaces. The comparison includes both changes and unseeded
+loss. No public endpoints participated.
+
+- **Common setup.** At 100 Mbps, 60 ms RTT and 15% independent loss per
+  direction, one build at a time, the control connected 32/36 and the
+  candidate 36/36. Median successful setup fell from 5.31 to 2.57 seconds.
+  The client observed 32,763 window units followed by 32,768 at all four
+  control timeouts. Both matching candidate attempts connected. Earlier
+  overlapping series lost four workers per build before login measurement.
+- **Both modes.** All twelve RawPacket TUN burst cases passed at 0%, 1%
+  and 15% loss. The first 100/10 Mbps speed series had four failed candidate
+  sessions in one round. The separate repeat passed all 32. At 1% loss,
+  median receiver downloads rose from 70.92 to 71.71 Mbps in Common and
+  68.11 to 68.48 Mbps in Hub. Across both directions and loss profiles,
+  median changes ranged from −0.50% to +1.12%.
+- **Uncapped Common.** In the separate eight-pair crossover the candidate
+  won six four-stream receiver tests, with a median of 209.46 against
+  202.26 Mbps. Internal speed medians fell from 336.98 to 329.57 Mbps.
+  One earlier simultaneous pair failed on both builds. We cannot establish
+  the cause of the overlapping timeouts or guarantee throughput parity.
+
+The Linux workspace check, formatting, final all-target Clippy and 219
+focused tests passed, with two ignored tests. The release daemon and CLI
+were rebuilt and verified after the final test changes. The isolated
+protocol speed matrix passed 13/13. The first OpenGFW run recorded 12
+ping command timeouts in different groups during the concurrent series.
+All 288 cases completed namespace cleanup. A separate full rerun had
+zero harness errors and matched the previous build for every carrier and
+ruleset combination (229 survived and 59 blocked). All 288 cleanups were
+confirmed and no lab namespaces remained.
+
+The physical-path failover requirement remains open. Full and Half describe
+lane roles during pairing. Neither this handshake correction nor the
+speed measurements demonstrate migration of an established inner flow
+to another physical path.

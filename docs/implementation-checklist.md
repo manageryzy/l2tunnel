@@ -62,8 +62,12 @@ socket pressure, fragment limits and credential ownership. Independent physical
 path failover and public performance qualification remain open.
 
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
-are integrated under FIX-07. The measured retry floor applies only to
-the Hub server's temporary stream. Public setup qualification stays open.
+are integrated under FIX-07. The Hub server's temporary stream and both
+roles in Common's paired bootstrap select the measured retry floor.
+[RawPacket setup window recovery](common-hub-migration-evidence.md#rawpacket-setup-window-recovery-2026-12-21)
+covers authenticated early and retried Hellos and compact feedback under
+FIX-07 and [MOD-RAWTRANS-07](modules/raw-tls-transition.md). Public setup
+qualification and the full transition checklist stay open.
 
 [Atomic paired updates and Common reconciliation](common-hub-migration-evidence.md#atomic-paired-updates-and-common-reconciliation-2026-12-16)
 replace the [sequential updates](common-hub-migration-evidence.md#live-update-recovery-2026-12-16)
