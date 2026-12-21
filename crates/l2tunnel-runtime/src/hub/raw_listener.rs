@@ -23,6 +23,17 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
+// The TCP handshake sets the scale for the entire packet phase. With a
+// 65,535 window field, Linux clients need scale 7 for bursts above 4 MiB
+// in flight. Only the temporary client stream pays for the larger buffer.
+// Keep Android and the server's per-connection allocation unchanged.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+pub(super) const CLIENT_BOOTSTRAP_RX_BYTES: usize = if cfg!(target_os = "linux") {
+    4 * 1024 * 1024
+} else {
+    2 * 1024 * 1024
+};
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn seq_gt(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
@@ -538,11 +549,7 @@ pub(super) async fn connect_hub_raw_packet(
         peer: remote_v4,
         mtu: bootstrap_mtu,
         send_bytes: 65_535,
-        // Advertise a 2 MiB bootstrap receive buffer so RFC 7323 window scaling
-        // (wscale > 0) is negotiated on SYN/SYN-ACK before transitioning to Fake
-        // TCP packet phase; this prevents stateful NATs from dropping bursts past
-        // a single unscaled 65,535-byte TCP window. Freed once bootstrap completes.
-        receive_bytes: 2_097_152,
+        receive_bytes: CLIENT_BOOTSTRAP_RX_BYTES,
         packet_slots: 64,
         random_seed: u64::from_be_bytes(crate::hub::random_bytes::<8>()?).max(1),
         ack_delay_millis: 0,

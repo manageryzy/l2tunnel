@@ -320,7 +320,14 @@ impl HubRawSocket {
     /// Nonblocking send of one complete IPv4+TCP packet to `dst`.
     pub fn send_to(&self, packet: &[u8], dst: SocketAddrV4) -> io::Result<usize> {
         let addr = socket2::SockAddr::from(dst);
-        self.socket.send_to(packet, &addr)
+        let sent = self.socket.send_to(packet, &addr)?;
+        if sent != packet.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short raw IPv4 send",
+            ));
+        }
+        Ok(sent)
     }
 
     /// Borrow underlying FD for `tokio::io::unix::AsyncFd` or Android `VpnService.protect()`.

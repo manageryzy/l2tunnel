@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 
 mod pressure;
+mod raw_send;
 mod registration;
 
 fn domain_cfg(id: u32, vni: u32) -> SwitchDomainConfig {
@@ -1670,24 +1671,6 @@ async fn hub_openvpn_like_mixed_udp_and_fake_tcp_packet_phase() -> io::Result<()
     server.shutdown().await;
 
     // 2. Fake TCP (`raw-packet`) packet-phase loopback with `tls-like` cover + Swift FEC!
-    let binding = l2tunnel_security::SessionBinding {
-        session: l2tunnel_security::SessionId([0x44; 16]),
-        transcript: [0x33; 32],
-    };
-    let mut root_a = l2tunnel_security::SessionRoot::from_split_keys(
-        Zeroizing::new([0x5a; 32]),
-        Zeroizing::new([0xa5; 32]),
-        binding,
-        l2tunnel_security::Role::Initiator,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    let mut root_b = l2tunnel_security::SessionRoot::from_split_keys(
-        Zeroizing::new([0x5a; 32]),
-        Zeroizing::new([0xa5; 32]),
-        binding,
-        l2tunnel_security::Role::Responder,
-    )
-    .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let neg = HubNegotiatedProfile::negotiate(
         Some(&HubClientOffer::for_carrier(ActiveCarrier::RawPacket)),
         &HubServerTransportPolicy::default(),
@@ -1695,8 +1678,7 @@ async fn hub_openvpn_like_mixed_udp_and_fake_tcp_packet_phase() -> io::Result<()
         ActiveCarrier::RawPacket,
         None,
     );
-    let crypto_a = HubDataCrypto::from_root(&mut root_a, HubProtectionSuite::ChaCha20Poly1305)?;
-    let crypto_b = HubDataCrypto::from_root(&mut root_b, HubProtectionSuite::ChaCha20Poly1305)?;
+    let (crypto_a, crypto_b) = raw_send::crypto_pair()?;
     let pipe_a = HubSessionPipeline::new(PacketLayer::Ip, neg, 0)?;
     let pipe_b = HubSessionPipeline::new(PacketLayer::Ip, neg, 0)?;
 
@@ -2557,13 +2539,13 @@ async fn hub_stream_session_delivers_inbound_while_outbound_writer_blocks() -> i
 }
 
 #[test]
-fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> {
+fn hub_raw_packet_bootstrap_advertises_client_window_scale() -> io::Result<()> {
     let cfg = l2tunnel_raw_tcp::Config {
         local: "192.0.2.2:41234".parse().map_err(io::Error::other)?,
         peer: "192.0.2.1:44760".parse().map_err(io::Error::other)?,
         mtu: 1400,
         send_bytes: 65_535,
-        receive_bytes: 2_097_152,
+        receive_bytes: raw_listener::CLIENT_BOOTSTRAP_RX_BYTES,
         packet_slots: 64,
         random_seed: 42,
         ack_delay_millis: 0,
@@ -2602,10 +2584,8 @@ fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> 
             }
         }
     }
-    assert!(
-        wscale.is_some_and(|shift| shift >= 5),
-        "expected RFC 7323 wscale >= 5 on SYN, got {wscale:?}"
-    );
+    let expected = if cfg!(target_os = "linux") { 7 } else { 6 };
+    assert_eq!(wscale, Some(expected), "unexpected RFC 7323 scale on SYN");
     Ok(())
 }
 

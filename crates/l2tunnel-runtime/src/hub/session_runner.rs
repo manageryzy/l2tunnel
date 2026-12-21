@@ -2567,6 +2567,31 @@ pub async fn run_openvpn_client_session<P>(
     let _ = finalize_termination(&telemetry, &pipeline, now_us(), exit_reason);
 }
 
+// The held packet stays in the runner's existing packet buffer. Never re-poll,
+// re-charge, re-seal or patch its ACK while the kernel has not accepted it.
+struct HeldRawPacket {
+    next_seq: u32,
+    ack: u32,
+    retry_us: u64,
+    deadline_us: u64,
+}
+
+impl HeldRawPacket {
+    const RETRY_US: u64 = 1_000;
+    const MAX_WAIT_US: u64 = 5_000_000;
+
+    fn reschedule(&mut self, now: u64) {
+        self.retry_us = now.saturating_add(Self::RETRY_US).min(self.deadline_us);
+    }
+}
+
+fn raw_send_busy(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) || (cfg!(any(target_os = "linux", target_os = "android")) && err.raw_os_error() == Some(105)) // ENOBUFS
+}
+
 /// High-speed Fake TCP (`raw-packet`) packet-phase session runner shared by both
 /// Hub server and Hub client (sends valid IPv4 + TCP `PSH|ACK` frames with monotonic
 /// sequence numbers and optional 5-byte `tls-like` cover over any raw send callback).
@@ -2613,11 +2638,12 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     let mut last_sent_ack = ack;
     let mut last_ack_tx_us = 0u64;
     let mut saw_valid_rx_since_ack = false;
+    let mut held: Option<HeldRawPacket> = None;
     let exit_reason;
 
-    loop {
+    'session: loop {
         let now = now_us();
-        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, true) {
+        if let Some(reason) = rpc.begin_turn(now, &mut pipeline, held.is_none()) {
             exit_reason = reason;
             break;
         }
@@ -2628,16 +2654,35 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         // so server's raw capsules can never collide with a retransmitted `S_CONF` TCP
         // segment on an unsilenced client `TcpStream` under heavy loss.
         while on_first_valid_rx.is_none() && sent < 128 {
-            let Some(frame) = pipeline.poll_outbound(now) else {
-                break;
-            };
-            sent += 1;
-            let need = frame.bytes.len() + 128;
-            if seal_buf.len() < need {
-                seal_buf.resize(need, 0);
-            }
-            if let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf)
-                && encode_fake_tcp_packet(
+            let (next_seq, packet_ack) = if let Some(packet) = held.as_ref() {
+                if now >= packet.deadline_us {
+                    exit_reason = HubSessionExitReason::Io {
+                        kind: io::ErrorKind::TimedOut,
+                        detail: "raw packet send deadline expired",
+                    };
+                    break 'session;
+                }
+                if now < packet.retry_us {
+                    break;
+                }
+                (packet.next_seq, packet.ack)
+            } else {
+                let Some(frame) = pipeline.poll_outbound(now) else {
+                    break;
+                };
+                let need = frame.bytes.len() + 128;
+                if seal_buf.len() < need {
+                    seal_buf.resize(need, 0);
+                }
+                let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf)
+                else {
+                    exit_reason = HubSessionExitReason::Io {
+                        kind: io::ErrorKind::InvalidData,
+                        detail: "raw packet sealing failed",
+                    };
+                    break 'session;
+                };
+                if encode_fake_tcp_packet(
                     local,
                     remote,
                     ip_id,
@@ -2647,31 +2692,60 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     &seal_buf[..slen],
                     &mut pkt_buf,
                 )
-                .is_ok()
-            {
-                match send_raw_ipv4(&pkt_buf) {
-                    Ok(()) => {
-                        ip_id = ip_id.wrapping_add(1).max(1);
-                        let tcp_payload_len = slen + if tls_like_cover { 5 } else { 0 };
-                        seq = seq.wrapping_add(tcp_payload_len as u32);
-                        last_sent_ack = ack;
-                        last_ack_tx_us = now;
-                        saw_valid_rx_since_ack = false;
+                .is_err()
+                {
+                    exit_reason = HubSessionExitReason::Io {
+                        kind: io::ErrorKind::InvalidData,
+                        detail: "raw packet encoding failed",
+                    };
+                    break 'session;
+                }
+                let len = slen + if tls_like_cover { 5 } else { 0 };
+                (seq.wrapping_add(len as u32), ack)
+            };
+            sent += 1;
+            match send_raw_ipv4(&pkt_buf) {
+                Ok(()) => {
+                    held = None;
+                    ip_id = ip_id.wrapping_add(1).max(1);
+                    seq = next_seq;
+                    last_sent_ack = packet_ack;
+                    last_ack_tx_us = now;
+                    saw_valid_rx_since_ack = ack != packet_ack;
+                }
+                Err(err) if raw_send_busy(&err) => {
+                    let failed_at = now_us();
+                    held.get_or_insert_with(|| HeldRawPacket {
+                        next_seq,
+                        ack: packet_ack,
+                        retry_us: failed_at,
+                        deadline_us: failed_at.saturating_add(HeldRawPacket::MAX_WAIT_US),
+                    })
+                    .reschedule(failed_at);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WriteZero => {
+                    exit_reason = HubSessionExitReason::Io {
+                        kind: err.kind(),
+                        detail: "short raw packet send",
+                    };
+                    break 'session;
+                }
+                Err(err) => {
+                    // Preserve the existing path-loss and MTU recovery policy.
+                    held = None;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if err.raw_os_error() == Some(90) {
+                        let fallback =
+                            u16::try_from(pkt_buf.len().saturating_sub(1)).unwrap_or(1200);
+                        let probed = l2tunnel_platform_linux::probe_ipv4_route_mtu(remote)
+                            .ok()
+                            .filter(|&m| usize::from(m) < pkt_buf.len())
+                            .unwrap_or(fallback);
+                        pipeline.clamp_path_mtu_on_emsgsize(probed, 88);
                     }
-                    Err(err) => {
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        if err.raw_os_error() == Some(90) {
-                            let fallback =
-                                u16::try_from(pkt_buf.len().saturating_sub(1)).unwrap_or(1200);
-                            let probed = l2tunnel_platform_linux::probe_ipv4_route_mtu(remote)
-                                .ok()
-                                .filter(|&m| usize::from(m) < pkt_buf.len())
-                                .unwrap_or(fallback);
-                            pipeline.clamp_path_mtu_on_emsgsize(probed, 88);
-                        }
-                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                        let _ = err;
-                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let _ = err;
                 }
             }
         }
@@ -2679,7 +2753,8 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         // Emit a bare TCP ACK after authenticated inbound progress during unidirectional
         // bursts so stateful NAT/firewall TCP windows advance without waiting for reverse data.
         let unacked_bytes = ack.wrapping_sub(last_sent_ack) as i32;
-        if on_first_valid_rx.is_none()
+        if held.is_none()
+            && on_first_valid_rx.is_none()
             && saw_valid_rx_since_ack
             && (unacked_bytes >= FAKE_TCP_ACK_BYTES
                 || (unacked_bytes > 0
@@ -2697,7 +2772,11 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             telemetry.sample_pipeline(&pipeline);
         }
 
-        if sent == 128 && pipeline.has_immediate_outbound(now) && ingress_rx.is_empty() {
+        if held.is_none()
+            && sent == 128
+            && pipeline.has_immediate_outbound(now)
+            && ingress_rx.is_empty()
+        {
             tokio::task::yield_now().await;
             continue;
         }
@@ -2705,6 +2784,11 @@ pub async fn run_fake_tcp_packet_session<S, F>(
         let mut wait_dur = rpc.wait_duration(now, &pipeline);
         if on_first_valid_rx.is_none() && saw_valid_rx_since_ack && ack != last_sent_ack {
             wait_dur = wait_dur.min(Duration::from_micros(FAKE_TCP_ACK_INTERVAL_US));
+        }
+        if let Some(packet) = &held {
+            // Ignore already-ready TX work until the retry. RX and shutdown
+            // remain selectable even when the fabric has a full backlog.
+            wait_dur = Duration::from_micros(packet.retry_us.saturating_sub(now_us()));
         }
         let sleep_fut = tokio::time::sleep(wait_dur);
         tokio::pin!(sleep_fut);
@@ -2721,7 +2805,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
             cmd = next_command(cmd_rx.as_mut()) => {
                 rpc.command(now_us(), cmd, &mut pipeline, None);
             }
-            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if pipeline.allows_outbound_user_data() => {
+            n = vport.recv_many_from_fabric(&mut tx_batch, 64), if held.is_none() && pipeline.allows_outbound_user_data() => {
                 if n == 0 {
                     exit_reason = turn::port_closed(&shutdown);
                     break;
@@ -2746,10 +2830,6 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     if parsed.src != remote || parsed.dst != local {
                         continue;
                     }
-                    let next_ack = parsed.seq.wrapping_add(parsed.payload.len() as u32);
-                    if (next_ack.wrapping_sub(ack) as i32) > 0 {
-                        ack = next_ack;
-                    }
                     let Some(protected) = unwrap_fake_tcp_payload(parsed.payload, tls_like_cover) else {
                         continue;
                     };
@@ -2757,6 +2837,10 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                         plain_buf.resize(protected.len() + 64, 0);
                     }
                     if let Ok((plen, strong)) = crypto.open(protected, &mut plain_buf) {
+                    let next_ack = parsed.seq.wrapping_add(parsed.payload.len() as u32);
+                    if (next_ack.wrapping_sub(ack) as i32) > 0 {
+                        ack = next_ack;
+                    }
                         if let Some(cb) = on_first_valid_rx.take() {
                             cb();
                         }

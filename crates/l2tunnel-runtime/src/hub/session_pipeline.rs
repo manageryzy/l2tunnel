@@ -380,6 +380,7 @@ impl HubDataCrypto {
 
 struct ReassemblyEntry {
     created_micros: u64,
+    bytes: usize,
     total: usize,
     received: usize,
     lz4: bool,
@@ -1994,6 +1995,11 @@ impl HubSessionPipeline {
             return;
         }
         let data = &body[FRAG_HEADER_BYTES..];
+        // Reject an oversized first fragment before it can evict a valid entry.
+        if data.len() > MAX_HUB_INNER_PACKET + 32 {
+            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+            return;
+        }
         if !self.reassembly.contains_key(&msg_id) && self.reassembly.len() >= MAX_REASSEMBLY_ENTRIES
         {
             // Evict oldest incomplete entry.
@@ -2012,6 +2018,7 @@ impl HubSessionPipeline {
             .entry(msg_id)
             .or_insert_with(|| ReassemblyEntry {
                 created_micros: now_micros,
+                bytes: 0,
                 total,
                 received: 0,
                 lz4,
@@ -2022,6 +2029,11 @@ impl HubSessionPipeline {
             return;
         }
         if entry.parts[idx].is_none() {
+            if data.len() > (MAX_HUB_INNER_PACKET + 32).saturating_sub(entry.bytes) {
+                self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                return;
+            }
+            entry.bytes += data.len();
             entry.parts[idx] = Some(data.to_vec());
             entry.received += 1;
         }
@@ -2378,6 +2390,51 @@ mod tests {
         assert_eq!(received.len(), expected.len());
         assert_eq!(received, expected);
         assert!(rx_pipe.metrics().swift_recovered > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_fragments_neither_evict_nor_refresh_partial_packets() -> io::Result<()> {
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::RawPacket);
+        offer.preferred_mode = HubDataPlaneMode::Direct;
+        let profile = HubNegotiatedProfile::negotiate(
+            Some(&offer),
+            &HubServerTransportPolicy::default(),
+            0,
+            ActiveCarrier::RawPacket,
+            None,
+        )
+        .ok_or_else(|| io::Error::other("negotiation failed"))?;
+        assert_eq!(profile.mode, HubDataPlaneMode::Direct);
+        let mut receiver = HubSessionPipeline::new(PacketLayer::Ip, Some(profile), 0)?;
+        let mut delivered = Vec::new();
+        let mut body = vec![0; FRAG_HEADER_BYTES + 1];
+        body[5] = 2;
+        let capacity = u8::try_from(MAX_REASSEMBLY_ENTRIES).map_err(io::Error::other)?;
+        for id in 0..capacity {
+            body[3] = id;
+            receiver.handle_fragment(1001 + u64::from(id), &body, &mut delivered);
+        }
+        body[3] = capacity;
+        body.resize(FRAG_HEADER_BYTES + MAX_HUB_INNER_PACKET + 33, 0);
+        receiver.handle_fragment(2000, &body, &mut delivered);
+        assert!(!receiver.reassembly.contains_key(&u32::from(capacity)));
+        body[3] = 0;
+        body[4] = 1;
+        body.pop();
+        receiver.handle_fragment(3000, &body, &mut delivered);
+        let first = receiver
+            .reassembly
+            .get(&0)
+            .ok_or_else(|| io::Error::other("evicted"))?;
+        assert_eq!(
+            (first.received, first.bytes, first.created_micros),
+            (1, 1, 1001)
+        );
+        assert_eq!(receiver.metrics().rx_drops, 2);
+        body.truncate(FRAG_HEADER_BYTES + 1);
+        receiver.handle_fragment(4000, &body, &mut delivered);
+        assert_eq!(delivered, [vec![0, 0]]);
         Ok(())
     }
 
