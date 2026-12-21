@@ -55,6 +55,12 @@ reloads and the independent Hub handshake deadlines under FIX-07 and CL-24.
 cover interrupted authentication, Doze and service recreation under FIX-07,
 CL-30, CL-33 and CL-38. Delivery continuity and physical device tests remain open.
 
+[RawPacket send recovery and profile safety](common-hub-migration-evidence.md#rawpacket-send-recovery-and-profile-safety-2026-12-21)
+covers FIX-07, [CH-25](modules/carrier-hardening.md), [SW-01](modules/swift.md)
+and the shared client work under APP-01 and APP-02. Linux tests exercise local
+socket pressure, fragment limits and credential ownership. Independent physical
+path failover and public performance qualification remain open.
+
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The measured retry floor applies only to
 the Hub server's temporary stream. Public setup qualification stays open.

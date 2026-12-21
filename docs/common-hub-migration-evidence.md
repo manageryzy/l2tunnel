@@ -9295,3 +9295,63 @@ in both directions. The lab retained the accepted measurements only.
 The local `audit.log` verifies the binary hashes, plan and namespace
 cleanup. The isolated OpenGFW run matched all 288 expected verdicts
 (`work/release-040-20261217/gates4/gfw-audit.txt`).
+
+### RawPacket send recovery and profile safety, 2026-12-21
+
+- **Common (FIX-07).** The [raw adapter](../crates/l2tunnel-raw-io/src/linux.rs)
+  maps interrupted and kernel-buffer refusals to the existing bounded
+  would-block path. A partial write remains terminal. The compact Ping test
+  checks exact bytes, one accepted token and receipt only after acceptance.
+  Liveness and delivery feedback now retire independently in the
+  [control owner](../crates/l2tunnel-runtime/src/secure_udp/control.rs).
+- **Hub (CH-25).** The Linux client reserves 4 MiB during userspace bootstrap
+  and requests window scale 7. Android and the server retain 2 MiB and scale 6.
+  The [packet loop](../crates/l2tunnel-runtime/src/hub/session_runner.rs)
+  holds one sealed packet on WouldBlock, Interrupted or Linux/Android ENOBUFS.
+  Retries have a 1 ms minimum interval and share the original 5 s deadline.
+  Receive, cancellation and shutdown stay active. Sequence advances on a
+  complete send. Incoming payloads must pass opening and replay checks before
+  moving the ACK frontier. These rules also apply to the shared raw capsule
+  loop. [Direct packet tests](../crates/l2tunnel-runtime/src/hub/tests/raw_send.rs)
+  cover an isolated final packet, concurrent inbound progress, replay,
+  corruption, short write, cancellation and expiry. Direct reassembly now
+  checks the existing size limit before retaining each unique fragment.
+- **Shared recovery (SW-01).** The scalar Swift fallback for x86-64 without
+  SSSE3 has byte and coefficient parity coverage. Its performance on such
+  machines remains unqualified.
+- **Profile safety (APP-01, APP-02).** The [wizard](../crates/l2tunnel-client-core/src/local/wizard/output.rs)
+  uses exclusive creation and rolls back its own files on failure. Each
+  [Common import](../crates/l2tunnel-client-core/src/local/share_uri/common_import.rs)
+  owns a separate generation. Abandonment releases its files. A save with an
+  uncertain outcome retains them because a stored profile may reference them.
+  Linux CLI and desktop model tests cover collisions, abandonment and saved
+  paths. Native desktop and Android operation remain separate checks.
+
+Socket acceptance only transfers custody to the kernel. Downstream loss
+still depends on the negotiated recovery engine. A directional pair provides
+no guarantee of migration of an existing flow to a healthy physical path.
+
+#### Local performance and qualification
+
+The [matched measurements](../work/raw-recovery-20261221/RESULTS.md) compare
+the local pre-cleanup build (`c21f4418ead9`) with `a818fedc36ad`. The
+single-stream tests ran in private Linux network namespaces at 60 ms RTT,
+100/10 Mbps and 0% or 1% unseeded loss. All 32 sessions passed. Changes in
+receiver median rates ranged from −0.197% to +0.119%. A separate 15% loss
+series passed 15/16 cells per build. Both missed one Common AEAD setup.
+The logs do not localize the failed exchange. All Hub setups passed.
+
+**Uncapped Common throughput remains open.** On the four-stream RawPacket
+ARQ test the control and integrated medians were 145.84 and 131.48 Mbps
+across alternating sessions. In eight simultaneous pairs that exchanged CPU
+assignments they were 168.43 and 151.96 Mbps. Host load varied and the
+integrated build won three of the eight pairs. The lower medians in both
+series prevent a no-regression claim. Follow-up should compare the same
+compiler profile and machine placement while varying one source change at a
+time. Keep production unchanged pending qualification.
+
+The Linux workspace check passed, including Clippy, the Rust and Python tests
+and the simulator. The isolated protocol matrix passed 13/13. The OpenGFW
+audit recorded 229 surviving and 59 blocked cases, zero harness errors and
+288 namespace cleanups. The totals match the earlier run. Release acceptance
+and real Internet measurements remain separate.
