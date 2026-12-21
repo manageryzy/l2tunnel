@@ -740,10 +740,10 @@ fn build_at<'a, I: PacketIo + Send + 'static>(
         } else {
             Role::Server
         };
-        let a = PreparedBridge::new(first, role, config.driver)
+        let a = PreparedBridge::paired(first, role, config.driver)
             .map_err(|_| PairError::Configuration)?;
         let b = second
-            .map(|raw| PreparedBridge::new(raw, role, config.driver))
+            .map(|raw| PreparedBridge::paired(raw, role, config.driver))
             .transpose()
             .map_err(|_| PairError::Configuration)?;
         if Instant::now() >= deadline {

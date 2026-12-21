@@ -752,9 +752,10 @@ The [incremental socket patch](../../third_party/smoltcp-0.14.0-bootstrap-rto.pa
 keeps the initial one-second timer, RTT and variance estimates, exponential
 backoff and 60-second maximum. The lower bound applies to newly measured
 timeouts until the socket is reset. The server retires this driver at the
-packet handoff. Common, the Hub client, proxy TCP and inner application TCP
-keep their previous policies. Swift settings and the overall setup deadline
-are unchanged.
+packet handoff. The Hub client, proxy TCP and inner application TCP retain
+their previous policies. [Common's paired setup](raw-stack-handoff.md#common-paired-bootstrap-timer)
+also selects the measured floor on both roles. Swift settings and the
+overall setup deadline are unchanged.
 
 The [injected-clock test](../../crates/l2tunnel-raw-tcp/src/tests.rs)
 checks initial SYN-ACK timing, the first two data retries and default sockets

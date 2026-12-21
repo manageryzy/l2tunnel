@@ -72,6 +72,147 @@ fn server_bootstrap_timer_requires_a_sample_and_respects_backoff() -> ResultTest
     }
     Ok(())
 }
+fn tracked_pair(
+    bootstrap: bool,
+) -> Result<(handoff::TrackedEngine, handoff::TrackedEngine), handoff::Error> {
+    let mut client = handoff::TrackedEngine::new(config(false), Role::Client, Millis(0))?;
+    let mut server = handoff::TrackedEngine::new(config(true), Role::Server, Millis(0))?;
+    if bootstrap {
+        client.use_bootstrap_rto_floor()?;
+        server.use_bootstrap_rto_floor()?;
+    }
+    Ok((client, server))
+}
+
+#[test]
+fn tracked_bootstrap_preserves_unsampled_backoff_on_both_roles() -> ResultTest {
+    for bootstrap in [false, true] {
+        let (mut client, mut server) = tracked_pair(bootstrap)?;
+        client.poll(Millis(0), 4)?;
+        server.ingest(&client.pop_packet().ok_or("missing SYN")?)?;
+        server.poll(Millis(0), 4)?;
+        server.pop_packet().ok_or("missing SYN ACK")?;
+        // Drop SYN ACK, leaving both peers without an RTT sample.
+        for peer in [&mut client, &mut server] {
+            assert_eq!(
+                peer.use_bootstrap_rto_floor(),
+                Err(handoff::Error::Engine(Error::InvalidConfig))
+            );
+            for deadline in [1000, 3000] {
+                peer.poll(Millis(deadline - 1), 4)?;
+                assert!(peer.pop_packet().is_none());
+                peer.poll(Millis(deadline), 4)?;
+                let packet = peer.pop_packet().ok_or("missing handshake retry")?;
+                assert_ne!(packet[33] & 2, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tracked_bootstrap_measured_rto_and_backoff_on_both_roles() -> ResultTest {
+    for bootstrap in [false, true] {
+        for (rtt, measured) in [(20, 200), (80, 240), (400, 1200)] {
+            let (mut client, mut server) = tracked_pair(bootstrap)?;
+            client.poll(Millis(0), 4)?;
+            server.ingest(&client.pop_packet().ok_or("missing SYN")?)?;
+            server.poll(Millis(rtt / 2), 4)?;
+            client.ingest(&server.pop_packet().ok_or("missing SYN ACK")?)?;
+            client.poll(Millis(rtt), 4)?;
+            server.ingest(&client.pop_packet().ok_or("missing ACK")?)?;
+            let start = rtt + rtt / 2;
+            server.poll(Millis(start), 4)?;
+            let timeout = if bootstrap {
+                measured
+            } else {
+                measured.max(1000)
+            };
+            for peer in [&mut client, &mut server] {
+                assert_eq!(peer.status().state, State::Established);
+                let payload = b"tracked bootstrap";
+                assert_eq!(peer.write(payload)?, payload.len());
+                peer.poll(Millis(start), 4)?;
+                assert!(peer.pop_packet().ok_or("missing data")?.ends_with(payload));
+                for deadline in [start + timeout, start + 3 * timeout] {
+                    peer.poll(Millis(deadline - 1), 4)?;
+                    assert!(peer.pop_packet().is_none());
+                    peer.poll(Millis(deadline), 4)?;
+                    assert!(peer.pop_packet().ok_or("missing retry")?.ends_with(payload));
+                }
+                assert_eq!(peer.progress().send_admitted, payload.len() as u64);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tracked_bootstrap_recovers_successive_losses_within_setup_deadline() -> ResultTest {
+    // Model the sequence hole and lost confirmation in trace 39. Use short
+    // stand-in payloads, a 60 ms RTT and normal delivery of ACKs and keepalives.
+    for bootstrap in [false, true] {
+        let (mut client, mut server) = tracked_pair(bootstrap)?;
+        let mut flight: VecDeque<(u64, bool, Vec<u8>)> = VecDeque::new();
+        let mut retries = Vec::new();
+        let mut confirmations = Vec::new();
+        let expected = b"prefix-proposal-confirmation";
+        let mut delivered = None;
+        for now in 0..=35_000 {
+            while flight.front().is_some_and(|p| p.0 <= now) {
+                let (_, to_client, packet) = flight.pop_front().ok_or("missing packet")?;
+                let peer = if to_client { &mut client } else { &mut server };
+                peer.ingest(&packet)?;
+            }
+            if now == 91 {
+                assert_eq!(server.write(b"prefix-")?, 7);
+            } else if now == 92 {
+                assert_eq!(server.write(b"proposal-")?, 9);
+            } else if now > 92 && server.status().send_bytes == 0 && confirmations.is_empty() {
+                // An ACK for retransmitted bytes clears the outstanding data
+                // without providing a fresh RTT sample for the next message.
+                assert_eq!(server.write(b"confirmation")?, 12);
+            }
+            client.poll(Millis(now), 4)?;
+            server.poll(Millis(now), 4)?;
+            while let Some(packet) = client.pop_packet() {
+                flight.push_back((now + 30, false, packet));
+            }
+            while let Some(packet) = server.pop_packet() {
+                if packet.ends_with(b"prefix-") {
+                    continue;
+                }
+                if packet.ends_with(b"prefix-proposal-") {
+                    retries.push(now);
+                    if retries.len() <= 3 {
+                        continue;
+                    }
+                }
+                if packet.ends_with(b"confirmation") {
+                    confirmations.push(now);
+                    if confirmations.len() == 1 {
+                        continue;
+                    }
+                }
+                flight.push_back((now + 30, true, packet));
+            }
+            if client.status().receive_bytes == expected.len() {
+                let mut bytes = [0; 28];
+                assert_eq!(client.read(&mut bytes)?, ReadOutcome::Data(expected.len()));
+                assert_eq!(&bytes, expected);
+                delivered = Some(now);
+                break;
+            }
+        }
+        let base = if bootstrap { 200 } else { 1000 };
+        assert_eq!(retries, [1, 3, 7, 15].map(|factor| 91 + factor * base));
+        assert_eq!(confirmations.len(), 2);
+        assert_eq!(confirmations[1] - confirmations[0], 16 * base);
+        assert_eq!(delivered.ok_or("delivery stalled")? < 30_000, bootstrap);
+    }
+    Ok(())
+}
+
 fn config6(reverse: bool) -> IpConfig {
     let a = SocketAddr::from(([0xfd42, 0x77, 0, 0, 0, 0, 0, 1], 20000));
     let b = SocketAddr::from(([0xfd42, 0x77, 0, 0, 0, 0, 0, 2], 20001));

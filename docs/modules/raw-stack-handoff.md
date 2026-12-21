@@ -221,3 +221,15 @@ server stream. The initial timeout stays at one second. Socket reset
 restores the standard floor. This option does not change the handoff
 snapshot or the proxy's TCP policy. See the [patch replay and local
 checks](../common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17).
+
+## Common paired bootstrap timer
+
+[Pair construction](../../crates/l2tunnel-raw-io/src/handoff/pairing.rs)
+selects the same 200 ms minimum for measured retransmission timeouts
+before polling each temporary userspace TCP engine. This includes the
+Full lane and both Half lanes, on the client and server. The
+[tracked engine](../../crates/l2tunnel-raw-tcp/src/handoff.rs) refuses a
+late policy change. An unsampled connection still starts at one second
+and the stack still backs off exponentially. A high RTT or several losses
+can exceed the setup deadline. The policy does not change the packet
+phase, the generic bridge constructors or the inner flow's TCP settings.

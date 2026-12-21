@@ -138,6 +138,15 @@ impl TrackedEngine {
             progress: StreamProgress::default(),
         })
     }
+    /// Select the measured bootstrap RTO floor before the first maintained poll.
+    /// The initial timeout and exponential backoff remain unchanged.
+    pub fn use_bootstrap_rto_floor(&mut self) -> Result<(), Error> {
+        if self.inner.polled {
+            return Err(super::Error::InvalidConfig.into());
+        }
+        self.inner.use_bootstrap_rto_floor();
+        Ok(())
+    }
     /// Preserve the existing pre-first-poll TIME-WAIT policy selection contract.
     pub fn set_time_wait_reset_policy(&mut self, policy: TimeWaitResetPolicy) -> Result<(), Error> {
         Ok(self.inner.set_time_wait_reset_policy(policy)?)

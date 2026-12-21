@@ -75,7 +75,16 @@ pub(super) struct PreparedBridge {
     raw_input: Vec<u8>,
 }
 impl PreparedBridge {
-    pub(super) fn new(config: Config, role: Role, limits: SwitchLimits) -> io::Result<Self> {
+    /// Only the paired setup retires its temporary TCP engine after bootstrap.
+    pub(super) fn paired(config: Config, role: Role, limits: SwitchLimits) -> io::Result<Self> {
+        let mut bridge = Self::new(config, role, limits)?;
+        bridge
+            .engine
+            .use_bootstrap_rto_floor()
+            .map_err(tracked_error)?;
+        Ok(bridge)
+    }
+    fn new(config: Config, role: Role, limits: SwitchLimits) -> io::Result<Self> {
         geometry(config)?;
         limits.validate()?;
         let engine = TrackedEngine::new(config, role, Millis(0)).map_err(tracked_error)?;
