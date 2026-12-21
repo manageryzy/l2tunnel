@@ -10870,3 +10870,43 @@ matched across 72 directional transfers. The 20 setup-only checks and
 mixed-version experiments are separate. The host namespace inventory
 was empty before and after testing. No production changes, public WAN
 measurements, mobile qualification or release publication were made.
+
+### v0.4.1 Linux package checks
+
+TEST-13 and RELEASE-04. On 2026-12-21 the Linux x86-64 release
+candidate used the following SHA-256 values after stripping.
+
+| Program | SHA-256 |
+| --- | --- |
+| `l2tunneld` | `c2c2b7efd9030a98315560bad642f638aa4439490b16dc54ab2008ece3bfa589` |
+| `l2tunnelctl` | `da6257f16f2dd9ba2c35bb882441795d1b6e79f5f7ae3eaff377191bc980039a` |
+
+- Run `sudo python3 tools/benchmark_lossy_matrix.py --run --workers 12
+  --pin-workers --retries 2 --output work/bench-lossy-15pct-20261221-v041`
+  inside a private network and mount namespace. Each worker used one
+  logical CPU. The 304 combinations and all class floors matched the
+  v0.4.0 plan. At 100 Mbps, 70 ms RTT and 15% independent loss each
+  way, 302 cases passed first try, including all 16 RawPacket cases.
+  Hub TAP TCP cell 018 delivered two forward packets and Common TUN
+  TCP cell 250 failed setup. Both passed on the first retry. All 304
+  final results met both directional floors and the three protocol
+  checks passed. Cleanup left only loopback inside the enclosing
+  namespace and no named namespaces on the host.
+- Run `sudo python3 tools/opengfw_lab.py --run-matrix` in 12 isolated
+  groups, on one logical CPU each. All 288 verdicts matched the prior
+  [Linux build](#linux-verification-of-e), with 229 survived, 59 blocked,
+  zero execution errors and 288 cleanups. These are local lab outcomes.
+- Use the [rolling upgrade test](modules/raw-common-carrier.md#reproduce-the-linux-large-window-test)
+  against the published v0.4.0 Linux package. Run both upgrade orders
+  with Common and Hub at 0% and 15% loss per direction. Use the bridge,
+  MTU 1500, 60 ms added RTT, a 1/4 repair floor and four TCP streams
+  for five seconds each way. Keep the ordinary plan on both ends.
+  All eight sessions passed with matching byte counts and hashes for
+  all 64 streams, totaling 2,788,564,416 delivered bytes. These checks
+  cover interoperability with the older peer. Larger profiles require
+  a separate performance test with both endpoints upgraded.
+
+One earlier instrumented Common session reached its setup deadline at
+15% loss. Its receipt was retained. The fresh eight-session training
+series completed with 16 profiles. Training rates are excluded from
+all release measurements.

@@ -76,10 +76,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.14.3
+      - name: Allow the hosted runner group to use KVM
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -g)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Run MainActivity instrumented Compose tests on API 35 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           profile: pixel_6
+          disable-linux-hw-accel: false
           script: gradle -p clients/android connectedDebugAndroidTest --console=plain
