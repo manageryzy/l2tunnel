@@ -35,6 +35,18 @@ pub(super) const GROUPS: &[&str] = &[
     "wizard",
     "hub",
 ];
+fn parse_bundle_width(
+    value: Option<&String>,
+) -> Result<Option<l2tunnel_runtime::bundle::Width>, Usage> {
+    use l2tunnel_runtime::bundle::Width;
+    match value.map(String::as_str) {
+        None => Ok(None),
+        Some("2") => Ok(Some(Width::Two)),
+        Some("4") => Ok(Some(Width::Four)),
+        Some(_) => Err(usage("--bundle-lanes must be 2 or 4")),
+    }
+}
+
 /// Default and maximum client-side watch bound for submissions, in seconds.
 const DEFAULT_WATCH_SECONDS: u64 = 120;
 const MAXIMUM_WATCH_SECONDS: u64 = 86_400;
@@ -122,12 +134,14 @@ pub(super) const HELP: &str =
   wizard init --carrier quic-like|tls-like|media-like|stun-like|openvpn-like|tcp|https|quic|raw-packet --server IP:PORT --output DIR
               [--look-like DOMAIN] [--name NAME] [--noise ik|ikpsk2] [--layer tun|tap]
               [--device-mtu N] [--path-mtu N] [--tun-server CIDR] [--tun-client CIDR]
-              [--server-bind IP:PORT] [--client-bind IP:PORT] [--offline]
+              [--server-bind IP:PORT] [--client-bind IP:PORT] [--bundle-lanes 2|4] [--offline]
+      (--bundle-lanes requires tcp, dynamic client binding and matching peers with TLS bundle support)
       (one-step setup: optionally crawls --look-like domain, generates fresh server/client keys
        + pinned own-server TLS cert/key, writes server/ & client/ bundles + run-server.sh, and
        prints a ready-to-import l2tunnel://v1/connect?... client share link)
   hub init --mode l2-switch|l2-vxlan|l2-per-peer-tap|l3-shared-tun|l3-per-peer-tun --output DIR
-           [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--quic-bind IP:PORT] [--vxlan-bind IP:PORT]
+           [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--bundle-lanes 2|4] [--quic-bind IP:PORT] [--vxlan-bind IP:PORT]
+      (--bundle-lanes requires --tcp-bind and applies to all TCP clients of this listener)
            [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
            [--domain ID[:VNI[:TAP]],...] [--ext-vtep DOM:PEER:IP:PORT,...] [--host-tun VRF:DEV,...] [--igmp-snooping]
   hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|stun-like|tcp|https|quic|raw-packet --remote IP:PORT

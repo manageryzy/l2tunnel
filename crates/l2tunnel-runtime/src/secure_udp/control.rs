@@ -1003,6 +1003,18 @@ impl Owner {
         {
             return Err(invalid("Lifecycle requires explicit v2 Control"));
         }
+        if matches!(
+            body,
+            sc::Body::NativeReceipt {
+                receipt: sc::NativeReceipt::ChannelPrefix { .. },
+                ..
+            }
+        ) && matches!(&self.backend, Backend::Legacy(_))
+        {
+            return Err(invalid(
+                "native channel prefixes require independent control streams",
+            ));
+        }
         self.observe(now)?;
         match &mut self.backend {
             Backend::Legacy(legacy) => {
@@ -1702,6 +1714,20 @@ impl Owner {
         scope: sc::Scope,
         channels: u16,
     ) -> io::Result<()> {
+        self.register_receipts(scope, sc::ReceiptPolicy::Record { channels })
+    }
+
+    /// Register the sender's channel bound from an authenticated Swift
+    /// Delivery configuration. A staged scope never acquires authority.
+    pub(crate) fn register_channel_prefixes(
+        &mut self,
+        scope: sc::Scope,
+        channels: u16,
+    ) -> io::Result<()> {
+        self.register_receipts(scope, sc::ReceiptPolicy::ChannelPrefix { channels })
+    }
+
+    fn register_receipts(&mut self, scope: sc::Scope, policy: sc::ReceiptPolicy) -> io::Result<()> {
         let Backend::Streamed(streamed) = &mut self.backend else {
             return Err(invalid(
                 "native delivery requires independent control streams",
@@ -1712,7 +1738,7 @@ impl Owner {
         }
         streamed
             .gate
-            .set_receipt_policy(scope, sc::ReceiptPolicy::Record { channels })
+            .set_receipt_policy(scope, policy)
             .map_err(protocol)
     }
 
@@ -1905,7 +1931,7 @@ fn outgoing_stream(body: sc::Body<'_>) -> io::Result<streams::Stream> {
             ..
         } => Ok(streams::Stream::Liveness),
         sc::Body::NativeReceipt {
-            receipt: sc::NativeReceipt::Record { .. },
+            receipt: sc::NativeReceipt::Record { .. } | sc::NativeReceipt::ChannelPrefix { .. },
             ..
         } => Ok(streams::Stream::DataFeedback),
         sc::Body::ProfileControl {
@@ -1967,6 +1993,26 @@ fn protocol(error: impl std::fmt::Display) -> io::Error {
 }
 fn exhausted() -> io::Error {
     invalid("control sequence or time arithmetic exhausted")
+}
+
+#[cfg(test)]
+#[test]
+fn channel_prefix_uses_the_independent_feedback_stream() -> io::Result<()> {
+    let receipt = sc::Body::NativeReceipt {
+        lane: mg::LaneId(0),
+        receipt: sc::NativeReceipt::ChannelPrefix {
+            channel: 255,
+            records: 1,
+        },
+    };
+    assert_eq!(outgoing_stream(receipt)?, streams::Stream::DataFeedback);
+    for leased in [false, true] {
+        assert_eq!(
+            leased::incoming_stream(receipt, leased)?,
+            streams::Stream::DataFeedback
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

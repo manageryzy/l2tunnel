@@ -22,7 +22,8 @@ pub struct HubPacketCounts {
     pub admitted: u64,
     /// Bytes in the accepted packets.
     pub admitted_bytes: u64,
-    /// Packets read from the Hub virtual port.
+    /// Packets read from the Hub virtual port. A retained write is reported
+    /// once its fate is known, including cancellation of its session.
     pub received: u64,
     /// Successful writes to the attachment.
     pub device_written: u64,
@@ -127,15 +128,27 @@ impl HubAttachment {
             }
             #[cfg(unix)]
             Device::Ready(fd) => {
-                let mut report = report;
+                let retain = fd.get_ref().layer() == l2tunnel_device::PacketLayer::Ip
+                    && client.control().bundle_slots().is_some();
+                let mut writer = NativeWriter::new(retain, report);
                 let mut input = vec![0; READ_BUFFER_BYTES];
                 loop {
+                    // A read wake may cancel the timer. Keep its absolute due
+                    // time and the original FIFO in this session's future.
+                    let retry = writer.retry;
                     tokio::select! {
-                        n = client.recv_many_packets(&mut packets, WRITE_BUDGET) => {
-                            if n == 0 { return HubForwardExit::SessionEnded; }
-                            let (counts,failure) = write_batch(IoPath::Native, fd.get_mut(), &mut packets);
-                            report(counts);
-                            if let Some(kind)=failure { return HubForwardExit::DeviceError(kind); }
+                        open = async {
+                            if let Some(wait) = retry {
+                                tokio::time::sleep_until(wait.next).await;
+                                client.termination().is_none()
+                            } else {
+                                client.recv_many_packets(&mut packets, WRITE_BUDGET).await != 0
+                            }
+                        } => {
+                            if !open { return HubForwardExit::SessionEnded; }
+                            if let Some(kind) = writer.write(fd.get_mut(), &mut packets) {
+                                return HubForwardExit::DeviceError(kind);
+                            }
                         }
                         ready = fd.readable_mut() => {
                             let mut guard = match ready {
@@ -143,7 +156,7 @@ impl HubAttachment {
                                 Err(e) => return HubForwardExit::DeviceError(e.kind()),
                             };
                             let (counts, state) = read_batch(IoPath::Native, guard.get_inner_mut(), &mut input, |pkt| client.send_packet(pkt));
-                            if counts.device_read != 0 { report(counts); }
+                            if counts.device_read != 0 { (writer.report)(counts); }
                             match state {
                                 ReadState::Failed(kind) => return HubForwardExit::DeviceError(kind),
                                 ReadState::Closed => return HubForwardExit::DeviceClosed,
@@ -254,18 +267,36 @@ fn write_batch(
     dev: &mut impl PacketDevice<Error = io::Error>,
     packets: &mut Vec<Vec<u8>>,
 ) -> (HubPacketCounts, Option<io::ErrorKind>) {
+    write_prefix(path, dev, packets, false)
+}
+
+// Only a refused, unaccepted native write may retain a suffix. Successful
+// writes, permanent errors and existing deliberate drops are never replayed.
+fn write_prefix(
+    path: IoPath,
+    dev: &mut impl PacketDevice<Error = io::Error>,
+    packets: &mut Vec<Vec<u8>>,
+    retain: bool,
+) -> (HubPacketCounts, Option<io::ErrorKind>) {
     let mut counts = HubPacketCounts {
         received: packets.len() as u64,
         ..Default::default()
     };
-    for packet in packets.drain(..) {
-        let result = match dev.transmit(&packet) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => dev.transmit(&packet),
+    let mut failure = None;
+    for (index, packet) in packets.iter().enumerate() {
+        let result = match dev.transmit(packet) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => dev.transmit(packet),
             result => result,
         };
         match result {
             Ok(()) => counts.device_written += 1,
             Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock if retain => {
+                    // Defer accounting for this packet and every later one.
+                    counts.received = index as u64;
+                    packets.drain(..index);
+                    return (counts, None);
+                }
                 io::ErrorKind::Interrupted
                 | io::ErrorKind::WouldBlock
                 | io::ErrorKind::InvalidInput
@@ -273,11 +304,91 @@ fn write_batch(
                 // Like backpressure, a transient native write drops just this
                 // packet. Only a successful write contributes to device_written.
                 _ if path.link_interrupted(&e) => {}
-                kind => return (counts, Some(kind)),
+                kind => {
+                    failure = Some(kind);
+                    break;
+                }
             },
         }
     }
-    (counts, None)
+    packets.clear();
+    (counts, failure)
+}
+
+// At most four more turns for the entire original batch, even when a
+// different packet blocks on each retry. No extra queue, task or busy loop.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Retry {
+    next: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    left: u8,
+    pending: u64,
+}
+
+#[cfg(unix)]
+struct NativeWriter<F: FnMut(HubPacketCounts)> {
+    retain: bool,
+    retry: Option<Retry>,
+    report: F,
+}
+
+#[cfg(unix)]
+impl<F: FnMut(HubPacketCounts)> NativeWriter<F> {
+    fn new(retain: bool, report: F) -> Self {
+        Self {
+            retain,
+            retry: None,
+            report,
+        }
+    }
+
+    fn write(
+        &mut self,
+        dev: &mut impl PacketDevice<Error = io::Error>,
+        packets: &mut Vec<Vec<u8>>,
+    ) -> Option<io::ErrorKind> {
+        let prior = self.retry.take();
+        let mut expired = false;
+        if let Some(wait) = prior
+            && tokio::time::Instant::now() >= wait.deadline
+        {
+            // The head was refused. Its untouched successors still get
+            // their ordinary one-pass service, without a new retry budget.
+            packets.remove(0);
+            expired = true;
+        }
+        let retain = self.retain && !expired && prior.is_none_or(|wait| wait.left > 1);
+        let (mut counts, failure) = write_prefix(IoPath::Native, dev, packets, retain);
+        counts.received += u64::from(expired);
+        if !packets.is_empty() {
+            let now = tokio::time::Instant::now();
+            let deadline = prior.map_or_else(|| now + Duration::from_millis(12), |r| r.deadline);
+            self.retry = Some(Retry {
+                next: (now + Duration::from_millis(1)).min(deadline),
+                deadline,
+                left: prior.map_or(4, |r| r.left - 1),
+                pending: packets.len() as u64,
+            });
+        }
+        if counts.received != 0 {
+            (self.report)(counts);
+        }
+        failure
+    }
+}
+
+#[cfg(unix)]
+impl<F: FnMut(HubPacketCounts)> Drop for NativeWriter<F> {
+    fn drop(&mut self) {
+        // A cancelled owner cannot carry native debt into a new session.
+        if let Some(wait) = self.retry {
+            (self.report)(HubPacketCounts {
+                received: wait.pending,
+                ..Default::default()
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -441,5 +552,141 @@ mod tests {
         assert_eq!(counts.received, 3);
         assert_eq!(counts.device_written, 2);
         assert!(packets.is_empty());
+    }
+
+    #[cfg(unix)]
+    mod native_retry {
+        use super::*;
+
+        #[derive(Default)]
+        struct Tun {
+            blocked: u8,
+            attempts: Vec<u8>,
+            accepted: Vec<u8>,
+        }
+
+        impl PacketDevice for Tun {
+            type Error = io::Error;
+            fn layer(&self) -> PacketLayer {
+                PacketLayer::Ip
+            }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+                let &[id] = packet else {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                };
+                self.attempts.push(id);
+                if self.blocked == id {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.accepted.push(id);
+                Ok(())
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn blocked_head_and_suffix_survive_without_duplicate_success() {
+            for retain in [false, true] {
+                let mut dev = Tun {
+                    blocked: 2,
+                    ..Tun::default()
+                };
+                let mut packets = vec![vec![1], vec![2], vec![3]];
+                let mut turns = Vec::new();
+                let mut writer = NativeWriter::new(retain, |c| {
+                    turns.push((c.received, c.device_written));
+                });
+                assert_eq!(writer.write(&mut dev, &mut packets), None);
+                if retain {
+                    assert_eq!(dev.accepted, [1]);
+                    assert_eq!(packets, [vec![2], vec![3]]);
+                    let head = packets[0].as_ptr();
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    assert_eq!(writer.write(&mut dev, &mut packets), None);
+                    assert_eq!(packets[0].as_ptr(), head);
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    dev.blocked = 0;
+                    assert_eq!(writer.write(&mut dev, &mut packets), None);
+                    assert_eq!(dev.attempts, [1, 2, 2, 2, 3]);
+                    assert_eq!(dev.accepted, [1, 2, 3]);
+                } else {
+                    // Existing one-pass behavior loses the refused packet.
+                    assert_eq!(dev.attempts, [1, 2, 3]);
+                    assert_eq!(dev.accepted, [1, 3]);
+                }
+                assert!(packets.is_empty());
+                assert!(writer.retry.is_none());
+                drop(writer);
+                if retain {
+                    assert_eq!(turns, [(1, 1), (2, 2)]);
+                } else {
+                    assert_eq!(turns, [(3, 2)]);
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn repeated_refusals_share_one_fixed_batch_budget() -> io::Result<()> {
+            let mut dev = Tun {
+                blocked: 1,
+                ..Tun::default()
+            };
+            let mut packets: Vec<_> = (1..=WRITE_BUDGET as u8).map(|i| vec![i]).collect();
+            let mut totals = (0, 0);
+            let mut writer = NativeWriter::new(true, |c| {
+                totals.0 += c.received;
+                totals.1 += c.device_written;
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(12);
+            for left in (1..=4).rev() {
+                assert_eq!(writer.write(&mut dev, &mut packets), None);
+                let wait = writer.retry.ok_or(io::ErrorKind::InvalidData)?;
+                assert_eq!((wait.deadline, wait.left), (deadline, left));
+                assert_eq!(wait.pending, packets.len() as u64);
+                assert!(wait.next > tokio::time::Instant::now());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                // A new blocked head must not restart the allowance.
+                dev.blocked += 1;
+            }
+            assert_eq!(writer.write(&mut dev, &mut packets), None);
+            assert!(packets.is_empty() && writer.retry.is_none());
+            assert_eq!(dev.attempts.len(), WRITE_BUDGET + 4);
+            assert!(!dev.accepted.contains(&5));
+            drop(writer);
+            assert_eq!(totals, (WRITE_BUDGET as u64, WRITE_BUDGET as u64 - 1));
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn deadline_and_cancellation_charge_unaccepted_packets_once() {
+            for cancel in [false, true] {
+                let mut dev = Tun {
+                    blocked: 2,
+                    ..Tun::default()
+                };
+                let mut packets = vec![vec![1], vec![2], vec![3]];
+                let mut turns = Vec::new();
+                let mut writer = NativeWriter::new(true, |c| {
+                    turns.push((c.received, c.device_written));
+                });
+                assert_eq!(writer.write(&mut dev, &mut packets), None);
+                if !cancel {
+                    tokio::time::advance(Duration::from_millis(12)).await;
+                    dev.blocked = 0;
+                    assert_eq!(writer.write(&mut dev, &mut packets), None);
+                    assert!(writer.retry.is_none() && packets.is_empty());
+                }
+                drop(writer);
+                if cancel {
+                    assert_eq!(dev.attempts, [1, 2]);
+                    assert_eq!(turns, [(1, 1), (2, 0)]);
+                } else {
+                    assert_eq!(dev.attempts, [1, 2, 3]);
+                    assert_eq!(turns, [(1, 1), (2, 1)]);
+                }
+            }
+        }
     }
 }

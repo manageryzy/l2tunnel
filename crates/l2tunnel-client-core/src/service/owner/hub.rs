@@ -263,7 +263,7 @@ pub(super) async fn establish_server(
         hub_plan.config.peers.len(),
         accepted.operation.value(),
     ));
-    if let Ok(snap) = server.snapshot().await {
+    if let Ok(snap) = server.snapshot_with_connections().await {
         backend.store_snapshot(snap);
     }
 
@@ -278,7 +278,7 @@ pub(super) async fn establish_server(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    match server.snapshot().await {
+                    match server.snapshot_with_connections().await {
                         Ok(snap) => {
                             run_backend.store_snapshot(snap);
                             run_shared.changed();

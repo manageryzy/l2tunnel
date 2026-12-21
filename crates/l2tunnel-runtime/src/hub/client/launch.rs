@@ -35,6 +35,7 @@ impl Established {
         let primary = HubClientLaneMeta {
             update_lock: Arc::new(tokio::sync::Mutex::new(0)),
             pair_view: Default::default(),
+            bundle: None,
             carrier: self.carrier,
             remote: self.remote,
             cid: self.assigned.assigned_cid,

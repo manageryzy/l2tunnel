@@ -126,6 +126,18 @@ impl<'a> Entry<'a> {
             .accept_native_delivery(received, now, identity)
             .map_err(Error::Engine)
     }
+    /// Apply an authenticated exclusive Swift native prefix in this generation.
+    pub fn accept_native_prefix(
+        &mut self,
+        received: engine::Tick,
+        now: engine::Tick,
+        channel: u16,
+        records: u64,
+    ) -> Result<(), Error> {
+        self.engine
+            .accept_native_prefix(received, now, channel, records)
+            .map_err(Error::Engine)
+    }
     /// Exact issuing Bank generation; a copied ID confers no physical authority.
     pub const fn generation(&self) -> GenerationId {
         self.generation
@@ -338,6 +350,17 @@ impl<'a> Entry<'a> {
                 generation: self.generation,
                 token,
             })
+    }
+    /// Permit an independent Swift sender or feedback to prepare after the
+    /// caller retained this complete immutable transmission. Keep the original
+    /// token through the actual physical receipt. Parking never confirms it.
+    pub fn park_swift_output(&mut self, token: &CarrierOutputToken) -> Result<(), Error> {
+        if token.generation != self.generation {
+            return Err(Error::Stale);
+        }
+        self.engine
+            .park_swift_output(&token.token)
+            .map_err(Error::Engine)
     }
     /// Confirm only a whole observed carrier handoff by the exact issuing owner.
     /// A foreign/recycled generation refuses before advancing the actual Engine time.

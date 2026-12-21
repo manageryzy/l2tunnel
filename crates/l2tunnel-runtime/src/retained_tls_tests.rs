@@ -289,9 +289,10 @@ fn config() -> l2tunnel_auth::SessionConfig {
         digest: ConfigDigest([0x63; 32]),
     }
 }
-async fn real_links(
-    duplex: Duplex,
-) -> Result<(Link, Link), Box<dyn std::error::Error + Send + Sync>> {
+type AuthenticatedPair = (AuthenticatedConnection, AuthenticatedConnection);
+async fn authenticated_pairs(
+    count: usize,
+) -> Result<Vec<AuthenticatedPair>, Box<dyn std::error::Error + Send + Sync>> {
     let certificate = rcgen::generate_simple_self_signed(vec!["retained.test".to_owned()])?;
     let chain = vec![certificate.cert.der().to_vec()];
     let client_tls = ClientTls::from_der_roots(&chain)?;
@@ -299,9 +300,8 @@ async fn real_links(
     let member = MemberKey::from_pkcs8(&MemberKey::generate_pkcs8()?)?;
     let members = MemberAllowlist::new(&[member.public_key()])?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let setup_deadline = Instant::now() + Duration::from_secs(5);
     let mut connections = Vec::new();
-    for _ in 0..if duplex == Duplex::Half { 2 } else { 1 } {
+    for _ in 0..count {
         let client = TcpStream::connect(listener.local_addr()?).await?;
         let (server, _) = listener.accept().await?;
         client.set_nodelay(true)?;
@@ -324,7 +324,16 @@ async fn real_links(
             )
         )?);
     }
-    let mut connections = connections.into_iter();
+    Ok(connections)
+}
+
+async fn real_links(
+    duplex: Duplex,
+) -> Result<(Link, Link), Box<dyn std::error::Error + Send + Sync>> {
+    let setup_deadline = Instant::now() + Duration::from_secs(5);
+    let mut connections = authenticated_pairs(if duplex == Duplex::Half { 2 } else { 1 })
+        .await?
+        .into_iter();
     let (client, server) = connections
         .next()
         .ok_or_else(|| invalid("missing actual TLS pair"))?;
@@ -474,13 +483,13 @@ pub(super) fn framing_pair(capacity: usize) -> io::Result<(Adapter, DuplexStream
         config: config(),
     };
     let link = Link {
-        inner: crate::Link {
+        inner: Connection::Stream(crate::Link {
             reader: Box::pin(reader),
             writer: Box::pin(writer),
             reverse_reader: None,
             reverse_writer: None,
             layer: PacketLayer::Ethernet,
-        },
+        }),
         info: Info {
             first: LaneInfo {
                 session,
@@ -494,6 +503,7 @@ pub(super) fn framing_pair(capacity: usize) -> io::Result<(Adapter, DuplexStream
         },
         setup_deadline: Instant::now() + Duration::from_secs(10),
         is_https: false,
+        bundle: None,
         limits: limits(),
         capsule: None,
     };
@@ -733,5 +743,610 @@ async fn retained_tls_tokens_cannot_be_rebound_to_another_actual_adapter() -> Te
     let receipt = poll_fn(|cx| first.poll_send(cx, &mut token)).await?;
     assert_eq!(receipt.record_bytes, 4);
     assert!(token.consumed);
+    Ok(())
+}
+
+// Hold one writer after its immutable submission. An independent writer must
+// still obtain a real flush receipt with its original deadline.
+#[derive(Default)]
+struct RecordProbe {
+    channel: Option<crate::bundle::UserOrder>,
+    fenced: bool,
+    hold_write: bool,
+    hold_flush: bool,
+    partial: bool,
+    submitted: Vec<(bool, Vec<u8>)>,
+}
+impl WholeRecord for RecordProbe {
+    fn ordering(&mut self, enabled: bool, channel: Option<crate::bundle::UserOrder>) {
+        self.channel = channel;
+        self.fenced = enabled;
+    }
+}
+impl AsyncWrite for RecordProbe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.hold_write {
+            return Poll::Pending;
+        }
+        let fenced = self.fenced;
+        self.submitted.push((fenced, data.to_vec()));
+        Poll::Ready(Ok(data.len() - usize::from(self.partial)))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.hold_flush {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bundle_class_flush_is_independent_and_never_reissues_a_record() -> TestResult {
+    for (stalled, healthy) in [(Class::User, Class::Control), (Class::Control, Class::User)] {
+        for hold_write in [false, true] {
+            let (mut adapter, _peer) = framing_pair(64)?;
+            let mut writers: [RecordProbe; 2] = Default::default();
+            let deadline = Instant::now() + Duration::from_millis(40);
+            let first = adapter.try_send(stalled, b"x", deadline, Framing::Final)?;
+            writers[stalled.index()].hold_write = hold_write;
+            writers[stalled.index()].hold_flush = true;
+            let mut cx = Context::from_waker(Waker::noop());
+            poll_records(
+                &mut writers,
+                0,
+                &mut adapter.output,
+                &mut adapter.metrics,
+                &mut cx,
+            )?;
+            let second = adapter.try_send(healthy, b"test", deadline, Framing::Final)?;
+            assert!(poll_records(
+                &mut writers,
+                0,
+                &mut adapter.output,
+                &mut adapter.metrics,
+                &mut cx
+            )?);
+            let receipt = adapter.output[healthy.index()]
+                .pending
+                .as_ref()
+                .and_then(|p| p.receipt)
+                .ok_or("healthy receipt missing")?;
+            assert_eq!(receipt.operation_deadline, second.operation_deadline());
+            assert_eq!(receipt.boundary, SendBoundary::TlsStreamFlushed);
+            assert_eq!(receipt.framed_bytes, 9);
+            assert_eq!(
+                writers[healthy.index()].submitted,
+                [(false, b"\0\0\0\x05\x01test".to_vec())]
+            );
+            assert_eq!(adapter.next_deadline(), Some(first.operation_deadline()));
+            assert!(
+                adapter.output[stalled.index()]
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.receipt.is_none())
+            );
+            writers[stalled.index()].hold_write = false;
+            writers[stalled.index()].hold_flush = false;
+            assert!(poll_records(
+                &mut writers,
+                0,
+                &mut adapter.output,
+                &mut adapter.metrics,
+                &mut cx
+            )?);
+            assert_eq!(
+                writers[stalled.index()].submitted,
+                [(false, b"\0\0\0\x02\x01x".to_vec())]
+            );
+            assert_eq!(adapter.next_deadline(), None);
+            assert_eq!(writers[healthy.index()].submitted.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn bundle_bootstrap_fences_both_classes_before_and_after() -> TestResult {
+    for (first, second) in [(Class::User, Class::Control), (Class::Control, Class::User)] {
+        for (a, b) in [
+            (Framing::Bootstrap, Framing::Final),
+            (Framing::Final, Framing::Bootstrap),
+        ] {
+            let (mut adapter, _peer) = framing_pair(64)?;
+            let mut writers: [RecordProbe; 2] = Default::default();
+            let deadline = Instant::now() + Duration::from_millis(40);
+            adapter.try_send(first, b"1", deadline, a)?;
+            adapter.try_send(second, b"2", deadline, b)?;
+            let mut cx = Context::from_waker(Waker::noop());
+            writers[first.index()].hold_flush = true;
+            poll_records(
+                &mut writers,
+                0,
+                &mut adapter.output,
+                &mut adapter.metrics,
+                &mut cx,
+            )?;
+            assert_eq!(writers[first.index()].submitted.len(), 1);
+            assert_eq!(writers[first.index()].fenced, a == Framing::Bootstrap);
+            assert!(writers[second.index()].submitted.is_empty());
+            writers[first.index()].hold_flush = false;
+            for _ in 0..2 {
+                poll_records(
+                    &mut writers,
+                    0,
+                    &mut adapter.output,
+                    &mut adapter.metrics,
+                    &mut cx,
+                )?;
+            }
+            assert_eq!(writers[first.index()].submitted.len(), 1);
+            assert_eq!(writers[second.index()].submitted.len(), 1);
+            assert_eq!(writers[second.index()].fenced, b == Framing::Bootstrap);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn bundle_rejects_partial_admission_and_expired_original_record() -> TestResult {
+    for partial in [true, false] {
+        let (mut adapter, _peer) = framing_pair(64)?;
+        let mut writers: [RecordProbe; 2] = Default::default();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        adapter.try_send(Class::User, b"record", deadline, Framing::Final)?;
+        writers[0].partial = partial;
+        if !partial {
+            tokio::time::advance(Duration::from_millis(11)).await;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let err = poll_records(
+            &mut writers,
+            0,
+            &mut adapter.output,
+            &mut adapter.metrics,
+            &mut cx,
+        )
+        .err()
+        .ok_or("unexpected record success")?;
+        assert_eq!(
+            err.kind(),
+            if partial {
+                io::ErrorKind::InvalidData
+            } else {
+                io::ErrorKind::TimedOut
+            }
+        );
+        assert_eq!(writers[0].submitted.len(), usize::from(partial));
+        assert!(
+            adapter.output[0]
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.receipt.is_none())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_record_framing_limit_includes_the_entire_prefix() -> TestResult {
+    let mut local = limits();
+    local.max_record_bytes = crate::bundle::CHUNK - FRAMING_BYTES;
+    assert!(record_capable(local));
+    let narrow = transport_policy(Duplex::Full, local, Some(2))?;
+    local.max_record_bytes += 1;
+    assert!(!record_capable(local));
+    assert_ne!(narrow, transport_policy(Duplex::Full, local, Some(2))?);
+    assert_eq!(
+        transport_policy(Duplex::Full, local, None)?,
+        policy_digest(Duplex::Full, local)?
+    );
+    Ok(())
+}
+
+// The new client's worker cannot run until this current-thread test yields.
+// This exposes a complete accepted submission with its physical flush pending.
+pub(crate) async fn test_bundle_pair()
+-> Result<(Adapter, Adapter), Box<dyn std::error::Error + Send + Sync>> {
+    let (first, listener) = authenticated_pairs(1).await?.pop().ok_or("no TLS pair")?;
+    let pool = crate::bundle::Pool::default();
+    let cap = Instant::now() + Duration::from_secs(5);
+    let (client, server) = tokio::try_join!(
+        crate::bundle::connect(first, 2, || async {
+            Err(io::Error::other("test has one active lane"))
+        }),
+        pool.accept(listener, 2)
+    )?;
+    Ok((
+        adapter(Link::full_bundle(client, None, cap, limits())?)?,
+        adapter(Link::full_bundle(
+            server.ok_or("missing bond")?,
+            None,
+            cap,
+            limits(),
+        )?)?,
+    ))
+}
+
+#[tokio::test]
+async fn bundle_parked_user_pays_exact_receipts_in_either_order_and_reuses_both_tracks()
+-> TestResult {
+    use crate::bundle::UserOrder::Channel;
+    let (mut sender, mut receiver) = super::test_bundle_pair().await?;
+    let slab = sender.output[0].bytes.as_ptr();
+    let mut cx = Context::from_waker(Waker::noop());
+    let limit = Instant::now() + Duration::from_secs(5);
+    for round in 0..4u8 {
+        let cap = Instant::now() + Duration::from_millis(950);
+        let mut first = sender.try_send_ordered(
+            Class::User,
+            &[round; 25],
+            cap,
+            Framing::Final,
+            Some(Channel(1)),
+        )?;
+        assert!(!sender.can_park_user(&first));
+        assert!(sender.park_user(&first, || Ok(())).is_err());
+        if round == 0 {
+            assert!(sender.poll_send(&mut cx, &mut first).is_pending());
+        } else {
+            // An already-running worker may flush inline. Stop between
+            // acceptance and the first flush poll for deterministic swaps.
+            let Writer::Records(writers) = &mut sender.lanes[0].writer else {
+                return Err("expected bundle".into());
+            };
+            let output = &mut sender.output[0];
+            let pending = output.pending.as_mut().ok_or("missing pending user")?;
+            writers[0].ordering(false, pending.user_order);
+            let Poll::Ready(Ok(n)) =
+                Pin::new(&mut writers[0]).poll_write(&mut cx, &output.bytes[..pending.length])
+            else {
+                return Err("expected complete admission".into());
+            };
+            pending.offset = n;
+        }
+        assert!(sender.can_park_user(&first));
+        assert!(!receiver.can_park_user(&first));
+        assert!(!sender.receipt_ready(&first));
+        sender.park_user(&first, || Ok(()))?;
+        assert_eq!(sender.output[0].bytes.as_ptr(), slab);
+        assert!(sender.output[0].pending.is_none());
+        assert!(!sender.retained_output_empty());
+        assert!(!sender.all_tls_outputs_flushed());
+        assert_eq!(sender.next_deadline(), Some(first.operation_deadline()));
+        assert!(!sender.can_park_user(&first));
+        let mut second = sender.try_send_ordered(
+            Class::User,
+            &[round + 10; 10],
+            limit,
+            Framing::Final,
+            Some(Channel(2)),
+        )?;
+        let mut control =
+            sender.try_send(Class::Control, &[round + 20; 7], limit, Framing::Final)?;
+        assert!(!sender.can_park_user(&control));
+        if round == 0 {
+            assert!(sender.poll_send(&mut cx, &mut second).is_pending());
+            assert!(sender.park_user(&second, || Ok(())).is_err());
+            assert_eq!(sender.next_deadline(), Some(first.operation_deadline()));
+        }
+        assert_eq!(
+            sender
+                .try_send(Class::User, b"busy", limit, Framing::Final)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        let mut order = [(&mut first, 25), (&mut second, 10), (&mut control, 7)];
+        if round % 2 == 0 {
+            order.reverse();
+        }
+        for (ticket, len) in order {
+            let receipt = timeout_at(limit, poll_fn(|cx| sender.poll_send(cx, ticket))).await??;
+            assert_eq!(receipt.record_bytes, len);
+            assert_eq!(receipt.framed_bytes, len + FRAMING_BYTES);
+            assert_eq!(receipt.deadline, ticket.deadline());
+            assert_eq!(receipt.operation_deadline, ticket.operation_deadline());
+            assert_eq!(receipt.boundary, SendBoundary::TlsStreamFlushed);
+            assert!(!receipt.late);
+            assert!(!sender.receipt_ready(ticket));
+            assert!(matches!(
+                sender.poll_send(&mut cx, ticket),
+                Poll::Ready(Err(_))
+            ));
+        }
+        assert!(sender.retained_output_empty());
+        assert!(sender.all_tls_outputs_flushed());
+        let mut bodies = Vec::new();
+        for _ in 0..3 {
+            let mut body = [0; 1024];
+            let received =
+                timeout_at(limit, poll_fn(|cx| receiver.poll_receive(cx, &mut body))).await??;
+            bodies.push(body[..received.bytes].to_vec());
+        }
+        bodies.sort_unstable();
+        assert_eq!(
+            bodies,
+            [vec![round; 25], vec![round + 10; 10], vec![round + 20; 7]]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_parked_deadline_survives_cancelled_wait_and_stops_the_owner() -> TestResult {
+    use crate::bundle::UserOrder::Channel;
+    let (mut sender, _receiver) = super::test_bundle_pair().await?;
+    tokio::time::pause();
+    let cap = Instant::now() + Duration::from_millis(30);
+    let mut first =
+        sender.try_send_ordered(Class::User, b"x", cap, Framing::Final, Some(Channel(0)))?;
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(sender.poll_send(&mut cx, &mut first).is_pending());
+    sender.park_user(&first, || Ok(()))?;
+    let mut second = sender.try_send_ordered(
+        Class::User,
+        b"other",
+        cap + Duration::from_secs(1),
+        Framing::Final,
+        Some(Channel(1)),
+    )?;
+    assert!(sender.poll_send(&mut cx, &mut first).is_pending());
+    assert_eq!(sender.next_deadline(), Some(cap));
+    tokio::time::advance(Duration::from_millis(30)).await;
+    for ticket in [&mut second, &mut first] {
+        assert!(!sender.receipt_ready(ticket));
+        assert!(
+            matches!(sender.poll_send(&mut cx, ticket), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+    assert!(sender.retained_output_empty());
+    assert!(sender.spare_user.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_only_parks_trusted_channels_and_preserves_a_paid_ticket_after_failure() -> TestResult
+{
+    use crate::bundle::UserOrder::{Channel, Feedback};
+    for order in [None, Some(Feedback), Some(Channel(8)), Some(Channel(9))] {
+        let (mut sender, _peer) = super::test_bundle_pair().await?;
+        let cap = Instant::now() + Duration::from_secs(1);
+        let mut ticket =
+            sender.try_send_ordered(Class::User, b"retained", cap, Framing::Final, order)?;
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sender.poll_send(&mut cx, &mut ticket).is_pending());
+        if matches!(order, Some(Channel(_))) {
+            sender.park_user(&ticket, || Ok(()))?;
+        } else {
+            assert!(sender.park_user(&ticket, || Ok(())).is_err());
+        }
+        timeout_at(
+            cap,
+            poll_fn(|cx| {
+                if let Poll::Ready(Err(error)) = sender.poll_progress(cx) {
+                    return Poll::Ready(Err(error));
+                }
+                if sender.receipt_ready(&ticket) {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await??;
+        assert!(!sender.can_park_user(&ticket));
+        assert!(sender.next_deadline().is_none());
+        if order == Some(Channel(9)) {
+            // Settling an observed receipt during cancellation cannot drive
+            // a previously unsubmitted sibling or create another receipt.
+            let mut control = sender.try_send(Class::Control, b"unsent", cap, Framing::Final)?;
+            assert!(matches!(
+                sender.poll_send(&mut cx, &mut ticket),
+                Poll::Ready(Ok(_))
+            ));
+            assert!(!sender.receipt_ready(&control));
+            assert_eq!(sender.output[1].pending.as_ref().map(|p| p.offset), Some(0));
+            let _ = sender.fail(invalid("cancel after collection"), "test");
+            assert!(matches!(
+                sender.poll_send(&mut cx, &mut control),
+                Poll::Ready(Err(_))
+            ));
+            assert!(sender.retained_output_empty());
+            continue;
+        }
+        let _ = sender.fail(invalid("terminal after paid flush"), "test");
+        assert!(sender.receipt_ready(&ticket));
+        assert!(
+            matches!(sender.poll_send(&mut cx, &mut ticket), Poll::Ready(Ok(r)) if r.record_bytes == 8 && !r.late)
+        );
+        assert!(sender.retained_output_empty());
+    }
+    Ok(())
+}
+
+async fn exchange_bundle_pair(
+    sender: &mut Adapter,
+    receiver: &mut Adapter,
+    marker: u8,
+) -> TestResult {
+    let cap = Instant::now() + Duration::from_secs(3);
+    let mut data = sender.try_send(Class::User, &[marker; 1024], cap, Framing::Final)?;
+    let mut control = sender.try_send(Class::Control, &[marker; 8], cap, Framing::Final)?;
+    for (ticket, size) in [(&mut data, 1024), (&mut control, 8)] {
+        let receipt = poll_fn(|cx| sender.poll_send(cx, ticket)).await?;
+        assert_eq!(receipt.record_bytes, size);
+        assert!(!receipt.late);
+    }
+    let mut lengths = Vec::new();
+    for _ in 0..2 {
+        let mut body = [0; 1024];
+        let received = poll_fn(|cx| receiver.poll_receive(cx, &mut body)).await?;
+        assert_eq!(received.framing, Framing::Final);
+        assert!(body[..received.bytes].iter().all(|&b| b == marker));
+        lengths.push(received.bytes);
+    }
+    lengths.sort_unstable();
+    assert_eq!(lengths, [8, 1024]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_retained_tls_survives_real_primary_close_without_replacement() -> TestResult {
+    for n in [2, 4] {
+        let mut peers = authenticated_pairs(n).await?.into_iter();
+        let (first, listener) = peers.next().ok_or("no real TLS pair")?;
+        let failed = socket2::SockRef::from(first.tcp_ref()).try_clone()?;
+        let (clients, servers): (Vec<_>, Vec<_>) = peers.unzip();
+        let clients = std::sync::Mutex::new(clients);
+        let pool = crate::bundle::Pool::default();
+        let dial = move || {
+            let next = clients.lock().ok().and_then(|mut pool| pool.pop());
+            async move { next.ok_or_else(|| io::Error::other("all test sockets consumed")) }
+        };
+        let cap = Instant::now() + Duration::from_secs(10);
+        let (client, server) = tokio::try_join!(
+            crate::bundle::connect(first, n, dial),
+            pool.accept(listener, n)
+        )?;
+        let server = server.ok_or("missing parent bond")?;
+        // Dial consumes the vector backwards. Each socket must complete a
+        // fresh exporter-bound proof before its supervisor can carry records.
+        for peer in servers.into_iter().rev() {
+            pool.accept_rejoin(peer, n).await?;
+        }
+        let mut client = adapter(Link::full_bundle(client, None, cap, limits())?)?;
+        let mut server = adapter(Link::full_bundle(server, None, cap, limits())?)?;
+        assert_eq!(
+            client.policy_digest()?,
+            transport_policy(Duplex::Full, limits(), Some(n))?
+        );
+        let id = client.info().first.session.session_id;
+        timeout_at(cap, async {
+            exchange_bundle_pair(&mut client, &mut server, 1).await?;
+            failed.shutdown(std::net::Shutdown::Both)?;
+            exchange_bundle_pair(&mut client, &mut server, 2).await?;
+            exchange_bundle_pair(&mut server, &mut client, 3).await
+        })
+        .await??;
+        assert_eq!(id, server.info().first.session.session_id);
+        assert!(client.retained_output_empty() && server.retained_output_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn bundle_user_order_stays_bound_across_pending_and_busy_retries() -> TestResult {
+    use crate::bundle::UserOrder::{Channel, Feedback};
+    let (mut adapter, _peer) = framing_pair(64)?;
+    let mut writers: [RecordProbe; 2] = Default::default();
+    let cap = Instant::now() + Duration::from_secs(1);
+    for (class, framing, id) in [
+        (Class::User, Framing::Bootstrap, 0),
+        (Class::Control, Framing::Final, 0),
+        (Class::User, Framing::Final, 1024),
+    ] {
+        assert!(
+            adapter
+                .try_send_ordered(class, b"x", cap, framing, Some(Channel(id)))
+                .is_err()
+        );
+    }
+    assert!(adapter.retained_output_empty());
+    writers[0].hold_write = true;
+    let mut token =
+        adapter.try_send_ordered(Class::User, b"x", cap, Framing::Final, Some(Channel(1023)))?;
+    let mut cx = Context::from_waker(Waker::noop());
+    poll_records(
+        &mut writers,
+        0,
+        &mut adapter.output,
+        &mut adapter.metrics,
+        &mut cx,
+    )?;
+    assert_eq!(writers[0].channel, Some(Channel(1023)));
+    assert!(
+        matches!(adapter.try_send_ordered(Class::User,b"y",cap,Framing::Final,Some(Channel(0))),Err(err) if err.kind()==io::ErrorKind::WouldBlock)
+    );
+    writers[0].hold_write = false;
+    poll_records(
+        &mut writers,
+        0,
+        &mut adapter.output,
+        &mut adapter.metrics,
+        &mut cx,
+    )?;
+    assert_eq!(writers[0].channel, Some(Channel(1023)));
+    assert_eq!(writers[0].submitted.len(), 1);
+    let receipt = poll_fn(|cx| adapter.poll_send(cx, &mut token)).await?;
+    assert_eq!(receipt.record_bytes, 1);
+    let mut feedback =
+        adapter.try_send_ordered(Class::User, b"f", cap, Framing::Final, Some(Feedback))?;
+    poll_records(
+        &mut writers,
+        0,
+        &mut adapter.output,
+        &mut adapter.metrics,
+        &mut cx,
+    )?;
+    assert_eq!(writers[0].channel, Some(Feedback));
+    poll_fn(|cx| adapter.poll_send(cx, &mut feedback)).await?;
+    let _barrier = adapter.try_send(Class::User, b"z", cap, Framing::Final)?;
+    poll_records(
+        &mut writers,
+        0,
+        &mut adapter.output,
+        &mut adapter.metrics,
+        &mut cx,
+    )?;
+    assert_eq!(writers[0].channel, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_monitor_survives_split_without_holding_authenticated_sockets() -> TestResult {
+    for n in [2, 4] {
+        let (first, listener) = authenticated_pairs(1).await?.pop().ok_or("no TLS pair")?;
+        let expected = (first.local_addr()?, first.peer_addr()?);
+        let pool = crate::bundle::Pool::default();
+        let (client, server) = tokio::try_join!(
+            crate::bundle::connect(first, n, || async {
+                Err(io::Error::other("no other test socket"))
+            }),
+            pool.accept(listener, n)
+        )?;
+        let cap = Instant::now() + Duration::from_secs(5);
+        let link = Link::full_bundle(client, None, cap, limits())?;
+        let server = server.ok_or("no server")?;
+        let view = link.bundle_monitor().ok_or("no client monitor")?;
+        let remote = server.monitor();
+        assert_eq!(view.width(), n);
+        let running = adapter(link)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while view.slots().is_empty() || remote.slots().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let client_slot = view.slots()[0];
+        let server_slot = remote.slots()[0];
+        assert_eq!((client_slot.slot, client_slot.generation), (0, 0));
+        assert_eq!((client_slot.local, client_slot.peer), expected);
+        assert_eq!((server_slot.peer, server_slot.local), expected);
+        drop((running, server));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !view.slots().is_empty() || !remote.slots().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+    }
     Ok(())
 }

@@ -65,6 +65,7 @@ fn stage_candidate(
     } else {
         raw.try_user(
             raw_carrier::UserIdentity {
+                user_order: None,
                 scope,
                 number: sealed.number,
                 bytes: sealed.bytes,

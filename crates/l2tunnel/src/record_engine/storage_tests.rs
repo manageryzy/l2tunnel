@@ -26,6 +26,196 @@ fn next(clock: &mut u64) -> Tick {
     value
 }
 
+#[test]
+fn swift_bundle_prefill_survives_parked_channel_handoff() -> TestResult {
+    let mut engine = build(fixture(Family::Swift, false)?, Role::Client)?;
+    let mut out = [0u8; 1500];
+    let mut budget = OutboundBudget {
+        packets: 4,
+        wire_bytes: 6000,
+    };
+    let mut a = packet(false, 1001, 80, 7);
+    a[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
+    assert_eq!(engine.enqueue_borrowed(Tick(0), &a)?.binding.channel, 0);
+    engine.admit_borrowed(Tick(0))?.ok_or("A admission")?;
+    engine
+        .poll(Tick(1000), 7, true, &mut out, &mut budget, &mut [])?
+        .ok_or("A output")?;
+    let first = engine.pending_carrier_output().ok_or("A token")?;
+    engine.park_swift_output(&first)?;
+
+    let mut b = a.clone();
+    b.resize(1004, 8);
+    b[11] = 3;
+    for _ in 0..32 {
+        assert_eq!(engine.enqueue_borrowed(Tick(1001), &b)?.binding.channel, 1);
+    }
+    for _ in 0..3 {
+        for _ in 0..engine.swift_bundle_prefill(32) {
+            if engine.admit_borrowed(Tick(1001))?.is_none() {
+                break;
+            }
+        }
+    }
+    assert_eq!(engine.queue_usage().packets, 1);
+    assert_eq!(engine.swift_bundle_prefill(1), 0);
+    engine
+        .poll(Tick(1200), 8, true, &mut out, &mut budget, &mut [])?
+        .ok_or("B output")?;
+    assert_eq!(engine.pending_output_channel(), Some(1));
+    let second = engine.pending_carrier_output().ok_or("B token")?;
+    engine.confirm_carrier_output(Tick(1201), first)?;
+    engine.park_swift_output(&second)?;
+    let mut c = b.clone();
+    c[11] = 4;
+    let sibling = engine.enqueue_borrowed(Tick(1202), &c)?;
+    assert_eq!(sibling.binding.channel, 2);
+    assert!(
+        engine.queued_admission_ready(),
+        "no credit after A completes and B parks"
+    );
+    assert_eq!(engine.swift_bundle_prefill(32), 1);
+    let admission = engine.admit_borrowed(Tick(1202))?.ok_or("C admission")?;
+    assert_eq!(admission.metadata, sibling);
+    assert_eq!(engine.queue_usage().packets, 1);
+    assert!(!engine.queued_admission_ready());
+    assert_eq!(engine.swift_bundle_prefill(32), 0);
+    engine
+        .poll(Tick(1400), 9, true, &mut out, &mut budget, &mut [])?
+        .ok_or("C output")?;
+    assert_eq!(engine.pending_output_channel(), Some(2));
+    let third = engine.pending_carrier_output().ok_or("C token")?;
+    engine.confirm_carrier_output(Tick(1401), third)?;
+    engine.confirm_carrier_output(Tick(1402), second)?;
+    assert_eq!(budget.packets, 1);
+    Ok(())
+}
+
+#[test]
+fn swift_bundle_prefill_protects_first_park_under_burst_ingress() -> TestResult {
+    for reserve in [false, true] {
+        let mut engine = build(fixture(Family::Swift, false)?, Role::Client)?;
+        // Opaque Ethernet frames avoid header compression. Without reservation,
+        // even preparing the first short Swift symbol cannot free a full credit.
+        let mut first = packet(false, 1001, 1004, 7);
+        first[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
+        let mut sibling = first.clone();
+        sibling[11] = 3;
+        for _ in 0..32 {
+            assert_eq!(engine.enqueue_borrowed(Tick(0), &first)?.binding.channel, 0);
+        }
+        for _ in 0..3 {
+            let batch = if reserve {
+                engine.swift_bundle_prefill(32)
+            } else {
+                32
+            };
+            for _ in 0..batch {
+                if engine.admit_borrowed(Tick(0))?.is_none() {
+                    break;
+                }
+            }
+        }
+        if reserve {
+            assert_eq!(engine.swift_bundle_prefill(1), 0);
+            assert_eq!(engine.queue_usage().packets, 1);
+        } else {
+            assert_eq!(engine.queue_usage().packets, 0);
+        }
+        let mut out = [0u8; 1500];
+        let mut budget = OutboundBudget {
+            packets: 2,
+            wire_bytes: 3000,
+        };
+        engine
+            .poll(Tick(1000), 7, true, &mut out, &mut budget, &mut [])?
+            .ok_or("first record")?;
+        let token = engine.pending_carrier_output().ok_or("first token")?;
+        engine.park_swift_output(&token)?;
+        let other = engine.enqueue_borrowed(Tick(1001), &sibling)?;
+        assert_eq!(other.binding.channel, 1);
+        assert_eq!(engine.queued_admission_ready(), reserve);
+        let admitted = engine.admit_borrowed(Tick(1001))?;
+        assert_eq!(admitted.map(|head| head.metadata), reserve.then_some(other));
+        let ready = engine.poll(Tick(1200), 8, true, &mut out, &mut budget, &mut [])?;
+        assert_eq!(ready.is_some(), reserve);
+        assert_eq!(engine.pending_output_channel(), reserve.then_some(1));
+    }
+    Ok(())
+}
+
+#[test]
+fn parked_swift_tun_retains_drr_head_and_resumes_without_spinning() -> TestResult {
+    let mut engine = build(fixture(Family::Swift, true)?, Role::Client)?;
+    let storage = engine.storage_usage();
+    let a = packet(true, 1001, 1024, 7);
+    let b = packet(true, 1002, 1024, 8);
+    let mut out = [0u8; 1500];
+    let mut budget = OutboundBudget {
+        packets: 2,
+        wire_bytes: 3000,
+    };
+    let blocked = engine.enqueue_borrowed(Tick(0), &a)?;
+    assert_eq!(blocked.binding.channel, 0);
+    engine.admit_borrowed(Tick(0))?.ok_or("first packet")?;
+    engine
+        .poll(Tick(1000), 7, true, &mut out, &mut budget, &mut [])?
+        .ok_or("first record")?;
+    let first = engine.pending_carrier_output().ok_or("first token")?;
+    engine.park_swift_output(&first)?;
+    let mut packed = 0;
+    for _ in 0..64 {
+        engine.enqueue_borrowed(Tick(1001), &a)?;
+        if engine.admit_borrowed(Tick(1001))?.is_none() {
+            break;
+        }
+        packed += 1;
+    }
+    assert!((28..=33).contains(&packed));
+    let retained = engine.queue_usage();
+    assert_eq!((retained.bytes, retained.packets), (a.len(), 1));
+    assert!(!engine.queued_admission_ready());
+    assert!(engine.admit_borrowed(Tick(1001))?.is_none());
+    let sibling = engine.enqueue_borrowed(Tick(1002), &b)?;
+    assert_eq!(sibling.binding.channel, 1);
+    assert!(engine.queued_admission_ready());
+    let admitted = engine
+        .admit_borrowed(Tick(1002))?
+        .ok_or("DRR sibling blocked")?;
+    assert_eq!(admitted.metadata, sibling);
+    assert_eq!(identity_channel(admitted.permit), 1);
+    assert_eq!(engine.queue_usage(), retained);
+    engine
+        .poll(Tick(1200), 8, true, &mut out, &mut budget, &mut [])?
+        .ok_or("sibling record")?;
+    assert_eq!(engine.pending_output_channel(), Some(1));
+    let second = engine.pending_carrier_output().ok_or("second token")?;
+    engine.confirm_carrier_output(Tick(1300), second)?;
+    engine.confirm_carrier_output(Tick(1400), first)?;
+    assert!(engine.queued_admission_ready());
+    for number in 9..24 {
+        let now = Tick(1400 + number);
+        if let Some(head) = engine.admit_borrowed(now)? {
+            assert_eq!(head.metadata.binding, blocked.binding);
+            assert_eq!(head.metadata.timing.admitted, duration(Tick(1001)));
+            assert_eq!(identity_channel(head.permit), 0);
+            assert_eq!(engine.queue_usage().packets, 0);
+            assert_eq!(engine.storage_usage(), storage);
+            return Ok(());
+        }
+        budget = OutboundBudget {
+            packets: 1,
+            wire_bytes: 1500,
+        };
+        engine
+            .poll(now, number, true, &mut out, &mut budget, &mut [])?
+            .ok_or("no progress")?;
+        let token = engine.pending_carrier_output().ok_or("resume token")?;
+        engine.confirm_carrier_output(now, token)?;
+    }
+    Err("original DRR head was lost".into())
+}
+
 fn peer(role: Role) -> Role {
     if role == Role::Client {
         Role::Server
@@ -190,14 +380,7 @@ fn complete_actual_plans_observe_nested_capacity_once_and_refuse_owned_output() 
             geometry(),
             native_limits(),
         );
-        if family == Family::Swift {
-            assert!(matches!(
-                selected,
-                Err(storage::Error::Engine(Error::Unsupported(
-                    Capability::NativeWindow
-                )))
-            ));
-        } else {
+        {
             let plan = selected?;
             assert!(matches!(
                 Engine::new_reserved(plan, storage::Limits { capacity_bytes: plan.capacity_bytes() - 1 }),

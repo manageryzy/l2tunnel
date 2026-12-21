@@ -6,6 +6,13 @@ and high-BDP optimizations (SIMD GF(2^8) repair arithmetic, base-first rotating
 `request_cursor`, `1.125× RTT + 5 ms` retry spacing, and bounded head-of-line
 `extra_copies`).
 
+On an opted-in full-duplex Common TLS bundle the engine can retain one
+prepared data or repair witness while a different sender or feedback
+prepares another. The [parallel submission contract](../common-hub-migration-evidence.md#parallel-common-writes-and-hub-stream-frames)
+and [packing tests](../../crates/l2tunnel/src/record_engine/storage_tests.rs)
+cover eligibility and bounded packet storage across sender handoff.
+Normal single-output callers keep their original behavior.
+
 Status: the pure Swift packing/recovery engine is implemented and protocol-tested,
 and now runs as a Common profile (`Profile::Swift`) over the shared Noise/compact
 secure session and selected carriers ([service lifecycle tests](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_swift_lifecycle.rs)).

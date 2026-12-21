@@ -569,7 +569,7 @@ fn build_quinn_client_config(
     alpn: Vec<u8>,
     transport_cfg: Arc<quinn::TransportConfig>,
 ) -> Result<quinn::ClientConfig, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = l2tunnel_auth::client_crypto_provider();
     let mut tls = if verification_name.is_some() || server_pin.is_some() {
         let delegate =
             rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())

@@ -1,6 +1,6 @@
 //! `hub` local CLI command group:
 //! - `l2tunnelctl hub init --mode l2-switch|l2-vxlan|l2-per-peer-tap|l3-shared-tun|l3-per-peer-tun
-//!       --output DIR [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--quic-bind IP:PORT]
+//!       --output DIR [--udp-bind IP:PORT] [--tcp-bind IP:PORT] [--bundle-lanes 2|4] [--quic-bind IP:PORT]
 //!       [--vxlan-bind IP:PORT] [--client-to-client disabled|kernel|hairpin] [--noise ik|ikpsk2]
 //!       [--domain ID[:VNI[:TAP]]] [--host-tun VRF:DEV] [--json]`
 //! - `l2tunnelctl hub add-peer --hub-dir DIR --name NAME --carrier quic-like|media-like|tls-like|tcp|quic
@@ -18,7 +18,7 @@ use crate::hub_config::hub_control_request;
 use crate::hub_config::{
     HubAddPeerRequest, HubClientFileConfig, HubDomainConfig, HubExternalVtepConfig,
     HubHostTunConfig, HubInitRequest, HubPeerL2Config, HubPeerL3Config, HubPeerPlacementConfig,
-    HubServerFileConfig, init_hub_bundle, prepare_hub_peer, remove_hub_peer,
+    HubServerFileConfig, init_hub_with_tcp_bundle, prepare_hub_peer, remove_hub_peer,
 };
 use crate::local::share_uri::{HubShareProfile, MAX_SHARE_URI_BYTES};
 use crate::local::validate_profile_name;
@@ -37,6 +37,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
                 "--udp-bind",
                 "--udp-obfs-bind",
                 "--tcp-bind",
+                "--bundle-lanes",
                 "--https-bind",
                 "--quic-bind",
                 "--raw-bind",
@@ -92,7 +93,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
 /// Parsed `hub` subcommand (runs locally or queries a running `hub-serve --control-socket`).
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum HubCommand {
-    Init(Box<HubInitRequest>),
+    Init(Box<HubInitRequest>, Option<l2tunnel_runtime::bundle::Width>),
     AddPeer {
         req: Box<HubAddPeerRequest>,
         share_uri: bool,
@@ -238,6 +239,10 @@ pub(super) fn parse(
             let udp_bind = parse_addr_opt(options, "--udp-bind")?;
             let udp_obfs_bind = parse_addr_opt(options, "--udp-obfs-bind")?;
             let tcp_bind = parse_addr_opt(options, "--tcp-bind")?;
+            let width = super::parse_bundle_width(options.get("--bundle-lanes"))?;
+            if width.is_some() && tcp_bind.is_none() {
+                return Err(usage("--bundle-lanes requires --tcp-bind"));
+            }
             let https_bind = parse_addr_opt(options, "--https-bind")?;
             let quic_bind = parse_addr_opt(options, "--quic-bind")?;
             let raw_bind = parse_addr_opt(options, "--raw-bind")?;
@@ -277,21 +282,24 @@ pub(super) fn parse(
                 }
             }
             let host_tuns = parse_host_tuns(options.get("--host-tun"))?;
-            Ok(HubCommand::Init(Box::new(HubInitRequest {
-                output_dir,
-                mode,
-                client_to_client,
-                noise_profile,
-                udp_bind,
-                tcp_bind,
-                quic_bind,
-                raw_bind,
-                udp_obfs_bind,
-                https_bind,
-                vxlan_bind,
-                domains,
-                host_tuns,
-            })))
+            Ok(HubCommand::Init(
+                Box::new(HubInitRequest {
+                    output_dir,
+                    mode,
+                    client_to_client,
+                    noise_profile,
+                    udp_bind,
+                    tcp_bind,
+                    quic_bind,
+                    raw_bind,
+                    udp_obfs_bind,
+                    https_bind,
+                    vxlan_bind,
+                    domains,
+                    host_tuns,
+                }),
+                width,
+            ))
         }
         "add-peer" => {
             let hub_dir = PathBuf::from(
@@ -623,7 +631,7 @@ pub(super) fn parse(
 /// Execute a parsed `hub` command.
 pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     match cmd {
-        HubCommand::Init(req) => match init_hub_bundle(&req) {
+        HubCommand::Init(req, width) => match init_hub_with_tcp_bundle(&req, width) {
             Ok(res) => {
                 let write_res = if json {
                     serde_json::to_writer_pretty(&mut *out, &res)
@@ -1012,7 +1020,9 @@ mod tests {
         ]);
         assert!(parse("init", &[], &options, |flag| flag == "--igmp-snooping").is_err());
         assert!(parse_domains(Some(&"1:23:tap0:extra".to_string())).is_err());
-        let HubCommand::Init(mut req) = parse("init", &[], &options, |_| false).map_err(|u| u.0)?
+        use crate::hub_config::init_hub_bundle;
+        let HubCommand::Init(mut req, None) =
+            parse("init", &[], &options, |_| false).map_err(|u| u.0)?
         else {
             return Err("expected init".into());
         };

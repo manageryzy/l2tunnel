@@ -66,6 +66,13 @@ covers bounded Common receive bursts, Swift header reconstruction and
 in-place Hub sealing under FIX-07, CH-25 and SW-01. The measurements
 qualify local four-stream Linux TUN traffic only.
 
+[CH-25](modules/carrier-hardening.md) raises the Linux Hub RawPacket client
+bootstrap receive buffer from 2 to 4 MiB. The SYN test uses the runtime
+constant and checks scale 7 on Linux and 6 elsewhere. The server keeps
+scale 6. The temporary client cost increases by 2 MiB per concurrent
+handshake. The [guarded field experiment](../work/hk2-auto-20261217/wan31/RESULTS.md)
+uses diagnostic binaries and does not qualify production throughput.
+
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The Hub server's temporary stream and both
 roles in Common's paired bootstrap select the measured retry floor.
@@ -316,9 +323,67 @@ integration or performance acceptance.
 ## M1 connection and authentication
 
 - [ ] [CONN-01] Implement retained TCP/TLS socket ownership through handshake, member auth and user traffic for that compatibility profile; capture the absence of an auth-boundary reconnect. Separately qualify the selected carrier's original connection/socket/five-tuple through common authentication and data, including the requested HTTPS-like TLS-to-packet transition; a separate TCP bootstrap plus UDP data flow cannot satisfy it.
-- [x] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. Evidence: [TLS trust and SNI tests](../crates/l2tunnel-auth/src/sni_tests.rs), [QUIC pin tests](../crates/l2tunnel-quic/src/lib.rs) and [source-stable workspace check](../work/todo-handoff-20261129/validation.json). The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation; `--sni` (`ClientSni::Named`) and `--server-pin HEX64` SHA-256 leaf cert pinning are now implemented and contract-tested across TCP/TLS, OpenVPN-like, raw-packet, and Quinn QUIC (and exercised in the 80-cell OpenGFW lab).
+- [x] [CONN-02] Implement server pin/CA verification, no-SNI profile and independently configured cover name without accept-all certificate checks. Evidence: [TLS trust and SNI tests](../crates/l2tunnel-auth/src/sni_tests.rs), [QUIC pin tests](../crates/l2tunnel-quic/src/lib.rs) and [source-stable workspace check](../work/todo-handoff-20261129/validation.json). The [TCP naming and physical-send contract](modules/tcp-carrier-naming.md) tracks the additive implementation; `--sni` (`ClientSni::Named`) and `--server-pin HEX64` SHA-256 leaf cert pinning are now implemented and contract-tested across TCP/TLS, OpenVPN-like, raw-packet, and Quinn QUIC (and exercised in the 80-cell OpenGFW lab). The [shared TLS client provider](../crates/l2tunnel-auth/src/client_crypto.rs) prefers ChaCha20-Poly1305 on x86-64 without AES-NI for TCP/TLS, HTTPS and QUIC. Local TLS 1.3 negotiation tests cover server selection and AES-only fallback. Field throughput qualification remains open.
 - [ ] [CONN-03] Implement transcript/exporter-bound member authentication, capability selection, role separation and 0-RTT rejection in retained TLS profiles; integrate shared WireGuard-like session authentication with equally explicit peer/carrier/configuration binding under SEC-01..SEC-04. Preserve existing credential requirements until a reviewed binding/migration is specified.
 - [ ] [CONN-04] Implement session creation, single-use lane join tokens, expiry, replay rejection and per-lane identity.
+  The [Common and Hub TLS experiment](common-hub-migration-evidence.md#replaceable-tcp-tls-connections)
+  binds a fresh slot proof to both TLS connections and fences old generations.
+  The original continuity requirement spans CL-38, FRAME-04 and FIX-11/12.
+  [Version 3](common-hub-migration-evidence.md#record-aware-lab-evidence-for-version-3)
+  implements selective record repair, independent control progress
+  and separate ordering for eligible Direct Hub data.
+  [Version 4](common-hub-migration-evidence.md#record-aware-lab-evidence-for-version-4)
+  separates Common Swift channels and compact feedback at publication.
+  [Parallel submission](common-hub-migration-evidence.md#parallel-common-writes-and-hub-stream-frames)
+  covers one pending whole Swift record and one additional User writer.
+  Local evidence includes 72 shaped slot holds, 108 injected worker
+  failures and 336 speed trials. Additional Hub timing and routed speed
+  failures keep the qualification gate open.
+  [Selective Hub repair](common-hub-migration-evidence.md#selective-hub-bulk-repair-and-short-tls-writes)
+  adds a bounded delay for speculative copies and a clean TLS shutdown
+  test with peer EOF and sibling consumption on two and four slots.
+  [Writer and reassembly tests](common-hub-migration-evidence.md#writer-flushes-and-partial-hub-packets)
+  check physical control and repair flushes, both Hub protection modes,
+  fragment capacity and expiry, and the switch barrier under low budgets.
+  [Two-client Hub forwarding](common-hub-migration-evidence.md#hub-forwarding-across-two-tls-bundles)
+  covers userspace routing, bounded native retries and verified handoff
+  across either TLS session. Reader credit still cannot prove final
+  delivery. Sustained pressure and general speed parity remain open.
+  The [shared transmit budget](common-hub-migration-evidence.md#shared-tls-transmit-budget)
+  charges original records, repairs, controls and standalone bundle ACKs
+  across both widths in a local lab. Link overhead, cross-peer shaping
+  and service-visible limits remain separate.
+  [Saturated queue tests](common-hub-migration-evidence.md#repair-priority-on-a-saturated-survivor)
+  exercise the first available place on every surviving slot with
+  the local cap enabled, including an ACK change during repair.
+  [Per-socket repair reservations](common-hub-migration-evidence.md#per-socket-repair-reservations)
+  extend the tests to uncapped sessions, a still-usable original socket,
+  replacement generations and single-vacancy control and flush ordering.
+  [Refill tests](common-hub-migration-evidence.md#control-service-during-bulk-refill)
+  cover follow-up controls, a denied retry and eventual bulk progress
+  at the minimum local TX rate on both adapters.
+  [Interrupted joins](common-hub-migration-evidence.md#slot-recovery-after-interrupted-joins)
+  exercise repeated failure of the same slot, sibling turnover,
+  sustained echo progress and reader consumption in both directions.
+  Healthy-slot timeouts in the first unshaped Common run remain unresolved.
+  [Complete outage recovery](common-hub-migration-evidence.md#complete-outages-and-recovery-pacing)
+  passed 24 isolated cases with bounded publication and explicit
+  Common test deadlines. Single-slot faults under contention and
+  lossy BBR throughput still miss gates.
+  [Opt-in file profiles](common-hub-migration-evidence.md#explicit-common-and-hub-tls-bundle-profiles)
+  cover paired CLI generation, strict width selection and isolated
+  two- and four-slot fault tests in both modes. A separate quiet-tail
+  check requires the original slot and the receiving sibling to be proven.
+  [Common Swift traces](common-hub-migration-evidence.md#common-swift-tail-evidence)
+  proved recovery on each slot and direction in a private build. The final
+  240 cases passed both device checks. Earlier failures remain recorded. [Wizard and import tests](common-hub-migration-evidence.md#common-profile-ownership)
+  cover desktop selection and preservation of previous file generations.
+  Service [physical socket observations](common-hub-migration-evidence.md#physical-slot-visibility-in-service-api-v5)
+  distinguish a retained parent from its live transports in both modes.
+  [Stalled joins](common-hub-migration-evidence.md#stalled-authentication-on-every-replacement)
+  exercise new-generation delivery while the first replacements stay silent.
+  Native receipts, policy changes during rejoin, service-visible limits
+  and matched performance qualification remain open.
 - [ ] [CONN-05] Implement bounded framing, byte/count budgets, timeouts and pre-auth work/connection limits.
 - [ ] [CONN-06] Implement AEAD/MAC protection, direction/lane/key domains, unique packet numbers, replay windows and rekey/exhaustion handling.
 - [ ] [CONN-07] Implement default paired half-duplex carriers and full-duplex carriers with independent direction budgets and reverse feedback.
@@ -336,6 +401,12 @@ integration or performance acceptance.
 - [ ] [FRAME-02] Implement VLAN/ARP/IPv4/IPv6/TCP/UDP/fragment classification, checksums and bounded unsupported-header handling.
 - [ ] [FRAME-03] Implement CRC32/connection-RR affinity with simultaneous-open arbitration, idle eviction and collision tests.
 - [ ] [FRAME-04] Separate inner flows, MUX channels, physical lanes and QoS classes in configuration, scheduling and counters.
+  Common and Hub client API v5 [lane metrics](../crates/l2tunnel-client-core/src/service/metrics_local.rs)
+  list authenticated TLS sockets by physical slot independently of MUX counts.
+  The [monitor](../crates/l2tunnel-runtime/src/bundle/monitor.rs) owns no sockets.
+  A live bundle with all slots down reports an empty list. A replacement retains
+  its slot number and reports its current endpoints. Per-socket wire counters
+  remain unreported even when only one lane survives.
 - [ ] [FRAME-05] Preserve the common user channel budget for bulk, TCP control packets and measurement probes.
 - [ ] [FRAME-06] Implement fragmentation, bounded reassembly, context recovery, valid-length/padding semantics and actual PMTU budgeting.
 - [ ] [FRAME-07] Freeze golden byte vectors and protocol versioning, including management/user-origin separation and arbitrary payload bytes.

@@ -241,11 +241,12 @@ impl HubClient {
                 connect_hub_udp(setup, remote, appearance).await
             }
             HubClientCarrier::TcpTls {
+                tcp_bundle,
                 remote,
                 tcp_mss,
                 tls,
                 server_name,
-            } => connect_hub_tcp(setup, remote, tcp_mss, tls, &server_name).await,
+            } => connect_hub_tcp(setup, remote, tcp_mss, tls, &server_name, tcp_bundle).await,
             HubClientCarrier::Quic {
                 remote,
                 config,

@@ -9,6 +9,7 @@ pub(in crate::hub) struct ClientSetup {
     #[cfg(unix)]
     pub protector: MaybeProtector,
     pub offer: Option<HubClientOffer>,
+    pub(super) require_bundle_offer: bool,
     carrier: ActiveCarrier,
     remote: SocketAddr,
     profile: NoiseProfile,
@@ -50,6 +51,13 @@ impl ClientSetup {
             #[cfg(unix)]
             protector,
             offer: config.transport_offer,
+            require_bundle_offer: matches!(
+                &config.carrier,
+                HubClientCarrier::TcpTls {
+                    tcp_bundle: Some(_),
+                    ..
+                }
+            ),
             carrier: config.carrier.active_carrier(),
             remote: config.carrier.remote_addr(),
             profile: config.noise_profile,
@@ -133,6 +141,7 @@ impl ClientSetup {
         io: &mut S,
         session: SessionId,
     ) -> io::Result<Established> {
+        let require_bundle_offer = self.require_bundle_offer;
         let offer = self.offer.map(|o| o.encode()).transpose().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("hub offer: {e:?}"))
         })?;
@@ -150,6 +159,9 @@ impl ClientSetup {
             .map_err(deadline::handshake_error)?;
         let mut confirm = [0u8; 256];
         let (assigned, len) = exchange.response(&m2, &mut confirm)?;
+        if require_bundle_offer {
+            validate_bundle_assignment(assigned.negotiated)?;
+        }
         write_framed(io, &confirm[..len])
             .await
             .map_err(deadline::handshake_error)?;

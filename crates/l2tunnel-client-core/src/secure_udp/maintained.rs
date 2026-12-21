@@ -10,6 +10,13 @@ use std::io;
 pub enum Transport {
     /// Genuine original TCP/TLS streams with bounded record framing.
     Tls(retained_tls::Limits),
+    /// Independently replaceable full-duplex TLS connections.
+    TlsBundle {
+        /// Bounds apply to complete records on the shared session.
+        limits: retained_tls::Limits,
+        /// Negotiated physical width, independent of logical MUX channels.
+        width: l2tunnel_runtime::bundle::Width,
+    },
     /// Genuine selected Quinn profiles in global First/Second lane order.
     Quic([Option<l2tunnel_quic::Profile>; 2]),
     /// Genuine TLS 1.3 + HTTP/2 (`l2tunnel-https`) full-duplex stream (strictly zero raw TCP capsule).
@@ -28,6 +35,22 @@ pub struct Settings {
     pub geometry: runtime::Geometry,
 }
 impl Settings {
+    /// Resolve the exact TLS configuration before computing policy or binding sockets.
+    pub(crate) fn tls_settings(self) -> io::Result<(retained_tls::Limits, Option<usize>)> {
+        let (limits, width) = match self.transport {
+            Transport::Tls(limits) => (limits, None),
+            Transport::TlsBundle { limits, width } => (limits, Some(width)),
+            _ => return Err(invalid("TLS framing limits absent")),
+        };
+        let lanes = l2tunnel_runtime::bundle::resolve(width)?;
+        if lanes.is_some() && (self.second.is_some() || !self.first.is_dynamic_client()) {
+            return Err(invalid(
+                "Common TLS bundle requires full duplex and a dynamic client address",
+            ));
+        }
+        Ok((limits, lanes))
+    }
+
     /// Validate all configured fields and derive the complete request before I/O.
     pub fn request(self, connection: ConnectionConfig) -> io::Result<runtime::Request> {
         connection.session()?;
@@ -84,7 +107,8 @@ impl Settings {
             ));
         }
         let (kind, policy) = match self.transport {
-            Transport::Tls(limits) => {
+            Transport::Tls(_) | Transport::TlsBundle { .. } => {
+                let (limits, lanes) = self.tls_settings()?;
                 if limits.max_record_bytes != self.geometry.max_record_bytes
                     || self.geometry.framing_bytes != retained_tls::FRAMING_BYTES
                     || self.geometry.max_bootstrap_bytes > limits.max_record_bytes
@@ -95,7 +119,7 @@ impl Settings {
                 }
                 (
                     runtime::Kind::TlsStream,
-                    retained_tls::policy_digest(connection.duplex, limits)?,
+                    retained_tls::transport_policy(connection.duplex, limits, lanes)?,
                 )
             }
             Transport::Https(limits) => {

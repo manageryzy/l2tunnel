@@ -234,6 +234,7 @@ async fn actual_outer_io_keeps_separate_tickets_and_only_reports_whole_original_
     assert_eq!(a.ip_wire_bytes()?, 29);
     assert_eq!(a.maximum_datagram_bytes(), Some(1024));
     let identity = UserIdentity {
+        user_order: None,
         scope: Scope {
             epoch: security::Epoch(7),
             configuration: security::ConfigDigest([3; 32]),
@@ -357,6 +358,115 @@ async fn physical_late_projection_retains_actual_whole_udp_fact_without_success_
     Ok(())
 }
 
+#[tokio::test]
+async fn bundled_user_admission_wakes_once_and_feedback_can_reuse_its_number() -> TestResult {
+    use crate::bundle::UserOrder::{Channel, Feedback};
+    use crate::secure_udp::maintained_io::test_tls_carrier;
+    for feedback in [Some(Feedback), None] {
+        let (client, server) = crate::retained_tls::test_bundle_pair().await?;
+        let mut sender = test_tls_carrier(client)?;
+        let mut peer = test_tls_carrier(server)?;
+        sender.select_final_records(sender.setup_deadline())?;
+        peer.select_final_records(peer.setup_deadline())?;
+        let mut socket: IoOwner = IoOwner::Maintained(MaintainedIo::new(sender)?);
+        let cap = Instant::now() + Duration::from_millis(950);
+        let data = UserIdentity {
+            scope: Scope {
+                epoch: security::Epoch(7),
+                configuration: security::ConfigDigest([3; 32]),
+            },
+            user_order: Some(Channel(1)),
+            number: security::PacketNumber(0),
+            bytes: 9,
+            deadline: cap,
+        };
+        let ack = UserIdentity {
+            user_order: feedback,
+            ..data
+        };
+        assert!(matches!(
+            socket.try_user(data, &[1; 9])?,
+            SendProgress::Pending
+        ));
+        assert!(!socket.can_park_user(data));
+        assert!(socket.park_user(data, || Ok(())).is_err());
+        // Current-thread execution keeps the physical TLS task from flushing
+        // before we can inspect the immediate post-admission readiness edge.
+        let IoOwner::Maintained(values) = &mut socket else {
+            return Err("missing maintained owner".into());
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            values[0].poll_ready(&mut cx, false),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(values[0].poll_ready(&mut cx, false).is_pending());
+        assert!(!socket.maintained_receipt_ready());
+        assert!(socket.can_park_user(data));
+        assert!(!socket.can_park_user(ack));
+        assert!(socket.park_user(ack, || Ok(())).is_err());
+        socket.park_user(data, || Ok(()))?;
+        assert!(!socket.user_pending());
+        assert_eq!(socket.deadline(), Some(cap));
+        assert!(socket.try_user(data, &[1; 9]).is_err());
+        assert!(matches!(
+            socket.try_user(ack, &[2; 9])?,
+            SendProgress::Pending
+        ));
+        assert!(socket.user_pending());
+        assert!(socket.park_user(ack, || Ok(())).is_err());
+        assert!(matches!(
+            socket.stage_control(&[3; 7], 76, cap)?,
+            SendProgress::Pending
+        ));
+        let mut settled = [false; 3];
+        while !settled.iter().all(|&done| done) {
+            timeout_at(cap, socket.ready(false)).await??;
+            assert!(socket.maintained_receipt_ready());
+            for (index, original, completion) in [
+                (0, data, socket.take_parked_user()?),
+                (1, ack, socket.take_user()?),
+            ] {
+                if let Some((identity, progress)) = completion {
+                    assert!(!settled[index]);
+                    assert_eq!(identity, original);
+                    let SendProgress::Whole {
+                        receipt,
+                        late: false,
+                    } = progress
+                    else {
+                        return Err("missing on-time User receipt".into());
+                    };
+                    assert_eq!(receipt.deadline, cap);
+                    assert_eq!(receipt.record_bytes, 9);
+                    assert_eq!(receipt.charged_bytes, 78);
+                    settled[index] = true;
+                }
+            }
+            if let Some((progress, cost)) = socket.take_control()? {
+                assert!(!settled[2]);
+                assert_eq!(cost, 76);
+                assert!(matches!(progress, SendProgress::Whole { late: false, .. }));
+                settled[2] = true;
+            }
+        }
+        assert!(!socket.maintained_receipt_ready());
+        assert!(socket.take_parked_user()?.is_none());
+        assert!(socket.take_user()?.is_none());
+        assert!(socket.take_control()?.is_none());
+        assert!(socket.deadline().is_none());
+        let mut bodies = Vec::new();
+        for _ in 0..3 {
+            let mut input = [0u8; 1024];
+            let received = peer.recv(&mut input, cap).await?;
+            bodies.push(input[..received.bytes].to_vec());
+        }
+        bodies.sort_unstable();
+        assert_eq!(bodies, [vec![1; 9], vec![2; 9], vec![3; 7]]);
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn maintained_retained_receipt_precedes_yield_without_polling_new_io() -> TestResult {
     use std::{cell::Cell, pin::Pin, task::Poll};
@@ -373,6 +483,7 @@ async fn maintained_retained_receipt_precedes_yield_without_polling_new_io() -> 
         let cap = start + Duration::from_millis(50);
         let body = [0x80, 0, 0, 0, 0, 0, 0, 0, 1];
         let identity = UserIdentity {
+            user_order: None,
             scope: Scope {
                 epoch: security::Epoch(7),
                 configuration: security::ConfigDigest([3; 32]),
@@ -489,5 +600,81 @@ async fn maintained_retained_receipt_precedes_yield_without_polling_new_io() -> 
         );
         assert!(input.filled().is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_inline_progress_keeps_the_live_waker_across_user_handoff() -> TestResult {
+    use crate::bundle::UserOrder::Channel;
+    use crate::secure_udp::maintained_io::test_tls_carrier;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+    struct Signal(tokio::sync::Notify);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let signal = Arc::new(Signal(tokio::sync::Notify::new()));
+    let waker = Waker::from(Arc::clone(&signal));
+    let (client, server) = crate::retained_tls::test_bundle_pair().await?;
+    let mut sender = test_tls_carrier(client)?;
+    let mut peer = test_tls_carrier(server)?;
+    sender.select_final_records(sender.setup_deadline())?;
+    peer.select_final_records(peer.setup_deadline())?;
+    let mut socket: IoOwner = IoOwner::Maintained(MaintainedIo::new(sender)?);
+    let cap = Instant::now() + Duration::from_secs(2);
+    let data = UserIdentity {
+        scope: Scope {
+            epoch: security::Epoch(7),
+            configuration: security::ConfigDigest([3; 32]),
+        },
+        user_order: Some(Channel(1)),
+        number: security::PacketNumber(1),
+        bytes: 9,
+        deadline: cap,
+    };
+    let other = UserIdentity {
+        user_order: Some(Channel(2)),
+        number: security::PacketNumber(2),
+        ..data
+    };
+    assert!(matches!(
+        socket.try_user(data, &[1; 9])?,
+        SendProgress::Pending
+    ));
+    assert!(!socket.assist_user(&waker)?);
+    socket.park_user(data, || Ok(()))?;
+    assert!(matches!(
+        socket.try_user(other, &[2; 9])?,
+        SendProgress::Pending
+    ));
+    assert!(!socket.assist_user(&waker)?);
+    let mut done = [false; 2];
+    while done != [true; 2] {
+        // No readiness poll or periodic timer rescues a lost registration.
+        timeout_at(cap, signal.0.notified()).await?;
+        socket.assist_user(&waker)?;
+        for (i, id, outcome) in [
+            (0, data, socket.take_parked_user()?),
+            (1, other, socket.take_user()?),
+        ] {
+            if let Some((actual, progress)) = outcome {
+                assert!(!done[i]);
+                assert_eq!(actual, id);
+                assert!(matches!(progress, SendProgress::Whole { late: false, .. }));
+                done[i] = true;
+            }
+        }
+    }
+    assert!(socket.deadline().is_none());
+    let mut bodies = Vec::new();
+    for _ in 0..2 {
+        let mut input = [0u8; 1024];
+        let received = peer.recv(&mut input, cap).await?;
+        bodies.push(input[..received.bytes].to_vec());
+    }
+    bodies.sort_unstable();
+    assert_eq!(bodies, [vec![1; 9], vec![2; 9]]);
     Ok(())
 }

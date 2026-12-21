@@ -12,6 +12,7 @@ fn path() -> std::path::PathBuf {
 }
 fn identity(deadline: Instant) -> UserIdentity {
     UserIdentity {
+        user_order: None,
         scope: l2tunnel::secure_record::Scope {
             epoch: security::Epoch(3),
             configuration: security::ConfigDigest([29; 32]),

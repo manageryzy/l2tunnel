@@ -172,6 +172,15 @@ impl Gate {
             ..*policy
         };
         validate_policy(next, self.settings.limits)?;
+        // A prefix requires a distinct authenticated origin. Only the
+        // unconfigured default can be refined to this grammar in place.
+        if policy.receipts != receipts
+            && (matches!(policy.receipts, ReceiptPolicy::ChannelPrefix { .. })
+                || (matches!(receipts, ReceiptPolicy::ChannelPrefix { .. })
+                    && policy.receipts != ReceiptPolicy::Cumulative))
+        {
+            return Err(Error::Receipt);
+        }
         *policy = next;
         Ok(())
     }
@@ -264,6 +273,10 @@ impl Gate {
                     (ReceiptPolicy::Cumulative, NativeReceipt::Cumulative { .. }) => {}
                     (ReceiptPolicy::Record { channels }, NativeReceipt::Record { channel, .. })
                         if channel < channels => {}
+                    (
+                        ReceiptPolicy::ChannelPrefix { channels },
+                        NativeReceipt::ChannelPrefix { channel, records },
+                    ) if channel < channels && records != 0 => {}
                     _ => return Err(Error::Receipt),
                 }
             }
@@ -416,6 +429,8 @@ fn validate_policy(policy: DataPolicy, limits: Limits) -> Result<(), Error> {
             .recovery
             .is_some_and(|(_, maximum)| maximum == 0 || maximum > limits.max_feedback_bytes)
         || matches!(policy.receipts, ReceiptPolicy::Record { channels } if !(1..=256).contains(&channels))
+        || matches!(policy.receipts, ReceiptPolicy::ChannelPrefix { channels }
+            if !(1..=256).contains(&channels) || policy.recovery.is_some())
     {
         return Err(Error::Limits);
     }

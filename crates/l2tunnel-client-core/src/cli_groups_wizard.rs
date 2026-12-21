@@ -4,7 +4,7 @@
 //!       --server IP:PORT --output DIR [--look-like DOMAIN] [--name NAME]
 //!       [--noise ik|ikpsk2] [--layer tun|tap] [--device-mtu N] [--path-mtu N]
 //!       [--tun-server CIDR] [--tun-client CIDR] [--server-bind IP:PORT]
-//!       [--client-bind IP:PORT] [--offline] [--json]`
+//!       [--client-bind IP:PORT] [--bundle-lanes 2|4] [--offline] [--json]`
 use super::{Exit, Usage, usage};
 use crate::local::wizard::{self, WizardCarrier, WizardRequest};
 use std::collections::BTreeMap;
@@ -32,6 +32,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
                 "--tun-client",
                 "--server-bind",
                 "--client-bind",
+                "--bundle-lanes",
             ],
             &["--offline"],
         ),
@@ -43,7 +44,7 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum WizardCommand {
     Crawl { target: String, timeout_secs: u64 },
-    Init(Box<WizardRequest>),
+    Init(Box<WizardRequest>, Option<wizard::TlsBundle>),
 }
 
 /// Parse `l2tunnelctl wizard ...`.
@@ -157,7 +158,11 @@ pub(super) fn parse(
                         .map_err(|_| usage("invalid --client-bind (expected IP:PORT)"))?,
                 );
             }
-            Ok(WizardCommand::Init(Box::new(req)))
+            let bundle = super::parse_bundle_width(options.get("--bundle-lanes"))?;
+            if bundle.is_some() {
+                wizard::tls_bundle::validate_request(&req).map_err(|e| usage(e.to_string()))?;
+            }
+            Ok(WizardCommand::Init(Box::new(req), bundle))
         }
         _ => Err(usage(format!("unknown wizard verb {verb}"))),
     }
@@ -214,7 +219,7 @@ pub(super) fn run(
                 }
             }
         }
-        WizardCommand::Init(req) => match wizard::generate_pair(&req) {
+        WizardCommand::Init(req, bundle) => match wizard::generate_pair_with_bundle(&req, bundle) {
             Ok(result) => {
                 let res = if json {
                     serde_json::to_writer_pretty(&mut *out, &result)
@@ -229,6 +234,9 @@ pub(super) fn run(
                         "Carrier:       {} (cover: {})",
                         result.carrier, result.cover
                     );
+                    if let Some(width) = bundle {
+                        let _ = writeln!(text, "TLS connections: {}", width.lanes());
+                    }
                     if let Some(sni) = &result.sni {
                         let _ = writeln!(text, "Cover SNI:     {sni}");
                     }
@@ -277,5 +285,44 @@ pub(super) fn run(
                 Exit::Failed
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_lanes_require_exact_width_tcp_and_dynamic_bind() {
+        let mut options = BTreeMap::from([
+            ("--carrier".into(), "tcp".into()),
+            ("--server".into(), "127.0.0.1:11962".into()),
+            ("--output".into(), "test-pair".into()),
+        ]);
+        let parse_init = |opts: &BTreeMap<String, String>| parse("init", &[], opts, |_| true);
+        assert!(matches!(
+            parse_init(&options),
+            Ok(WizardCommand::Init(_, None))
+        ));
+        for (n, width) in [
+            ("2", wizard::TlsBundle::Two),
+            ("4", wizard::TlsBundle::Four),
+        ] {
+            options.insert("--bundle-lanes".into(), n.into());
+            assert!(
+                matches!(parse_init(&options), Ok(WizardCommand::Init(_, Some(w))) if w == width)
+            );
+        }
+        for bad in ["", "0", "1", "3", "02", "5", "256"] {
+            options.insert("--bundle-lanes".into(), bad.into());
+            assert!(parse_init(&options).is_err());
+        }
+        options.insert("--bundle-lanes".into(), "2".into());
+        options.insert("--client-bind".into(), "127.0.0.1:9001".into());
+        assert!(parse_init(&options).is_err());
+        options.insert("--client-bind".into(), "0.0.0.0:0".into());
+        assert!(parse_init(&options).is_ok());
+        options.insert("--carrier".into(), "https".into());
+        assert!(parse_init(&options).is_err());
     }
 }

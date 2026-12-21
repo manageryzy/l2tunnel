@@ -34,6 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod output;
+pub(crate) mod tls_bundle;
+pub use l2tunnel_runtime::bundle::Width as TlsBundle;
+
 /// Supported carriers for the setup wizard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -485,15 +488,26 @@ pub(crate) fn build_maintained_policy_json(
     client_bind: SocketAddr,
     server_endpoint: SocketAddr,
     path_mtu: u16,
+    bundle: Option<TlsBundle>,
 ) -> Result<Vec<u8>, String> {
+    if bundle.is_some()
+        && (carrier != "tcp" || client_bind != tls_bundle::dynamic_client(server_endpoint))
+    {
+        return Err("TLS bundle requires TCP and a dynamic client of the same IP family".into());
+    }
     let path_mtu_usize = usize::from(path_mtu);
     let ip_overhead = if server_endpoint.is_ipv6() { 48 } else { 28 };
     let policy = match carrier {
         "tcp" | "https" => {
             let max_record = path_mtu_usize.saturating_sub(70).max(512);
-            let kind = if carrier == "https" { "https" } else { "tls" };
+            let transport = if let Some(bundle) = bundle {
+                tls_bundle::transport(bundle)
+            } else {
+                let kind = if carrier == "https" { "https" } else { "tls" };
+                serde_json::json!({"kind":kind, "record_timeout_micros":5_000_000_u64})
+            };
             serde_json::json!({
-                "version": 1,
+                "version": if bundle.is_some() { 2 } else { 1 },
                 "first": {
                     "client": client_bind.to_string(),
                     "server": server_endpoint.to_string(),
@@ -507,10 +521,7 @@ pub(crate) fn build_maintained_policy_json(
                     "bootstrap_overhead_bytes": 70,
                     "framing_bytes": 5,
                 },
-                "transport": {
-                    "kind": kind,
-                    "record_timeout_micros": 5_000_000_u64,
-                },
+                "transport": transport,
             })
         }
         "quic" => {
@@ -606,7 +617,19 @@ pub(crate) fn build_raw_policy_json(
 /// Generate a complete, matched server + client credential set, profiles,
 /// ready-to-run server command, and one-click `l2tunnel://v1/connect?...` share link.
 pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
+    generate_pair_with_bundle(req, None)
+}
+
+/// Generate a new pair, optionally with independent physical TLS connections.
+/// Explicit numeric deadlines in existing profiles are never modified.
+pub fn generate_pair_with_bundle(
+    req: &WizardRequest,
+    bundle: Option<TlsBundle>,
+) -> io::Result<WizardResult> {
     validate_profile_name(req.name.trim()).map_err(invalid)?;
+    if bundle.is_some() {
+        tls_bundle::validate_request(req)?;
+    }
     if !matches!(req.layer.as_str(), "tun" | "tap") {
         return Err(invalid("layer must be 'tun' or 'tap'"));
     }
@@ -791,19 +814,16 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         req.carrier.as_str(),
         &cover,
         req.server_endpoint.is_ipv6(),
+        bundle,
     );
-    let plan_bytes =
-        if req.device_mtu == 1500 && req.path_mtu == 1500 && !is_tap && plan_overhead.is_none() {
-            share_uri::DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
-        } else {
-            share_uri::tune_default_plan_json_for_carrier(
-                req.device_mtu,
-                req.path_mtu,
-                is_tap,
-                plan_overhead,
-            )
-            .map_err(|e| invalid(e.to_string()))?
-        };
+    let plan_bytes = share_uri::generated_common_plan(
+        req.device_mtu,
+        req.path_mtu,
+        is_tap,
+        plan_overhead,
+        bundle,
+    )
+    .map_err(|e| invalid(e.to_string()))?;
     let srv_plan_path = server_dir.join("common-plan.json");
     let cli_plan_path = client_dir.join("common-plan.json");
     write_file(&srv_plan_path, &plan_bytes, false)?;
@@ -811,7 +831,9 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
 
     let client_bind_for_policy =
         if req.carrier.uses_maintained_policy() || req.carrier.uses_raw_policy() {
-            let default_bind = if req.server_endpoint.is_ipv6() {
+            let default_bind = if bundle.is_some() {
+                tls_bundle::dynamic_client(req.server_endpoint)
+            } else if req.server_endpoint.is_ipv6() {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 43101)
             } else {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43101)
@@ -836,6 +858,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
                 c_bind,
                 server_bind,
                 req.path_mtu,
+                bundle,
             )
             .map_err(invalid)?;
             let cli_maint_bytes = build_maintained_policy_json(
@@ -843,6 +866,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
                 c_bind,
                 req.server_endpoint,
                 req.path_mtu,
+                bundle,
             )
             .map_err(invalid)?;
             let sm = server_dir.join("maintained-policy.json");
@@ -868,6 +892,9 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     // 6. Build server and client ProfileDocuments.
 
     let mut srv_opts = BTreeMap::new();
+    if bundle.is_some() {
+        tls_bundle::configure(&mut srv_opts);
+    }
     srv_opts.insert("--record-profile".into(), "common".into());
     srv_opts.insert("--carrier".into(), req.carrier.as_str().into());
     srv_opts.insert("--duplex".into(), "full".into());
@@ -946,6 +973,9 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     };
 
     let mut cli_opts = BTreeMap::new();
+    if bundle.is_some() {
+        tls_bundle::configure(&mut cli_opts);
+    }
     cli_opts.insert("--record-profile".into(), "common".into());
     cli_opts.insert("--carrier".into(), req.carrier.as_str().into());
     cli_opts.insert("--duplex".into(), "full".into());
@@ -1035,7 +1065,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         | WizardCarrier::MediaLike
         | WizardCarrier::StunLike => None,
         WizardCarrier::OpenVpnLike => Some("openvpn-like".to_owned()),
-        WizardCarrier::Tcp => Some("tcp".to_owned()),
+        WizardCarrier::Tcp => Some(bundle.map_or("tcp", tls_bundle::uri_carrier).to_owned()),
         WizardCarrier::Https => Some("https".to_owned()),
         WizardCarrier::Quic => Some("quic".to_owned()),
         WizardCarrier::RawPacket => Some("raw-packet".to_owned()),
@@ -1326,11 +1356,11 @@ mod tests {
         assert_eq!(srv_pol["first"]["server"], private_bind.to_string());
         assert_eq!(cli_pol["first"]["server"], public_vip.to_string());
         assert_eq!(
-            share_uri::common_plan_overhead_bytes("udp-obfs", "quic-like", false),
+            share_uri::common_plan_overhead_bytes("udp-obfs", "quic-like", false, None),
             Some(57)
         );
         assert_eq!(
-            share_uri::common_plan_overhead_bytes("udp-obfs", "quic-like", true),
+            share_uri::common_plan_overhead_bytes("udp-obfs", "quic-like", true, None),
             Some(77)
         );
         let raw_base =

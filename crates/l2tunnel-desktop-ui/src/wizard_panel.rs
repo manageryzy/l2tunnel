@@ -6,7 +6,7 @@ use crate::model::Model;
 use crate::profiles::{Editor, ProfileState};
 use eframe::egui;
 use l2tunnel_client_core::local::wizard::{
-    self, CrawlReport, WizardCarrier, WizardRequest, WizardResult,
+    self, CrawlReport, TlsBundle, WizardCarrier, WizardRequest, WizardResult,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,6 +21,8 @@ pub struct WizardState {
     pub name: String,
     /// Selected carrier string (`quic-like`, `tls-like`, `media-like`, `openvpn-like`, `tcp`, `quic`).
     pub carrier: String,
+    /// Physical TCP/TLS connections. Other carriers retain their own defaults.
+    bundle: Option<TlsBundle>,
     /// Target domain whose appearance to crawl/imitate (e.g. `google.com`).
     pub look_like: String,
     /// Public server IP:PORT.
@@ -41,6 +43,7 @@ pub struct WizardState {
     pub crawl_error: Option<String>,
     /// In-flight background generation receiver.
     gen_rx: Option<Receiver<Result<WizardResult, String>>>,
+    discard_generation: bool,
     /// Latest generated wizard bundle.
     pub result: Option<WizardResult>,
     /// Last generation error.
@@ -53,6 +56,7 @@ impl std::fmt::Debug for WizardState {
             .field("open", &self.open)
             .field("name", &self.name)
             .field("carrier", &self.carrier)
+            .field("bundle", &self.bundle)
             .field("look_like", &self.look_like)
             .field("server", &self.server)
             .finish()
@@ -69,6 +73,7 @@ impl Default for WizardState {
             open: false,
             name: "google-tls".to_owned(),
             carrier: "openvpn-like".to_owned(),
+            bundle: None,
             look_like: "google.com".to_owned(),
             server: "192.168.1.10:443".to_owned(),
             tun_client: "10.231.0.2/30".to_owned(),
@@ -79,6 +84,7 @@ impl Default for WizardState {
             crawl_result: None,
             crawl_error: None,
             gen_rx: None,
+            discard_generation: false,
             result: None,
             error: None,
         }
@@ -86,6 +92,19 @@ impl Default for WizardState {
 }
 
 impl WizardState {
+    fn clear_generation(&mut self) {
+        self.result = None;
+        self.error = None;
+        // A background writer may still own the output directory. Drain it
+        // before starting another generation, without displaying stale links.
+        self.discard_generation = self.gen_rx.is_some();
+    }
+
+    fn reset_connections(&mut self) {
+        self.bundle = None;
+        self.clear_generation();
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.crawl_rx {
             match rx.try_recv() {
@@ -108,6 +127,7 @@ impl WizardState {
         }
         if let Some(rx) = &self.gen_rx {
             match rx.try_recv() {
+                Ok(_) if self.discard_generation => self.gen_rx = None,
                 Ok(Ok(res)) => {
                     if let Some(crawl) = &res.crawl {
                         self.crawl_result = Some(crawl.clone());
@@ -148,25 +168,16 @@ impl WizardState {
         });
     }
 
-    fn start_generate(&mut self, ctx: &egui::Context) {
-        let carrier = match WizardCarrier::parse(&self.carrier) {
-            Ok(c) => c,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        let server_endpoint: SocketAddr = match self.server.trim().parse() {
-            Ok(addr) => addr,
-            Err(_) => {
-                self.error = Some("Server address must be IP:PORT (e.g. 203.0.113.10:443)".into());
-                return;
-            }
-        };
+    fn request(&self) -> Result<(WizardRequest, Option<TlsBundle>), String> {
+        let carrier = WizardCarrier::parse(&self.carrier).map_err(|e| e.to_string())?;
+        let server_endpoint: SocketAddr = self
+            .server
+            .trim()
+            .parse()
+            .map_err(|_| "Server address must be IP:PORT (e.g. 203.0.113.10:443)")?;
         let out_dir = self.output_dir.trim();
         if out_dir.is_empty() {
-            self.error = Some("Output directory is required".into());
-            return;
+            return Err("Output directory is required".into());
         }
         let look_like =
             (!self.look_like.trim().is_empty()).then(|| self.look_like.trim().to_owned());
@@ -181,21 +192,40 @@ impl WizardState {
         if !self.tun_client.trim().is_empty() {
             req.tun_client_cidr = self.tun_client.trim().to_owned();
         }
-        if carrier.uses_maintained_policy() && !self.client_bind.trim().is_empty() {
-            match self.client_bind.trim().parse() {
-                Ok(bind) => req.client_bind = Some(bind),
-                Err(_) => {
-                    self.error = Some("Client bind must be IP:PORT".into());
-                    return;
-                }
-            }
+        let bundle = if carrier == WizardCarrier::Tcp {
+            self.bundle
+        } else {
+            None
+        };
+        if bundle.is_none()
+            && carrier.uses_maintained_policy()
+            && !self.client_bind.trim().is_empty()
+        {
+            req.client_bind = Some(
+                self.client_bind
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Client bind must be IP:PORT")?,
+            );
         }
-        self.error = None;
+        Ok((req, bundle))
+    }
+
+    fn start_generate(&mut self, ctx: &egui::Context) {
+        self.clear_generation();
+        let (req, bundle) = match self.request() {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
         let (tx, rx) = mpsc::channel();
         self.gen_rx = Some(rx);
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let outcome = wizard::generate_pair(&req).map_err(|e| e.to_string());
+            let outcome =
+                wizard::generate_pair_with_bundle(&req, bundle).map_err(|e| e.to_string());
             let _ = tx.send(outcome);
             repaint.request_repaint();
         });
@@ -247,6 +277,7 @@ pub fn show(
                     ui.end_row();
 
                     ui.label("Carrier");
+                    let previous_carrier = state.wizard.carrier.clone();
                     egui::ComboBox::from_id_salt("wizard-carrier")
                         .width(280.0)
                         .selected_text(&state.wizard.carrier)
@@ -265,7 +296,24 @@ pub fn show(
                                 ui.selectable_value(&mut state.wizard.carrier, val.to_owned(), desc);
                             }
                         });
+                    if state.wizard.carrier != previous_carrier {
+                        state.wizard.reset_connections();
+                    }
                     ui.end_row();
+
+                    if state.wizard.carrier == "tcp" {
+                        ui.label("TCP/TLS connections");
+                        let previous = state.wizard.bundle;
+                        ui.horizontal(|ui| {
+                            for (width, label) in [(None, "1"), (Some(TlsBundle::Two), "2"), (Some(TlsBundle::Four), "4")] {
+                                ui.selectable_value(&mut state.wizard.bundle, width, label);
+                            }
+                        });
+                        if previous != state.wizard.bundle {
+                            state.wizard.clear_generation();
+                        }
+                        ui.end_row();
+                    }
 
                     ui.label("Look-like domain");
                     ui.horizontal(|ui| {
@@ -291,7 +339,11 @@ pub fn show(
                     );
                     ui.end_row();
 
-                    if matches!(state.wizard.carrier.as_str(), "tcp" | "quic") {
+                    if state.wizard.bundle.is_some() {
+                        ui.label("Client local bind");
+                        ui.weak("Automatic for each connection. Both endpoints require bundle support.");
+                        ui.end_row();
+                    } else if matches!(state.wizard.carrier.as_str(), "tcp" | "quic") {
                         ui.label("Client local bind (IP:port)");
                         ui.add(
                             egui::TextEdit::singleline(&mut state.wizard.client_bind)
@@ -383,7 +435,11 @@ pub fn show(
                 }
 
                 ui.add_space(4.0);
-                ui.label("Client Share Link (paste into Windows / Linux / Android):");
+                if let Some(width) = state.wizard.bundle {
+                    ui.label(format!("Client share link for {} TCP/TLS connections. Android Common does not support this link.", width.lanes()));
+                } else {
+                    ui.label("Client Share Link");
+                }
                 let mut uri_ro = res.share_uri.clone();
                 ui.add(
                     egui::TextEdit::multiline(&mut uri_ro)
@@ -463,5 +519,59 @@ pub fn show(
         state.wizard.open = false;
         model.notice = "Loaded generated server profile into editor; click Save to install.".into();
     }
+    if !state.wizard.open {
+        state.wizard.reset_connections();
+    }
     commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wizard_connections_keep_single_bind_and_use_dynamic_bundles() -> Result<(), String> {
+        let mut state = WizardState {
+            carrier: "tcp".into(),
+            client_bind: "192.0.2.8:43101".into(),
+            ..WizardState::default()
+        };
+        let fixed: SocketAddr = "192.0.2.8:43101".parse().map_err(|_| "invalid test bind")?;
+        let (single, width) = state.request()?;
+        assert_eq!(width, None);
+        assert_eq!(single.client_bind, Some(fixed));
+        for width in [TlsBundle::Two, TlsBundle::Four] {
+            state.bundle = Some(width);
+            let (req, selected) = state.request()?;
+            assert_eq!(req.carrier, WizardCarrier::Tcp);
+            assert_eq!(req.client_bind, None);
+            assert_eq!(selected, Some(width));
+        }
+        state.reset_connections();
+        let (single, width) = state.request()?;
+        assert_eq!(width, None);
+        assert_eq!(single.client_bind, Some(fixed));
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_connections_ignore_other_carriers_and_discard_stale_results() -> Result<(), String> {
+        let mut state = WizardState {
+            carrier: "quic".into(),
+            bundle: Some(TlsBundle::Four),
+            ..WizardState::default()
+        };
+        let (req, selected) = state.request()?;
+        assert_eq!(selected, None);
+        assert!(req.client_bind.is_some());
+        let (tx, rx) = mpsc::channel();
+        state.gen_rx = Some(rx);
+        state.reset_connections();
+        tx.send(Err("stale".into())).map_err(|_| "closed")?;
+        state.poll_background(&egui::Context::default());
+        assert!(state.gen_rx.is_none());
+        assert!(state.error.is_none());
+        assert_eq!(state.bundle, None);
+        Ok(())
+    }
 }

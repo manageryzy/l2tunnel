@@ -514,6 +514,7 @@ impl Driver {
                         || !engine.drained().map_err(protocol)?
                         || !self.native.is_empty()
                         || runtime.sealed.is_some()
+                        || runtime.parked.is_some()
                         || runtime.unsealed.is_some()
                         || runtime.raw_control.is_some()
                         || runtime.pending_feedback.is_some()
@@ -685,6 +686,7 @@ impl Driver {
     fn common_barrier_ready(&self, runtime: &common::Runtime, old: Scope) -> io::Result<bool> {
         if !self.native.is_empty()
             || runtime.sealed.is_some()
+            || runtime.parked.is_some()
             || runtime.unsealed.is_some()
             || runtime.raw_control.is_some()
             || runtime.pending_feedback.is_some()

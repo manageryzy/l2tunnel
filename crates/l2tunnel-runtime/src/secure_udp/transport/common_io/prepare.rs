@@ -4,12 +4,13 @@ use super::*;
 
 impl Driver {
     pub(super) fn prepare_common_wire(&mut self, now: u64) -> io::Result<bool> {
-        self.prepare_common_wire_for::<raw_carrier::NoRaw>(now, None)
+        self.prepare_common_wire_for::<raw_carrier::NoRaw>(now, None, false)
     }
     pub(super) fn prepare_common_wire_for<R: raw_carrier::RawBacking>(
         &mut self,
         now: u64,
         raw: Option<&mut R>,
+        reorder: bool,
     ) -> io::Result<bool> {
         self.service_due_acks(now)?;
         if self
@@ -66,7 +67,12 @@ impl Driver {
             let state = &mut self.transaction;
             // Existing queued originals are serviced after new native ingress has
             // stopped, before Stage can capture its immutable admitted fence.
-            for _ in 0..self.config.work.native_read_batch {
+            let mut batch = self.config.work.native_read_batch;
+            if reorder && state.peer().operation().is_none() && state.peer().active_epoch() == epoch
+            {
+                batch = state.engine(epoch)?.swift_bundle_prefill(batch);
+            }
+            for _ in 0..batch {
                 let Some(admitted) = state
                     .entry(epoch)?
                     .admit_borrowed_diagnosed(engine::Tick(now), |refusal| {
@@ -446,6 +452,8 @@ impl Driver {
         runtime.sealed = Some(common::PendingWire {
             scope: pending.scope,
             sealed,
+            stable_scope: self.transaction.peer().operation().is_none()
+                && self.transaction.peer().active_epoch().0 == pending.scope.epoch.0,
             feedback: pending.feedback,
             cost: pending.cost,
             deadline: pending.deadline,

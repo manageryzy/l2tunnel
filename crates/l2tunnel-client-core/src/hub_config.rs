@@ -4,8 +4,24 @@
 
 use std::io;
 
-/// Supported schema version for hub server and client JSON configurations.
+/// Default schema version for hub server and client JSON configurations.
 pub const HUB_CONFIG_VERSION: u32 = 1;
+/// Schema for a required, independently recoverable physical TLS bundle.
+/// Older readers ignore unknown fields, so a distinct version is essential.
+pub const HUB_BUNDLE_CONFIG_VERSION: u32 = 2;
+fn bundle_version(lanes: Option<u8>) -> u32 {
+    if lanes.is_some() {
+        HUB_BUNDLE_CONFIG_VERSION
+    } else {
+        HUB_CONFIG_VERSION
+    }
+}
+
+fn bundle_width(lanes: Option<u8>) -> io::Result<Option<l2tunnel_runtime::bundle::Width>> {
+    lanes
+        .map(l2tunnel_runtime::bundle::Width::try_from)
+        .transpose()
+}
 const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
 // A live addition fits one config. A snapshot can also include learned FDB rows.
 #[cfg(unix)]
@@ -61,7 +77,7 @@ pub use profile::{
 pub(crate) use provision::prepare_hub_peer;
 pub use provision::{
     HubAddPeerRequest, HubAddPeerResult, HubInitRequest, HubInitResult, HubRemovePeerResult,
-    add_hub_peer, init_hub_bundle, remove_hub_peer,
+    add_hub_peer, init_hub_bundle, init_hub_with_tcp_bundle, remove_hub_peer,
 };
 #[cfg(unix)]
 pub use runner::hub_control_request;

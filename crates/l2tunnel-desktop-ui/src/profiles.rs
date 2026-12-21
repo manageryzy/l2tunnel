@@ -1373,17 +1373,22 @@ mod tests {
     fn common_import_editor_retains_policy_and_cleans_up_on_cancel()
     -> Result<(), Box<dyn std::error::Error>> {
         let base = std::env::temp_dir().canonicalize()?;
-        let share = local::share_uri::ShareProfile::decode(
-            "l2tunnel://v1/connect?name=office&peer=192.0.2.3%3A443&cover=tls-like&carrier=raw-packet",
-        )?;
-        let (doc, pending) = share.stage_profile_document(Some(&base))?;
-        let policy = Path::new(&doc.options["--raw-policy"]);
-        let mut editor = Editor::from_document("office".into(), doc.clone());
-        editor.pending_import = pending;
-        assert_eq!(editor.document()?, doc);
-        assert!(policy.is_file());
-        drop(editor);
-        assert!(!policy.exists());
+        for (carrier, option) in [
+            ("raw-packet", "--raw-policy"),
+            ("tcp-bundle-4", "--maintained-policy"),
+        ] {
+            let share = local::share_uri::ShareProfile::decode(&format!(
+                "l2tunnel://v1/connect?name=office&peer=192.0.2.3%3A443&cover=tls-like&carrier={carrier}"
+            ))?;
+            let (doc, pending) = share.stage_profile_document(Some(&base))?;
+            let policy = Path::new(&doc.options[option]);
+            let mut editor = Editor::from_document("office".into(), doc.clone());
+            editor.pending_import = pending;
+            assert_eq!(editor.document()?, doc);
+            assert!(policy.is_file());
+            drop(editor);
+            assert!(!policy.exists());
+        }
         Ok(())
     }
 }

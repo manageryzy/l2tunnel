@@ -90,6 +90,81 @@ impl CarrierOutputToken {
     }
 }
 impl Engine {
+    fn pending_whole_swift(
+        &self,
+    ) -> Option<(
+        &swift::records::Engine,
+        &Emission,
+        swift::records::PreparedOutput,
+    )> {
+        if self.fragments.is_some() {
+            return None;
+        }
+        let Owner::Swift(owner) = &self.owner else {
+            return None;
+        };
+        let (emission, InlinePrepared::Swift(witness)) = self.inline_pending.as_ref()? else {
+            return None;
+        };
+        Some((owner.engine(), emission, *witness))
+    }
+
+    /// Original MUX channel of the retained whole output, when that owner
+    /// proves it belongs to exactly one transmit channel. A Swift source
+    /// may span native records, but one sender owns all bytes and repairs
+    /// in its channel. Feedback has no transmit channel.
+    pub fn pending_output_channel(&self) -> Option<u16> {
+        let (owner, _, witness) = self.pending_whole_swift()?;
+        let channel = owner.pending_output_channel(witness)?;
+        u16::try_from(channel.index()).ok()
+    }
+
+    /// Check that the exact retained whole emission is Swift feedback.
+    /// This scheduling observation neither confirms nor consumes the output.
+    pub fn pending_swift_feedback(&self, emission: &Emission) -> bool {
+        let Some((owner, pending, witness)) = self.pending_whole_swift() else {
+            return false;
+        };
+        pending == emission
+            && emission.kind == EmissionKind::Feedback
+            && owner.pending_feedback(witness)
+    }
+
+    /// Whether a complete Swift data record still awaits its original receipt
+    /// outside the active preparation slot.
+    pub fn has_parked_swift_output(&self) -> bool {
+        self.parked_swift.is_some()
+    }
+
+    /// Release the preparation slab only after the caller owns the immutable
+    /// sealed bytes. Keep the same token for the actual physical receipt.
+    pub(crate) fn park_swift_output(&mut self, token: &CarrierOutputToken) -> Result<(), Error> {
+        self.healthy()?;
+        if self.parked_swift.is_some() || self.pending_carrier_output().as_ref() != Some(token) {
+            return Err(Error::Token);
+        }
+        let (Owner::Swift(owner), Prepared::Swift(witness)) = (&mut self.owner, &token.prepared)
+        else {
+            return Err(Error::Token);
+        };
+        if owner.engine().pending_output_channel(*witness).is_none() {
+            return Err(Error::Token);
+        }
+        owner.entry().park_output(*witness).map_err(Error::Swift)?;
+        self.parked_swift = Some(token.emission);
+        self.inline_pending = None;
+        Ok(())
+    }
+
+    fn matches_parked_swift(&self, token: &CarrierOutputToken) -> bool {
+        self.parked_swift == Some(token.emission)
+            && self.context == token.context
+            && self.digest == token.digest
+            && matches!((&self.owner, &token.prepared),
+                (Owner::Swift(owner), Prepared::Swift(witness))
+                    if owner.engine().parked_output() == Some(*witness))
+    }
+
     /// Observe the pending mixed transmission. Its scheduler supplies the
     /// attempt kind, while the member identity comes from the emitted bytes.
     pub fn prepared_striped_data(&self, body: &[u8]) -> Option<StripedDataLabel> {
@@ -271,7 +346,8 @@ impl Engine {
         order: Option<crate::codec::CausalTime>,
         token: CarrierOutputToken,
     ) -> Result<(), Error> {
-        if self.pending_whole_carrier_output().as_ref() != Some(&token) {
+        let parked = self.matches_parked_swift(&token);
+        if !parked && self.pending_whole_carrier_output().as_ref() != Some(&token) {
             return Err(Error::Token);
         }
         let early_feedback =
@@ -279,7 +355,15 @@ impl Engine {
         let native_confirmation = self
             .native_window
             .as_mut()
-            .map(|w| w.confirm(now, accepted))
+            .map(|w| {
+                if let (Owner::Swift(owner), Prepared::Swift(p)) = (&self.owner, &token.prepared)
+                    && let Some((channel, bytes)) = owner.engine().original_extent(*p)
+                {
+                    w.confirm_swift(now, accepted, Tick(p.prepared_at()), channel.index(), bytes)
+                } else {
+                    w.confirm(now, accepted)
+                }
+            })
             .transpose();
         let timing = self.advance(now);
         // Actual carrier ownership already happened. Consume it exactly once
@@ -294,7 +378,11 @@ impl Engine {
                     .confirm_output_at(now.0, accepted.0, p)
                     .map_err(Error::Swift);
                 if result.is_ok() {
-                    self.inline_pending = None;
+                    if parked {
+                        self.parked_swift = None;
+                    } else {
+                        self.inline_pending = None;
+                    }
                 }
                 result
             }

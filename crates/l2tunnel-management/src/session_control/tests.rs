@@ -112,6 +112,56 @@ fn exact_golden_wire_and_borrowed_roundtrip() -> R {
     Ok(())
 }
 #[test]
+fn channel_prefix_is_exclusive_and_distinct_on_the_existing_wire() -> R {
+    let envelope = |channel, records| Envelope {
+        binding: binding(1, 7),
+        body: Body::NativeReceipt {
+            lane: LaneId(12),
+            receipt: NativeReceipt::ChannelPrefix { channel, records },
+        },
+    };
+    let mut golden = from_hex(NATIVE_HEX)?;
+    assert_eq!(golden.len(), HEADER_BYTES + 16);
+    assert_eq!(golden[HEADER_BYTES + 4], 2);
+    golden[HEADER_BYTES + 4] = 3;
+    assert_eq!(encoded(envelope(3, 9))?, golden);
+    for (channel, records) in [(0, 1), (255, u64::MAX)] {
+        let e = envelope(channel, records);
+        let bytes = encoded(e)?;
+        assert_eq!(Envelope::decode(&bytes, limits())?, e);
+    }
+    for (channel, records) in [(0, 0), (256, 1), (u16::MAX, u64::MAX)] {
+        let mut out = [0x55; HEADER_BYTES + 16];
+        assert_eq!(
+            envelope(channel, records).encode(&mut out, limits()),
+            Err(Error::Receipt)
+        );
+        assert_eq!(out, [0x55; HEADER_BYTES + 16]);
+        let mut bad = golden.clone();
+        bad[HEADER_BYTES + 6..HEADER_BYTES + 8].copy_from_slice(&channel.to_be_bytes());
+        bad[HEADER_BYTES + 8..].copy_from_slice(&records.to_be_bytes());
+        assert_eq!(Envelope::decode(&bad, limits()), Err(Error::Receipt));
+    }
+    for (index, value) in [(4, 4), (5, 1)] {
+        let mut bad = golden.clone();
+        bad[HEADER_BYTES + index] = value;
+        assert!(Envelope::decode(&bad, limits()).is_err());
+    }
+    // The legacy single-stream gate only has registered recovery grammars.
+    let mut legacy = gate()?;
+    assert_eq!(
+        legacy.admit(ingress(11), &golden).err(),
+        Some(Error::Receipt)
+    );
+    assert_eq!(legacy.highest_packet(), None);
+    let mut unsupported = policy(8, RecoveryTag::RollingV1);
+    unsupported.receipts = ReceiptPolicy::ChannelPrefix { channels: 4 };
+    assert_eq!(legacy.advance_scope(unsupported), Err(Error::Limits));
+    legacy.admit(ingress(11), &from_hex(NATIVE_HEX)?)?;
+    Ok(())
+}
+
+#[test]
 fn exact_limits_unknown_tags_reserved_and_failure_atomic_output() -> R {
     let valid = feedback(1, 7, RecoveryTag::RollingV1, 12)?;
     for end in 0..HEADER_BYTES {

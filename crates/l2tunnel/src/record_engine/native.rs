@@ -32,7 +32,7 @@ impl Engine {
             }
             return Ok(NativePreparation::AlreadyPending(pending));
         }
-        if self.pending_native_delivery().is_some() {
+        if self.native_receipt_blocks_read() {
             return Ok(NativePreparation::Idle);
         }
         if work == 0 {

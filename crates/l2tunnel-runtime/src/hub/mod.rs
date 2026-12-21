@@ -30,8 +30,9 @@ mod raw_listener;
 pub mod session_pipeline;
 /// High-speed async QUIC DATAGRAM, coalesced stream, UDP, OpenVPN-like, and Fake TCP session runners.
 pub mod session_runner;
-/// Adaptive multi-connection TLS 1.3 data striping for Hub TCP/TLS sessions.
+/// Single-connection raw TCP capsule transition for Hub TCP/TLS sessions.
 pub mod tcp_capsule;
+mod terminal;
 /// Bounded per-client virtual [`l2tunnel_device::PacketDevice`] ports.
 pub mod virtual_port;
 
@@ -95,6 +96,38 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
+
+/// Domain-separate Hub bundles from Common and from single-stream Hub TLS.
+/// The subsequent Noise exchange authenticates the full Hub transport offer.
+fn bundle_tls_config(layer: PacketLayer, lanes: usize) -> io::Result<SessionConfig> {
+    let profile: &[u8] = match lanes {
+        2 => b"l2tunnel/hub-bundle-v1/tcp-full-duplex\x02",
+        4 => b"l2tunnel/hub-bundle-v1/tcp-full-duplex\x04",
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(digest(&SHA256, profile).as_ref());
+    Ok(SessionConfig {
+        layer,
+        digest: ConfigDigest(bytes),
+    })
+}
+
+/// Explicit bundles require an authenticated full-duplex Hub v2 assignment.
+/// Check it before the server emits M2 or the client confirms the assignment.
+fn validate_bundle_assignment(profile: Option<HubNegotiatedProfile>) -> io::Result<()> {
+    if profile.is_some_and(|p| {
+        p.lane_role == HubLaneRole::FullDuplex
+            && p.capabilities & l2tunnel_hub::capabilities::TCP_RAW_CAPSULE == 0
+    }) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TCP bundles require a negotiated full-duplex Hub v2 TLS profile",
+        ))
+    }
+}
 
 const HUB_UDP_HANDSHAKE_MAGIC: [u8; 4] = *b"L2H2";
 const HUB_MSG_M1: u8 = 1;
@@ -435,6 +468,8 @@ pub struct HubSnapshot {
 
 /// Server configuration for [`HubServer`].
 pub struct HubServerConfig {
+    /// Select independent TCP/TLS connections for this listener only.
+    pub tcp_bundle: Option<crate::bundle::Width>,
     /// Selected L2/VXLAN/L3 fabric mode.
     pub mode: HubFabricMode,
     /// Server static X25519 private key.
@@ -498,6 +533,7 @@ pub(crate) enum FabricCommand {
         source: LaneKey,
         packet: virtual_port::QueuedPacket,
         _slot: tokio::sync::OwnedSemaphorePermit,
+        terminal: Option<terminal::Ticket>,
     },
     UnquarantinePort {
         domain: DomainId,
@@ -680,6 +716,8 @@ pub enum HubClientCarrier {
     },
     /// Maintained TCP/TLS 1.3 connection (supporting `--sni` cover + `--server-pin`).
     TcpTls {
+        /// Width of the full-duplex TLS connection group for this client.
+        tcp_bundle: Option<crate::bundle::Width>,
         /// Server TCP address.
         remote: SocketAddr,
         /// Optional outer TCP segment limit applied before connecting.
@@ -795,6 +833,7 @@ pub struct HubClientConfig {
 struct HubClientLaneMeta {
     update_lock: Arc<tokio::sync::Mutex<u32>>,
     pair_view: session_pipeline::ClientPair,
+    bundle: Option<crate::bundle::Monitor>,
     carrier: ActiveCarrier,
     remote: SocketAddr,
     cid: SessionCid,
@@ -927,9 +966,26 @@ impl HubClientControl {
         )
     }
 
-    /// Number of currently active outer connections (`0`, `1`, or `2`).
+    /// Current authenticated sockets for this full-duplex TLS bundle only.
+    /// A suspect socket remains authenticated until retirement. A retained
+    /// session with no live sockets returns an empty vector, distinct from
+    /// a session without a bundle. Logical Hub lane bindings never change.
+    pub fn bundle_slots(&self) -> Option<Vec<crate::bundle::SlotSnapshot>> {
+        let monitor = self.primary.bundle.as_ref()?;
+        Some(if self.termination().is_some() {
+            Vec::new()
+        } else {
+            monitor.slots()
+        })
+    }
+
+    /// Number of currently active authenticated physical connections,
+    /// independent of Hub directional roles and logical MUX channels.
     pub fn active_outer_connections(&self) -> usize {
-        usize::from(self.lane_binding().active_outer_connections)
+        self.bundle_slots().map_or_else(
+            || usize::from(self.lane_binding().active_outer_connections),
+            |slots| slots.len(),
+        )
     }
 
     /// Whether this client is running opt-in paired two-connection directional mode.

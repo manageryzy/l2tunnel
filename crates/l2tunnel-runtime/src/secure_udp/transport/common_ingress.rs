@@ -14,6 +14,7 @@ impl Driver {
         input: &[u8],
         now: u64,
         instant: Instant,
+        waker: &std::task::Waker,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         let before = if let Some(p) = self.common.as_deref().and_then(|r| r.pending_ingress) {
@@ -21,7 +22,7 @@ impl Driver {
         } else {
             None
         };
-        self.send_selected_io_sampled(socket, now, instant, &mut sample)?;
+        self.send_selected_io_sampled(socket, now, instant, waker, &mut sample)?;
         if let Some((p, prior)) = before
             && self.terminal.is_none()
             && self.common.as_deref().and_then(|r| r.pending_ingress) == Some(p)

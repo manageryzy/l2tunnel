@@ -302,7 +302,8 @@ fn selection_for(
             config,
         )?;
         let expected = match settings.transport {
-            secure_udp::maintained::Transport::Tls(_) => "tcp",
+            secure_udp::maintained::Transport::Tls(_)
+            | secure_udp::maintained::Transport::TlsBundle { .. } => "tcp",
             secure_udp::maintained::Transport::Https(_) => "https",
             secure_udp::maintained::Transport::Quic(_) => "quic",
         };
@@ -1078,7 +1079,8 @@ pub(super) fn prepare(
                         );
                         let name = required(options, "--server-name")?.to_owned();
                         let outer = match settings.transport {
-                            secure_udp::maintained::Transport::Tls(_) => {
+                            secure_udp::maintained::Transport::Tls(_)
+                            | secure_udp::maintained::Transport::TlsBundle { .. } => {
                                 secure_udp::maintained::Client::Tls(service::Client {
                                     remote: settings.first.server,
                                     tls: tls_frontend::client(options)?,
@@ -1208,7 +1210,8 @@ pub(super) fn prepare(
                         let members = MemberAllowlist::new(&[auth::MemberPublicKey(member.0)])
                             .map_err(auth_error)?;
                         let outer = match settings.transport {
-                            secure_udp::maintained::Transport::Tls(_) => {
+                            secure_udp::maintained::Transport::Tls(_)
+                            | secure_udp::maintained::Transport::TlsBundle { .. } => {
                                 secure_udp::maintained::Server::Tls(service::Server {
                                     listen: settings.first.server,
                                     tls: ServerTls::from_der(&certs, &key).map_err(auth_error)?,

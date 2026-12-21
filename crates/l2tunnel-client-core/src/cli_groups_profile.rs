@@ -138,16 +138,18 @@ pub(super) struct Change {
 #[test]
 fn common_import_cli_releases_unsubmitted_files() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().canonicalize()?;
-    let uri = format!(
-        "l2tunnel://v1/connect?peer=192.0.2.3%3A443&cover=tls-like&carrier=raw-packet&key={}",
-        "48".repeat(32)
-    );
-    let (doc, pending) =
-        read_share_uri_document(&uri, "office", path.to_str()).map_err(|Usage(message)| message)?;
-    let key = std::path::Path::new(&doc.options["--noise-private-key-file"]);
-    assert!(key.is_file());
-    drop(pending);
-    assert!(!key.exists());
+    for carrier in ["raw-packet", "tcp-bundle-2"] {
+        let uri = format!(
+            "l2tunnel://v1/connect?peer=192.0.2.3%3A443&cover=tls-like&carrier={carrier}&key={}",
+            "48".repeat(32)
+        );
+        let (doc, pending) = read_share_uri_document(&uri, "office", path.to_str())
+            .map_err(|Usage(message)| message)?;
+        let key = std::path::Path::new(&doc.options["--noise-private-key-file"]);
+        assert!(key.is_file());
+        drop(pending);
+        assert!(!key.exists());
+    }
     Ok(())
 }
 

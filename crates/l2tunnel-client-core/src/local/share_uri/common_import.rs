@@ -157,51 +157,85 @@ mod tests {
     }
 
     #[test]
+    fn common_import_same_name_preserves_saved_bundle_across_versions_and_widths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let owner = PendingCommonImport::create(&std::env::temp_dir().canonicalize()?)?;
+        let base = owner.0.path.join("office");
+        let first = link("tcp-bundle-2", 1)?.to_profile_document(Some(&base))?;
+        let files = [
+            "--common-transaction-plan",
+            "--maintained-policy",
+            "--noise-private-key-file",
+        ];
+        let original = files
+            .iter()
+            .map(|key| fs::read(&first.options[*key]))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first_policy: serde_json::Value = serde_json::from_slice(&original[1])?;
+        assert_eq!(first_policy["version"], 2);
+        assert_eq!(first_policy["transport"]["lanes"], 2);
+        for (carrier, version, lanes) in [("tcp", 1, None), ("tcp-bundle-4", 2, Some(4))] {
+            let next = link(carrier, 2)?.to_profile_document(Some(&base))?;
+            let policy: serde_json::Value =
+                serde_json::from_slice(&fs::read(&next.options["--maintained-policy"])?)?;
+            assert_eq!(policy["version"], version);
+            assert_eq!(policy["transport"]["lanes"].as_u64(), lanes);
+            for (key, bytes) in files.iter().zip(&original) {
+                assert_ne!(first.options[*key], next.options[*key]);
+                assert_eq!(&fs::read(&first.options[*key])?, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn common_import_failed_or_abandoned_drafts_leave_no_keys()
     -> Result<(), Box<dyn std::error::Error>> {
         let owner = PendingCommonImport::create(&std::env::temp_dir().canonicalize()?)?;
         let base = &owner.0.path;
-        let mut link = link("raw-packet", 3)?;
-        let (doc, pending) = link.stage_profile_document(Some(base))?;
-        let pending = pending.ok_or("missing owner")?;
-        let key = Path::new(&doc.options["--noise-private-key-file"]);
-        assert!(pending.referenced_by(&doc));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&pending.0.path)?.permissions().mode() & 0o077,
-                0
+        for carrier in ["raw-packet", "tcp-bundle-4"] {
+            let mut link = link(carrier, 3)?;
+            let (doc, pending) = link.stage_profile_document(Some(base))?;
+            let pending = pending.ok_or("missing owner")?;
+            let key = Path::new(&doc.options["--noise-private-key-file"]);
+            assert!(pending.referenced_by(&doc));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&pending.0.path)?.permissions().mode() & 0o077,
+                    0
+                );
+                assert_eq!(fs::metadata(key)?.permissions().mode() & 0o077, 0);
+            }
+            let saving = pending.clone();
+            let mut oversized = doc.clone();
+            for n in 0..9 {
+                oversized
+                    .options
+                    .insert(format!("--option-{n}"), "a".repeat(512));
+            }
+            oversized.validate().map_err(err)?;
+            assert!(
+                pending
+                    .check_save(&crate::local::ProfileChange::Save {
+                        name: "office".into(),
+                        document: oversized,
+                        expected_revision: None,
+                    })
+                    .is_err()
             );
-            assert_eq!(fs::metadata(key)?.permissions().mode() & 0o077, 0);
+            drop(pending);
+            assert!(key.is_file());
+            drop(saving);
+            assert!(!key.exists());
+            // URI-level validation succeeds. Profile validation fails after
+            // writing the key, exercising cleanup of a partial import.
+            link.tune_repair = Some("x".repeat(513));
+            link.validate()?;
+            assert!(link.to_profile_document(Some(base)).is_err());
+            assert_eq!(fs::read_dir(base)?.count(), 0);
         }
-        let saving = pending.clone();
-        let mut oversized = doc.clone();
-        for n in 0..9 {
-            oversized
-                .options
-                .insert(format!("--option-{n}"), "a".repeat(512));
-        }
-        oversized.validate().map_err(err)?;
-        assert!(
-            pending
-                .check_save(&crate::local::ProfileChange::Save {
-                    name: "office".into(),
-                    document: oversized,
-                    expected_revision: None,
-                })
-                .is_err()
-        );
-        drop(pending);
-        assert!(key.is_file());
-        drop(saving);
-        assert!(!key.exists());
-        // URI-level validation succeeds. Profile validation fails after
-        // writing the key, exercising cleanup of a partial import.
-        link.tune_repair = Some("x".repeat(513));
-        link.validate()?;
-        assert!(link.to_profile_document(Some(base)).is_err());
-        assert_eq!(fs::read_dir(base)?.count(), 0);
         Ok(())
     }
 

@@ -25,6 +25,8 @@ use tokio::time::Instant;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::secure_udp) struct UserIdentity {
     pub(in crate::secure_udp) scope: Scope,
+    /// Local TLS bundle ordering only. None requires a User barrier.
+    pub(in crate::secure_udp) user_order: Option<crate::bundle::UserOrder>,
     pub(in crate::secure_udp) number: security::PacketNumber,
     pub(in crate::secure_udp) bytes: usize,
     pub(in crate::secure_udp) deadline: Instant,

@@ -842,7 +842,10 @@ impl Prepared {
                     ));
                 }
                 match (selected.transport, outer) {
-                    (OuterTransport::Tls(_), OuterClient::Tls(tls)) => {
+                    (
+                        OuterTransport::Tls(_) | OuterTransport::TlsBundle { .. },
+                        OuterClient::Tls(tls),
+                    ) => {
                         Self::client_endpoint(tls)?;
                         if tls.remote != selected.first.server {
                             return Err(io::Error::new(
@@ -929,8 +932,10 @@ impl Prepared {
                     ));
                 }
                 match (selected.transport, &server.outer) {
-                    (OuterTransport::Tls(_), OuterServer::Tls(tls))
-                        if tls.listen == selected.first.server => {}
+                    (
+                        OuterTransport::Tls(_) | OuterTransport::TlsBundle { .. },
+                        OuterServer::Tls(tls),
+                    ) if tls.listen == selected.first.server => {}
                     (OuterTransport::Quic(profiles), OuterServer::Quic { certs, key, .. }) => {
                         for profile in profiles.into_iter().flatten() {
                             l2tunnel_quic::ServerConfig::from_der(

@@ -226,6 +226,10 @@ pub struct PreparedOutput {
     prepared_at: u64,
 }
 impl PreparedOutput {
+    /// Earliest local instant at which a peer could have observed this body.
+    pub const fn prepared_at(self) -> u64 {
+        self.prepared_at
+    }
     /// Original complete security number, also the repair coefficient seed.
     pub const fn number(self) -> RecordNumber {
         self.number
@@ -342,6 +346,9 @@ pub struct Engine {
     feedback_turn: usize,
     next_output: u64,
     pending_output: Option<PendingOutput>,
+    // Its immutable bytes remain with the submitting carrier. Only an
+    // actual receipt releases this sender for another transmission.
+    parked_output: Option<PendingOutput>,
     ready: u64,
     body: Vec<u8>,
     native: Vec<u8>,
@@ -503,6 +510,7 @@ impl Engine {
             feedback_turn: 0,
             next_output: 0,
             pending_output: None,
+            parked_output: None,
             ready: 0,
             body: storage.body,
             native: storage.native,
@@ -586,6 +594,48 @@ impl Engine {
     pub fn has_room(&self) -> bool {
         let queued: usize = self.senders.iter().map(Sender::queued).sum();
         queued + self.send.codec.max_packet + crate::FRAME_PREFIX <= self.send.codec.queue_bytes
+    }
+
+    /// Reserve one maximum frame for a sibling even while another sender is
+    /// parked. The next sender may itself be parked as soon as the first
+    /// receipt arrives. Spend the final credit only to start an empty packer
+    /// or when the parked sender owns every queued byte and cannot drain.
+    pub fn bundle_prefill(&self, batch: usize) -> usize {
+        if self.send.channels < 2 {
+            return batch;
+        }
+        let (queued, limit) = self.packing_buffer_snapshot();
+        let credits =
+            limit.saturating_sub(queued) / (self.send.codec.max_packet + crate::FRAME_PREFIX);
+        let allowed = match credits {
+            0 => 0,
+            1 => usize::from(
+                queued == 0
+                    || self
+                        .parked_channel()
+                        .and_then(|channel| self.senders.get(channel))
+                        .is_some_and(|sender| sender.queued() == queued),
+            ),
+            _ => credits - 1,
+        };
+        batch.min(allowed)
+    }
+
+    /// A parked sender cannot drain until its physical receipt. When the shared
+    /// packing budget has fewer than two maximal frame credits left, reserve the
+    /// last one for a sender that can drain. Existing packed bytes never move.
+    pub fn packing_excluded_channel(&self) -> Option<ChannelId> {
+        let channel = self.parked_channel()?;
+        if self.send.channels <= 1 {
+            return None;
+        }
+        let (queued, limit) = self.packing_buffer_snapshot();
+        let credit = self.send.codec.max_packet + crate::FRAME_PREFIX;
+        if limit.saturating_sub(queued) < 2 * credit {
+            ChannelId::new(channel)
+        } else {
+            None
+        }
     }
     /// Admit through the identified path while preserving the legacy result.
     pub fn offer(&mut self, now: u64, packet: &[u8]) -> Result<Admission, Error> {
@@ -759,13 +809,17 @@ impl Engine {
         number: RecordNumber,
     ) -> Result<Option<PreparedKind>, Error> {
         let channels = self.send.channels;
+        let parked = self.parked_channel();
         let urgent = (0..channels)
             .map(|step| (self.turn + step) % channels)
-            .find(|channel| self.senders[*channel].urgent());
+            .find(|channel| Some(*channel) != parked && self.senders[*channel].urgent());
         let order = urgent
             .into_iter()
             .chain((0..channels).map(|step| (self.turn + step) % channels));
         for channel in order {
+            if Some(channel) == parked {
+                continue;
+            }
             if let Some(data) = self.senders[channel].prepare_kind(now, number.0, &mut self.body)? {
                 self.body[0] = tagged(self.body[0], channel);
                 if urgent != Some(channel) {
@@ -780,6 +834,74 @@ impl Engine {
     /// Observe the exact pending body identity without changing ownership.
     pub fn pending_output(&self) -> Option<PreparedOutput> {
         self.pending_output.map(|pending| pending.witness)
+    }
+
+    /// Retain one prepared source, retry or repair after the caller has
+    /// secured its complete immutable bytes for an asynchronous handoff.
+    /// Other transmit channels and feedback may reuse the preparation slab.
+    /// Only confirm_output_at can release the original sender.
+    pub fn park_output(&mut self, witness: PreparedOutput) -> Result<(), Error> {
+        if self.parked_output.is_some() || self.pending_output_channel(witness).is_none() {
+            return Err(Error::OutputToken);
+        }
+        self.parked_output = self.pending_output.take();
+        Ok(())
+    }
+
+    /// Original unpaid witness held outside the active preparation slot.
+    pub fn parked_output(&self) -> Option<PreparedOutput> {
+        self.parked_output.map(|pending| pending.witness)
+    }
+
+    /// Packed stream extent committed by the first transmission of a source.
+    /// Query before confirmation, while this exact witness is still owned.
+    /// Repairs, retransmissions and feedback never advance native boundaries.
+    pub fn original_extent(&self, witness: PreparedOutput) -> Option<(ChannelId, usize)> {
+        let pending = self
+            .pending_output
+            .iter()
+            .chain(self.parked_output.iter())
+            .find(|p| p.witness == witness)?;
+        match pending.selected {
+            PreparedKind::Data {
+                channel,
+                data: crate::sender::PreparedData::Source { first: true, .. },
+            } => Some((
+                ChannelId::new(channel)?,
+                witness.bytes.checked_sub(crate::SOURCE_HEADER)?,
+            )),
+            _ => None,
+        }
+    }
+
+    fn parked_channel(&self) -> Option<usize> {
+        match self.parked_output.as_ref()?.selected {
+            PreparedKind::Data { channel, .. } => Some(channel),
+            PreparedKind::Feedback { .. } => None,
+        }
+    }
+
+    /// Original transmit channel of this pending source, retry or repair.
+    /// Returns None for a stale witness or feedback, which may report
+    /// several receive channels in one record.
+    pub fn pending_output_channel(&self, witness: PreparedOutput) -> Option<ChannelId> {
+        let pending = self.pending_output.filter(|p| p.witness == witness)?;
+        match pending.selected {
+            PreparedKind::Data { channel, .. } if channel < self.send.channels => {
+                ChannelId::new(channel)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this witness still owns a prepared receive-side feedback report.
+    /// A missing transmit channel alone is insufficient for this check.
+    pub fn pending_feedback(&self, witness: PreparedOutput) -> bool {
+        self.pending_output.is_some_and(|pending| {
+            pending.witness == witness
+                && witness.kind() == EmissionKind::Feedback
+                && matches!(pending.selected, PreparedKind::Feedback { .. })
+        })
     }
 
     /// Prepare one immutable body. Repeated calls return that same body until
@@ -863,8 +985,12 @@ impl Engine {
         accepted: u64,
         witness: PreparedOutput,
     ) -> Result<(), Error> {
-        let pending = self
-            .pending_output
+        let slot = if self.parked_output() == Some(witness) {
+            &mut self.parked_output
+        } else {
+            &mut self.pending_output
+        };
+        let pending = slot
             .filter(|pending| pending.witness == witness)
             .ok_or(Error::OutputToken)?;
         if accepted < witness.prepared_at || accepted > observed {
@@ -887,7 +1013,7 @@ impl Engine {
                 }
             }
         }
-        self.pending_output = None;
+        *slot = None;
         Ok(())
     }
 
@@ -902,7 +1028,7 @@ impl Engine {
         legacy: bool,
     ) -> Result<Option<Emission<'_>>, Error> {
         // A synchronous caller cannot consume a separately prepared asynchronous output.
-        if self.pending_output.is_some() {
+        if self.pending_output.is_some() || self.parked_output.is_some() {
             return Err(Error::OutputToken);
         }
         self.prepare_selected(
@@ -1058,14 +1184,26 @@ impl Engine {
 
     /// Whether a source, repair or retransmission is ready for the outer pacer.
     pub fn data_ready(&self, now: u64) -> bool {
-        self.pending_output.is_none() && self.senders.iter().any(|sender| sender.ready(now))
+        let parked = self.parked_channel();
+        self.pending_output.is_none()
+            && self
+                .senders
+                .iter()
+                .enumerate()
+                .any(|(i, sender)| Some(i) != parked && sender.ready(now))
     }
     /// Earliest sender deadline, without pacing or transaction deadlines.
     pub fn data_deadline(&self) -> Option<u64> {
         if self.pending_output.is_some() {
             None
         } else {
-            self.senders.iter().filter_map(Sender::deadline).min()
+            let parked = self.parked_channel();
+            self.senders
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != parked)
+                .filter_map(|(_, sender)| sender.deadline())
+                .min()
         }
     }
     /// Whether due feedback can actually fit under the legacy packing rule.
@@ -1150,6 +1288,7 @@ impl Engine {
     /// All queued bytes sent and every retained source confirmed.
     pub fn send_drained(&self) -> bool {
         self.pending_output.is_none()
+            && self.parked_output.is_none()
             && self
                 .senders
                 .iter()
@@ -1158,6 +1297,7 @@ impl Engine {
     /// No deliverable or pending receive state remains before a reset.
     pub fn receive_drained(&self) -> bool {
         self.pending_output.is_none()
+            && self.parked_output.is_none()
             && self.ready == 0
             && self.receivers.iter().all(Receiver::drained)
     }

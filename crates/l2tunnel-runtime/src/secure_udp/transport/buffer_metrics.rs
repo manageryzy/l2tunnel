@@ -163,6 +163,11 @@ impl Driver {
         // These are singleton runtime gauges. Internal protocol buffers retain
         // their own owner/channel identities and are not folded into these slots.
         let native = (self.native.bytes(), self.native.len());
+        let parked_bytes = runtime
+            .parked
+            .as_ref()
+            .map_or(0, |p| p.pending.sealed.bytes);
+        let parked_count = usize::from(runtime.parked.is_some());
         let user = runtime
             .sealed
             .as_ref()
@@ -185,10 +190,10 @@ impl Driver {
             ),
             (
                 Site::CommonUserSlot,
-                user.unwrap_or(0),
-                usize::from(user.is_some()),
-                Some(runtime.wire.len()),
-                1,
+                user.unwrap_or(0).saturating_add(parked_bytes),
+                usize::from(user.is_some()) + parked_count,
+                runtime.wire.len().checked_add(parked_bytes),
+                1 + parked_count,
             ),
             (
                 Site::RawControlSlot,

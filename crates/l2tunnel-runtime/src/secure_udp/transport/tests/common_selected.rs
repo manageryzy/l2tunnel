@@ -733,6 +733,7 @@ fn common_sealed_user_wouldblock_retains_exact_bytes_number_scope_and_single_deb
                     feedback: false,
                     scope: retained.scope,
                     sealed: retained.sealed,
+                    stable_scope: retained.stable_scope,
                     cost: retained.cost,
                     deadline: retained.deadline,
                     carrier: Some(carrier),
@@ -1166,10 +1167,16 @@ async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Resu
     let tokens = driver.bucket.tokens;
     let runtime = driver.common.take().ok_or("missing runtime")?;
     let mut polls = 0;
-    let send = driver.send_selected_io_sampled(&mut socket, now, instant, || {
-        polls += 1;
-        instant
-    });
+    let send = driver.send_selected_io_sampled(
+        &mut socket,
+        now,
+        instant,
+        std::task::Waker::noop(),
+        || {
+            polls += 1;
+            instant
+        },
+    );
     let wake = driver.wake_selected_io(&socket, now);
     driver.common = Some(runtime);
     assert_eq!(driver.performance.counters.send_calls, calls);
@@ -1184,7 +1191,7 @@ async fn common_loop_reentry_cannot_poll_udp_or_change_send_accounting() -> Resu
         Some(io::ErrorKind::InvalidData)
     );
     driver.wake_selected_io(&socket, now)?;
-    driver.send_selected_io_sampled(&mut socket, now, instant, || {
+    driver.send_selected_io_sampled(&mut socket, now, instant, std::task::Waker::noop(), || {
         polls += 1;
         instant
     })?;

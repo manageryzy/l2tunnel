@@ -407,6 +407,7 @@ async fn handle_raw_client(
 
     let seq = last_tx_seq.load(Ordering::Relaxed);
     let ack = last_rx_ack.load(Ordering::Relaxed);
+    guard.confirmed(None);
     let deliver = vport.server_delivery(guard.key, admission.fabric_tx.clone(), None);
     let send_sock = Arc::clone(&raw_sock);
     session_runner::run_fake_tcp_packet_session(

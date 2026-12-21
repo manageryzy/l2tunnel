@@ -158,6 +158,9 @@ impl Workers<'_> {
             self.admission.fabric_tx.clone(),
             Some(Arc::clone(self.stats)),
         );
+        // A datagram session is live after authenticated C_CONF and
+        // route installation. The S_CONF cache handles lost responses.
+        guard.confirmed(None);
         tokio::spawn(async move {
             let on_send = |wlen| {
                 stats.tx_datagrams.fetch_add(1, Ordering::Relaxed);

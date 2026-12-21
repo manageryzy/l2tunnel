@@ -1,7 +1,8 @@
 //! Complete requested Common policy and genuine maintained outer-session binding.
 use super::*;
+use l2tunnel_runtime::bundle::Monitor;
 use l2tunnel_runtime::secure_udp::maintained::Authenticated;
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Selection {
     pub(super) settings: super::super::maintained::Settings,
     base: security::ConfigDigest,
@@ -9,6 +10,9 @@ pub(super) struct Selection {
     pub(super) envelope: EnvelopeDigest,
     pub(super) configuration: security::ConfigDigest,
     outer: Option<Authenticated>,
+    // Bound only to this effective profile. The observer owns no sockets
+    // and is not part of the immutable authentication transcript.
+    monitor: Option<Monitor>,
 }
 impl Profile {
     /// Construct the mandatory final format with full-tag data authentication.
@@ -164,6 +168,7 @@ impl Profile {
             envelope: self.envelope,
             configuration: security::ConfigDigest(requested.0),
             outer: None,
+            monitor: None,
         }));
         Ok(self)
     }
@@ -181,6 +186,10 @@ impl Profile {
     pub fn maintained_binding(&self) -> Option<Authenticated> {
         self.maintained.as_ref().and_then(|v| v.outer)
     }
+
+    pub(crate) fn bundle_monitor(&self) -> Option<&Monitor> {
+        self.maintained.as_ref()?.monitor.as_ref()
+    }
     /// Complete Common digest used before the first TLS/member exchange.
     pub fn maintained_session(&self) -> io::Result<l2tunnel_auth::SessionConfig> {
         let value = self
@@ -194,9 +203,18 @@ impl Profile {
     }
     /// Derive effective H1/E1 only from the actual retained original owners.
     pub fn bind_maintained(&self, outer: Authenticated) -> io::Result<Self> {
-        let mut value = **self
+        self.bind_maintained_with_monitor(outer, None)
+    }
+
+    pub(crate) fn bind_maintained_with_monitor(
+        &self,
+        outer: Authenticated,
+        monitor: Option<Monitor>,
+    ) -> io::Result<Self> {
+        let mut value = self
             .maintained
-            .as_ref()
+            .as_deref()
+            .cloned()
             .ok_or_else(|| invalid("maintained selection absent"))?;
         let (obs_client, obs_server) = outer.endpoints()?;
         if value.outer.is_some()
@@ -231,6 +249,7 @@ impl Profile {
             }
         }
         value.outer = Some(outer);
+        value.monitor = monitor;
         let mut result = self.clone();
         result.maintained = Some(Box::new(value));
         let contract = result.maintained_contract(role(outer)?)?;

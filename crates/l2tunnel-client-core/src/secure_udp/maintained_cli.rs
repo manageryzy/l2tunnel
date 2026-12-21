@@ -42,6 +42,10 @@ enum Outer {
     Tls {
         record_timeout_micros: u64,
     },
+    TlsBundle {
+        lanes: u8,
+        record_timeout_micros: u64,
+    },
     Https {
         record_timeout_micros: u64,
     },
@@ -59,7 +63,14 @@ pub(crate) fn read(bytes: &[u8], connection: crate::ConnectionConfig) -> io::Res
     }
     let policy: Policy =
         serde_json::from_slice(bytes).map_err(|_| invalid("invalid strict maintained policy"))?;
-    if policy.version != 1 {
+    // An older reader must not accept a bundle as a single ordinary TLS connection.
+    if policy.version
+        != if matches!(policy.transport, Outer::TlsBundle { .. }) {
+            2
+        } else {
+            1
+        }
+    {
         return Err(invalid("unsupported maintained policy version"));
     }
     let geometry = Geometry {
@@ -79,6 +90,16 @@ pub(crate) fn read(bytes: &[u8], connection: crate::ConnectionConfig) -> io::Res
             max_record_bytes: geometry.max_record_bytes,
             record_timeout: Duration::from_micros(record_timeout_micros),
         }),
+        Outer::TlsBundle {
+            lanes,
+            record_timeout_micros,
+        } => Transport::TlsBundle {
+            limits: retained_tls::Limits {
+                max_record_bytes: geometry.max_record_bytes,
+                record_timeout: Duration::from_micros(record_timeout_micros),
+            },
+            width: l2tunnel_runtime::bundle::Width::try_from(lanes)?,
+        },
         Outer::Https {
             record_timeout_micros,
         } => Transport::Https(retained_tls::Limits {
@@ -156,6 +177,47 @@ mod tests {
     fn policy() -> serde_json::Value {
         serde_json::json!({"version":1,"first":{"client":"127.0.0.1:43101","server":"127.0.0.1:43102"},"second":null,"geometry":{"path_mtu":1500,"max_record_bytes":1430,"max_bootstrap_bytes":1430,"charged_overhead_bytes":70,"bootstrap_overhead_bytes":70,"framing_bytes":5},"transport":{"kind":"tls","record_timeout_micros":1000000}})
     }
+    #[test]
+    fn bundle_policy_is_explicit_and_binds_width_and_deadline() -> io::Result<()> {
+        use serde_json::json;
+        let mut doc = policy();
+        let parse = |v: &serde_json::Value| read(&serde_json::to_vec(v)?, connection());
+        doc["version"] = json!(2);
+        assert!(parse(&doc).is_err());
+        doc["transport"]["kind"] = json!("tls_bundle");
+        doc["transport"]["lanes"] = json!(2);
+        assert!(parse(&doc).is_err());
+        doc["first"]["client"] = json!("0.0.0.0:0");
+        let two = parse(&doc)?;
+        let (limits, n) = two.tls_settings()?;
+        assert_eq!(n, Some(2));
+        assert_eq!(limits.record_timeout, Duration::from_secs(1));
+        let digest = two.request(connection())?.policy;
+        doc["transport"]["lanes"] = json!(4);
+        assert_ne!(digest, parse(&doc)?.request(connection())?.policy);
+        for bad in [
+            json!(0),
+            json!(1),
+            json!(3),
+            json!(5),
+            json!(256),
+            json!(null),
+            json!("2"),
+        ] {
+            doc["transport"]["lanes"] = bad;
+            assert!(parse(&doc).is_err());
+        }
+        doc["transport"]["lanes"] = json!(2);
+        doc["transport"]["record_timeout_micros"] = json!(25_000_000);
+        assert_ne!(digest, parse(&doc)?.request(connection())?.policy);
+        doc["version"] = json!(1);
+        assert!(parse(&doc).is_err());
+        doc["version"] = json!(2);
+        doc["second"] = json!({"client":"127.0.0.1:43210","server":"127.0.0.1:43211"});
+        assert!(parse(&doc).is_err());
+        Ok(())
+    }
+
     #[test]
     fn maintained_policy_accepts_exact_tls_and_quic_and_rejects_ambiguous_geometry()
     -> io::Result<()> {

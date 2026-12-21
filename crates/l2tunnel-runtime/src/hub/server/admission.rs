@@ -8,6 +8,7 @@ pub(in crate::hub) struct Admission {
     pub mode: HubFabricMode,
     pub profile: NoiseProfile,
     pub policy: HubServerTransportPolicy,
+    pub require_bundle_offer: bool,
     pub secret: Arc<Zeroizing<[u8; 32]>>,
     pub public: PeerKey,
     pub registry: SharedRegistry,
@@ -172,6 +173,9 @@ impl Admission {
                 } else {
                     None
                 };
+                if self.require_bundle_offer {
+                    validate_bundle_assignment(negotiated).ok()?;
+                }
                 let meta = make_assigned_debug_info(record, cid, ssrc, negotiated)
                     .encode()
                     .ok()?;

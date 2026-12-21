@@ -195,8 +195,28 @@ complete it.
   cover fresh authentication, exhaustion and manual result replay on Linux
   loopback. [Handshake and Android wake tests](common-hub-migration-evidence.md#handshake-restart-and-android-wake-2026-12-17)
   cover fresh Common and Hub authentication inside the original setup deadline.
-  In-flight delivery across outages and authenticated continuity
-  remain open.
+  The [opt-in Common and Hub TLS bundle](common-hub-migration-evidence.md#replaceable-tcp-tls-connections)
+  can retain a live parent while individual sockets reauthenticate. Single
+  writer stalls also trigger bounded [local repair](common-hub-migration-evidence.md#parallel-common-writes-and-hub-stream-frames).
+  [Common wizard and Hub peer generation](common-hub-migration-evidence.md#explicit-common-and-hub-tls-bundle-profiles)
+  accept `--bundle-lanes 2` or `--bundle-lanes 4` at initialization.
+  The desktop Common wizard shares the Rust generator and offers the
+  same widths for TCP only. The default remains one connection. The
+  [import ownership checks](common-hub-migration-evidence.md#common-profile-ownership)
+  cover discarded edits and output collisions.
+  Shared API [physical socket observations](common-hub-migration-evidence.md#physical-slot-visibility-in-service-api-v5)
+  expose current sockets and preserve the logical assignment during rejoin.
+  A [local TLS transmit limit](common-hub-migration-evidence.md#shared-tls-transmit-budget)
+  retains the same credit across slot replacements. A new authenticated
+  parent starts a new budget. The limit is experimental and local.
+  With or without that limit, [bounded scheduling](common-hub-migration-evidence.md#per-socket-repair-reservations)
+  preserves a deferred repair's queue place on the affected socket.
+  One independent control can pass a waiting user record. With a
+  transmit limit, [small follow-up controls](common-hub-migration-evidence.md#control-service-during-bulk-refill)
+  can use reserved credit after a failed data attempt. Neither path
+  crosses a global fence or renews the original retention deadline.
+  Native delivery in flight, reconciliation after loss of the parent and reporting the
+  recovery outcome through the shared API remain open.
 - [ ] [CL-39] Validate carrier continuity and cover limits through identical CLI/
   GUI service operations: carrier handshake, inner authentication, user data and
   management use the same connection or UDP socket and five-tuple. Report the

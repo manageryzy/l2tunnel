@@ -119,6 +119,28 @@ fn too_small_feedback_credit_preserves_debt_and_exact_retry_bytes() -> TestResul
     Ok(())
 }
 #[test]
+fn one_feedback_witness_covers_the_entire_multichannel_record() -> TestResult {
+    let mut engine = drained(3)?;
+    let first = engine
+        .prepare_emission_with_limits(1000, RecordNumber(5), false, 0, 24)?
+        .ok_or("two channel blocks")?;
+    assert_eq!(first.body(), [literal(0, &[]), literal(1, &[])].concat());
+    let witness = engine.pending_output().ok_or("feedback witness")?;
+    assert!(engine.pending_feedback(witness));
+    assert_eq!(engine.pending_output_channel(witness), None);
+    engine.confirm_output_at(1000, 1000, witness)?;
+    let second = engine
+        .prepare_emission_with_limits(1000, RecordNumber(6), false, 0, 12)?
+        .ok_or("deferred channel")?;
+    assert_eq!(second.body(), literal(2, &[]));
+    assert!(!engine.pending_feedback(witness));
+    let current = engine.pending_output().ok_or("deferred witness")?;
+    assert!(engine.pending_feedback(current));
+    engine.confirm_output_at(1000, 1000, current)?;
+    assert!(!engine.pending_feedback(current));
+    Ok(())
+}
+#[test]
 fn bounded_feedback_serves_whole_channels_and_never_consumes_underfunded_data() -> TestResult {
     let mut engine = drained(3)?;
     let before_storage = (engine.body.capacity(), engine.body.as_ptr());

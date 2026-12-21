@@ -402,7 +402,13 @@ impl HubClientBackend {
             path_mtu: neg.map_or(0, |n| n.path_mtu),
             rate_budget_bps: neg.map_or(0, |n| n.rate_budget_bps),
             receive_rate_budget_bps: neg.map_or(0, |n| n.receive_rate_budget_bps),
-            outer_connections: Some(binding.active_outer_connections),
+            // Paired state and count must come from the same logical binding.
+            outer_connections: self
+                .control
+                .bundle_slots()
+                .map_or(Some(binding.active_outer_connections), |slots| {
+                    u8::try_from(slots.len()).ok()
+                }),
             tx_mux_channels: neg.map(|n| n.tx_mux_channels),
             rx_mux_channels: neg.map(|n| n.rx_mux_channels),
             mux_mapping: neg.map(|n| format_mux_mapping(n.mux_mapping).to_owned()),
@@ -535,6 +541,7 @@ impl HubClientFrame {
 struct ListenerSample {
     at: Instant,
     snapshot: HubSnapshot,
+    outer_connections: Option<u8>,
     active_peers: usize,
     quic_datagram: bool,
 }
@@ -602,9 +609,10 @@ impl HubServerBackend {
         self.sample().is_some()
     }
 
-    pub(crate) fn store_snapshot(&self, snapshot: HubSnapshot) {
+    pub(crate) fn store_snapshot(&self, (snapshot, connections): (HubSnapshot, usize)) {
         let sample = Arc::new(ListenerSample {
             at: Instant::now(),
+            outer_connections: u8::try_from(connections).ok(),
             active_peers: snapshot
                 .peer_bindings
                 .values()
@@ -673,8 +681,7 @@ impl HubServerBackend {
             path_mtu: 0,
             rate_budget_bps: 0,
             receive_rate_budget_bps: 0,
-            outer_connections: live
-                .and_then(|s| u8::try_from(s.snapshot.active_sessions.len()).ok()),
+            outer_connections: live.and_then(|s| s.outer_connections),
             tx_mux_channels: None,
             rx_mux_channels: None,
             mux_mapping: None,

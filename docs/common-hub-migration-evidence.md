@@ -10,6 +10,879 @@ client. The [Linux build host](#linux-build-host-and-jp2-route-2026-12-14)
 is a separate machine. Keep results for those two clients and HK
 separate.
 
+## Replaceable TCP/TLS connections
+
+**Implemented as a lab option. Qualification remains open.** This tracks
+CONN-04 and CL-38. The [HUB-PAR-02 test](../crates/l2tunnel-runtime/src/hub/tests.rs)
+checks that uplink and control survive interruption of the paired downlink.
+It does not establish that a transfer already using that downlink continues.
+The [PBL experiments](modules/frame-channel-experiment.md#independent-physical-paths-for-one-inner-flow)
+cover coded UDP paths. This TCP/TLS profile uses selective repair of stream
+chunks and does not implement configurable N/K coding.
+
+### Isolated configuration
+
+Use [paired file profiles](#explicit-common-and-hub-tls-bundle-profiles) for
+new experiments. The older process-wide lab option uses separate processes
+with matching `LAB_BUNDLE_LANES=2` or `LAB_BUNDLE_LANES=4` on both ends.
+To use the single-connection wire format, omit both the file setting and
+the environment option. The record-aware lab preface is version 4 and requires both
+peers to upgrade together. Version 3 used a single Common user chain.
+Version 2 was the ordered-stream experiment.
+The environment option applies to the process, including the Hub TCP
+listener. Neither selection can be hot-switched.
+Both modes require full-duplex TCP/TLS, `tcp_raw_capsule=off` and an
+unfragmented ClientHello. Use one explicit dynamic client endpoint
+(`0.0.0.0:0` or `[::]:0`) for [Common](../crates/l2tunnel-client-core/src/service/owner/common/maintained_bundle.rs).
+The [Hub listener](../crates/l2tunnel-runtime/src/hub/server.rs) disables
+paired roles for this profile. Physical width and logical MUX counts are
+independent. Mismatched peers must fail setup without a silent fallback.
+
+Optional Linux `LAB_BUNDLE_BBR=1` requests BBR on each local outer socket
+and checks the result. The inner endpoints retain their own TCP algorithms.
+Record each endpoint's congestion control separately in comparisons.
+`LAB_BOND_METRICS=1` enables local diagnostic lines. `BOND_MAP` associates a
+slot and generation with local and peer ports. `BOND_UP`, `BOND_SUSPECT` and
+`BOND_DOWN` describe worker events. `BOND_STAT` reports slot, generation,
+transmit and receive payload bytes, peak outstanding chunk count and bytes,
+and repair count. Peaks belong to the sender window across slots. Bytes and
+repair counts belong to one slot generation and exclude wire overhead.
+An up event alone proves neither delivery nor continued progress.
+
+### Ownership and limits
+
+* [Authenticated joining](../crates/l2tunnel-runtime/src/bundle/join.rs)
+  starts with a member-authenticated TLS session. Each additional socket,
+  including a replacement for slot zero, performs fresh TLS and member
+  authentication. Directional proofs bind both exporters, both session IDs,
+  parent configuration digest, profile geometry, slot, increasing generation
+  and a fresh challenge. Join attempts have a five-second limit. Rejoining
+  reuses the live parent without creating another Hub peer or device.
+  Losing the parent requires fresh authentication. Never transfer unconfirmed
+  bytes to a new parent.
+* The [scheduler](../crates/l2tunnel-runtime/src/bundle/scheduler.rs) sends
+  one initial copy, skips full writers and can reissue missing chunks on
+  another connection. Each [writer](../crates/l2tunnel-runtime/src/bundle/wire.rs)
+  has a bounded queue. A per-socket echo detects one-way failure. Additional
+  sockets and replacements must echo a probe before taking user traffic. The
+  scheduler checks local write progress separately from its 240 ms remote
+  suspicion interval and 1.5 s worker timeout. A 4 ms maintenance tick
+  looks for outstanding payload with no local flush for at least 16 ms
+  up to 4 KiB or 80 ms above that. New submissions and peer echoes do
+  not advance that clock. Reissue sends the original sequence and
+  dependency. These thresholds cannot bound application outage duration.
+  A 30 s limit covers the oldest outstanding chunk and sustained absence of
+  confirmed lane progress. Setup and upper-layer deadlines may end a session
+  earlier. The limit gives no guarantee of survival for a 30 s outage.
+* Each direction has a 4,096-record and 8 MiB payload limit, with a
+  32 KiB chunk maximum. The [admission ledger](../crates/l2tunnel-runtime/src/bundle/records.rs)
+  charges the source channel, staged record and transmitted history together.
+  Data and fences leave eight entries and 256 KiB for eligible control.
+  The receive window retains out-of-order records until the earlier gaps
+  close. These are payload limits, excluding staging at higher layers,
+  wire encoding, per-socket batches, TLS and kernel or device buffers.
+  Aggregate memory and charging every repair and pulse to a configurable
+  directional budget still need qualification.
+* The [delivery ledger](../crates/l2tunnel-runtime/src/bundle/delivery.rs)
+  distinguishes selective receipt, publication and consumption. A reader
+  signals consumption after it takes the last byte of a record. Only a
+  contiguous prefix of those signals can advance cumulative credit, and
+  the sender still requires physical flush. Out-of-order successors can
+  reach the reader before a missing unrelated record. A global ordering
+  barrier waits for all preceding records and blocks all its successors.
+  This does not attest to native device writes, forwarded packets or the
+  remote application consuming the data.
+* [Direct Hub over outer-only TLS](../crates/l2tunnel-runtime/src/hub/session_pipeline/bundle_order.rs)
+  assigns ordering after ordinary MUX admission. Multiple logical channels
+  use their original channel index. Single-channel IP uses 64 flow buckets.
+  Collisions share ordering. TAP retains its channel FIFO. Eligible
+  keepalive, meter and credit records have an independent control chain.
+  The [Hub writer](../crates/l2tunnel-runtime/src/hub/session_runner/stream_writer.rs)
+  can pass stalled whole data records with these controls. It holds at
+  most five batches including one reserved for management. Switches,
+  oversized records and replay-sensitive profiles retain strict barriers.
+* [Common retained TLS](../crates/l2tunnel-runtime/src/retained_tls.rs)
+  separates user and control writes and their physical flush notifications
+  when the maximum framed record fits in one chunk. Bootstrap stays
+  ordered. Larger profiles use one ordered stream. The
+  [Swift output witness](../crates/l2tunnel/src/record_engine/carrier.rs)
+  identifies whole source and repair records for one MUX channel. A
+  separate FIFO handles compact Swift feedback, which can span reverse
+  channels. Feedback retains User credit, its sealed Recovery number,
+  expiry and physical flush requirements. It has no management authority.
+  [Common admission](../crates/l2tunnel-runtime/src/secure_udp/transport/common_io/carrier_output.rs)
+  requires a stable scope at sealing, at least 4,096 packets per key
+  and a forward and replay range covering the entire window. A fragment,
+  unidentified output, transition or insufficient range forces a User
+  barrier. It waits for all earlier User contexts but allows independent
+  control to progress. These dependencies order publication at the
+  remote record reader. The sender can retain one outstanding physical
+  User flush beside an active User and an independent Control. Flows
+  on the same MUX channel share its order.
+* The [worker driver](../crates/l2tunnel-runtime/src/bundle/drive.rs)
+  can poll the scheduler or short-record writer during a nonblocking
+  channel send. It suppresses only the synchronous wake to the task it
+  will poll. Other threads, other tasks and self-wakes during polling
+  still notify the original task. An assisted worker panic is rethrown
+  on its owner when the build supports unwinding. A scheduler failure
+  still ends the session.
+* The optional combination `LAB_BOND_METRICS=1` and
+  `LAB_BOND_RECORD_TRACE=1` emits local numeric issue, repair, receive and
+  consumption events. Use the [trace harness](../tools/tls_bundle_lab/README.md)
+  in isolated fault trials only. It identifies the first received copy by
+  sequence, slot and generation, and flags ambiguous observations. Avoid
+  per-record tracing in throughput comparisons. BOND_COMMON_CHANNELS
+  records adapter capability only. Read BOND_ISSUE for actual ordering
+  contexts. Values 0 through 1023 are data, 1024 is control, 1025 a global
+  fence, 1026 a User barrier and 1027 Swift feedback. The channel label
+  never authorizes the enclosed record.
+
+### Acceptance for both modes
+
+The [scheduler tests](../crates/l2tunnel-runtime/src/bundle/scheduler_tests.rs)
+exercise receipt holes, duplicates, stale callbacks, queue pressure, quiet
+tails and expiry. Apply the following additional checks in isolated networks.
+Missing measurements remain unverified.
+
+1. For each width and direction prove the intended slot and a healthy sibling
+   have carried identified traffic before injection. Keep the same established
+   TCP connections, numbered UDP probes and authenticated control active.
+   Include the original socket, a silent final record with no later data,
+   blocked writes, EOF, reset, task failure, repeated and alternating faults.
+   Block a slot and **all its replacement generations** for 0.5, 3 and 15 s
+   separately. Test a single old tuple and a total outage separately.
+   Check replay, expiry, revocation, cancellation and owner restart.
+2. Use one monotonic clock. At 60 ms RTT with 50 ms probes and enough surviving
+   capacity, allow at most 500 ms from fault installation to exclusion for a
+   sustained single-slot failure. Measure the gap spanning installation and
+   the worst successive delivery gap through drain for each stream and
+   control. Require gaps below the greater of 500 ms and the pre-change clean
+   P99 plus 250 ms. For total loss within retention, record the full gap and
+   require useful delivery within 3 s of restoration. Time authenticated
+   rejoin separately. Require matching bytes and successful delivery of the
+   final marker. Fail on duplicate delivery, unexplained resets, deadline
+   failures or resource leaks.
+3. Compare defaults and opt-in independently against the pre-change build,
+   alternating order with at least three samples per arm. Match compiler,
+   CPU, RTT, loss, total bottleneck budget, workload and drain accounting.
+   Separate routed MTU 1500 from locally generated MTU 8192. Require median
+   application goodput through drain at least equal to baseline in every
+   direction and workload. Retain failed trials and report scatter, P95/P99,
+   CPU, outer bytes, repair share, queue peaks and final delivery debt.
+   No aggregate result can offset a slower cell.
+
+### Parallel Common writes and Hub stream frames
+
+The lab preface stays at version 4. Independent progress is bounded.
+The Common owner may park a fully submitted whole Swift source or repair
+while the TLS writer still owes its receipt. The original epoch, packet
+number, emission token, expiry, cost and metrics sample stay attached.
+The active writer can then accept a different eligible channel or Swift
+feedback. Each writer settles only its own physical result, in either
+order, including a saved success when another ticket fails. A second
+simultaneous stall can still exhaust both User slots. Control keeps its
+own writer. An inline progress attempt borrows the current task waker and
+never creates an extra send batch or a synthetic receipt. The retained TLS
+adapter checks its immutable deadline before committing the Swift move.
+Expiry returns a timeout. A rejected move leaves the ticket active.
+
+The [Swift packing guard](../crates/l2tunnel-swift/src/records.rs) keeps
+a maximal frame credit available across bursts and changes of parked
+channel. When only the parked channel owns packed bytes, another channel
+can spend the last credit. The blocked channel keeps its original queued
+packets. TAP round-robin and TUN deficit round-robin select eligible heads
+without spending service on a refused head. A single-credit codec, a full
+upstream queue or a common ordering fence can still limit progress.
+
+On a Direct Hub bundle using outer-only TLS, setting
+`LAB_STREAM_DIRECT=1` permits whole frames through 1,500 bytes.
+Adding `LAB_STREAM_DIRECT_JUMBO=1` permits larger frames up to the
+negotiated device MTU and the 9,000-byte implementation limit. The
+[Hub data path](../crates/l2tunnel-runtime/src/hub/session_pipeline.rs)
+retains the original fragment-slot charges. Stream framing limits,
+pacing burst capacity, ordering and the negotiated profile still apply.
+An ineligible packet follows the original fragmentation rules.
+Both flags are local experiments. Neither changes the signed offer.
+
+The [isolated worker harness](../tools/tls_bundle_lab/README.md#disposable-worker-fault-build)
+distinguishes local flush, acknowledgement by the scheduler, application
+delivery and replacement. Local reports in `work/physical-bundle/PARALLEL.md`
+distinguish the instrumented fault builds from speed and standard builds.
+The original performance gate remains open. Keep the profile opt-in.
+
+The corrected local build (daemon prefix `823f88f31037`, lab build options)
+and four standard release smoke tests retained the original parent session
+and verified both TCP payloads in all 236 network trials. All 72 shaped
+single-slot holds at 0.5, 3 and 15 seconds passed the measured bounds.
+Three extra unshaped Hub trials and two staggered Hub control trials
+exceeded the 500 ms application gap threshold. The five repeats passed.
+All 12 total outages recovered within 1.247 s of restoration, including
+eight bidirectional outages. The separate worker build passed 108 measured
+trials. Seven network trials and one worker trial missed scheduled UDP
+sampling intervals. Attribution of each socket to a specific physical
+slot and completion at the device or Hub fabric remain unverified.
+
+The 336-trial throughput comparison alternated three samples per arm
+at 100 Mbps and 60 ms RTT. Against the pre-change single-socket snapshot,
+two and four lanes respectively met 6/8 and 8/8 clean endpoint medians,
+8/8 each with 1% loss and 6/8 each on a clean routed 1,500-byte LAN.
+Hub bundle arms used the whole-frame options. The archived two-socket
+WAN143 pair reproduced locally with BBR was faster for lossy four-flow
+Hub downloads and uploads. On the corrected four-lane arm these ran at
+77.84 and 76.57 Mbps versus 85.57 and 84.71 Mbps. Separate repeated
+unshaped fault trials also missed the gap bound. These experiments
+do not qualify deployment, other carriers or public network speeds.
+
+### Explicit Common and Hub TLS bundle profiles
+
+**Implemented for the Rust CLI and integration-tested on isolated Linux.**
+Select two or four physical TLS connections on both endpoints. These
+connections carry one full-duplex session. The width is independent of
+the number of logical MUX channels. An ordinary profile still defaults
+to one TCP connection. File schema version 2 uses the existing experimental
+version 4 bundle protocol. The two numbers describe different formats.
+
+Use fresh output directories. The examples use documentation addresses.
+
+```bash
+l2tunnelctl wizard init --offline --carrier tcp --server 192.0.2.15:443 \
+  --layer tun --output /tmp/common-example --bundle-lanes 2
+l2tunnelctl hub init --mode l3-per-peer-tun --output /tmp/hub-example \
+  --tcp-bind 192.0.2.15:11962 --bundle-lanes 4
+l2tunnelctl hub add-peer --hub-dir /tmp/hub-example --name lab --carrier tcp \
+  --remote 192.0.2.15:11962 --device tun0 --per-peer-device tun1 \
+  --allowed-ips 192.0.2.42/32 --assigned-ipv4 192.0.2.42
+```
+
+* Common generates a version 2 maintained policy with transport kind
+  `tls_bundle`, `lanes` and `record_timeout_micros`. The client binds a
+  dynamic port. The generated pair uses 25-second pong, liveness-message
+  and record deadlines. Manual plans retain their own deadlines. Only new
+  bundle templates reserve 151 bytes for IPv4 or 171 for IPv6 when sizing
+  Swift datagrams. This accounts for TCP timestamps, retained and bundle
+  framing, compact protection and TLS overhead. Both MTUs and the default
+  one-quarter Swift repair setting are preserved. Actual MSS can differ.
+  Rust links use `tcp-bundle-2` or `tcp-bundle-4` and reproduce the template.
+  Custom plans cannot be exported as equivalent presets. Older clients
+  and Android do not support these links.
+* Hub server and TCP client files require version 2 together with
+  `tcp_bundle_lanes`. Peer generation inherits the listener width.
+  Explicit bundle files require negotiated Hub v2 full duplex. The client
+  rejects legacy settings before dialing and checks the assignment before
+  confirming. The TCP listener checks the authenticated offer before
+  registration. Other listeners retain their existing admission policy.
+  Hub v1 share links cannot represent this setting. Use the generated
+  files. Rust callers constructing a Hub server or TLS client literal must
+  supply the new `tcp_bundle` field, using `None` for the old behavior.
+* Use full-duplex TCP/TLS with the raw capsule and ClientHello fragmentation
+  disabled. A conflicting lab width is an error. Do not combine this setting
+  with paired directional carriers. Use matching versions at both endpoints.
+
+The [isolated lab](../tools/tls_bundle_lab/README.md#generated-bundle-profiles)
+compares application bytes through drain. The first file-profile sweep
+passed 72 single-slot holds including replacement attempts, 24 reset cases
+and 24 complete outages. The longest observed single-slot application gap
+was 433.57 ms. The longest wait for fresh data after full restoration was
+1.603 s rounded up. An additional 72 quiet-tail trials delivered every
+marker, but only 12 proved a victim-to-sibling transfer, all on Hub.
+The final admission and Swift sizing revision passed the same 120 fault
+cases. Its worst single-slot gap was 427.90 ms and worst fresh delivery
+after full restoration took 1.571 s rounded up. The separate final 72 quiet
+tails had 14 proven Hub transfers and no proven Common transfers. All 336
+speed attempts completed. Against the original single-connection snapshot
+four slots met 24/24 workload medians and two met 23/24. Both widths missed
+all four lossy BBR comparisons against the archived dual connection.
+Speed, original-slot attribution and native custody remain separate gates.
+See the [local evidence and limits](../work/physical-bundle/PROFILES.md).
+
+In a [separate Hub BBR diagnostic](../work/physical-bundle/pressure32/RESULTS.md)
+four-flow download medians under 1% loss were 84.66 Mbps for the archived
+dual connection, 82.41 Mbps for two replaceable connections and 79.76
+Mbps for four. There were no observed virtual-port, pipeline or TUN drops
+in the 24 bundle trials. Both lower sender volume per elapsed second
+and higher wire bytes per delivered byte contributed to the measured
+difference. [Private scheduling by echo progress](../work/physical-bundle/pressure32/ECHO.md)
+cut median repair volume but failed to improve four-flow goodput.
+The experimental scheduling change remains outside the main implementation.
+
+The [wizard and import verification](../work/physical-bundle/WITNESS.md#verification-record)
+includes the full workspace check and four standard release primary-slot
+fault cases. A concurrent OpenGFW run had nine command timeouts. All
+288 verdicts matched on the separate repeat. Both default speed matrix
+runs completed 13/13 cases. Eight cells fell below the previous values
+on the separate repeat. In a [matched default-path comparison](../work/physical-bundle/matched32.md)
+with four trials per build and condition, only three of 13 current
+medians met or exceeded the preceding snapshot. This comparison used
+non-LTO builds and separate CPU sets. It does not establish the cause
+of the difference or qualify the experimental TLS profiles.
+
+### Common profile ownership
+
+**Implemented in Rust and tested locally.** The [Common desktop wizard](../crates/l2tunnel-desktop-ui/src/wizard_panel.rs)
+offers one, two or four TCP/TLS connections. One remains the default and
+keeps the fixed client bind. Two and four use a dynamically chosen port.
+Changing carrier or leaving the wizard clears the selection. The generated
+link includes the width and requires a compatible Rust client. Android
+Common has no multi-connection TCP adapter.
+
+The [wizard writer](../crates/l2tunnel-client-core/src/local/wizard/output.rs)
+creates files exclusively. A collision with existing output aborts generation.
+Cleanup removes files created in that invocation and only removes empty
+directories it created. Unrelated files may share the parent directory.
+The [Common importer](../crates/l2tunnel-client-core/src/local/share_uri/common_import.rs)
+gives each incoming set of files its own directory. Canceling a same-name
+import cannot rewrite a saved profile's width, policy or credentials.
+An outstanding save owns a reference to the files. An uncertain write
+outcome conservatively keeps them because the service may have saved the
+profile. This can leave an unused generation after a lost reply.
+See [focused tests](../work/physical-bundle/wizard32.log).
+
+### Physical slot visibility in service API v5
+
+For an authenticated TLS bundle, the service reports live sockets separately
+from configured width, logical MUX channels and inner flows. Common endpoints
+and the Hub client expose the current local and remote socket addresses in
+lane metrics. Slot numbers are stable and can have gaps. A suspect connection
+remains visible until retirement. A retained parent with no sockets has an
+empty physical list. Replacement can change an address without changing the
+parent. Generation and suspicion are internal. Per-slot wire counters remain
+unavailable, including when only one socket survives.
+
+The Hub listener reports the total physical connection count in
+`status.observation.hub.outer_connections`. A registered peer can have zero,
+two or four live connections, or an intermediate count. The logical session
+list and peer count keep their existing meaning. Listener sampling runs at
+startup and every 500 ms, so it can miss short changes. The listener exposes
+no new peer addresses. The [monitor](../crates/l2tunnel-runtime/src/bundle/monitor.rs)
+publishes changes on scheduler transitions without keeping transport resources
+alive. The [isolated snapshot check](../tools/tls_bundle_lab/README.md#physical-connection-snapshots)
+compares API samples against authenticated assignments and kernel sockets.
+An observed connection count alone cannot establish traffic delivery or the
+outcome of an outstanding request.
+
+### Common Swift tail evidence
+
+**Isolated Linux instrumentation only.** A [disposable build](../tools/tls_bundle_lab/README.md#common-swift-tail-witness)
+joins one synthetic UDP marker to its packed source, initial authenticated
+packet, physical issue and receipt, reader consumption and native device
+commit. It checks actual application delivery separately. A source learned
+through FEC or a new Swift transmission cannot establish physical repair.
+With two and four connections, each slot in both directions had at least
+one proven transfer to a healthy sibling and one healthy-path control.
+Of 240 attempts, 87 proved recovery, 150 first used a healthy connection
+and three failed the trace ordering check. All 240 returned the marker.
+The first strict series failed. A repeat flagged two commits logged after
+application receipt and 12 additional failures during a concurrent lab
+pause. The final private build also traced the attempt before each device
+write. Both the original commit timing and the independent attempt and
+commit checks passed the final 240 trials. They agreed on 70 confirmed
+repairs and 170 healthy controls. The worst application gap was 353.56 ms.
+All 12,465 UDP replies arrived once and in order. Earlier uninstrumented
+observations stand.
+This evidence does not qualify Hub onward forwarding, strong control
+migration or throughput. See [methods and limitations](../work/physical-bundle/WITNESS.md).
+
+### Complete outages and recovery pacing
+
+**Integration-tested in isolated Linux namespaces with explicit test settings.**
+When all slots in a previously live bundle stop advancing, the
+[scheduler](../crates/l2tunnel-runtime/src/bundle/scheduler.rs) arms
+[bounded user publication](../crates/l2tunnel-runtime/src/bundle/delivery.rs)
+after 1.5 seconds without a recently responsive slot. For the first
+500 ms of recovery, at most eight user records enter the reader per
+4 ms maintenance tick. Unused credit expires. Eligible control can
+still pass, subject to its order dependencies. Credit for consumption
+still requires the reader to consume the complete record. A reader
+receipt alone cannot prove native delivery.
+
+In a 15-second Hub outage comparison, 344 missing UDP echoes matched
+native socket drop counts. Seven of eight original trials lost probes.
+Eight paced trials returned all probes with the same socket buffers.
+The final implementation passed 24/24 complete bidirectional cuts
+across both modes, both directions, two and four slots, and holds of
+0.5, 3 and 15 seconds. All 9,325 emitted echoes returned in order.
+The worst time to fresh data after rule removal was 1.580 s rounded up.
+The [lab guide](../tools/tls_bundle_lab/README.md#complete-outages)
+describes the required paired 25-second Common test deadlines.
+The original Common profile expires during a 15-second outage.
+
+The initial single-slot hold sweep passed 68/72. Concurrent Common
+faults also exposed healthy-slot turnover and long CPU scheduling
+delays. The local CUBIC endpoint medians matched or exceeded the
+single-connection baseline in all 16 cells for both widths. Each
+width missed one of eight routed cells and all four lossy Hub BBR
+comparisons against the archived dual connection. These results leave
+CONN-04 open. No deployment or change to the default carrier.
+
+### Stalled authentication on every replacement
+
+The five-second join deadline includes the client dial and both challenge
+directions. Every 1.2 seconds, a pending client attempt checks whether
+all slots are missing or suspect. At most one pending attempt per parent
+can retry early in this interval. A slot that retries early cannot claim
+another early retry for 6.2 seconds. This leaves time for its next slow
+handshake. Other joins keep reading the same stream with their original
+deadline. Fresh attempts still require a higher generation, the normal
+retry schedule and all authentication checks.
+
+The Common listener admits at most four pending handshakes. Three regular
+permits protect slow handshakes. A fourth attempt can expire after 1.5 s
+only if the regular permits are still in use and no healthy socket is
+visible. A released permit can be reused even before its task result has
+been collected. A complete initial parent handshake still has its own
+deadline. Nothing extends the parent lifetime or transfers an outstanding
+write to a different parent.
+
+The [loopback regression](../crates/l2tunnel-runtime/src/bundle/rejoin_tests.rs)
+holds all first challenges after TLS authentication. The [private network
+test](../tools/tls_bundle_lab/README.md#first-replacement-attempts-stay-silent)
+instead holds the first TCP connections inside TLS setup, leaving their
+tuples blocked while allowing fresh ones. It times newly offered traffic
+from the start of the rule change. The three-second target concerns useful
+delivery and allows slower recovery of the full socket count.
+
+[Isolated release evidence](../work/physical-bundle/MONITOR.md) covers
+the listener, scheduler and service projections. Across the eight control
+cases the slowest of the fresh TCP, sparse TCP and UDP markers took a
+median 5.655 s. With the client retry alone, four-socket Common still
+exceeded 5 s in both directions. With bounded server admission and the
+shared retry clock, 24/24 cases passed, with a median of 1.944 s and
+maximum of 2.280 s. Full socket count returned after a median 5.123 s.
+The final 120 hold and reset cases passed. Earlier observer stalls,
+receiver drops and a failed performance transfer remain recorded.
+The new path remains opt-in. Only 21/39 complete [speed comparisons](../work/physical-bundle/bundle-speed37.md)
+met the preceding binary's per-case median, and one comparison was
+incomplete. A [separate local WAN143 comparison](../work/physical-bundle/WAN37.md)
+showed four-connection Hub at 80.60 Mbps vs 85.55 Mbps for the archived
+pair under 1% loss on four-flow downloads. This leaves performance
+qualification open. No production or platform change followed.
+
+### Hub forwarding across two TLS bundles
+
+**Implemented and integration-tested in isolated Linux namespaces.** This
+extends CONN-04 and CL-38. Both clients retain one Hub parent while either
+the origin-to-Hub or Hub-to-destination TLS connection is blocked. The
+Hub uses `L3SharedTun` with explicit userspace hairpin forwarding. Kernel
+IPv4 forwarding is disabled in the Hub namespace. Each client owns a
+different identity, TUN and set of two or four outer sockets.
+
+Two delivery issues are separate from transport repair.
+
+* The [fabric](../crates/l2tunnel-runtime/src/hub/fabric.rs) now reports
+  `hairpin_handoff_stats()` for the fabric lifetime. Each L3 `ToPeer`
+  decision contributes to exactly one saturating counter for admission,
+  quota or queue refusal, or an unavailable target. Existing router
+  counters still describe decisions. The [port](../crates/l2tunnel-runtime/src/hub/virtual_port.rs)
+  retains nonblocking, bounded admission and checks byte quota before
+  enqueueing. A missing or closed destination cannot accept custody.
+* The [Hub client attachment](../crates/l2tunnel-client-core/src/hub_config/attachment.rs)
+  previously discarded a refused native write and could write its successors.
+  For Unix native IP devices on a TLS bundle it now retains the refused
+  head and suffix of the current batch. A single budget covers the entire
+  batch of at most 64 packets. There are at most four additional write turns,
+  spaced by at least 1 ms, with a 12 ms deadline from first refusal. A later
+  blocked head cannot refresh the budget. At expiry the refused head is
+  discarded and untouched successors receive one ordinary pass. The timer
+  limits retry eligibility, not OS scheduling delay. Reverse reads and
+  cancellation stay live. Cancellation accounts pending packets once,
+  without device-write credit or transfer into another session. The
+  one-pass policy remains on TAP, VXLAN, Windows and ordinary single TLS.
+
+The [forwarding lab](../tools/tls_bundle_lab/README.md#client-to-client-forwarding-through-the-hub)
+compares two independent protected hops with one inner UDP marker and
+checks the actual queue result, TUN write and receiving application.
+[Evidence and commands](../work/physical-bundle/trial39/RESULTS.md) include
+a negative control. A single simulated `WouldBlock` immediately before
+the native write lost the quiet datagram in all twelve original cases.
+All twelve initial candidate cases delivered once. One used a healthy
+original assignment, so a separate run supplied that missing repair case.
+
+The strict replay covered every slot and both legs for 0.5, 3 and 15 s,
+plus the three-second refusal matrix. The maximum observed quiet delivery
+time among verified repairs was 269 ms rounded up. The post-restoration
+probes include a deliberate 1.8 s silence. Both hops must show the correct
+peer and record generation. The bundle transport still acknowledges
+reader consumption independently of these local observations. There is no
+durable end-to-end ACK. Full queues, sustained device refusal, permanent
+I/O errors, cancellation and expired sessions can still lose data.
+No speed, platform or public deployment gate closes from this test.
+
+The [release controls](../work/physical-bundle/trial39/RESULTS.md#continuous-traffic-across-two-hub-sessions)
+verified all TCP hashes and 7,579 UDP probes across 36 candidate runs.
+One four-socket trial had a 2.94 s gap. All eight matched single-job
+repeats passed. Concurrent stalls occurred in both builds and the cause
+remains unresolved. In [320 speed trials](../work/physical-bundle/final-speed39.md),
+26/40 medians reached the previous build. The four largest random-loss
+deficits did not recur under periodic drops. The loss models differ.
+The per-workload gate stays open. The [workspace checks](../work/physical-bundle/trial39/post.log),
+[serial protocol matrix](../work/physical-bundle/matrix39.md) and
+[288 OpenGFW policy checks](../work/physical-bundle/audit-matrix39.log)
+passed. The [final inventory](../work/physical-bundle/trial39/inventory.log)
+found no retained test namespaces.
+
+### Shared TLS transmit budget
+
+**Implemented and integration-tested in private Linux namespaces.**
+CONN-04 and CL-38 share the [same budget](../crates/l2tunnel-runtime/src/bundle/budget.rs)
+for two and four TLS connections in Common and Hub. An opt-in local
+`LAB_BUNDLE_TX_BPS` applies once per transmitting parent. Every slot
+generation draws from that bucket. The existing logical pacers, MUX
+and endpoint TCP settings stay in place. Low logical rates are still
+valid because the separately selected physical cap accommodates pulses.
+No wire format, default width or negotiated profile changed.
+
+The scheduler holds credit for the largest possible header before
+dispatch. A writer settles exact encoded bytes at successful flush.
+A queued cancellation returns the hold. An interrupted write charges
+the accepted prefix as uncertain and grants no corresponding receipt.
+A waiting bulk repair gets first claim on subsequent data credit.
+Independently ordered controls and pulses retain headroom. A control
+can pass blocked data within the original source window, stopping at
+a global fence. The [lab instructions](../tools/tls_bundle_lab/README.md#shared-transmit-budget)
+describe the accounting boundary and audit.
+
+The [private runs](../work/physical-bundle/trial40/validate/) cover
+both directions at both widths. Eight low-rate setup checks and
+32 measured runs passed the sampled cap and integrity checks. The
+largest observed single-slot gap was 349.23 ms. A separate random-loss
+trial reached 1,023.51 ms. The [focused tests](../work/physical-bundle/trial40/focus2.log)
+exercise cancellation, reserved control service and repair starvation.
+These observations do not establish per-socket IP cost, native device
+delivery, production readiness or speed parity.
+
+#### Repair priority on a saturated survivor
+
+**Integration-tested on Linux with the local cap enabled.** A full
+writer queue could lose its next vacancy to new data or a standalone
+ACK before an oldest eligible repair. Both deterministic tests
+[failed before the correction](../work/physical-bundle/trial41/before.log).
+The scheduler now distinguishes eligible sockets from available queue
+space. When every eligible alternative is full, fresh data yields and
+the retry can carry the current ACK bitmap. The single-lock admission
+path and priority change passed [91 focused tests](../work/physical-bundle/trial41/opt.log).
+The uncapped scheduling policy is unchanged.
+
+[Private and ordinary builds](../work/physical-bundle/trial41/RESULTS.md)
+passed 80 budget checks, including 32 single-slot holds. Worst observed
+detection and delivery gaps during the holds were 205 and 360 ms rounded
+up. In 24 additional complete outages of 0.5, 3 and 15 s, fresh traffic
+resumed within 1.665 s of restoration. These tests preserve the same
+authenticated parent, with explicit Common lab deadlines. Their
+aggregate counters do not prove original victim assignment per flow.
+[Separate congestion control trials](../work/physical-bundle/trial41/controls.md)
+favored BBR under 1% random forward loss, with lower clean Common
+goodput in all four directions and widths. Existing defaults remain.
+
+The [workspace checks](../work/physical-bundle/trial41/post.log),
+[13 protocol cases](../work/physical-bundle/matrix41.md) and
+[288 policy checks](../work/physical-bundle/audit-matrix41.log) passed.
+The [paired bundle comparison](../work/physical-bundle/final-speed41.md)
+completed all 320 transfers but met the speed gate in 17 of 40 cells.
+A [second loss series](../work/physical-bundle/trial41/sensitivity.md)
+changed the sign of seven of 16 comparisons. The [separate protocol
+comparison](../work/physical-bundle/paired-cost41.md) met six of 13
+median gates. Three budget trials missed a telemetry interval. All
+24 additional attempts passed, with the original failures retained.
+The [final inventory](../work/physical-bundle/trial41/inventory.log)
+found no surviving test namespaces. General speed parity remains open.
+
+#### Per-socket repair reservations
+
+**Implemented and integration-tested locally on Linux.** The previous
+scheduler [lost a vacancy without a cap](../work/physical-bundle/trial42/before.log).
+With the cap, a full alternative could also [suppress unrelated repairs](../work/physical-bundle/trial42/alternative-before.log)
+on an otherwise usable original socket. The shared scheduler now holds
+the last queue place on the affected generation for a retry. It can
+still use spare capacity, route other work through healthy sockets and
+attach the current acknowledgement to the repair. A local credit
+shortage affects one socket. A shared budget shortage can still defer
+bulk across the parent. The next maintenance pass recomputes the claim.
+A replacement generation starts without a queue reservation.
+
+The input limit covers queued, staged and deferred submissions until
+a physical queue accepts the original. Only an independent control can
+overtake a blocked user head, with one initial priority turn and no
+crossing of a global fence. See the bounded refill rule below. The existing Hub allowlist and Common class selection
+still determine eligibility. The writer requires physical flush evidence.
+No protocol, logical channel, authentication or retention setting changed.
+
+[Focused tests](../work/physical-bundle/trial42/focus2.log) exercise
+the single remaining place on each possible survivor. Additional tests
+run the actual Common and Hub writers across both widths, either budget
+setting and both fence states. They simulate acknowledgements before
+physical flush and check the separate Common and aggregate Hub frontiers.
+[Isolated transfers](../work/physical-bundle/trial42/uncapped.md)
+used 72 individual slot holds and eight full outages in both directions.
+All retained the original parent and checked TCP bytes. No UDP duplicates
+were observed. These transfers do not establish assignment or native
+completion for each logical channel. See the [trial report](../work/physical-bundle/trial42/TRIAL42-RESULTS-20261221.md)
+for the separate budget checks, timing and speed gates.
+
+#### Control service during bulk refill
+
+**Implemented and tested in the local scheduler.** Enforcing exactly
+one initial control turn [delayed the next independent control](../work/physical-bundle/trial43/before.log)
+at the 1 Mbps minimum. The displaced user record keeps first choice
+of an available queue. If the attempted issue fails under a transmit
+limit, at most one additional small control can pass per 55 ms since
+the prior successful promotion. Its maximum encoded reservation is
+2,048 bytes including the largest header. It must fit the normal
+ledger and queue and cannot skip an earlier control or a fence.
+Refusal restores the original order and timestamp before waiting
+for another event. This is a service opportunity, not a wire deadline.
+
+[Paused-clock tests](../work/physical-bundle/trial43/final.log) pay,
+flush and retire two full records. A third full record competes with
+two small controls. Both controls must issue by 64 ms, with data still
+pending, and the data must issue in the 264–320 ms window in this
+fixture. Additional tests cover the exact size and elapsed-time
+boundaries and a failed follow-up competing with a repair. These
+guards retain the original authenticated record classifications,
+physical flush and peer acknowledgement requirements. The
+[qualification report](../work/physical-bundle/trial43/TRIAL43-RESULTS-20261221.md)
+distinguishes private and release measurements, the unresolved
+synchronized interruption, and the remaining speed gates.
+
+### Writer flushes and partial Hub packets
+
+**Implemented with isolated regression tests.** The opt-in Common and Hub
+TLS bundles end a physical write after a management fence, independent
+control, Common user barrier, empty heartbeat or selective repair. No
+receipt is paid until the write and flush both succeed. The writer stops
+adding frames after reaching 32 KiB of staged bytes or 16 records. One
+last frame can carry it over the byte threshold. An earlier write can
+still block the slot. Ordinary encrypted Hub data remains fully ordered
+but may share a write with already queued frames. The hint stays local.
+Strongly protected test packets keep their original user-channel budget.
+
+A Hub Direct fragment that the reader consumed can no longer be recovered
+by physical retransmission. With either bundle protection mode the
+reassembler waits for another distinct part for 30 s of retention plus
+5 s of margin. It also allows the negotiated peer time to pace two path
+MTUs, covering the previous charge and one intervening probe. No extra
+time is added for unlimited rates. Duplicate indices cannot extend the
+deadline. Up to 64 messages with 32 parts and 9,248 stored bytes each
+are allowed. This includes the pre-decompression margin. The final packet
+limit remains 9,216 bytes. Other transports retain their five-second
+deadline from the first part. Neither the transport retention period nor
+the record-switch timeout changed.
+
+The [local tests and measurements](../work/physical-bundle/trial38/RESULTS.md)
+include negative controls, exact physical flush boundaries, both TLS
+protection modes, a 15 s interruption and a 256 bps paced sender. These
+check transport and pipeline behavior. Native device completion and onward
+Hub forwarding require independent evidence. The performance gate stays
+open.
+
+The [private Hub witness runs](../work/physical-bundle/trial38/proof.md)
+covered each failed slot and direction with two and four TLS connections.
+The [keepalive probe](../tools/tls_bundle_lab/keepalive_probe.py) tied 27
+repaired Pings to the matching authenticated Pong, with measured RTT
+225.3–336.2 ms. The [device probe](../tools/tls_bundle_lab/device_probe.py)
+verified 21 repaired quiet-tail datagrams through a successful TUN write
+and application receipt. Trials without a qualifying assignment and failed
+trials received no credit. The observers run only on fresh lab snapshots.
+This covers whole Hub Direct IPv4 packets in the two-endpoint TUN lab.
+It leaves Common device receipts and multi-client forwarding open.
+
+The ordinary release builds passed all 24 interrupted-join cases and 24
+reset and rotation cases. Twelve simultaneous Common single-slot 15 s
+holds missed the 500 ms limit. The first smaller repeat still missed three
+deadlines. A separate matched two-slot series passed eight cases on each
+build. Original failures remain open. Keep the profiles opt-in.
+
+### Slot recovery after interrupted joins
+
+**Implemented and tested in isolated Linux namespaces, with open gates.**
+The Common and Hub version 4 lab profile uses the same per-slot
+[retry schedule](../crates/l2tunnel-runtime/src/bundle/join.rs). A failed
+dial counts toward the interval between starts. A connection that dies
+before showing sustained bidirectional progress gets a cooling interval
+after exit. For the first 30 seconds the interval doubles from 100 ms to
+a slot-specific ceiling of 600, 660, 720 or 780 ms. A persistently bad
+slot then backs off toward two seconds. Only advancing
+[echo acknowledgements](../crates/l2tunnel-runtime/src/bundle/wire.rs)
+spanning at least one second reset the retry schedule. Each join retains
+its five-second deadline and requires the existing proof. The retry
+interval does not bound the duration of a stalled dial.
+
+The [local rejoin report](../work/physical-bundle/REJOIN.md) covers two
+and four physical TLS connections in both directions. The control here
+is the previous experimental retry loop. In 23 complete pairs with
+8.15–14.90 s holds the longest time from release to observed mapping
+fell from 2,338 to 1,053 ms. The median rose from 810 to 825 ms.
+All 24 private challenge-interruption cases passed. A separate 24-case
+run tracked the first new non-control record on each rejoined direction
+to reader consumption within 1,141 ms of release. This measurement ends
+before native device delivery or onward Hub forwarding.
+
+All 72 shaped single-slot cases passed the fixed 500 ms gap gate. Six
+unshaped Common cases and two private no-dial cases failed on first
+attempt. Repeats passed. Concurrent healthy-slot timeouts remain
+unexplained. In the [336 speed trials](../work/physical-bundle/SPEED26.md)
+one snapshot baseline failed to drain and several complete medians
+missed parity. Against the archived dual BBR pair under 1% loss, four
+download flows achieved 86.88 Mbps in the control, 83.58 on two lanes
+and 82.44 on four. The profile stays opt-in. The stricter continuity,
+flow attribution and speed gates remain open.
+
+### Selective Hub bulk repair and short TLS writes
+
+The experimental bundle now distinguishes original Hub data from
+Common data and feedback at submission. The local tag adds no wire
+field. When a lane stops echoing for 240 ms the scheduler excludes
+it. A physically flushed Hub data record of at least 1,200 bytes that
+lies beyond the peer's 64-bit receipt mask can wait for two more 55 ms
+heartbeat periods before speculative repair. A nearer receipt window,
+retirement or physical debt removes this deferral. An echo can end the
+silence condition. The original debt clock continues throughout.
+
+A writer in an active Hub burst may collect eligible 1,200–2,048 byte
+records for up to 800 microseconds, with a fixed deadline and a 12 KiB
+threshold for waiting. Its existing bounded batch may still drain
+immediately available entries. Control, repair, short records, barriers
+and Common writes never request the extra wait. Physical completion
+requires both write and flush. The [lab](../tools/tls_bundle_lab/README.md#repair-traffic)
+separates repair dispatch, peer receipt, consumption and application checks.
+The disposable EOF test requires a clean shutdown, peer EOF on the same
+generation and consumption of the missing sequence through a sibling.
+
+Linux qualification remains open. All 96 worker injections passed the
+measured checks, including 24 shutdowns with matching peer EOF and
+sibling consumption within 96 ms. All 36 additional six-flow Common
+worker trials passed. The separate 204-attempt continuity matrix had
+five setup errors, two drain timeouts and six excess gaps. The thirteen
+flagged cases passed on repeat. In the worst first attempt other lanes
+also expired while new connections were blocked, and the bulk gap
+reached 15.69 s. The standard release passed 70/72 slot holds on its
+first pass. One setup timed out and one gap exceeded 500 ms.
+Both repeats met the observed limits at maximum gaps of 314 and
+237 ms. One scheduled UDP sample was missing from the repeats.
+
+Across the initial and reversed rotations, two and four lanes met
+8/8 and 7/8 clean endpoint medians against the pre-change snapshot,
+respectively. Both met 7/8 routed comparisons and all eight initial
+endpoint comparisons at 1% outer loss. Incomplete cells remain open.
+With archived WAN143 and client BBR binaries reproduced locally,
+four-flow medians at that loss were 85.02/85.64 Mbps down/up for the
+reference, 82.50/82.09 for two lanes and 80.88/80.04 for four.
+Both directions still miss the performance gate. The disabled path
+also missed six clean endpoint medians against the snapshot.
+The local report, arm hashes, attempt counts and evidence boundaries
+are in `work/physical-bundle/RECOVERY.md`.
+
+### Record-aware lab evidence for version 4
+
+The [lab](../tools/tls_bundle_lab/README.md) used private network and PID
+namespaces with real Linux TUN and TLS endpoints. No public path was
+tested. The 24 traced Common trials covered both directions, all physical
+slots and two or four MUX channels. Across 375,906 matched records, no
+same-chain consumption inversion was observed. Of 1,281 eligible repaired
+data records, healthy data in a different channel passed 838, control
+passed 678 and feedback passed 685. The categories can overlap. These
+counts compare scheduler events at the receiver. They cannot prove
+the time of a native write or identify each flow inside a Swift record.
+
+Three application tuples did not keep all four logical channels active.
+A separate set of 12 trials used six established TCP sockets and UDP.
+All four channels had verified traffic on a victim and sibling before
+injection, on a sibling during the fault and on a new generation after it.
+This does not imply each channel required a repair in every trial.
+
+The 272 primary fault trials had 16 failures. A separate diagnostic
+build injected reader and writer panics and indefinitely pending writes
+in 48 trials with eight failures. All 24 affected cases passed on repeat
+with the same bounds. A separate loopback process recorded a 7.06 s
+scheduling gap during one cluster. Several networks stalled together.
+The cause of each original failure remains unresolved. Preserve the
+originals and repeats. All eight three-second simultaneous outages
+resumed delivery within 1.31 s after restoration.
+
+The matched speed gate **failed**. With CUBIC and 1% independent random
+loss in the data direction, the two- and four-socket candidates exceeded
+the snapshot in all eight staggered endpoint workloads. On clean links
+they met the complete-cell gate in zero and one respectively. Neither
+met it in any of the eight routed MTU 1500 workloads. The archived BBR
+comparison also failed parity. The local report and per-attempt ledger
+are in `work/physical-bundle/V4.md` and `work/physical-bundle/speed9.csv`.
+Neither a release nor field deployment is qualified.
+
+### Record-aware lab evidence for version 3
+
+The 2026-12-20 Linux follow-up used the same local link and gates. The
+[lab commands](../tools/tls_bundle_lab/README.md) and local report
+`work/physical-bundle/RECORDS.md` distinguish builds, test arms and limits.
+**Speed parity failed. Keep the bundle opt-in.**
+
+* The 240 isolated fault trials included all 72 sustained slot blocks.
+  TCP lengths and SHA-256 matched and all 44,725 emitted UDP probes came
+  back. No parent was replaced. Two jobs missed a probe scheduling interval
+  each. Their repeats and originals are included. The largest successive
+  gaps for bulk TCP, sparse TCP and echo were 427/434/456 ms in Common and
+  373/436/393 ms in Hub. Across eight bidirectional three-second outages
+  the slowest first delivery after restoration took 1,288 ms.
+* In 12 traced Direct Hub trials, both TCP buckets and UDP used the selected
+  slot and a sibling before injection, a sibling during it and the new
+  generation after it. The 12 Common trials showed the same progression for
+  the user and control classes. Of 24 quiet-tail attempts, seven identified
+  the final UDP record on the target slot. All seven were delivered on a
+  sibling. In 20 additional staggered Hub faults, two captured an original
+  control record on the failed slot reaching the reader through the sibling.
+  The other trials observed continued controls without proving such a repair.
+  The trace records adapter consumption. It cannot prove native commit.
+* With one shared 100 Mbps cap and 60 ms RTT, 192 CUBIC trials compared
+  the pre-change build, default, two and four sockets. Both bundle widths
+  improved the eight median goodputs with 1% directional TCP loss.
+  Two met zero of eight clean baselines and four met two of eight.
+  Across 72 further clean comparisons with an actual routed MTU 1500 LAN,
+  neither width met any of the eight baseline medians. A separate 72-job
+  outer BBR comparison with archived dual WAN143 measured four-flow
+  download at 84.90/77.53/80.95 Mbps under 1% loss. No public host
+  participated. Each median includes drain and three independent trials.
+* The workspace check, release daemon and CLI build, 13 default protocol
+  cases and 288 default OpenGFW cells completed. The final namespace audit
+  found no remaining observed test IDs or new named namespaces. This is
+  local integration evidence. The all-carrier release gate remains separate.
+
+### Ordered-stream lab evidence for version 2
+
+The 2026-12-20 campaign used the [isolated harness](../tools/tls_bundle_lab/README.md)
+with the version 2 lab preface. The receipts are local to
+`work/physical-bundle/RESULTS.md`. The clean-link speed gate failed.
+Keep CONN-04 and CL-38 open and leave the profile disabled by default.
+
+* All 174 final fault attempts passed the measured timing, TCP integrity,
+  UDP probe and parent-continuity checks. These included 72 sustained blocks
+  across both roles, widths, directions and slots. The largest gaps for
+  bulk TCP, sparse TCP and UDP echo were 425/442/450 ms in Common and
+  228/299/380 ms in Hub. Six runs had skipped offer intervals on the test
+  machine. Those runs and their six repeats are included. Earlier builds
+  exceeded 500 ms in four runs. No original result was replaced.
+* Eight 3-second all-socket outages dropped packets in both directions.
+  Useful delivery resumed within 1.34 s after restoring the path. Slot
+  counters confirm aggregate use. Per-flow slot attribution, strong-control
+  timing, native handoff, forwarding and full budget accounting remain
+  unverified. A local writer failure test does not qualify the whole service.
+* In the 192 matched CUBIC attempts, both widths improved median TCP
+  goodput in all eight loss workloads. Only one of eight clean workloads
+  met the pre-change median with two connections and two of eight with
+  four. Each arm used three 8-second samples per workload, a shared
+  100 Mbps cap, 60 ms RTT and either clean delivery or 1% independent
+  data-packet loss in the measured direction. Seven speed-test UDP
+  replies were missing across all four arms, including controls.
+* A separate 72-attempt comparison with archived WAN143 dual TLS and
+  BBR on all outer sockets measured one-flow downloads under 1% loss at
+  53.02/69.82/57.38 Mbps for archived/two/four. Four-flow downloads were
+  84.64/80.32/78.05 Mbps. These endpoint measurements used TUN MTU 8192.
+  Routed traffic and public WAN performance remain unqualified.
+
+The campaign ran `python3 tools/check.py` with a 16 MiB Rust test stack
+after a default-stack overflow in client-core. It also verified the standard
+release binaries with the isolated OpenGFW and protocol speed matrices.
+There were 288 unique classification cells with zero harness errors
+and 13 successful protocol cases. The cleanup audit found no surviving
+recorded network namespaces.
+
 ## Baseline and first changes
 
 The [review and migration sequence](common-hub-migration-review.md) records the
