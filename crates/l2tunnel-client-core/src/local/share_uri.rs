@@ -20,6 +20,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod common_import;
+pub use common_import::PendingCommonImport;
+
 /// URI prefix for version-1 1-to-1 Common client connect sharing.
 pub const SHARE_URI_PREFIX: &str = "l2tunnel://v1/connect";
 /// URI prefix for version-1 multi-client Hub client connect sharing.
@@ -663,12 +666,23 @@ impl ShareProfile {
 
     /// Convert an imported [`ShareProfile`] into a desktop/daemon [`ProfileDocument`],
     /// optionally writing embedded key material, `ca.der`, `common-plan.json`, and
-    /// `maintained-policy.json` into `key_dir` (mode `0600` on Unix for secrets).
+    /// `maintained-policy.json` into a fresh private child of `key_dir`.
+    /// Use [`Self::stage_profile_document`] if the destination may refuse the import.
     pub fn to_profile_document(
         &self,
         key_dir: Option<&Path>,
     ) -> Result<ProfileDocument, ShareUriError> {
-        self.validate()?;
+        let (document, pending) = self.stage_profile_document(key_dir)?;
+        if let Some(files) = pending {
+            files.keep();
+        }
+        Ok(document)
+    }
+
+    fn materialize_common_document(
+        &self,
+        key_dir: Option<&Path>,
+    ) -> Result<ProfileDocument, ShareUriError> {
         let effective_carrier = self.effective_carrier();
         let is_maintained = matches!(effective_carrier, "tcp" | "https" | "quic");
         let is_raw = effective_carrier == "raw-packet";
@@ -745,8 +759,6 @@ impl ShareProfile {
             options.insert("--tune-path-mtu".into(), tp.clone());
         }
         if let Some(dir) = key_dir {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| err(format!("cannot create {}: {e}", dir.display())))?;
             let is_tap = self
                 .layer
                 .as_deref()
@@ -1880,8 +1892,7 @@ fn materialize_common_plan_for_carrier(
     let path = dir.join("common-plan.json");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&path)
         .map_err(|e| err(format!("cannot write {}: {e}", path.display())))?;
     file.write_all(&plan_bytes)

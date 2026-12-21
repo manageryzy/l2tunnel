@@ -279,7 +279,7 @@ enum Submission {
     Disconnect,
     DrainProxy,
     Switch(CanonicalConfiguration),
-    Profile(crate::local::ProfileChange),
+    Profile(profile::Change),
     ProfileConnect { name: String, replace: bool },
     Stop,
     Kick,
@@ -288,6 +288,14 @@ enum Submission {
     Tune(crate::local::TuningSetting),
 }
 impl Submission {
+    fn keep_import(&self) {
+        if let Self::Profile(change) = self
+            && let Some(files) = &change.pending
+        {
+            files.keep();
+        }
+    }
+
     fn action(&self, request_key: u64) -> OperationAction {
         match self {
             Self::Connect => OperationAction::Connect { request_key },
@@ -302,7 +310,7 @@ impl Submission {
             Self::Kick => OperationAction::SessionKick { request_key },
             Self::Profile(change) => OperationAction::Profile {
                 request_key,
-                change: change.clone(),
+                change: change.change.clone(),
             },
             Self::ProfileConnect { name, replace } => OperationAction::ProfileConnect {
                 request_key,
@@ -1446,6 +1454,8 @@ async fn execute(parsed: Parsed) -> Exit {
                     return Exit::Unreachable;
                 }
                 Err(local::client::SubmitFailure::OutcomeUnknown { key, error }) => {
+                    // The service may already have committed the file references.
+                    action.keep_import();
                     note(format!("submission failed: {error}"));
                     if matches!(action, Submission::Tune(_)) {
                         note("tuning outcome unknown. Check tune show before retrying");
@@ -1461,6 +1471,7 @@ async fn execute(parsed: Parsed) -> Exit {
                 return refused(&output, &reply);
             }
             let Some(operation) = reply.operation.as_ref() else {
+                action.keep_import();
                 if let Submission::Tune(setting) = &action
                     && reply.confirms_hub_tuning(setting)
                 {
@@ -1480,7 +1491,7 @@ async fn execute(parsed: Parsed) -> Exit {
             output.reply(&reply, |out| {
                 writeln!(out, "operation {id} accepted (request key {key})")
             });
-            match bound {
+            let exit = match bound {
                 None => Exit::Completed,
                 // The service exits after the stop completes: wait until it
                 // stops answering instead of watching an operation that ends
@@ -1505,7 +1516,12 @@ async fn execute(parsed: Parsed) -> Exit {
                 Some(seconds) => {
                     Box::pin(watch(&output, &socket, id, reply.service, seconds)).await
                 }
+            };
+            if exit != Exit::Failed {
+                // Detach, an expired wait or a lost reply can still leave a saved profile.
+                action.keep_import();
             }
+            exit
         }
         Command::Show(id, service) => {
             match exchange(

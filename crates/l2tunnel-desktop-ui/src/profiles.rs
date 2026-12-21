@@ -41,6 +41,7 @@ pub struct Editor {
     /// Multi-client Hub v2 profile (`hub-connect` or `hub-serve`).
     pub hub: bool,
     drafts: BTreeMap<&'static str, Draft>,
+    pending_import: Option<local::share_uri::PendingCommonImport>,
     /// Values of the labeled options.
     pub values: BTreeMap<String, String>,
     /// Other options as raw rows.
@@ -447,9 +448,11 @@ fn import_share_uri(model: &mut Model, state: &mut ProfileState) {
             let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(PathBuf::from);
             let key_dir = home.map(|h| h.join(".local/share/l2tunnel/shared-keys").join(&name));
-            match parsed.to_profile_document(key_dir.as_deref()) {
-                Ok(document) => {
-                    state.editor = Some(Editor::from_document(name, document));
+            match parsed.stage_profile_document(key_dir.as_deref()) {
+                Ok((document, pending_import)) => {
+                    let mut editor = Editor::from_document(name, document);
+                    editor.pending_import = pending_import;
+                    state.editor = Some(editor);
                     state.share_uri_input.clear();
                     model.notice = if parsed.secrets.is_empty() {
                         "Imported public share URI into editor; attach/generate local client keys and Save.".into()
@@ -998,11 +1001,16 @@ fn footer(
         {
             editor.saving = true;
             editor.save_error = None;
-            commands.extend(model.change_profile(ProfileChange::Save {
+            let change = ProfileChange::Save {
                 name: editor.name.trim().to_owned(),
                 document: document.clone(),
                 expected_revision: editor.original.as_ref().map(|(_, revision)| *revision),
-            }));
+            };
+            if let Some(files) = &editor.pending_import && files.referenced_by(document) {
+                commands.extend(model.save_import(change, files.clone()));
+            } else {
+                commands.extend(model.change_profile(change));
+            }
         }
         if editor.saving {
             ui.spinner();
@@ -1038,7 +1046,12 @@ fn footer(
                 .map_err(std::io::Error::other)
                 .and_then(|value| local::diagnostics::write_new(&path, &value))
             {
-                Ok(()) => format!("Exported to {}", path.display()),
+                Ok(()) => {
+                    if let Some(files) = &editor.pending_import && files.referenced_by(document) {
+                        files.keep();
+                    }
+                    format!("Exported to {}", path.display())
+                }
                 Err(error) => format!("Export failed: {}: {error}", path.display()),
             };
         }
@@ -1354,5 +1367,23 @@ mod tests {
         assert!(options.is_ok_and(|options| !options.contains_key("--identity")));
         assert_eq!(short("0123456789abcdef0123456789"), "0123456789abcdef…");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn common_import_editor_retains_policy_and_cleans_up_on_cancel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().canonicalize()?;
+        let share = local::share_uri::ShareProfile::decode(
+            "l2tunnel://v1/connect?name=office&peer=192.0.2.3%3A443&cover=tls-like&carrier=raw-packet",
+        )?;
+        let (doc, pending) = share.stage_profile_document(Some(&base))?;
+        let policy = Path::new(&doc.options["--raw-policy"]);
+        let mut editor = Editor::from_document("office".into(), doc.clone());
+        editor.pending_import = pending;
+        assert_eq!(editor.document()?, doc);
+        assert!(policy.is_file());
+        drop(editor);
+        assert!(!policy.exists());
+        Ok(())
     }
 }

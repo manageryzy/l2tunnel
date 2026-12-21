@@ -27,12 +27,13 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod output;
 /// Supported carriers for the setup wizard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -279,21 +280,6 @@ fn random_32() -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
         .fill(buf.as_mut())
         .map_err(|_| io::Error::other("system randomness unavailable"))?;
     Ok(buf)
-}
-
-fn write_file(path: &Path, bytes: &[u8], secret: bool) -> io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = secret;
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// Parse `"google.com"` or `"google.com:443"` into a validated DNS name and port.
@@ -704,8 +690,8 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
     // 2. Create output directories.
     let server_dir = req.output_dir.join("server");
     let client_dir = req.output_dir.join("client");
-    std::fs::create_dir_all(&server_dir)?;
-    std::fs::create_dir_all(&client_dir)?;
+    let mut files = output::Generation::new(&req.output_dir, &server_dir, &client_dir)?;
+    let mut write_file = |path: &Path, bytes: &[u8], secret| files.write(path, bytes, secret);
 
     // 3. Generate fresh cryptographic credentials.
     let srv_noise_priv = random_32()?;
@@ -1145,6 +1131,7 @@ pub fn generate_pair(req: &WizardRequest) -> io::Result<WizardResult> {
         false,
     )?;
 
+    files.commit();
     Ok(WizardResult {
         name: req.name.trim().to_owned(),
         carrier: req.carrier.as_str().to_owned(),
@@ -1242,7 +1229,8 @@ mod tests {
                     doc.options.get("--server-pin").map(String::as_str),
                     res.server_pin.as_deref()
                 );
-                assert!(import_dir.join("ca.der").is_file());
+                let ca = Path::new(&doc.options["--ca"]);
+                assert!(ca.starts_with(&import_dir) && ca.is_file());
             }
             if carrier.uses_maintained_policy() {
                 let policy_path = doc
