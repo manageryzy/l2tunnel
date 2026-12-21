@@ -99,6 +99,45 @@ async fn flush(a: &mut PacketCarrier<Link>, b: &mut PacketCarrier<Link>) -> R {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn final_ping_survives_transient_send_errors_without_a_new_record() -> R {
+    let fault = Arc::new(Fault::default());
+    let (mut a, mut b) = selected(false, fault.clone()).await?;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let lane = PairLane::First;
+    let ping = a.poll_final_control(lane)?.ok_or("Ping due")?;
+    let (_, packet, token) = stage_control(&mut a, &fault, lane, ping)?;
+    let deadline = a.deadline;
+    for errno in [4, 105] {
+        // EINTR, ENOBUFS
+        fault.send_errno.store(errno, Ordering::SeqCst);
+        assert!(!a.flush_pending_final(lane)?);
+        assert!(a.take_sent_record(lane)?.is_none());
+        assert_eq!(a.deadline, deadline);
+        let pending = a.lanes[0]
+            .as_ref()
+            .ok_or("lane")?
+            .pending
+            .as_ref()
+            .ok_or("held")?;
+        assert_eq!(pending.bytes, packet);
+        assert_eq!(fault.final_control_packets.load(Ordering::SeqCst), 0);
+    }
+    fault.send_errno.store(0, Ordering::SeqCst);
+    flush(&mut a, &mut b).await?;
+    assert_eq!(
+        a.take_sent_record(lane)?
+            .ok_or("physical acceptance")?
+            .token,
+        token
+    );
+    assert!(a.take_sent_record(lane)?.is_none());
+    assert_eq!(fault.final_control_packets.load(Ordering::SeqCst), 1);
+    assert_eq!(accept_control(&mut b, lane)?.0, ping);
+    Ok(())
+}
+
 async fn lost_control_is_retried(drop_ping: bool) -> R {
     for half in [false, true] {
         let af = Arc::new(Fault::default());

@@ -817,7 +817,7 @@ fn automatic_retirement_checks_one_rotating_entry_per_observation() -> Result {
     // Leave the first entry manual to prove it cannot starve later entries.
     streamed.outgoing[i][1].auto_retire = true;
     streamed.outgoing[i][2].auto_retire = true;
-    streamed.auto_cursor = 0;
+    streamed.auto_cursor[i] = 0;
     for expected in [3, 2, 1] {
         peers[0].observe(now)?;
         let Backend::Streamed(streamed) = &peers[0].backend else {
@@ -827,6 +827,59 @@ fn automatic_retirement_checks_one_rotating_entry_per_observation() -> Result {
     }
     assert!(peers[0].confirmed(tokens[0], now)?);
     peers[0].retire(tokens[0], now)?;
+    Ok(())
+}
+
+#[test]
+fn outstanding_ping_cannot_pin_feedback_retirement_to_the_second_entry() -> Result {
+    let mut peers = pair(base(), true)?;
+    peers[1].register_record_receipts(scope(1), 1)?;
+    let receipt = |record| sc::Body::NativeReceipt {
+        lane: mg::LaneId(0),
+        receipt: sc::NativeReceipt::Record { channel: 0, record },
+    };
+    let deadline = Duration::from_millis(1500);
+    let first = peers[0]
+        .submit(scope(1), receipt(1), Duration::ZERO, deadline, false)?
+        .ok_or("first receipt")?;
+    let mut output = vec![0; 65_536];
+    let mut now = Duration::ZERO;
+    for tick in 0..300 {
+        now = Duration::from_millis(tick);
+        pump(&mut peers, now, false)?;
+        while let Some(incoming) = peers[1].next(now, &mut output)? {
+            assert_eq!(incoming.stream, Some(streams::Stream::DataFeedback));
+            peers[1].accepted(incoming, now)?;
+        }
+        if peers[0].confirmed(first, now)? {
+            break;
+        }
+    }
+    assert!(peers[0].confirmed(first, now)?);
+    let second = peers[0]
+        .submit(scope(1), receipt(2), now, deadline, true)?
+        .ok_or("second receipt")?;
+    let ping = peers[0]
+        .submit(scope(1), sc::Body::Ping { nonce: 1 }, now, deadline, true)?
+        .ok_or("Ping")?;
+    let Backend::Streamed(streamed) = &mut peers[0].backend else {
+        return Err("missing streams".into());
+    };
+    let feedback = index(streams::Stream::DataFeedback);
+    let live = index(streams::Stream::Liveness);
+    // A real confirmation is eligible at index zero. Leave the Ping and
+    // second receipt unconfirmed for a full two-entry scan.
+    assert_eq!(streamed.outgoing[feedback][0].token, first);
+    streamed.outgoing[feedback][0].auto_retire = true;
+    peers[0].observe(now)?;
+    peers[0].observe(now)?;
+    let Backend::Streamed(streamed) = &peers[0].backend else {
+        return Err("missing streams".into());
+    };
+    assert_eq!(streamed.outgoing[feedback].len(), 1);
+    assert_eq!(streamed.outgoing[feedback][0].token, second);
+    assert_eq!(streamed.outgoing[live].len(), 1);
+    assert_eq!(streamed.outgoing[live][0].token, ping);
     Ok(())
 }
 

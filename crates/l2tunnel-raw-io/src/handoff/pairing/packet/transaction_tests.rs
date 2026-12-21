@@ -15,6 +15,8 @@ struct Fault {
     final_control_bytes: AtomicUsize,
     blocked: AtomicBool,
     block_all: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    send_errno: std::sync::atomic::AtomicI32,
     fail_receive: AtomicBool,
     pending: Mutex<Option<Vec<u8>>>,
 }
@@ -30,6 +32,16 @@ impl PacketIo for Link {
         self.inner.receive(out)
     }
     fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let errno = self.fault.send_errno.load(Ordering::SeqCst);
+            if errno != 0 {
+                return crate::linux::packet_send_result(
+                    Err(io::Error::from_raw_os_error(errno)),
+                    bytes.len(),
+                );
+            }
+        }
         let phase = bytes.get(40..).is_some_and(|p| {
             l2tunnel_datagram::inspect_structural(
                 CoverProfile::OpenVpnLike,

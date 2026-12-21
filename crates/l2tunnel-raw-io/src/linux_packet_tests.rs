@@ -5,6 +5,36 @@ use std::os::fd::AsRawFd;
 
 const MARK: u32 = 0x12aa0001;
 
+#[test]
+fn raw_send_retries_only_non_consuming_refusals() -> io::Result<()> {
+    for error in [
+        io::ErrorKind::WouldBlock.into(),
+        io::ErrorKind::Interrupted.into(),
+        io::Error::from_raw_os_error(105), // ENOBUFS
+    ] {
+        assert_eq!(
+            packet_send_result(Err(error), 44).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+    }
+    for length in [0, 1, 43, 45] {
+        assert_eq!(
+            packet_send_result(Ok(length), 44).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WriteZero)
+        );
+    }
+    for errno in [1, 22, 90] {
+        let error = io::Error::from_raw_os_error(errno);
+        assert_eq!(
+            packet_send_result(Err(error), 44)
+                .err()
+                .and_then(|e| e.raw_os_error()),
+            Some(errno)
+        );
+    }
+    packet_send_result(Ok(44), 44)
+}
+
 fn config() -> Config {
     Config {
         local: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 24440),

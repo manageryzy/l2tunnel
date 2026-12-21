@@ -548,6 +548,23 @@ fn report_error(
     );
 }
 
+// Neither EINTR nor ENOBUFS accepted any part of this datagram. Return
+// custody to the existing bounded retry path, never loop inside send_to.
+// A short successful return gives no such guarantee and must stay terminal.
+pub(crate) fn packet_send_result(result: io::Result<usize>, length: usize) -> io::Result<()> {
+    match result {
+        Ok(size) if size == length => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "partial raw packet send",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(105) => {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl PacketIo for RawSocket {
     fn receive(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
         match self.raw.read(output) {
@@ -560,26 +577,17 @@ impl PacketIo for RawSocket {
         }
     }
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        let size = match self.raw.send_to(packet, &self.peer) {
-            Ok(size) => size,
-            Err(error) => {
+        packet_send_result(self.raw.send_to(packet, &self.peer), packet.len()).inspect_err(
+            |error| {
                 if error.kind() != io::ErrorKind::WouldBlock {
                     let flags = packet
                         .first()
                         .and_then(|first| packet.get(usize::from(first & 15) * 4 + 13))
                         .copied();
-                    report_error("send_to", &error, packet.len(), flags, self.ports);
+                    report_error("send_to", error, packet.len(), flags, self.ports);
                 }
-                return Err(error);
-            }
-        };
-        if size != packet.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial raw packet send",
-            ));
-        }
-        Ok(())
+            },
+        )
     }
 }
 

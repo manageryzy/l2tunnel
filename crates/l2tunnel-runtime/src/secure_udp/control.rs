@@ -202,7 +202,7 @@ struct Streamed {
     raw: Vec<u8>,
     poll_cursor: usize,
     receive_cursor: usize,
-    auto_cursor: usize,
+    auto_cursor: [usize; 4],
     quota: delivery::Settings,
     refill: Duration,
     packets_left: u32,
@@ -928,7 +928,7 @@ impl Owner {
                 raw,
                 poll_cursor: 0,
                 receive_cursor: 0,
-                auto_cursor: 0,
+                auto_cursor: [0; 4],
                 quota: base,
                 refill: now,
                 packets_left: 0,
@@ -1845,13 +1845,14 @@ impl Owner {
                     }
                 }
             }
-            // Inspect one rotating entry in each automatic stream. Native
+            // Each stream needs its own rotation. One outstanding Ping must
+            // not keep resetting the feedback scan to the same entry. Native
             // receipts retain the same original message deadline and bounded
             // confirmation ledger; no recovery ACK is a device receipt.
             for stream in [streams::Stream::Liveness, streams::Stream::DataFeedback] {
                 let i = index(stream);
                 if !streamed.outgoing[i].is_empty() {
-                    let position = streamed.auto_cursor % streamed.outgoing[i].len();
+                    let position = streamed.auto_cursor[i] % streamed.outgoing[i].len();
                     let entry = &streamed.outgoing[i][position];
                     let TokenKind::Streamed { ticket, .. } = entry.token.kind else {
                         return Err(protocol("streamed custody contains a legacy token"));
@@ -1863,9 +1864,9 @@ impl Owner {
                     {
                         streamed.owners[i].retire(ticket, now).map_err(protocol)?;
                         streamed.outgoing[i].remove(position);
-                        streamed.auto_cursor = position;
+                        streamed.auto_cursor[i] = position;
                     } else {
-                        streamed.auto_cursor = position + 1;
+                        streamed.auto_cursor[i] = position + 1;
                     }
                 }
             }
