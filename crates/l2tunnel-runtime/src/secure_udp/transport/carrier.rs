@@ -596,6 +596,11 @@ impl<R: RawBacking> IoOwner<R> {
         output: &mut [u8],
         observed_udp: &mut bool,
     ) -> io::Result<(usize, Option<Instant>, Option<InputFraming>)> {
+        if let Self::Raw(values) = self
+            && !values[0].receive_ready()
+        {
+            values[0].refill_selected()?;
+        }
         if *observed_udp && let Self::Udp(socket) = self {
             match socket.receive_one(output, true) {
                 Ok(length) => return Ok((length, None, None)),

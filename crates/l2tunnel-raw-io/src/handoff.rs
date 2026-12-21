@@ -150,6 +150,7 @@ struct OwnedHandoff<I: PacketIo> {
     io: I,
     tcp: QuiescentTcp,
     proof: BridgeProof,
+    raw_input: Vec<u8>,
 }
 impl<I: PacketIo> HandoffParts<I> {
     /// Inspect the maintained logical boundary without moving its capability.
@@ -162,8 +163,18 @@ impl<I: PacketIo> HandoffParts<I> {
     }
     /// Transfer the original I/O, unique TCP capability and matching proof once.
     pub fn into_parts(self) -> (I, QuiescentTcp, BridgeProof) {
-        let OwnedHandoff { io, tcp, proof } = *self.inner;
+        let (io, tcp, proof, _) = self.into_parts_with_buffer();
         (io, tcp, proof)
+    }
+    // The packet owner continues reading from the original lane's sentinel.
+    fn into_parts_with_buffer(self) -> (I, QuiescentTcp, BridgeProof, Vec<u8>) {
+        let OwnedHandoff {
+            io,
+            tcp,
+            proof,
+            raw_input,
+        } = *self.inner;
+        (io, tcp, proof, raw_input)
     }
 }
 /// Actual driver completion; a request/status alone is never this result.

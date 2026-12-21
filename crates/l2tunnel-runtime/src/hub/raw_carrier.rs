@@ -112,26 +112,44 @@ pub fn encode_fake_tcp_packet(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<usize> {
-    let body_len = payload
-        .len()
-        .checked_add(if tls_like_cover {
-            RAW_TLS_COVER_BYTES
-        } else {
-            0
-        })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fake tcp body overflow"))?;
-    let total_len = RAW_IPV4_TCP_HEADER_BYTES
-        .checked_add(body_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fake tcp packet overflow"))?;
-    if total_len > usize::from(u16::MAX) {
+    let offset = raw_payload_offset(tls_like_cover);
+    if payload.len() > usize::from(u16::MAX) - offset {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "fake tcp packet exceeds IPv4 limit",
         ));
     }
-
     out.clear();
-    out.resize(RAW_IPV4_TCP_HEADER_BYTES, 0);
+    out.resize(offset, 0);
+    out.extend_from_slice(payload);
+    finish_fake_tcp_packet(src, dst, ip_id, seq, ack, tls_like_cover, out)?;
+    Ok(out.len())
+}
+
+pub(super) fn raw_payload_offset(cover: bool) -> usize {
+    RAW_IPV4_TCP_HEADER_BYTES + if cover { RAW_TLS_COVER_BYTES } else { 0 }
+}
+
+/// Fill the headers around an already sealed payload in the exact wire slice.
+/// The scratch buffer may still contain header bytes from the previous packet.
+pub(super) fn finish_fake_tcp_packet(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    ip_id: u16,
+    seq: u32,
+    ack: u32,
+    tls_like_cover: bool,
+    out: &mut [u8],
+) -> io::Result<()> {
+    let total_len = out.len();
+    let offset = raw_payload_offset(tls_like_cover);
+    if !(offset..=usize::from(u16::MAX)).contains(&total_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid fake tcp packet length",
+        ));
+    }
+    out[..RAW_IPV4_TCP_HEADER_BYTES].fill(0);
     // IPv4 header (20 bytes)
     out[0] = 0x45; // v4, IHL=5
     out[1] = 0x00;
@@ -155,15 +173,13 @@ pub fn encode_fake_tcp_packet(
     out[34..36].copy_from_slice(&65_535u16.to_be_bytes()); // window
 
     if tls_like_cover {
-        let plen = u16::try_from(payload.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tls-like cover overflow"))?;
-        out.extend_from_slice(&[0x17, 0x03, 0x03]);
-        out.extend_from_slice(&plen.to_be_bytes());
+        let header = &mut out[RAW_IPV4_TCP_HEADER_BYTES..offset];
+        header[..3].copy_from_slice(&[0x17, 0x03, 0x03]);
+        header[3..].copy_from_slice(&((total_len - offset) as u16).to_be_bytes());
     }
-    out.extend_from_slice(payload);
 
     // TCP checksum over IPv4 pseudo-header + TCP segment.
-    let tcp_len = (20 + body_len) as u16;
+    let tcp_len = (total_len - 20) as u16;
     let mut pseudo = [0u8; 12];
     pseudo[0..4].copy_from_slice(&src.ip().octets());
     pseudo[4..8].copy_from_slice(&dst.ip().octets());
@@ -175,7 +191,7 @@ pub fn encode_fake_tcp_packet(
     let tcp_ck = finish_checksum(sum);
     out[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
 
-    Ok(out.len())
+    Ok(())
 }
 
 /// Build a 40-byte RFC 791/793 IPv4 + TCP bare `ACK` (zero payload, no TLS cover)
@@ -347,6 +363,40 @@ impl std::os::fd::AsRawFd for HubRawSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_raw_payload_survives_dirty_headers_and_exact_slice_limits() -> io::Result<()> {
+        let src = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 43210);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443);
+        let mut scratch = vec![0xa5; usize::from(u16::MAX) + 1];
+        for cover in [true, false] {
+            let offset = raw_payload_offset(cover);
+            for n in [1500, offset + 1, 65535, 1499, offset] {
+                scratch.fill(0xa5);
+                let data = vec![0x73; n - offset];
+                scratch[offset..n].copy_from_slice(&data);
+                let packet = &mut scratch[..n];
+                finish_fake_tcp_packet(src, dst, 17, u32::MAX, 2, cover, packet)?;
+                assert_eq!(&packet[offset..], data);
+                assert_eq!(finish_checksum(internet_checksum_sum(0, &packet[..20])), 0);
+                let pseudo = internet_checksum_sum(6 + (n - 20) as u32, &packet[12..20]);
+                assert_eq!(
+                    finish_checksum(internet_checksum_sum(pseudo, &packet[20..])),
+                    0
+                );
+                let mut expected = Vec::new();
+                encode_fake_tcp_packet(src, dst, 17, u32::MAX, 2, cover, &data, &mut expected)?;
+                assert_eq!(packet, expected);
+                assert_eq!(scratch[n], 0xa5);
+            }
+            for n in [0, offset - 1, 65536] {
+                assert!(
+                    finish_fake_tcp_packet(src, dst, 0, 0, 0, cover, &mut scratch[..n]).is_err()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fake_tcp_ipv4_encode_parse_and_tls_like_cover_round_trip() -> io::Result<()> {

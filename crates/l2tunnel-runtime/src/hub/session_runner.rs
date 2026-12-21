@@ -2618,7 +2618,8 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     F: FnMut(Vec<u8>),
 {
     use crate::hub::raw_carrier::{
-        encode_fake_tcp_ack, encode_fake_tcp_packet, parse_ipv4_tcp, unwrap_fake_tcp_payload,
+        encode_fake_tcp_ack, finish_fake_tcp_packet, parse_ipv4_tcp, raw_payload_offset,
+        unwrap_fake_tcp_payload,
     };
 
     const FAKE_TCP_ACK_BYTES: i32 = 16_384;
@@ -2626,9 +2627,9 @@ pub async fn run_fake_tcp_packet_session<S, F>(
 
     let origin = Instant::now();
     let now_us = || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let mut seal_buf = vec![0u8; 4096];
+    let prefix = raw_payload_offset(tls_like_cover);
     let mut plain_buf = vec![0u8; 4096];
-    let mut pkt_buf = Vec::with_capacity(2048);
+    let mut pkt_buf = Vec::with_capacity(4096);
     let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
@@ -2670,11 +2671,18 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 let Some(frame) = pipeline.poll_outbound(now) else {
                     break;
                 };
-                let need = frame.bytes.len() + 128;
-                if seal_buf.len() < need {
-                    seal_buf.resize(need, 0);
+                // Seal directly into the packet buffer. Truncate to the actual
+                // record length before computing checksums or retaining a retry.
+                if frame.bytes.len() > usize::from(u16::MAX) - prefix {
+                    exit_reason = HubSessionExitReason::Io {
+                        kind: io::ErrorKind::InvalidData,
+                        detail: "raw packet encoding failed",
+                    };
+                    break 'session;
                 }
-                let Ok(slen) = crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf)
+                pkt_buf.resize(prefix + frame.bytes.len() + 128, 0);
+                let Ok(slen) =
+                    crypto.seal(&frame.bytes, frame.strong_control, &mut pkt_buf[prefix..])
                 else {
                     exit_reason = HubSessionExitReason::Io {
                         kind: io::ErrorKind::InvalidData,
@@ -2682,14 +2690,14 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     };
                     break 'session;
                 };
-                if encode_fake_tcp_packet(
+                pkt_buf.truncate(prefix + slen);
+                if finish_fake_tcp_packet(
                     local,
                     remote,
                     ip_id,
                     seq,
                     ack,
                     tls_like_cover,
-                    &seal_buf[..slen],
                     &mut pkt_buf,
                 )
                 .is_err()
@@ -2700,7 +2708,7 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                     };
                     break 'session;
                 }
-                let len = slen + if tls_like_cover { 5 } else { 0 };
+                let len = pkt_buf.len() - crate::hub::raw_carrier::RAW_IPV4_TCP_HEADER_BYTES;
                 (seq.wrapping_add(len as u32), ack)
             };
             sent += 1;

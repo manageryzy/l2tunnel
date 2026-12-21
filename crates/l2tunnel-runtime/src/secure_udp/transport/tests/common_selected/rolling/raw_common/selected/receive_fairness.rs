@@ -131,6 +131,125 @@ fn receive_calls(pair: &SelectedRuntimePair) -> [usize; 2] {
     ]
 }
 
+async fn ready_receiver(half: bool) -> Result<SelectedRuntimePair> {
+    let mut pair = Box::pin(selected_runtime_pair(
+        half,
+        security::compact::Protection::HmacSha256,
+    ))
+    .await?;
+    for _ in 0..4 {
+        progress_owner(&mut pair.a, &mut pair.ad).await?;
+        progress_owner(&mut pair.b, &mut pair.bd).await?;
+    }
+    Ok(pair)
+}
+
+fn receiver_reads(pair: &SelectedRuntimePair) -> usize {
+    pair.probes
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|probe| probe.receive_calls.load(Ordering::Relaxed))
+        .sum()
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_raw_batch_drains_one_turn_without_renewing_quota_or_skipping_verification()
+-> Result {
+    for half in [false, true] {
+        let mut pair = ready_receiver(half).await?;
+        // Queue 17 records before the first receive. Half alternates First
+        // user data and Second management, with one extra First at the end.
+        for value in 0..17 {
+            let management = half && value % 2 == 1;
+            let progress = stage_candidate(&mut pair, management, value)?;
+            let pending = matches!(progress, raw_carrier::SendProgress::Pending);
+            flush_candidates(&mut pair, !management && pending, management).await?;
+        }
+        let before = receiver_reads(&pair);
+        let now = Instant::now();
+        poll_raw_once(&mut pair.b, true).await?;
+        let mut observed_udp = false;
+        let mut wire = [0; 1500];
+        for value in 0..16 {
+            let (length, arrived, framing) = pair
+                .b
+                .receive_after_selection(&mut wire, &mut observed_udp)
+                .await?;
+            assert!(length > 0 && arrived.is_some() && framing.is_none());
+            assert!(!observed_udp);
+            let pinned = pair.b.final_input_metadata().ok_or("pinned input")?;
+            let reads = receiver_reads(&pair);
+            // Re-enter the batch before verification. It cannot read ahead
+            // on either lane, even if another authenticated record is ready.
+            let mut repeated = [0; 1500];
+            let (again, when, _) = pair
+                .b
+                .receive_after_selection(&mut repeated, &mut observed_udp)
+                .await?;
+            assert_eq!((again, when), (length, arrived));
+            assert_eq!(&wire[..length], &repeated[..again]);
+            assert_eq!(pair.b.final_input_metadata(), Some(pinned));
+            assert_eq!(receiver_reads(&pair), reads);
+            accept_candidate(&mut pair, if half { value % 2 } else { 0 }, value).await?;
+        }
+        // Each physical receive consumes two of the 32 shared units. A
+        // retry in this turn cannot spend another receive or mint new quota.
+        assert_eq!(receiver_reads(&pair) - before, 16);
+        for _ in 0..2 {
+            assert!(matches!(
+                pair.b.receive_after_selection(&mut wire, &mut observed_udp).await,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+        }
+        assert_eq!(receiver_reads(&pair) - before, 16);
+        poll_raw_once(&mut pair.b, true).await?;
+        pair.b
+            .receive_after_selection(&mut wire, &mut observed_udp)
+            .await?;
+        accept_candidate(&mut pair, 0, 16).await?;
+        assert_eq!(Instant::now(), now);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_raw_batch_latches_second_read_failure_through_terminal_settlement() -> Result {
+    let mut pair = ready_receiver(false).await?;
+    let progress = stage_candidate(&mut pair, false, 42)?;
+    let pending = matches!(progress, raw_carrier::SendProgress::Pending);
+    flush_candidates(&mut pair, pending, false).await?;
+    let before = receiver_reads(&pair);
+    poll_raw_once(&mut pair.b, true).await?;
+    let mut observed_udp = false;
+    let mut wire = [0; 1500];
+    pair.b
+        .receive_after_selection(&mut wire, &mut observed_udp)
+        .await?;
+    accept_candidate(&mut pair, 0, 42).await?;
+    assert_eq!(receiver_reads(&pair) - before, 1);
+    pair.probes[1]
+        .reset_next_receive
+        .store(true, Ordering::Relaxed);
+    assert!(matches!(
+        pair.b.receive_after_selection(&mut wire, &mut observed_udp).await,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset
+    ));
+    // The driver's ordinary receive loop can classify ConnectionReset as
+    // path loss. Cancellation before another poll must still see this cause.
+    assert!(matches!(
+        pair.b.check_physical_failure(),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset
+    ));
+    assert!(matches!(
+        pair.bd.complete_carrier_io_terminal(&mut pair.b, None, Instant::now),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset
+    ));
+    assert_eq!(receiver_reads(&pair) - before, 2);
+    assert_eq!(pair.probes[1].dropped.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn half_raw_drains_both_received_lanes_and_rotates_under_first_lane_load() -> Result {
     let mut pair = Box::pin(selected_runtime_pair(

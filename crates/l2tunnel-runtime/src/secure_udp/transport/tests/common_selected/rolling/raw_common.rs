@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 struct Probe {
     sent: AtomicUsize,
     receive_calls: AtomicUsize,
+    reset_next_receive: AtomicBool,
     syns: AtomicUsize,
     dropped: AtomicUsize,
     blocked: AtomicBool,
@@ -38,6 +39,9 @@ struct PacketLink {
 impl PacketIo for PacketLink {
     fn receive(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
         self.probe.receive_calls.fetch_add(1, Ordering::Relaxed);
+        if self.probe.reset_next_receive.swap(false, Ordering::Relaxed) {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
         match self.incoming.try_recv() {
             Ok(bytes) => {
                 let target = output

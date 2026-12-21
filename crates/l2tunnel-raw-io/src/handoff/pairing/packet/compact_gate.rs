@@ -146,22 +146,34 @@ impl GateState {
         self.final_candidate_turn = (candidate_class(metadata.kind) + 1) % 3;
         Ok(cell)
     }
+    #[cfg(test)]
     pub(in crate::handoff::pairing::packet) fn ingest_final(
         &mut self,
         bytes: &[u8],
     ) -> Result<(), Error> {
+        match packet::inspect(self.config, bytes) {
+            Ok(packet) => self.ingest_inspected_final(packet, bytes.len()),
+            Err(_) => self.reject(),
+        }
+    }
+    // GateIo has already verified the tuple, lengths and checksums of this
+    // exact borrowed segment. Do not parse the complete IP packet a second time.
+    pub(super) fn ingest_inspected_final(
+        &mut self,
+        packet: packet::Packet<'_>,
+        packet_bytes: usize,
+    ) -> Result<(), Error> {
         let context = self.final_context.ok_or(Error::Proof)?;
-        let packet = match packet::inspect(self.config, bytes) {
-            Ok(packet) if packet.phase_shape() => packet,
-            _ => return self.reject(),
-        };
+        if !packet.phase_shape() {
+            return self.reject();
+        }
         let Some(record_bytes) = self.unwrap_final_payload(packet.payload) else {
             return self.reject();
         };
         let Some(kind) = FinalKind::inspect(record_bytes) else {
             return self.reject();
         };
-        if record_bytes.len() < 5 || bytes.len() > usize::from(self.policy.mtu) {
+        if record_bytes.len() < 5 || packet_bytes > usize::from(self.policy.mtu) {
             self.candidate_counters[usize::from(candidate_class(kind))]
                 .preflight_rejected
                 .record(record_bytes.len());

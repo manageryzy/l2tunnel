@@ -20,6 +20,7 @@ const TRANSITION_FINAL_RESERVE: u16 = 2;
 
 struct Detached<I: PacketIo> {
     io: GateIo<I>,
+    raw_input: Vec<u8>,
     _tcp: QuiescentTcp,
     _frozen: FrozenTls,
     proof: wire::LaneProof,
@@ -300,8 +301,9 @@ impl<I: PacketIo> Detached<I> {
         self.expire_controls()?;
         self.io.drain_early()?;
         let mut progress = false;
-        let mut input = [0; 65_536];
-        self.io.receive(&mut input)?;
+        // GateIo inspects only the bytes reported by this read. Keep the full
+        // sentinel for oversized packets without clearing it on every turn.
+        self.io.receive(&mut self.raw_input)?;
         progress |= self.flush_pending()?;
         self.expire_controls()?;
         // An exact retained old-ACK send shares the same one pending I/O token.
@@ -844,7 +846,7 @@ impl<I: PacketIo + Send + 'static> PacketSetup<'_, I> {
         parts: super::super::super::HandoffParts<GateIo<I>>,
         frozen: FrozenTls,
     ) -> Result<Detached<I>, Error> {
-        let (io, tcp, bridge) = parts.into_parts();
+        let (io, tcp, bridge, raw_input) = parts.into_parts_with_buffer();
         if !Arc::ptr_eq(&io.state, self.states[i].as_ref().ok_or(Error::Proof)?) {
             return Err(Error::Proof);
         }
@@ -929,6 +931,7 @@ impl<I: PacketIo + Send + 'static> PacketSetup<'_, I> {
         )?;
         Ok(Detached {
             io,
+            raw_input,
             _tcp: tcp,
             _frozen: frozen,
             proof,
@@ -1867,6 +1870,23 @@ impl<I: PacketIo + Send + 'static> PacketCarrier<I> {
             Ok(false) => Poll::Pending,
             Err(e) => Poll::Ready(Err(self.fail(e))),
         }
+    }
+    /// Try one more nonblocking read on an established lane after its previous
+    /// record was consumed. The gate charges the same shared turn quota as
+    /// poll_progress. This never sends or grants more work. Late setup frames
+    /// remain queued for the normal transition driver.
+    pub fn try_receive_final(&mut self, lane: PairLane) -> Result<(), Error> {
+        self.check_live()?;
+        if self.final_context.is_none() {
+            return Err(Error::Configuration);
+        }
+        let owner = self.lanes[lane.index()]
+            .as_mut()
+            .ok_or(Error::Configuration)?;
+        if let Err(error) = owner.io.receive(&mut owner.raw_input) {
+            return Err(self.fail(error.into()));
+        }
+        self.check_live()
     }
     /// Attempt to send one already-committed final record on `lane` synchronously
     /// using this turn's remaining work quota and pacing bucket, without running

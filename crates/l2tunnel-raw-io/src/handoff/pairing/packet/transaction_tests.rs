@@ -18,6 +18,7 @@ struct Fault {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     send_errno: std::sync::atomic::AtomicI32,
     fail_receive: AtomicBool,
+    receive_buffers: Option<Mutex<Vec<usize>>>,
     pending: Mutex<Option<Vec<u8>>>,
 }
 struct Link {
@@ -26,6 +27,14 @@ struct Link {
 }
 impl PacketIo for Link {
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        if let Some(probe) = &self.fault.receive_buffers {
+            assert_eq!(out.len(), 65_536);
+            let mut buffers = probe.lock().map_err(|_| io::Error::other("test lock"))?;
+            let address = out.as_ptr().addr();
+            if !buffers.contains(&address) {
+                buffers.push(address);
+            }
+        }
         if self.fault.fail_receive.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -276,6 +285,36 @@ async fn run(
         assert!(snapshot.pair_stage.is_none());
     }
     Ok((ar.ok_or("client")?, br.ok_or("server")?))
+}
+
+#[tokio::test(start_paused = true)]
+async fn original_receive_sentinel_survives_full_and_half_packet_handoff() -> R {
+    for half in [false, true] {
+        let probe = || {
+            Arc::new(Fault {
+                receive_buffers: Some(Mutex::new(Vec::new())),
+                ..Fault::default()
+            })
+        };
+        let (a, b) = (probe(), probe());
+        let (client, server) = run(half, a.clone(), b.clone(), false).await?;
+        for (mut carrier, fault) in [(client, a), (server, b)] {
+            for lane in carrier.lanes.iter_mut().flatten() {
+                lane.progress()?;
+            }
+            let buffers = fault
+                .receive_buffers
+                .as_ref()
+                .ok_or("missing probe")?
+                .lock()
+                .map_err(|_| "test lock")?;
+            assert_eq!(buffers.len(), if half { 2 } else { 1 });
+            for lane in carrier.lanes.iter().flatten() {
+                assert!(buffers.contains(&lane.raw_input.as_ptr().addr()));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

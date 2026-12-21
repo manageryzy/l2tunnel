@@ -61,6 +61,11 @@ and the shared client work under APP-01 and APP-02. Linux tests exercise local
 socket pressure, fragment limits and credential ownership. Independent physical
 path failover and public performance qualification remain open.
 
+[RawPacket throughput at MTU 1500](common-hub-migration-evidence.md#rawpacket-throughput-at-mtu-1500-2026-12-21)
+covers bounded Common receive bursts, Swift header reconstruction and
+in-place Hub sealing under FIX-07, CH-25 and SW-01. The measurements
+qualify local four-stream Linux TUN traffic only.
+
 [RawPacket server timing and paired setup traces](common-hub-migration-evidence.md#rawpacket-server-timing-and-paired-setup-traces-2026-12-17)
 are integrated under FIX-07. The Hub server's temporary stream and both
 roles in Common's paired bootstrap select the measured retry floor.

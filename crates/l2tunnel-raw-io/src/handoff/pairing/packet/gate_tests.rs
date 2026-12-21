@@ -111,6 +111,16 @@ async fn send_diagnostics_separate_actual_packet_io_refusal_from_local_schedulin
             io::ErrorKind::WouldBlock
         );
     }
+    let mut changed = bytes.to_vec();
+    *changed.last_mut().ok_or("empty test packet")? ^= 1;
+    assert_eq!(
+        gate.send(&changed)
+            .err()
+            .ok_or("different retry")?
+            .to_string(),
+        "changed pending packet"
+    );
+    assert!(gate.pending());
     assert_eq!(gate.send_observations.packet_io_attempts, 2);
     assert_eq!(gate.send_observations.would_block_observations, 2);
     assert_eq!(gate.send_observations.would_block_episodes, 1);

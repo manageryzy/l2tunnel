@@ -168,6 +168,9 @@ pub(in crate::secure_udp) trait RawBacking: Send {
     fn earliest_input_for_ordering_at(&self) -> io::Result<Option<Instant>>;
     fn try_user_held(&mut self, identity: UserIdentity, bytes: &[u8]) -> io::Result<SendProgress>;
     fn try_receive(&mut self, output: &mut [u8]) -> io::Result<(usize, Instant)>;
+    fn refill_selected(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn poll_ready(&mut self, cx: &mut Context<'_>, receive: bool) -> Poll<io::Result<()>>;
     fn poll_setup_send(
         &mut self,
@@ -1171,6 +1174,29 @@ impl<I: PacketIo + Send + 'static> RawBacking for RawAdapter<I> {
         }
         self.fail()?;
         Ok(None)
+    }
+    fn refill_selected(&mut self) -> io::Result<()> {
+        if !self.polled || self.failure.is_some() || !self.carrier.final_records_enabled() {
+            return Ok(());
+        }
+        self.promote_input()?;
+        // Drain one physical input per remaining driver receive opportunity.
+        // Never read past an unverified candidate. Start at the next lane for Half.
+        for offset in 0..self.lanes {
+            if self.input.is_some() {
+                break;
+            }
+            let lane =
+                [PairLane::First, PairLane::Second][(self.input_cursor + offset) % self.lanes];
+            if let Err(error) = self.carrier.try_receive_final(lane) {
+                // Keep the first terminal cause visible to settlement even if
+                // cancellation wins before the next progress poll.
+                self.failure = Some(error.clone());
+                return Err(raw_error(error));
+            }
+            self.promote_input()?;
+        }
+        Ok(())
     }
     fn try_receive(&mut self, output: &mut [u8]) -> io::Result<(usize, Instant)> {
         self.promote_input()?;

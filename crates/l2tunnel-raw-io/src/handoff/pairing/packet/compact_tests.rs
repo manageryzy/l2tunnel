@@ -59,6 +59,9 @@ async fn selected_faults(
 #[path = "compact_liveness_tests.rs"]
 mod liveness;
 
+#[path = "compact_receive_tests.rs"]
+mod receive;
+
 #[tokio::test]
 async fn compact_final_raw_retained_retry_checks_its_original_direction() -> R {
     for half in [false, true] {

@@ -93,13 +93,19 @@ fn same_connection(link: usize, a: &[u8], b: &[u8]) -> bool {
 }
 
 fn sum(mut total: u32, bytes: &[u8]) -> u32 {
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
-        total += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    // Sum at most 32768 network-order words per block. Even all 0xffff
+    // words plus the previous sum and IPv4 pseudo-header fit in u32.
+    // Folding outside the word loop lets the compiler vectorize it.
+    for block in bytes.chunks(65_536) {
+        let mut words = block.chunks_exact(2);
+        total += words
+            .by_ref()
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+            .sum::<u32>();
+        if let [last] = words.remainder() {
+            total += u32::from(*last) << 8;
+        }
         total = (total & 0xFFFF) + (total >> 16);
-    }
-    if let [last] = chunks.remainder() {
-        total += u32::from(*last) << 8;
         total = (total & 0xFFFF) + (total >> 16);
     }
     total
@@ -140,23 +146,18 @@ fn take_varint(input: &mut &[u8]) -> Result<u32, Error> {
     Err(Error::Malformed)
 }
 
-/// Write the packet described by `fields` relative to `context` followed by
-/// `payload`. Shared by both ends so they cannot disagree.
-fn rebuild(
+/// Apply header deltas once, leaving the payload untouched in the input.
+fn restore_fields(
     link: usize,
     context: &Context,
     flags: u8,
     fields: &mut &[u8],
-    payload: &[u8],
     output: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let length = context.length;
-    let total = length - link + payload.len();
-    let total = u16::try_from(total).map_err(|_| Error::Malformed)?;
     output.clear();
     output.extend_from_slice(&context.header[..length]);
     let (ip, tcp) = (link, link + IPV4);
-    output[ip + 2..ip + 4].copy_from_slice(&total.to_be_bytes());
     let id = if flags & F_ID != 0 {
         short(take(fields, 2)?, 0)
     } else {
@@ -191,6 +192,15 @@ fn rebuild(
         let value = word(&context.header, tcp + 28).wrapping_add(take_varint(fields)?);
         output[tcp + 28..tcp + 32].copy_from_slice(&value.to_be_bytes());
     }
+    Ok(())
+}
+
+/// Both endpoints compute the same header over the original payload slice.
+fn finish_header(link: usize, output: &mut [u8], payload: &[u8]) -> Result<(), Error> {
+    let length = output.len();
+    let total = u16::try_from(length - link + payload.len()).map_err(|_| Error::Malformed)?;
+    let (ip, tcp) = (link, link + IPV4);
+    output[ip + 2..ip + 4].copy_from_slice(&total.to_be_bytes());
     output[ip + 10..ip + 12].fill(0);
     let checksum = finish(sum(0, &output[ip..tcp]));
     output[ip + 10..ip + 12].copy_from_slice(&checksum);
@@ -200,7 +210,6 @@ fn rebuild(
     // The header has even length, so the payload starts on a word boundary.
     let checksum = finish(sum(sum(pseudo, &output[tcp..length]), payload));
     output[tcp + 16..tcp + 18].copy_from_slice(&checksum);
-    output.extend_from_slice(payload);
     Ok(())
 }
 
@@ -354,17 +363,12 @@ impl Compressor {
         record[1] = flags;
         let payload = &packet[length..];
         let mut fields = &record[2..];
-        let exact = rebuild(
-            link,
-            context,
-            flags,
-            &mut fields,
-            payload,
-            &mut self.scratch,
-        )
-        .is_ok()
+        // The record appends the original payload verbatim. Compare every
+        // reconstructed header byte, including options and both checksums.
+        let exact = restore_fields(link, context, flags, &mut fields, &mut self.scratch).is_ok()
             && fields.is_empty()
-            && self.scratch == packet;
+            && finish_header(link, &mut self.scratch, payload).is_ok()
+            && self.scratch == packet[..length];
         if exact {
             record.extend_from_slice(payload);
         }
@@ -438,22 +442,13 @@ impl Decompressor {
                 if context.length == 0 || flags & !(F_TSECR * 2 - 1) != 0 {
                     return Err(Error::Malformed);
                 }
-                // Fields are consumed first; what remains is the payload.
-                let mut fields = rest;
-                rebuild(
-                    self.link,
-                    &context,
-                    flags,
-                    &mut fields,
-                    &[],
-                    &mut self.probe,
-                )?;
-                let consumed = rest.len() - fields.len();
-                let mut fields = take(&mut rest, consumed)?;
+                restore_fields(self.link, &context, flags, &mut rest, &mut self.probe)?;
                 if context.length + rest.len() > max_packet {
                     return Err(Error::Malformed);
                 }
-                rebuild(self.link, &context, flags, &mut fields, rest, packet)?;
+                finish_header(self.link, &mut self.probe, rest)?;
+                packet.extend_from_slice(&self.probe);
+                packet.extend_from_slice(rest);
                 let length = context.length;
                 remember(&mut self.slots[slot], packet, length);
                 Ok(())
@@ -466,6 +461,34 @@ impl Decompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_checksum_matches_wordwise_carries_and_odd_tails() {
+        let mut bytes = vec![0xff; 131_073];
+        let mut rng = Random(34);
+        for pattern in [false, true] {
+            if pattern {
+                for byte in &mut bytes {
+                    *byte = rng.next() as u8;
+                }
+            }
+            for length in [
+                0, 1, 2, 3, 39, 40, 1447, 1448, 1500, 65535, 65536, 65537, 131073,
+            ] {
+                for initial in [0, 0xffff, 0x1fffe] {
+                    let mut expected = initial;
+                    for pair in bytes[..length].chunks(2) {
+                        expected += u32::from(u16::from_be_bytes([
+                            pair[0],
+                            pair.get(1).copied().unwrap_or(0),
+                        ]));
+                        expected = (expected & 0xffff) + (expected >> 16);
+                    }
+                    assert_eq!(finish(sum(initial, &bytes[..length])), finish(expected));
+                }
+            }
+        }
+    }
 
     struct Random(u64);
     impl Random {

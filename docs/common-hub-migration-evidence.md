@@ -9427,3 +9427,139 @@ The physical-path failover requirement remains open. Full and Half describe
 lane roles during pairing. Neither this handshake correction nor the
 speed measurements demonstrate migration of an established inner flow
 to another physical path.
+
+### RawPacket throughput at MTU 1500, 2026-12-21
+
+FIX-07, CH-25 and SW-01. Implemented and integration-tested on Linux.
+The traffic phase uses the userspace RawPacket protocol in both modes.
+The TCP streams in this benchmark are application traffic through TUN.
+
+- **Common.** After consuming a verified record, the selected receiver can
+  use the remaining physical turn quota to read another packet. Each read
+  reserves two units from the same 32-unit budget. A pending candidate stays
+  pinned until its verdict. Half mode starts with the next lane. The first
+  fatal read error survives cancellation. The driver keeps its receive
+  buffer through handoff and uses the inspected packet for admission.
+  A blocked send still captures the charged packet identity for retry.
+- **Swift Records.** The header codec decodes the deltas once, checks the
+  reconstructed header against the original and copies the unmodified
+  payload once. It folds the Internet checksum after bounded blocks.
+  Reference tests exercise carry, odd tails and block boundaries.
+- **Hub.** The dedicated raw session runner seals data and control directly
+  after the header in the wire buffer. Only the exact sealed length enters
+  the checksums, send, retry and sequence accounting. A blocked packet
+  retains its original bytes and deadline. In a separate comparison against
+  `c0c5116f`, all 3,044 packet encodings matched byte for byte and both
+  encoders rejected oversized packets.
+
+#### Measurement method
+
+Compare the previous release build at `c0c5116f` with the optimized
+build on the same Linux host. Use private PID, mount and network namespaces,
+a veth pair, two real TUN devices, MTU 1500 throughout and no injected loss,
+delay or link shaping. Use four inner TCP streams for five seconds in each
+direction, client upload first. Repeat in ABBA BAAB order with a new session
+per leg. Compute aggregate receiver Mbps over elapsed time through EOF,
+matching all four sender and receiver byte counts by port. Check daemon
+hashes, live raw protocol-6 sockets and interface MTUs. Hub uses one peer
+in L3 per-peer TUN mode. Common uses the `raw_packet_arq` profile from
+`tools/benchmark_protocol_matrix.py`. All three profiles have FEC off.
+
+#### Results for the final release build
+
+| Profile | Prior up / down (Mbps) | Optimized up / down (Mbps) | Wins up / down |
+| --- | ---: | ---: | ---: |
+| Common Swift ARQ | 192.55 / 222.32 | 376.93 / 370.45 | 4 of 4 / 4 of 4 |
+| Hub Swift ARQ | 801.11 / 763.93 | 797.67 / 769.18 | 1 of 4 / 3 of 4 |
+| Hub Direct | 563.06 / 559.95 | 543.69 / 555.22 | 1 of 4 / 2 of 4 |
+
+These are medians of five-second transfers per direction. Common improved
+95.8% up and 66.6% down, but fell short of 400 Mbps on the short medians.
+Hub stayed above 400 Mbps throughout. Swift ARQ changed by −0.4% up and
++0.7% down. Direct changed by −3.4% up and −0.8% down. The new Hub sender avoids a
+payload copy per packet and a separate 4 KiB staging buffer.
+These samples do not establish a Hub speedup or guarantee parity.
+
+Three additional ten-second runs on the optimized build measured the
+following receiver rates. They were a separate series, without a concurrent
+baseline. Host load varied. The shorter tests overlapped the isolated
+regression matrix. Duration alone cannot explain the difference.
+
+| Profile | Upload Mbps | Download Mbps | Median up / down |
+| --- | --- | --- | ---: |
+| Common Swift ARQ | 411.84, 422.77, 416.55 | 426.04, 430.79, 386.00 | 416.55 / 426.04 |
+| Hub Swift ARQ | 826.13, 842.50, 856.45 | 714.07, 830.38, 852.26 | 842.50 / 830.38 |
+
+All 240 flows in these two series matched byte counts through EOF. The
+candidate reported sender TUN drops under saturation, up to 393 per
+transfer for Common and 1,710 for Hub. The TCP byte totals therefore
+cannot be used as evidence of zero packet loss.
+
+Linux release hashes (SHA-256) for the measured build are
+`412304243baac1ec458779a3ae8b1a393a4fd93c87bd4407b79f7927a4766683`
+for the daemon and
+`a0e5686d5436bb35c035839c7a6b6fc715fab127c380bb1f417c3f35727116c0`
+for the CLI. The prior daemon was
+`7baeb231f48c7ebdc45e358f334f2305befe8dd585dbfd012d5cf62d354df7a7`.
+
+#### Delay and packet loss
+
+The follow-up uses the same MTU 1500 and four TCP streams with Swift ARQ,
+no FEC and no explicit link rate. Each outer interface has 30 ms netem
+delay, a 40,000-packet queue and independent random loss. Run ABBA at
+each loss level, six seconds up then six seconds down. Each value is
+the median of two sessions. The random sequences differ. Two initial
+Common setup attempts, one per build, timed out before data transfer.
+They were retained separately. The measured series used a private
+mode-0700 control directory as in the standard runner.
+
+| Mode | Loss per direction | Prior up / down (Mbps) | Optimized up / down (Mbps) |
+| --- | ---: | ---: | ---: |
+| Common | 0% | 121.79 / 120.66 | 122.12 / 119.85 |
+| Common | 1% | 111.99 / 109.86 | 111.98 / 107.98 |
+| Common | 15% | 26.86 / 25.12 | 30.35 / 28.85 |
+| Hub | 0% | 499.11 / 523.70 | 466.44 / 509.11 |
+| Hub | 1% | 79.35 / 125.52 | 109.63 / 114.08 |
+| Hub | 15% | 14.31 / 18.53 | 15.79 / 17.07 |
+
+All 192 streams in the 24 measured sessions matched byte counts through
+EOF. The qdisc counters showed aggregate drops of 1.00% and 14.90% in
+Common and 1.01% and 14.87% in Hub. This is outer packet loss. All four
+inner TCP streams completed in every measured direction. Neither mode
+reached 400 Mbps with loss. Hub download was lower in five of six
+adjacent comparisons. Treat this as a regression signal. Independent
+random draws and two trials per build leave causation unresolved.
+
+Common's lab policy selects a
+[1 MiB horizon](../tools/benchmark_setup.py#L228). The
+[compact sender](../crates/l2tunnel-raw-io/src/handoff/pairing/packet/compact_owner.rs#L226)
+limits new data relative to peer retirement and reserves
+[eight segments](../crates/l2tunnel-raw-io/src/handoff/pairing/packet/compact.rs#L47).
+With full credit, the usable horizon at MTU 1500 is at most
+1,048,576 − 8 × 1,460 = 1,036,896 bytes. At one credit refresh round
+trip of 60 ms that supports about 138 Mbps before overhead. Sustaining
+400 Mbps at this delay requires at least 3,000,000 payload bytes in
+flight. This is a bound for this Common profile, separate from the
+inner TCP window. It does not isolate the cause of Hub's response to loss.
+
+#### Linux regression checks
+
+The final workspace check passed, including 1,895 simulator tests.
+The protocol matrix passed 13/13. Its single Common RawPacket receiver
+result was 390.29 Mbps against 204.35 previously. Three other individual
+cells were lower than their historical controls (TLS-like UDP −9.6%,
+OpenVPN-like UDP −5.5%, QUIC −12.8%). These single samples cannot
+establish performance parity across carriers. All 288 OpenGFW verdicts
+matched the control (229 survived, 59 blocked), with zero harness errors
+and 288 confirmed namespace cleanups.
+
+The separate 100 Mbps lossy UDP matrix passed 12/12 RawPacket cases
+on the first attempt at 60 ms RTT and 0%, 1% and 15% loss. It uses a
+1400-byte TUN, 1,150-byte application datagrams and a different repair
+profile. At 15% loss, median Hub download across its two options fell
+from 56.37 to 52.13 Mbps. Common changed from 67.06 to 66.92 Mbps.
+Passing class floors does not demonstrate a throughput gain.
+
+The saved local harnesses, individual observations and comparison tables
+are under `work/raw400`. No public WAN, physical path migration, release
+qualification or production deployment was performed.

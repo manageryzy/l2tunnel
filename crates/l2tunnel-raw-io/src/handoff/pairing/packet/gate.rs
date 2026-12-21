@@ -744,7 +744,7 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
                 .and_then(super::compact::FinalKind::inspect)
                 .is_some()
         {
-            s.ingest_final(&out[..n]).map_err(io::Error::other)?;
+            s.ingest_inspected_final(p, n).map_err(io::Error::other)?;
             return Ok(None);
         }
         let candidate = s.opener.is_some()
@@ -772,7 +772,6 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
         if bytes.get(33).is_some_and(|flags| flags & 0xc0 != 0) {
             return Err(io::Error::other("raw profile forbids ECN"));
         }
-        let identity = (profile::hash(bytes), bytes.len());
         let mut b = lock(&self.budget).map_err(io::Error::other)?;
         if !b.take(1) {
             self.send_observations.turn_budget_refusals = self
@@ -782,16 +781,13 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if let Some(old) = self.pending {
-            if old != identity {
+            if old != (profile::hash(bytes), bytes.len()) {
                 return Err(io::Error::other("changed pending packet"));
             }
-        } else {
-            if !b.reserve(bytes.len(), Instant::now()) {
-                self.send_observations.pacing_refusals =
-                    self.send_observations.pacing_refusals.saturating_add(1);
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            self.pending = Some(identity);
+        } else if !b.reserve(bytes.len(), Instant::now()) {
+            self.send_observations.pacing_refusals =
+                self.send_observations.pacing_refusals.saturating_add(1);
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         drop(b);
         let sent = {
@@ -821,6 +817,11 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
                 let mut state = lock(&self.state).map_err(io::Error::other)?;
                 state.sent_packets = sent.0;
                 state.sent_bytes = sent.1;
+                // Only the TCP handoff uses last_wire. The packet owner has
+                // already encoded the checked sequence and window itself.
+                if state.fence.is_some() {
+                    return Ok(());
+                }
                 let config = Config {
                     local: state.config.peer,
                     peer: state.config.local,
@@ -839,6 +840,10 @@ impl<I: PacketIo> PacketIo for GateIo<I> {
                 Ok(())
             }
             Err(e) => {
+                // A successful first send never needs a retry identity.
+                // Remember the exact charged packet before returning an error.
+                self.pending
+                    .get_or_insert_with(|| (profile::hash(bytes), bytes.len()));
                 if e.kind() == io::ErrorKind::WouldBlock {
                     self.send_observations.would_block();
                     if let Some(timing) = self.send_timing.first_mut() {

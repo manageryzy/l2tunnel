@@ -479,7 +479,12 @@ impl<I: PacketIo> SwitchDriver<I> {
             engine: progress,
         };
         let parts = HandoffParts {
-            inner: Box::new(OwnedHandoff { io, tcp, proof }),
+            inner: Box::new(OwnedHandoff {
+                io,
+                tcp,
+                proof,
+                raw_input: std::mem::take(&mut self.raw_input),
+            }),
         };
         // Consuming/dropping the old stack and allocating the fixed bundle are
         // synchronous, but may still cross the deadline. Recheck live time.
