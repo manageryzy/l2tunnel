@@ -44,7 +44,7 @@ l2tunnel-quic = { path = "../l2tunnel-quic" }
 l2tunnel-https = { path = "../l2tunnel-https" }
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
 ring = "=0.17.14"
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 tokio = { version = "=1.53.1", features = ["net", "time", "rt-multi-thread", "io-util", "sync", "macros"] }
 tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring"] }
 
