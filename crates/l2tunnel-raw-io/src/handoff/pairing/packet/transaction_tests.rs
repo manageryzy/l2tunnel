@@ -1522,9 +1522,8 @@ async fn actual_pair_hello_loss_reports_a_larger_window_view_without_weakening_a
     actual_pair_hello_loss_with_adjusted_window_view(true).await
 }
 
-/// Freeze the client's view of the server window one scaled unit below
-/// (`larger == false`) or above the server's advertisement, then run actual
-/// encrypted Hello loss and retry.
+/// Freeze the client's accepted window five scaled units below or one unit
+/// above the server's advertisement, then lose and retry an encrypted Hello.
 async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
     let (c, s, member, allow) = support::fixture()?;
     let (a_input, b_input, _) = support::inputs(false);
@@ -1534,14 +1533,27 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
     // must be lost; its retry then carries the adjusted proof.
     af.drops.lock().map_err(|_| "fault lock")?.push(1);
     bf.drops.lock().map_err(|_| "fault lock")?.extend([1, 2]);
+    // Match the production ring, window scale and packet capacity. The
+    // original 16-slot fixture clipped the receive window to 16 * 536.
+    let wide = |mut input: RawInputs<Link>| {
+        if let RawInputs::Full(lane) = &mut input {
+            lane.config.mtu = 1400;
+            lane.config.receive_bytes = 1_048_576;
+            lane.config.packet_slots = 1_048_576_usize.div_ceil(1400 - 80);
+        }
+        input
+    };
+    let mut cfg = config();
+    cfg.packet.mtu = 1400;
+    cfg.packet.horizon_bytes = 1_048_576;
     let mut a = begin_packet_client(
-        wrap(a_input, af.clone()),
+        wide(wrap(a_input, af.clone())),
         &c,
         "tunnel.test",
         &member,
-        config(),
+        cfg,
     )?;
-    let mut b = begin_packet_server(wrap(b_input, bf.clone()), &s, &allow, config())?;
+    let mut b = begin_packet_server(wide(wrap(b_input, bf.clone())), &s, &allow, cfg)?;
     let deadlines = [a.deadline, b.deadline];
     // Stop the actual original owners immediately after TCP/TLS handoff and
     // before either first Hello. No fabricated authentication or carrier is used.
@@ -1571,26 +1583,22 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
         lane.proof.peer_scale
     };
     let actual_peer_window = lane.proof.peer_window;
+    assert_eq!((shift, actual_peer_window), (5, 1_048_576));
     // Fault injection models a frozen peer observation preceding a legal TCP
     // window update. This fixture proves branch attribution after real encrypted
     // Hello loss/retry; it does not claim to reproduce smoltcp's window timing.
     lane.proof.peer_window = if larger {
         actual_peer_window.checked_add(1u32 << shift)
     } else {
-        actual_peer_window.checked_sub(1u32 << shift)
+        actual_peer_window.checked_sub(5u32 << shift)
     }
     .ok_or("window")?;
     {
         let mut state = lock(&lane.io.state)?;
         state.local_proof = Some(lane.proof);
-        // Hello retries take new sequence space, and this 16-cell fixture fits
-        // the retry only at the true window. The stale case therefore adjusts
-        // only the proved view; production derives both from the same view
-        // with a ~1 MiB window, where a few hundred bytes leave ample room.
-        if larger {
-            state.fence.as_mut().ok_or("fence")?.peer_horizon =
-                super::horizon_bytes(carrier.policy, u64::from(lane.proof.peer_window), shift)?;
-        }
+        // Production computes both values from the same observed window.
+        state.fence.as_mut().ok_or("fence")?.peer_horizon =
+            super::horizon_bytes(carrier.policy, u64::from(lane.proof.peer_window), shift)?;
     }
     let mut hello = wire::Hello::parse(&carrier.local_hello)?;
     hello.lanes[0] = Some(lane.proof);
@@ -1599,19 +1607,19 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
     if !larger {
         // A stale smaller view is conservative: the server accepts the proved
         // view after the actual Hello retry and both setups become ready.
-        let mut ready = [false; 2];
+        let mut ready = [None, None];
         poll_fn(|cx| {
             for (index, setup) in [&mut a, &mut b].into_iter().enumerate() {
-                if !ready[index]
+                if ready[index].is_none()
                     && let Poll::Ready(result) = Pin::new(setup).poll(cx)
                 {
                     match result {
-                        Ok(_) => ready[index] = true,
+                        Ok(carrier) => ready[index] = Some(carrier),
                         Err(error) => return Poll::Ready(Err(error)),
                     }
                 }
             }
-            if ready == [true; 2] {
+            if ready.iter().all(Option::is_some) {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
@@ -1628,7 +1636,16 @@ async fn actual_pair_hello_loss_with_adjusted_window_view(larger: bool) -> R {
             assert_eq!(gate.proof_failure, None);
             assert!(!gate.faulted);
         }
-        assert!(stale_peer_window < actual_peer_window);
+        assert_eq!(stale_peer_window, 1_048_416);
+        let mut client = ready[0].take().ok_or("client carrier")?;
+        let mut server = ready[1].take().ok_or("server carrier")?;
+        let limits = client.lane_limits()?[0].ok_or("client limits")?;
+        assert_eq!(limits.peer_horizon_bytes, u64::from(stale_peer_window));
+        compact_tests::exchange_after_stale_hello(&mut client, &mut server).await?;
+        assert_eq!(
+            client.lane_limits()?[0].ok_or("limits")?.peer_horizon_bytes,
+            u64::from(stale_peer_window)
+        );
         return Ok(());
     }
     poll_fn(|cx| {

@@ -909,6 +909,7 @@ impl<I: PacketIo + Send + 'static> PacketSetup<'_, I> {
             receive_prefix: read,
             local_horizon: horizon,
             peer_horizon,
+            peer_advertisement: None,
             peer_scale,
             window: wire_window,
             sent: 0,

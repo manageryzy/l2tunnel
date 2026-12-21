@@ -108,6 +108,18 @@ failed setup permanently. A smaller view only shrinks this side's send horizon,
 because the horizon is derived from that view. A view above the advertisement
 means a shrunk window and is still refused. Identity, byte totals, sequence
 frontiers, options and scales still require exact equality.
+
+The [receive gate](../../crates/l2tunnel-raw-io/src/handoff/pairing/packet/gate.rs)
+pins the peer's advertised horizon from the authenticated, complementary
+Hello. It checks the outer window and protected right edge against that
+advertisement. The same check applies to a Hello held until the local
+snapshot is available. A later Hello cannot replace the pinned value.
+[Compact records](../../crates/l2tunnel-raw-io/src/handoff/pairing/packet/compact_gate.rs)
+use that value for incoming window validation. The local sender still uses
+its smaller accepted horizon even after authenticated feedback advances
+the retirement offset. This rule changes neither the wire format nor the
+number of bytes that the sender may have outstanding.
+
 [Proof rule tests](../../crates/l2tunnel-raw-io/src/handoff/pairing/phase_wire.rs),
 [actual paired setup with a stale view](../../crates/l2tunnel-raw-io/src/handoff/pairing/packet/transaction_tests.rs).
 

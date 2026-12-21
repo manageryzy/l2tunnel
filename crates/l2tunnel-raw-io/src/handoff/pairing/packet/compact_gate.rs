@@ -254,7 +254,7 @@ impl GateState {
                 offset,
                 retired,
                 right_edge: retired
-                    .checked_add(fence.peer_horizon)
+                    .checked_add(fence.incoming_horizon())
                     .ok_or(Error::Exhausted)?,
                 body: metadata.payload_bytes,
             },
@@ -304,7 +304,7 @@ impl GateState {
             || end.saturating_add(f.local_horizon) < f.retired
             || retired > f.sent
             || metadata.window
-                != u16::try_from(f.peer_horizon >> f.peer_scale).map_err(|_| Error::Proof)?
+                != u16::try_from(f.incoming_horizon() >> f.peer_scale).map_err(|_| Error::Proof)?
         {
             return Err(Error::Proof);
         }

@@ -792,6 +792,30 @@ fn rebase_near_wrap(a: &PacketCarrier<Link>, b: &PacketCarrier<Link>, margin: u3
     Ok(())
 }
 
+pub(super) async fn exchange_after_stale_hello(
+    client: &mut PacketCarrier<Link>,
+    server: &mut PacketCarrier<Link>,
+) -> R {
+    for carrier in [&mut *client, &mut *server] {
+        carrier.enable_final_records([0x42; 32], |_, body| body == b"setup-tail")?;
+    }
+    for _ in 0..3 {
+        tick(client, server).await?;
+    }
+    deliver(server, client, FinalKind::Data).await?;
+    deliver(client, server, FinalKind::Data).await?;
+    let progress = |carrier: &PacketCarrier<Link>| -> R<(u64, u64)> {
+        let state = lock(&carrier.lanes[0].as_ref().ok_or("client lane")?.io.state)?;
+        let fence = state.fence.as_ref().ok_or("fence")?;
+        Ok((fence.peer_retired, fence.sent))
+    };
+    let (retired, sent) = progress(client)?;
+    assert!(retired < sent);
+    deliver(server, client, FinalKind::Feedback).await?;
+    assert_eq!(progress(client)?.0, sent);
+    Ok(())
+}
+
 async fn deliver(
     sender: &mut PacketCarrier<Link>,
     receiver: &mut PacketCarrier<Link>,

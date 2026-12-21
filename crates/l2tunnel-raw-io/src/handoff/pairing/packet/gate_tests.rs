@@ -25,6 +25,7 @@ fn fixture_with_policy(policy: PacketPolicy) -> R<(GateState, PacketSealer)> {
         receive_prefix: 400,
         local_horizon: 32768,
         peer_horizon: 32768,
+        peer_advertisement: None,
         peer_scale: 0,
         window: 32768,
         sent: 0,
@@ -315,6 +316,18 @@ fn full_delivery_slot_does_not_burn_a_valid_nonce() -> R {
     assert_eq!(state.opener.as_ref().ok_or("opener")?.usage().packets, 2);
     Ok(())
 }
+fn complement(peer: wire::LaneProof) -> wire::LaneProof {
+    let mut local = peer;
+    local.role = 1;
+    local.written = peer.read;
+    local.read = peer.written;
+    local.una = peer.receive;
+    local.next = peer.receive;
+    local.receive = peer.next;
+    local.ack = peer.next;
+    local.available = u32::MAX - local.next;
+    local
+}
 fn hello() -> wire::Hello {
     wire::Hello {
         count: 1,
@@ -366,6 +379,7 @@ fn early_hello_uses_same_opener_range_table_and_one_coalesced_cell() -> R {
     assert_eq!(state.opener.as_ref().ok_or("opener")?.usage().packets, 2);
     assert_eq!(state.ranges.occupied_bytes(), (a.len() + b.len()) as u64);
     state.fence = fixture()?.0.fence;
+    state.local_proof = Some(complement(hello().lanes[0].ok_or("peer")?));
     state.release_early()?;
     assert!(state.early.is_none());
     assert_eq!(state.incoming.len(), 1);
@@ -397,6 +411,7 @@ fn early_hello_reordering_preserves_the_highest_end_and_missing_extents() -> R {
     state.ingest_phase(&outer(&duplicate, 2000, 1000, 32768)?)?;
     assert_eq!(state.opener.as_ref().ok_or("opener")?.usage().packets, 2);
     state.fence = fixture()?.0.fence;
+    state.local_proof = Some(complement(hello().lanes[0].ok_or("peer")?));
     state.release_early()?;
     assert_eq!(state.incoming.len(), 1);
     assert_eq!(
@@ -519,6 +534,110 @@ fn upper_feedback_has_bounded_headroom_without_spending_internal_control_reserve
 }
 
 #[test]
+fn hello_pins_advertisement_without_increasing_send_credit() -> R {
+    for early in [false, true] {
+        let (mut state, mut sealer) = fixture()?;
+        state.active = false;
+        state.hello_allowed = true;
+        state.expected_pair = [7; 32];
+        state.expected_armed = [8; 32];
+        let mut local = complement(hello().lanes[0].ok_or("peer")?);
+        local.peer_window = 32763;
+        let mut fence = state.fence.take().ok_or("fence")?;
+        fence.peer_horizon = 32763;
+        let body = hello().encode()?;
+        let protected = seal(&mut sealer, wire::Kind::Hello, 0, &body)?;
+        let packet = outer(&protected, 2000, 1000, 32768)?;
+        if early {
+            state.ingest_phase(&packet)?;
+            assert!(state.early.is_some());
+        }
+        state.local_proof = Some(local);
+        state.fence = Some(fence);
+        if early {
+            state.release_early()?;
+        } else {
+            // Replaying the correct ciphertext with the old outer window
+            // must fail without consuming replay state or installing credit.
+            state.ingest_phase(&outer(&protected, 2000, 1000, 32763)?)?;
+            assert_eq!(
+                state.fence.as_ref().ok_or("fence")?.peer_advertisement,
+                None
+            );
+            assert_eq!(state.opener.as_ref().ok_or("opener")?.usage().packets, 0);
+            assert!(state.incoming.is_empty());
+            state.ingest_phase(&packet)?;
+        }
+        assert_eq!(state.incoming.len(), 1);
+        let fence = state.fence.as_ref().ok_or("fence")?;
+        assert_eq!(fence.peer_advertisement, Some(32768));
+        assert_eq!(fence.peer_horizon, 32763);
+        assert_eq!(fence.retired, protected.len() as u64);
+        state.ingest_phase(&packet)?;
+        assert_eq!(state.incoming.len(), 1);
+        let mut changed = hello();
+        changed.lanes[0].as_mut().ok_or("peer")?.window = 32764;
+        let offset = protected.len() as u64;
+        // Make all three fields agree. This Hello is valid on its own,
+        // but cannot change the advertisement pinned by the previous one.
+        local.complementary(changed.lanes[0].ok_or("peer")?)?;
+        let body = changed.encode()?;
+        let plain = wire::Header {
+            kind: wire::Kind::Hello,
+            transaction: TX,
+            offset,
+            retired: 0,
+            right_edge: 32764,
+            body: body.len() as u16,
+        }
+        .encode(&body)?;
+        let bytes = sealer.seal_vec(&plain)?.bytes;
+        let used = state.opener.as_ref().ok_or("opener")?.usage().packets;
+        state.ingest_phase(&outer(&bytes, 2000 + offset as u32, 1000, 32764)?)?;
+        assert_eq!(state.opener.as_ref().ok_or("opener")?.usage().packets, used);
+        assert_eq!(state.incoming.len(), 1);
+        let fence = state.fence.as_ref().ok_or("fence")?;
+        state.ranges.validate(
+            offset,
+            offset + bytes.len() as u64,
+            fence.retired.max(offset + bytes.len() as u64),
+            fence.local_horizon,
+        )?;
+        assert_eq!(fence.peer_advertisement, Some(32768));
+        assert_eq!(fence.peer_horizon, 32763);
+        assert_eq!(fence.retired, offset);
+    }
+    Ok(())
+}
+
+#[test]
+fn early_hello_never_adopts_a_window_below_accepted_credit() -> R {
+    let (mut state, mut sealer) = fixture()?;
+    state.active = false;
+    state.hello_allowed = true;
+    state.expected_pair = [7; 32];
+    state.expected_armed = [8; 32];
+    let mut fence = state.fence.take().ok_or("fence")?;
+    let protected = seal(&mut sealer, wire::Kind::Hello, 0, &hello().encode()?)?;
+    state.ingest_phase(&outer(&protected, 2000, 1000, 32768)?)?;
+    assert!(state.early.is_some());
+    let mut local = complement(hello().lanes[0].ok_or("peer")?);
+    local.peer_window = 32769;
+    fence.peer_horizon = 32769;
+    state.local_proof = Some(local);
+    state.fence = Some(fence);
+    assert!(matches!(state.release_early(), Err(Error::Proof)));
+    assert!(matches!(
+        state.proof_failure,
+        Some(SetupProofFailure::Hello(_))
+    ));
+    let fence = state.fence.as_ref().ok_or("fence")?;
+    assert_eq!((fence.retired, fence.peer_advertisement), (0, None));
+    assert!(state.incoming.is_empty());
+    Ok(())
+}
+
+#[test]
 fn early_hello_proof_diagnostic_retains_exact_window_refusal_without_adoption() -> R {
     let (mut state, mut sealer) = fixture()?;
     state.fence = None;
@@ -532,6 +651,14 @@ fn early_hello_proof_diagnostic_retains_exact_window_refusal_without_adoption() 
     assert!(state.early.is_some());
     state.fence = fixture()?.0.fence;
     state.fence.as_mut().ok_or("fence")?.peer_horizon = 32763;
+    let mut local = complement(hello().lanes[0].ok_or("peer")?);
+    local.peer_window = 32763;
+    state.local_proof = Some(local);
+    // Inject inconsistent cached geometry after quarantine. Release must
+    // recheck both values against the authenticated peer advertisement.
+    let early = state.early.as_mut().ok_or("early")?;
+    early.window = 32763;
+    early.cell.header.right_edge = 32763;
     let before = state.fence.as_ref().ok_or("fence")?.retired;
     assert!(matches!(state.release_early(), Err(Error::Proof)));
     let Some(SetupProofFailure::EarlyHelloRelease(value)) = state.proof_failure else {
@@ -542,11 +669,11 @@ fn early_hello_proof_diagnostic_retains_exact_window_refusal_without_adoption() 
     assert!(!value.window_matches && !value.right_edge_matches);
     assert_eq!(
         (value.expected_window, value.observed_window),
-        (32763, 32768)
+        (32768, 32763)
     );
     assert_eq!(
         (value.expected_right_edge, value.observed_right_edge),
-        (32763, 32768)
+        (32768, 32763)
     );
     assert_eq!(value.end, protected.len() as u64);
     assert_eq!(state.fence.as_ref().ok_or("fence")?.retired, before);
@@ -569,15 +696,7 @@ fn early_hello_proof_diagnostic_retains_exact_window_refusal_without_adoption() 
 #[test]
 fn complementary_diagnostic_keeps_identity_sequence_and_scale_refusals_separate() -> R {
     let peer = hello().lanes[0].ok_or("peer")?;
-    let mut local = peer;
-    local.role = 1;
-    local.written = peer.read;
-    local.read = peer.written;
-    local.una = peer.receive;
-    local.next = peer.receive;
-    local.receive = peer.next;
-    local.ack = peer.next;
-    local.available = u32::MAX - local.next;
+    let local = complement(peer);
     local.complementary(peer)?;
     for variant in 0..4 {
         let mut other = peer;

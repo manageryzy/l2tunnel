@@ -71,13 +71,33 @@ pub(super) struct Fence {
     pub peer: u32,
     pub receive_prefix: u64,
     pub local_horizon: u64,
+    // TX uses the possibly smaller window observed by the local TCP owner.
     pub peer_horizon: u64,
+    // RX checks the window the peer actually advertised. Only its authenticated
+    // complementary Hello may install this value. Never use it as send credit.
+    pub peer_advertisement: Option<u64>,
     pub peer_scale: u8,
     pub window: u16,
     pub sent: u64,
     pub allocated: u64,
     pub retired: u64,
     pub peer_retired: u64,
+}
+impl Fence {
+    fn incoming_horizon(&self) -> u64 {
+        self.peer_advertisement.unwrap_or(self.peer_horizon)
+    }
+
+    fn hello_horizon(&self, policy: PacketPolicy, peer: wire::LaneProof) -> Result<u64, Error> {
+        let horizon = super::transaction::horizon(policy, peer.window, peer.scale)?;
+        if self
+            .peer_advertisement
+            .is_some_and(|pinned| pinned != horizon)
+        {
+            return Err(Error::Proof);
+        }
+        Ok(horizon)
+    }
 }
 struct Early {
     cell: Cell,
@@ -276,6 +296,7 @@ impl GateState {
         let mut proof_failure = None;
         let ranges = &self.ranges;
         let mut range_proposal = None;
+        let mut advertisement = None;
         let result = self.opener.as_mut().ok_or(Error::Proof)?.open_checked(
             p.payload,
             &mut output,
@@ -285,27 +306,32 @@ impl GateState {
                     .offset
                     .checked_add(p.payload.len() as u64)
                     .ok_or(Error::Exhausted)?;
+                let body = &plain[wire::HEADER..];
+                let hello = if h.kind == wire::Kind::Hello {
+                    Some(wire::Hello::parse(body)?)
+                } else {
+                    None
+                };
+                let incoming = match &hello {
+                    Some(peer) => f.hello_horizon(policy, peer.lanes[lane].ok_or(Error::Proof)?)?,
+                    None => f.incoming_horizon(),
+                };
                 if h.transaction != tx
                     || end > f.retired.saturating_add(f.local_horizon)
                     || end.saturating_add(f.local_horizon) < f.retired
                     || h.retired > f.sent
-                    || h.right_edge
-                        != h.retired
-                            .checked_add(f.peer_horizon)
-                            .ok_or(Error::Exhausted)?
+                    || h.right_edge != h.retired.checked_add(incoming).ok_or(Error::Exhausted)?
                     || p.sequence
                         != crate::handoff::pairing::packet::sequence::wire(f.peer, h.offset)
                     || p.acknowledgment
                         != crate::handoff::pairing::packet::sequence::wire(f.local, h.retired)
                     || p.window
-                        != u16::try_from(f.peer_horizon >> f.peer_scale)
-                            .map_err(|_| Error::Proof)?
+                        != u16::try_from(incoming >> f.peer_scale).map_err(|_| Error::Proof)?
                 {
                     return Err(Error::Proof);
                 }
                 ranges.validate(h.offset, end, f.retired.max(end), f.local_horizon)?;
                 range_proposal = Some((h.offset, end, f.retired.max(end), f.local_horizon));
-                let body = &plain[wire::HEADER..];
                 if final_selected
                     && (!bootstrap_live
                         || match h.kind {
@@ -326,7 +352,7 @@ impl GateState {
                 }
                 match h.kind {
                     wire::Kind::Hello => {
-                        let hello = wire::Hello::parse(body)?;
+                        let hello = hello.ok_or(Error::Proof)?;
                         if hello.count != count
                             || hello.pair != pair
                             || hello.armed != armed
@@ -350,6 +376,7 @@ impl GateState {
                             protocol_fault = true;
                             return Err(Error::Proof);
                         }
+                        advertisement = Some(incoming);
                     }
                     wire::Kind::Commit => {
                         if client {
@@ -413,6 +440,9 @@ impl GateState {
                 self.ranges.commit(start, end, retired, horizon)?;
                 let h = wire::Header::parse(&output[..opened.payload_len])?;
                 let f = self.fence.as_mut().ok_or(Error::Proof)?;
+                if let Some(confirmed) = advertisement {
+                    f.peer_advertisement = Some(confirmed);
+                }
                 f.retired = f.retired.max(h.offset + p.payload.len() as u64);
                 f.peer_retired = f.peer_retired.max(h.retired);
                 if !h.kind.control() {
@@ -539,6 +569,17 @@ impl GateState {
             return Ok(());
         };
         let f = self.fence.as_mut().ok_or(Error::Proof)?;
+        // Quarantine verified the encrypted Hello before our TCP snapshot
+        // existed. Check its complete complementary proof before adoption.
+        let hello = wire::Hello::parse(&early.cell.body)?;
+        let peer = hello.lanes[self.lane].ok_or(Error::Proof)?;
+        let local = self.local_proof.ok_or(Error::Proof)?;
+        local.complementary(peer).inspect_err(|_| {
+            self.proof_failure.get_or_insert_with(|| {
+                SetupProofFailure::hello(SetupProofBoundary::PeerHello, local, peer)
+            });
+        })?;
+        let incoming = f.hello_horizon(self.policy, peer)?;
         let h = early.cell.header;
         let end = h
             .offset
@@ -546,9 +587,8 @@ impl GateState {
             .ok_or(Error::Exhausted)?;
         if early.sequence != crate::handoff::pairing::packet::sequence::wire(f.peer, h.offset)
             || early.ack != f.local
-            || early.window
-                != u16::try_from(f.peer_horizon >> f.peer_scale).map_err(|_| Error::Proof)?
-            || h.right_edge != f.peer_horizon
+            || early.window != u16::try_from(incoming >> f.peer_scale).map_err(|_| Error::Proof)?
+            || h.right_edge != incoming
             || end > f.local_horizon
         {
             if self.proof_failure.is_none() {
@@ -557,12 +597,12 @@ impl GateState {
                         f.peer, h.offset,
                     ) == early.sequence,
                     acknowledgment_matches: early.ack == f.local,
-                    window_matches: u64::from(early.window) == f.peer_horizon >> f.peer_scale,
-                    right_edge_matches: h.right_edge == f.peer_horizon,
+                    window_matches: u64::from(early.window) == incoming >> f.peer_scale,
+                    right_edge_matches: h.right_edge == incoming,
                     within_local_horizon: end <= f.local_horizon,
-                    expected_window: f.peer_horizon >> f.peer_scale,
+                    expected_window: incoming >> f.peer_scale,
                     observed_window: early.window,
-                    expected_right_edge: f.peer_horizon,
+                    expected_right_edge: incoming,
                     observed_right_edge: h.right_edge,
                     end,
                     local_horizon: f.local_horizon,
@@ -570,6 +610,7 @@ impl GateState {
             }
             return Err(Error::Proof);
         }
+        f.peer_advertisement = Some(incoming);
         f.retired = f.retired.max(end);
         self.incoming.push_back(early.cell);
         Ok(())
