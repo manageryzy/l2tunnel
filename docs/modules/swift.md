@@ -6,6 +6,13 @@ and high-BDP optimizations (SIMD GF(2^8) repair arithmetic, base-first rotating
 `request_cursor`, `1.125× RTT + 5 ms` retry spacing, and bounded head-of-line
 `extra_copies`).
 
+On an opted-in full-duplex Common TLS bundle the engine can retain one
+prepared data or repair witness while a different sender or feedback
+prepares another. The [parallel submission contract](../common-hub-migration-evidence.md#parallel-common-writes-and-hub-stream-frames)
+and [packing tests](../../crates/l2tunnel/src/record_engine/storage_tests.rs)
+cover eligibility and bounded packet storage across sender handoff.
+Normal single-output callers keep their original behavior.
+
 Status: the pure Swift packing/recovery engine is implemented and protocol-tested,
 and now runs as a Common profile (`Profile::Swift`) over the shared Noise/compact
 secure session and selected carriers ([service lifecycle tests](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_swift_lifecycle.rs)).
@@ -17,7 +24,7 @@ preserved under `work/` as historical observations. Real devices, privileged hos
 namespaces, IPv6 underlay runs, full Swift TUN qualification, Windows/Android,
 remote CI and long-duration soak remain open.
 
-- [x] [SW-01] Pure bounded engine: pack native packets across fixed-capacity source symbols, send each once, recover by receiver-requested retransmission with optional sliding-window GF(256) repairs, and deliver one exact ordered stream. Evidence: [engine](../../crates/l2tunnel-swift/src/lib.rs) with [loss, reordering, tail, flush, back-pressure and malformed-input tests](../../crates/l2tunnel-swift/src/tests.rs). The [sender regression](../../crates/l2tunnel-swift/src/sender_storage_tests.rs) and [Common and Hub parity test](../../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity/swift.rs) cover a final acknowledgment and a new send in the same clock tick. Acknowledging the last outstanding source clears the prior feedback timestamp so the next source gets its own tail probe even when its entire flight is lost.
+- [x] [SW-01] Pure bounded engine: pack native packets across fixed-capacity source symbols, send each once, recover by receiver-requested retransmission with optional sliding-window GF(256) repairs, and deliver one exact ordered stream. Evidence: [engine](../../crates/l2tunnel-swift/src/lib.rs) with [loss, reordering, tail, flush, back-pressure and malformed-input tests](../../crates/l2tunnel-swift/src/tests.rs). The [sender regression](../../crates/l2tunnel-swift/src/sender_storage_tests.rs) and [Common and Hub parity test](../../crates/l2tunnel-runtime/src/hub/session_pipeline/owner_parity/swift.rs) cover a final acknowledgment and a new send in the same clock tick. Acknowledging the last outstanding source clears the prior feedback timestamp so the next source gets its own tail probe even when its entire flight is lost. On x86-64 without SSSE3, the [scalar repair path](../../crates/l2tunnel-swift/src/gf.rs) groups eight table products per update. Tests compare every coefficient and tail length against the scalar field product.
 - [x] [SW-02] Stateless connection classification into ordering channels for Ethernet (one VLAN tag) and raw IPv4/IPv6, with fragments kept together and unknown input on channel zero. Evidence: [classifier and tests](../../crates/l2tunnel-swift/src/flow.rs).
 - [x] [SW-03] Exact TCP/IPv4 header records on an ordered channel: delta fields, reconstructed length and checksums, compressor self-verification and literal fallback. Evidence: [codec and exactness, mutation and rejection tests](../../crates/l2tunnel-swift/src/header.rs).
 - [x] [SW-04] Runtime: ChaCha20-Poly1305 datagrams keyed from the TLS exporter, packet-number replay window, IP-byte token-bucket pacing, readiness-driven device and socket I/O, aggregated feedback and bounded delivery batches. Evidence: originally implemented in the standalone Swift runtime (retired in [compact-wire-cleanup.md](compact-wire-cleanup.md)); superseded by Common secure-session runtime composition in [Common Swift lifecycle tests](../../crates/l2tunnel-client-core/src/service/tests/secure_udp_common_swift_lifecycle.rs).

@@ -8,6 +8,7 @@
 //! Private credentials (`adm`, `key`, `member`, `psk`) are only embedded on
 //! explicit caller opt-in and must never be written to logs or diagnostics.
 use crate::hub_config::{HUB_CONFIG_VERSION, HubClientFileConfig};
+use crate::local::wizard::{TlsBundle, tls_bundle};
 use crate::local::{PROFILE_VERSION, ProfileDocument, ProfileRole, validate_profile_name};
 use l2tunnel_auth::MemberKey;
 use l2tunnel_handshake::LocalSecret;
@@ -19,6 +20,9 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+mod common_import;
+pub use common_import::PendingCommonImport;
 
 /// URI prefix for version-1 1-to-1 Common client connect sharing.
 pub const SHARE_URI_PREFIX: &str = "l2tunnel://v1/connect";
@@ -91,7 +95,8 @@ pub struct ShareProfile {
     pub name: Option<String>,
     /// Optional layer (`None` or `"tun"` for L3 TUN; `"tap"` for L2 TAP).
     pub layer: Option<String>,
-    /// Optional carrier (`None` or `"udp"` for direct UDP covers; `"openvpn-like"`, `"tcp"`, `"quic"`, `"raw-packet"`).
+    /// Optional URI carrier. TLS bundle profiles use `tcp-bundle-2` or
+    /// `tcp-bundle-4` so older clients cannot silently import them as TCP.
     pub carrier: Option<String>,
     /// Remote `l2tunneld` endpoint (`host:port`).
     pub peer: String,
@@ -139,6 +144,7 @@ impl ShareProfile {
     pub fn effective_carrier(&self) -> &str {
         match self.carrier.as_deref() {
             None | Some("") | Some("udp") => &self.cover,
+            Some(c) if tls_bundle::from_carrier(c).is_some() => "tcp",
             Some(c) => c,
         }
     }
@@ -156,6 +162,7 @@ impl ShareProfile {
             )));
         }
         if let Some(carrier) = &self.carrier
+            && tls_bundle::from_carrier(carrier).is_none()
             && !matches!(
                 carrier.as_str(),
                 "udp" | "udp-obfs" | "openvpn-like" | "tcp" | "https" | "quic" | "raw-packet"
@@ -195,6 +202,27 @@ impl ShareProfile {
             && bind.parse::<SocketAddr>().is_err()
         {
             return Err(err(format!("invalid client_bind IP:port: {bind}")));
+        }
+        if self
+            .carrier
+            .as_deref()
+            .and_then(tls_bundle::from_carrier)
+            .is_some()
+        {
+            let peer: SocketAddr = self
+                .peer
+                .parse()
+                .map_err(|_| err("invalid TLS bundle peer"))?;
+            if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() {
+                return Err(err("TLS bundle requires a concrete unicast peer"));
+            }
+            if let Some(bind) = &self.client_bind
+                && bind.parse::<SocketAddr>().ok() != Some(tls_bundle::dynamic_client(peer))
+            {
+                return Err(err(
+                    "TLS bundle requires a dynamic client of the same IP family",
+                ));
+            }
         }
         if !matches!(self.noise.as_str(), "ik" | "ikpsk2") {
             return Err(err(format!("unsupported Noise profile: {}", self.noise)));
@@ -611,6 +639,22 @@ impl ShareProfile {
             }
         };
 
+        let mut carrier = carrier;
+        let mut client_bind = None;
+        if carrier.as_deref() == Some("tcp")
+            && let Some(bundle) = tls_bundle::from_profile(
+                &doc.options,
+                layer.as_deref() == Some("tap"),
+                tun_mtu,
+                path_mtu,
+                &peer,
+            )
+            .map_err(|e| err(e.to_string()))?
+        {
+            carrier = Some(tls_bundle::uri_carrier(bundle).into());
+            let endpoint = peer.parse().map_err(|_| err("invalid TLS bundle peer"))?;
+            client_bind = Some(tls_bundle::dynamic_client(endpoint).to_string());
+        }
         let mut secrets = ShareSecrets::default();
         if include_secrets {
             if let Some(adm_path) = opt("--session-admission-key-file") {
@@ -645,7 +689,7 @@ impl ShareProfile {
             server_name,
             server_pin,
             ca_der,
-            client_bind: None,
+            client_bind,
             tun_mtu,
             path_mtu,
             handshake_seconds,
@@ -663,13 +707,30 @@ impl ShareProfile {
 
     /// Convert an imported [`ShareProfile`] into a desktop/daemon [`ProfileDocument`],
     /// optionally writing embedded key material, `ca.der`, `common-plan.json`, and
-    /// `maintained-policy.json` into `key_dir` (mode `0600` on Unix for secrets).
+    /// `maintained-policy.json` into a fresh private child of `key_dir`.
+    /// Use [`Self::stage_profile_document`] if the destination may refuse the import.
     pub fn to_profile_document(
         &self,
         key_dir: Option<&Path>,
     ) -> Result<ProfileDocument, ShareUriError> {
-        self.validate()?;
+        let (document, pending) = self.stage_profile_document(key_dir)?;
+        if let Some(files) = pending {
+            files.keep();
+        }
+        Ok(document)
+    }
+
+    fn materialize_common_document(
+        &self,
+        key_dir: Option<&Path>,
+    ) -> Result<ProfileDocument, ShareUriError> {
         let effective_carrier = self.effective_carrier();
+        let bundle = self.carrier.as_deref().and_then(tls_bundle::from_carrier);
+        if bundle.is_some() && key_dir.is_none() {
+            return Err(err(
+                "TLS bundle import needs a directory for the paired plan and policy",
+            ));
+        }
         let is_maintained = matches!(effective_carrier, "tcp" | "https" | "quic");
         let is_raw = effective_carrier == "raw-packet";
         let is_outer_tls = matches!(
@@ -678,6 +739,9 @@ impl ShareProfile {
         );
 
         let mut options = BTreeMap::new();
+        if bundle.is_some() {
+            tls_bundle::configure(&mut options);
+        }
         options.insert("--record-profile".into(), "common".into());
         options.insert("--carrier".into(), effective_carrier.to_owned());
         options.insert("--duplex".into(), "full".into());
@@ -745,8 +809,6 @@ impl ShareProfile {
             options.insert("--tune-path-mtu".into(), tp.clone());
         }
         if let Some(dir) = key_dir {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| err(format!("cannot create {}: {e}", dir.display())))?;
             let is_tap = self
                 .layer
                 .as_deref()
@@ -756,13 +818,15 @@ impl ShareProfile {
                 .parse::<SocketAddr>()
                 .map(|a| a.is_ipv6())
                 .unwrap_or_else(|_| self.peer.starts_with('['));
-            let overhead = common_plan_overhead_bytes(effective_carrier, &self.cover, is_ipv6);
+            let overhead =
+                common_plan_overhead_bytes(effective_carrier, &self.cover, is_ipv6, bundle);
             let plan_path = materialize_common_plan_for_carrier(
                 dir,
                 self.tun_mtu,
                 self.path_mtu,
                 is_tap,
                 overhead,
+                bundle,
             )?;
             options.insert(
                 "--common-transaction-plan".into(),
@@ -776,6 +840,7 @@ impl ShareProfile {
                     Some(b) => b
                         .parse()
                         .map_err(|_| err("invalid bind= in maintained share URI"))?,
+                    None if bundle.is_some() => tls_bundle::dynamic_client(server_addr),
                     None => {
                         if server_addr.is_ipv6() {
                             SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 43101)
@@ -789,6 +854,7 @@ impl ShareProfile {
                     c_bind,
                     server_addr,
                     self.path_mtu,
+                    bundle,
                 )
                 .map_err(err)?;
                 let mp = write_key_file(dir, "maintained-policy.json", &policy_bytes)?;
@@ -1455,6 +1521,8 @@ impl HubShareProfile {
         // exports even for provisioning links, before reading credentials.
         let unsupported = if cfg.is_paired() {
             Some("paired downlink")
+        } else if cfg.tcp_bundle_lanes.is_some() {
+            Some("TLS bundle width")
         } else if cfg.tcp_mss.is_some() {
             Some("TCP segment size")
         } else if cfg.tx_mux_channels != 1
@@ -1723,6 +1791,7 @@ impl HubShareProfile {
                 .unwrap_or_else(|| "standard".to_owned()),
             quic_prefer_low_sport: self.quic_prefer_low_sport.unwrap_or(false),
             tcp_mss: None,
+            tcp_bundle_lanes: None,
             tcp_raw_capsule: self
                 .tcp_raw_capsule
                 .clone()
@@ -1852,8 +1921,22 @@ fn read_raw_32(path: &Path) -> Result<[u8; 32], ShareUriError> {
 
 /// Compute exact Swift compact-record outer overhead in bytes for a Common carrier so
 /// wizard-generated and share-URI-imported `common-plan.json` plans match `transport_common_contract`.
-pub(crate) fn common_plan_overhead_bytes(carrier: &str, cover: &str, is_ipv6: bool) -> Option<u16> {
+pub(crate) fn common_plan_overhead_bytes(
+    carrier: &str,
+    cover: &str,
+    is_ipv6: bool,
+    bundle: Option<TlsBundle>,
+) -> Option<u16> {
     match carrier {
+        // Size newly generated Swift symbols for a single outer segment.
+        // Account for IP, TCP with timestamps, compact protection, retained
+        // framing, TLS 1.3 and the largest v4 bundle header. This is a sizing
+        // hint, not a guarantee about MSS, coalescing or TLS segmentation.
+        // Leave the negotiated path MTU and transport charges unchanged.
+        "tcp" if bundle.is_some() => {
+            let ip = if is_ipv6 { 40 } else { 20 };
+            Some(ip + 32 + 21 + 5 + 22 + 51)
+        }
         "tcp" | "https" => Some(91), // 70 charged overhead + 21 compact record protection
         "quic" => Some(if is_ipv6 { 213 } else { 193 }), // (48|28) + 144 wizard QUIC headroom + 21 compact record protection
         "raw-packet" => Some(if cover == "tls-like" { 66 } else { 61 }), // 40 + (5|0) + 21
@@ -1870,18 +1953,13 @@ fn materialize_common_plan_for_carrier(
     path_mtu: u16,
     tap_layer: bool,
     overhead_bytes: Option<u16>,
+    bundle: Option<TlsBundle>,
 ) -> Result<PathBuf, ShareUriError> {
-    let plan_bytes =
-        if tun_mtu == 1500 && path_mtu == 1500 && !tap_layer && overhead_bytes.is_none() {
-            DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec()
-        } else {
-            tune_default_plan_json_for_carrier(tun_mtu, path_mtu, tap_layer, overhead_bytes)?
-        };
+    let plan_bytes = generated_common_plan(tun_mtu, path_mtu, tap_layer, overhead_bytes, bundle)?;
     let path = dir.join("common-plan.json");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&path)
         .map_err(|e| err(format!("cannot write {}: {e}", path.display())))?;
     file.write_all(&plan_bytes)
@@ -1896,21 +1974,33 @@ pub(crate) fn tune_default_plan_json_for_layer(
     path_mtu: u16,
     tap_layer: bool,
 ) -> Result<Vec<u8>, ShareUriError> {
-    tune_default_plan_json_for_carrier(tun_mtu, path_mtu, tap_layer, None)
+    generated_common_plan(tun_mtu, path_mtu, tap_layer, None, None)
 }
 
-pub(crate) fn tune_default_plan_json_for_carrier(
+pub(crate) fn generated_common_plan(
     tun_mtu: u16,
     path_mtu: u16,
     tap_layer: bool,
     overhead_bytes: Option<u16>,
+    bundle: Option<TlsBundle>,
 ) -> Result<Vec<u8>, ShareUriError> {
+    if tun_mtu == 1500
+        && path_mtu == 1500
+        && !tap_layer
+        && overhead_bytes.is_none()
+        && bundle.is_none()
+    {
+        return Ok(DEFAULT_COMMON_PLAN_JSON.as_bytes().to_vec());
+    }
     use l2tunnel::live_tuning::{self, Setting};
     use l2tunnel::record_configuration::{DESCRIPTOR_BYTES, Descriptor, Profile};
     use l2tunnel_management::Role;
 
     let mut doc: serde_json::Value = serde_json::from_str(DEFAULT_COMMON_PLAN_JSON)
         .map_err(|e| err(format!("invalid bundled default plan: {e}")))?;
+    if bundle.is_some() {
+        tls_bundle::set_deadlines(&mut doc).map_err(|e| err(e.to_string()))?;
+    }
     let initial_idx = doc
         .get("initial_index")
         .and_then(|v| v.as_u64())

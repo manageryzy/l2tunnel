@@ -1,5 +1,7 @@
 //! Authenticated carrier ownership and bounded Common runtime integration.
 pub(crate) mod buffer_metrics;
+/// Optional multi-connection transport for retained TLS.
+pub mod bundle;
 /// Canonical native limits and configuration digests shared by current profiles.
 pub mod configuration;
 /// Multi-client hub runtime (mixed-carrier UDP/TCP/TLS demux + L2/VXLAN/L3 fabrics).

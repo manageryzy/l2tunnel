@@ -2,6 +2,7 @@
 //! onto Hub QUIC (`DATAGRAM` + lock-free control stream), Hub TCP/TLS (coalesced batched
 //! framing), and Hub UDP (sharded workers + live cover switching).
 
+mod stream_writer;
 mod turn;
 use turn::{next_command, signaled};
 
@@ -1500,8 +1501,71 @@ pub async fn run_quic_datagram_session<F>(
 /// live tuning, remote meters, and in-band tunnel ping/speed test!
 #[allow(clippy::too_many_arguments)]
 pub async fn run_stream_session<R, W, F>(
+    reader: R,
+    writer: W,
+    pipeline: HubSessionPipeline,
+    crypto: HubDataCrypto,
+    vport: VirtualPort,
+    deliver_packet: F,
+    telemetry: SharedPeerTelemetry,
+    cmd_rx: Option<mpsc::Receiver<HubClientCommand>>,
+    shutdown: watch::Receiver<bool>,
+    cancel: Option<watch::Receiver<bool>>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: FnMut(Vec<u8>) + Send + 'static,
+{
+    run_framed_session(
+        reader,
+        stream_writer::Stream(writer),
+        pipeline,
+        crypto,
+        vport,
+        deliver_packet,
+        telemetry,
+        cmd_rx,
+        shutdown,
+        cancel,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_bundle_session<F>(
+    bond: crate::bundle::Bond,
+    mut pipeline: HubSessionPipeline,
+    crypto: HubDataCrypto,
+    vport: VirtualPort,
+    deliver_packet: F,
+    telemetry: SharedPeerTelemetry,
+    cmd_rx: Option<mpsc::Receiver<HubClientCommand>>,
+    shutdown: watch::Receiver<bool>,
+    cancel: Option<watch::Receiver<bool>>,
+) where
+    F: FnMut(Vec<u8>) + Send + 'static,
+{
+    pipeline.enable_bundle_ordering(&crypto);
+    let (reader, writer) = bond.into_records();
+    run_framed_session(
+        reader,
+        writer,
+        pipeline,
+        crypto,
+        vport,
+        deliver_packet,
+        telemetry,
+        cmd_rx,
+        shutdown,
+        cancel,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_framed_session<R, W, F>(
     mut reader: R,
-    mut writer: W,
+    writer: W,
     mut pipeline: HubSessionPipeline,
     mut crypto: HubDataCrypto,
     mut vport: VirtualPort,
@@ -1512,7 +1576,7 @@ pub async fn run_stream_session<R, W, F>(
     mut cancel: Option<watch::Receiver<bool>>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: stream_writer::Writer,
     F: FnMut(Vec<u8>) + Send + 'static,
 {
     // Decouple stream reads into a dedicated reader task so slow/blocked writes never stall
@@ -1544,26 +1608,19 @@ pub async fn run_stream_session<R, W, F>(
 
     // Decouple stream writes into a dedicated writer task so lossy kernel TCP or HTTP/2
     // backpressure never stalls `in_rx` reads, keepalives, or reverse-direction traffic.
-    const STREAM_WRITE_SLOTS: usize = 4;
+    use stream_writer::SLOTS as STREAM_WRITE_SLOTS;
     const STREAM_DIRECT_QUEUE_CAP: usize = 64;
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(STREAM_WRITE_SLOTS);
-    let (pool_tx, mut pool_rx) = mpsc::channel::<Vec<u8>>(STREAM_WRITE_SLOTS);
+    let (out_tx, mut out_rx) = stream_writer::Queue::new::<W>();
+    let (pool_tx, mut pool_rx) = mpsc::channel::<stream_writer::Batch>(STREAM_WRITE_SLOTS);
     for _ in 0..STREAM_WRITE_SLOTS {
-        let _ = pool_tx.try_send(Vec::with_capacity(64 * 1024));
+        let _ = pool_tx.try_send(stream_writer::Batch::new());
     }
     let write_err_slot = Arc::clone(&write_err);
     let write_task = tokio::spawn(async move {
-        while let Some(mut batch) = out_rx.recv().await {
-            if let Err(err) = flush_stream_batch(&mut writer, &mut batch).await {
-                if let Ok(mut guard) = write_err_slot.lock() {
-                    *guard = Some(err.kind());
-                }
-                break;
-            }
-            if batch.capacity() > 512 * 1024 {
-                batch = Vec::with_capacity(64 * 1024);
-            }
-            let _ = pool_tx.try_send(batch);
+        if let Err(err) = writer.run(&mut out_rx, pool_tx).await
+            && let Ok(mut guard) = write_err_slot.lock()
+        {
+            *guard = Some(err.kind());
         }
     });
 
@@ -1598,25 +1655,26 @@ pub async fn run_stream_session<R, W, F>(
         // Coalesce ready outbound frames into a pooled write buffer without blocking reads.
         // Stage up to 64 frames when the writer queue is empty (clean-link throughput), or
         // tighten to 16 frames while writes are in flight to avoid head-of-line stalls.
-        if out_tx.capacity() > 0 {
-            let batch_limit = if out_tx.capacity() == STREAM_WRITE_SLOTS {
-                64
+        let data_slots = out_tx.data_slots();
+        if data_slots > 0 || out_tx.management_slot() {
+            let batch_limit = out_tx.batch_limit();
+            let mut write_batch_buf = if data_slots == 0 {
+                // A management-only timer poll often has nothing to send.
+                stream_writer::Batch::default()
             } else {
-                16
+                pool_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| stream_writer::Batch::new())
             };
-            let mut write_batch_buf = pool_rx
-                .try_recv()
-                .unwrap_or_else(|_| Vec::with_capacity(64 * 1024));
-            write_batch_buf.clear();
             let mut staged = 0usize;
             while staged < batch_limit {
-                let Some(frame) = pipeline.poll_outbound(now) else {
+                let Some((frame, order)) = pipeline.poll_for_stream(now, data_slots == 0) else {
                     break;
                 };
                 staged += 1;
                 let res = match &mut crypto {
                     HubDataCrypto::OuterTransportOnly => {
-                        stage_stream_frame(&mut write_batch_buf, &frame.bytes)
+                        write_batch_buf.append::<W>(&frame.bytes, order, frame.strong_control)
                     }
                     _ => {
                         let need = frame.bytes.len() + 64;
@@ -1624,7 +1682,11 @@ pub async fn run_stream_session<R, W, F>(
                             seal_buf.resize(need, 0);
                         }
                         match crypto.seal(&frame.bytes, frame.strong_control, &mut seal_buf) {
-                            Ok(n) => stage_stream_frame(&mut write_batch_buf, &seal_buf[..n]),
+                            Ok(n) => write_batch_buf.append::<W>(
+                                &seal_buf[..n],
+                                order,
+                                frame.strong_control,
+                            ),
                             Err(e) => Err(e),
                         }
                     }
@@ -1633,7 +1695,7 @@ pub async fn run_stream_session<R, W, F>(
                     break;
                 }
             }
-            if !write_batch_buf.is_empty() && out_tx.try_send(write_batch_buf).is_err() {
+            if !write_batch_buf.is_empty() && out_tx.enqueue(write_batch_buf).is_err() {
                 exit_reason = write_err.lock().ok().and_then(|g| *g).map_or(
                     HubSessionExitReason::PeerClosed,
                     |kind| HubSessionExitReason::Io {
@@ -1649,20 +1711,22 @@ pub async fn run_stream_session<R, W, F>(
             telemetry.sample_pipeline(&pipeline);
         }
 
-        let has_more_outbound =
-            pipeline.has_immediate_outbound(now) || pipeline.has_control_outbound();
-        if has_more_outbound && out_tx.capacity() > 0 && in_rx.is_empty() {
+        // One snapshot drives both select guards. A writer may free a
+        // slot at any point, including between constructing those guards.
+        // In that case ready() must observe the already-released capacity.
+        let has_control = pipeline.has_control_outbound();
+        let has_data_slot = out_tx.data_slots() > 0;
+        if (((pipeline.has_immediate_outbound(now) || has_control) && has_data_slot)
+            || (has_control && out_tx.management_slot()))
+            && in_rx.is_empty()
+        {
             tokio::task::yield_now().await;
             continue;
         }
         let can_admit_fabric = pipeline.allows_outbound_user_data()
-            && out_tx.capacity() > 0
+            && has_data_slot
             && pipeline.direct_out_len() < STREAM_DIRECT_QUEUE_CAP;
-        let fabric_batch_cap = if out_tx.capacity() == STREAM_WRITE_SLOTS {
-            64
-        } else {
-            16
-        };
+        let fabric_batch_cap = out_tx.batch_limit();
 
         let wait_dur = rpc.wait_duration(now, &pipeline);
         let sleep_fut = tokio::time::sleep(wait_dur);
@@ -1680,7 +1744,7 @@ pub async fn run_stream_session<R, W, F>(
             cmd = next_command(cmd_rx.as_mut()) => {
                 rpc.command(now_us(), cmd, &mut pipeline, None);
             }
-            reserve_res = out_tx.reserve(), if out_tx.capacity() == 0 => {
+            reserve_res = out_tx.ready(has_control), if !has_data_slot => {
                 if reserve_res.is_err() {
                     exit_reason = write_err
                         .lock()

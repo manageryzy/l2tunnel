@@ -7,7 +7,7 @@ use super::parse::{
     parse_tcp_raw_capsule, validate_hub_mtu,
 };
 use super::schema::{HubClientFileConfig, default_https_authority, default_https_path};
-use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
+use super::{MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
 use l2tunnel_auth::{ClientSni, ClientTls, MemberKey, ServerIdentity};
 use l2tunnel_cover::Appearance;
 use l2tunnel_device::PacketLayer;
@@ -66,11 +66,10 @@ impl HubClientFileConfig {
     }
 
     fn selection(&self) -> io::Result<ClientSelection> {
-        if self.version != HUB_CONFIG_VERSION {
-            return Err(invalid(format!(
-                "unsupported hub client config version {} (expected {HUB_CONFIG_VERSION})",
-                self.version
-            )));
+        if self.version != super::bundle_version(self.tcp_bundle_lanes) {
+            return Err(invalid(
+                "unsupported Hub config version or missing TLS bundle width",
+            ));
         }
         if self.socks_bind.is_some() {
             return Err(unsupported_socks());
@@ -85,6 +84,16 @@ impl HubClientFileConfig {
             }
         };
         let carrier = carrier_profile(&self.carrier)?;
+        if super::bundle_width(self.tcp_bundle_lanes)?.is_some()
+            && (carrier.hub != ActiveCarrier::TcpTls
+                || self.is_paired()
+                || self.tls_fragment_hello
+                || parse_tcp_raw_capsule(&self.tcp_raw_capsule)? != TcpRawCapsuleMode::Off)
+        {
+            return Err(invalid(
+                "TCP bundles require unpaired TLS without hello fragmentation or raw capsule",
+            ));
+        }
         let down = self
             .paired_downlink_carrier
             .as_deref()
@@ -233,6 +242,9 @@ impl HubClientFileConfig {
             .flatten();
         let capsule = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
         let Some(engine) = engine else {
+            if self.tcp_bundle_lanes.is_some() {
+                return Err(invalid("TCP bundles require a Hub v2 transport offer"));
+            }
             return Ok(None);
         };
         let mut offer = HubClientOffer::for_carrier(active_carrier);
@@ -404,6 +416,7 @@ impl HubClientFileConfig {
                     .map_err(|e| invalid(format!("client TLS config: {e:?}")))?
                     .with_fragment_hello(self.tls_fragment_hello);
                 HubClientCarrier::TcpTls {
+                    tcp_bundle: super::bundle_width(self.tcp_bundle_lanes)?,
                     remote,
                     tcp_mss,
                     tls,

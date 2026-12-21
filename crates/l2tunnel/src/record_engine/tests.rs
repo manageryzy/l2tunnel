@@ -412,7 +412,24 @@ impl Link {
             // This link observes whole carrier ownership before peer delivery.
             if let Some(token) = sender.pending_carrier_output() {
                 assert_eq!(token.emission(), emission);
+                let expected = (self.swift && emission.kind != EmissionKind::Feedback)
+                    .then(|| u16::from(body[0] >> 2));
+                assert_eq!(sender.pending_output_channel(), expected);
+                assert_eq!(
+                    sender.pending_swift_feedback(&emission),
+                    self.swift && emission.kind == EmissionKind::Feedback
+                );
+                assert!(!sender.pending_swift_feedback(&Emission {
+                    security_number: emission.security_number ^ 1,
+                    ..emission
+                }));
+                assert!(!sender.pending_swift_feedback(&Emission {
+                    bytes: emission.bytes ^ 1,
+                    ..emission
+                }));
                 sender.confirm_carrier_output(sent_at, token)?;
+                assert_eq!(sender.pending_output_channel(), None);
+                assert!(!sender.pending_swift_feedback(&emission));
             }
             // This finite plaintext link assumes the caller's authentication boundary.
             receiver.accept_authenticated(

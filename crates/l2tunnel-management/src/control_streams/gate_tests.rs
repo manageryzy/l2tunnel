@@ -428,6 +428,115 @@ fn feedback_none_and_actual_grammar_lane_size_and_receipt_policy_are_enforced() 
 }
 
 #[test]
+fn channel_prefix_requires_an_authenticated_exact_stream_lane_and_scope() -> Result {
+    let prefix = ReceiptPolicy::ChannelPrefix { channels: 4 };
+    let native = |lane, receipt| Body::NativeReceipt {
+        lane: LaneId(lane),
+        receipt,
+    };
+    let channel = |channel| NativeReceipt::ChannelPrefix {
+        channel,
+        records: 1,
+    };
+    let record = NativeReceipt::Record {
+        channel: 3,
+        record: 1,
+    };
+    let bytes = encode(1, scope(10), native(12, channel(3)))?;
+    let stream = Stream::DataFeedback;
+    for mut gate in [Gate::new(settings())?, Gate::new_v2(settings())?] {
+        rejected(&mut gate, stream, &bytes, Error::Receipt);
+        assert_eq!(
+            gate.set_receipt_policy(scope(12), prefix),
+            Err(Error::Scope)
+        );
+        gate.set_receipt_policy(scope(10), prefix)?;
+        gate.set_receipt_policy(scope(10), prefix)?;
+        let before = state(&gate);
+        for wrong in [
+            ReceiptPolicy::Cumulative,
+            ReceiptPolicy::Record { channels: 4 },
+            ReceiptPolicy::ChannelPrefix { channels: 5 },
+        ] {
+            assert_eq!(
+                gate.set_receipt_policy(scope(10), wrong),
+                Err(Error::Receipt)
+            );
+        }
+        for origin in [Ingress::UserTraffic, Ingress::Unauthenticated] {
+            assert!(gate.admit(origin, stream, &bytes).is_err());
+        }
+        assert_eq!(state(&gate), before);
+        rejected(&mut gate, Stream::Liveness, &bytes, Error::Kind);
+        rejected(&mut gate, Stream::Transaction, &bytes, Error::Kind);
+        for bad in [
+            native(99, channel(0)),
+            native(12, channel(4)),
+            native(12, record),
+            native(12, NativeReceipt::Cumulative { records: 1 }),
+        ] {
+            rejected(
+                &mut gate,
+                stream,
+                &encode(1, scope(10), bad)?,
+                Error::Receipt,
+            );
+        }
+        let mut wrong_digest = scope(10);
+        wrong_digest.digest = scope(11).digest;
+        rejected(
+            &mut gate,
+            stream,
+            &encode(1, wrong_digest, native(12, channel(3)))?,
+            Error::Scope,
+        );
+        gate.admit(verified(), stream, &bytes)?;
+        assert!(gate.admit(verified(), stream, &bytes).is_err());
+        let exact = ReceiptPolicy::Record { channels: 4 };
+        gate.advance_scope(DataPolicy {
+            scope: scope(11),
+            recovery: None,
+            receipts: exact,
+        })?;
+        assert_eq!(
+            gate.set_receipt_policy(scope(11), prefix),
+            Err(Error::Receipt)
+        );
+        rejected(
+            &mut gate,
+            stream,
+            &encode(2, scope(11), native(12, channel(3)))?,
+            Error::Receipt,
+        );
+        rejected(
+            &mut gate,
+            stream,
+            &encode(2, scope(10), native(12, record))?,
+            Error::Receipt,
+        );
+        gate.admit(
+            verified(),
+            stream,
+            &encode(2, scope(10), native(12, channel(2)))?,
+        )?;
+        gate.retire_draining(scope(10))?;
+        rejected(
+            &mut gate,
+            stream,
+            &encode(3, scope(10), native(12, channel(0)))?,
+            Error::Scope,
+        );
+        gate.admit(
+            verified(),
+            stream,
+            &encode(3, scope(11), native(12, record))?,
+        )?;
+        assert_eq!(gate.highest_packet(stream), Some(PacketNumber(3)));
+    }
+    Ok(())
+}
+
+#[test]
 fn construction_and_invalid_policy_advance_are_bounded_and_atomic() -> Result {
     for bad in [
         DataPolicy {
@@ -448,6 +557,19 @@ fn construction_and_invalid_policy_advance_are_bounded_and_atomic() -> Result {
         },
         DataPolicy {
             receipts: ReceiptPolicy::Record { channels: 257 },
+            ..settings().active
+        },
+        DataPolicy {
+            receipts: ReceiptPolicy::ChannelPrefix { channels: 0 },
+            ..settings().active
+        },
+        DataPolicy {
+            receipts: ReceiptPolicy::ChannelPrefix { channels: 257 },
+            ..settings().active
+        },
+        DataPolicy {
+            recovery: Some((RecoveryTag::ReliableV1, 1)),
+            receipts: ReceiptPolicy::ChannelPrefix { channels: 4 },
             ..settings().active
         },
     ] {

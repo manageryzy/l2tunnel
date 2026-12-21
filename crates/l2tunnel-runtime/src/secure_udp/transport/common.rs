@@ -583,12 +583,21 @@ pub(super) struct PendingRequest {
 pub(super) struct PendingWire {
     pub(super) scope: Scope,
     pub(super) sealed: record::Sealed,
+    // Freeze permission at seal. A transaction can begin between retries.
+    pub(super) stable_scope: bool,
     pub(super) feedback: bool,
     pub(super) cost: usize,
     pub(super) deadline: u64,
     pub(super) carrier: Option<l2tunnel::record_bank::CarrierOutputToken>,
     pub(super) fragment: Option<l2tunnel::record_bank::FragmentOutputToken>,
     pub(super) proxy_record: Option<l2tunnel_codec::aligned_receiver::UnitWitness>,
+}
+/// One whole Swift record fully copied into the bounded TLS bundle. Its
+/// original completion authority remains live until the matching physical flush.
+pub(super) struct ParkedUser {
+    pub(super) identity: carrier::UserIdentity,
+    pub(super) pending: PendingWire,
+    pub(super) sample: Option<wire_metrics::Sample>,
 }
 /// One emitted algorithm body waiting for actual carrier metadata, in the same wire slab.
 pub(super) struct PendingPlain {
@@ -647,8 +656,10 @@ pub(super) struct Runtime {
     pub(super) request: Option<PendingRequest>,
     pub(super) cursor: bool,
     pub(super) native_work: [usize; 2],
+    pub(super) native_receipt_turn: usize,
     pub(super) serializer: Option<super::common_io::SerializerEstimate>,
     pub(super) sealed: Option<PendingWire>,
+    pub(super) parked: Option<ParkedUser>,
     pub(super) unsealed: Option<PendingPlain>,
     pub(super) raw_control: Option<PendingRawControl>,
     /// Session receiver credit for data datagrams (required for Common).
@@ -1320,8 +1331,10 @@ impl Driver {
                 request: None,
                 cursor: false,
                 native_work: [0; 2],
+                native_receipt_turn: 0,
                 serializer: serializer_plan.map(|p| p.build()).transpose()?,
                 sealed: None,
+                parked: None,
                 unsealed: None,
                 raw_control: None,
                 credit: Some(super::credit::State::new(
@@ -1615,6 +1628,15 @@ impl Driver {
 }
 
 impl Runtime {
+    pub(super) fn sealed_deadline(&self) -> Option<u64> {
+        self.sealed
+            .as_ref()
+            .map(|p| p.deadline)
+            .into_iter()
+            .chain(self.parked.as_ref().map(|p| p.pending.deadline))
+            .min()
+    }
+
     pub(super) fn reuse_controller(&self) -> Option<&super::common_reuse::Controller> {
         self.reuse_owner
             .as_ref()

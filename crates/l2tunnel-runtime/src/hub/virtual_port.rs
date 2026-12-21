@@ -5,7 +5,10 @@
 //! (`try_send_to_client`) and increments its drop counter without ever blocking
 //! other clients or the shared switch/router event loop.
 
-use super::{FabricCommand, HubUdpStats, LaneKey};
+use super::{
+    FabricCommand, HubUdpStats, LaneKey,
+    terminal::{Ledger, Outcome},
+};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_hub::PeerQuotas;
 use std::io;
@@ -172,27 +175,66 @@ impl VirtualPort {
         tx: mpsc::Sender<FabricCommand>,
         stats: Option<Arc<HubUdpStats>>,
     ) -> impl Fn(Vec<u8>) + use<> {
+        self.delivery(source, tx, stats, None)
+    }
+
+    pub(super) fn bundle_delivery(
+        &self,
+        source: LaneKey,
+        tx: mpsc::Sender<FabricCommand>,
+        metrics: bool,
+    ) -> impl Fn(Vec<u8>) + use<> {
+        let ledger = (metrics && self.layer == PacketLayer::Ip).then(|| Ledger::new(source));
+        self.delivery(source, tx, None, ledger)
+    }
+
+    fn delivery(
+        &self,
+        source: LaneKey,
+        tx: mpsc::Sender<FabricCommand>,
+        stats: Option<Arc<HubUdpStats>>,
+        ledger: Option<Arc<Ledger>>,
+    ) -> impl Fn(Vec<u8>) + use<> {
         let quota = self.ingress.clone();
         let counters = Arc::clone(&self.counters);
         move |bytes| {
             let len = bytes.len();
-            let Some(command) = quota.as_ref().and_then(|quota| {
-                let slot = Arc::clone(&quota.packets).try_acquire_owned().ok()?;
-                let packet = QueuedPacket::new(bytes, Some(&quota.bytes))?;
-                Some(FabricCommand::ClientPacket {
-                    source,
-                    packet,
-                    _slot: slot,
-                })
+            let reject = |reason| {
+                if reason != Outcome::InboxClosed {
+                    counters
+                        .dropped_ingress_full
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(ledger) = &ledger {
+                    ledger.reject(reason, len as u64);
+                }
+            };
+            let Some((quota, slot)) = quota.as_ref().and_then(|q| {
+                Arc::clone(&q.packets)
+                    .try_acquire_owned()
+                    .ok()
+                    .map(|s| (q, s))
             }) else {
-                counters
-                    .dropped_ingress_full
-                    .fetch_add(1, Ordering::Relaxed);
+                reject(Outcome::IngressPackets);
                 return;
             };
-            if counters.submit_ingress(&tx, command, len).is_ok()
-                && let Some(ref udp) = stats
-            {
+            let Some(packet) = QueuedPacket::new(bytes, Some(&quota.bytes)) else {
+                reject(Outcome::IngressBytes);
+                return;
+            };
+            let permit = match tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Full(_)) => return reject(Outcome::InboxFull),
+                Err(mpsc::error::TrySendError::Closed(_)) => return reject(Outcome::InboxClosed),
+            };
+            permit.send(FabricCommand::ClientPacket {
+                source,
+                packet,
+                _slot: slot,
+                terminal: ledger.as_ref().map(|l| l.admit(len as u64)),
+            });
+            counters.accept(len);
+            if let Some(ref udp) = stats {
                 udp.rx_forwarded_to_fabric.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -248,12 +290,16 @@ impl VirtualPort {
 }
 
 impl VirtualPortCounters {
+    fn accept(&self, len: usize) {
+        self.rx_from_client_packets.fetch_add(1, Ordering::Relaxed);
+        self.rx_from_client_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+
     fn submit_ingress<T>(&self, tx: &mpsc::Sender<T>, packet: T, len: usize) -> io::Result<()> {
         match tx.try_send(packet) {
             Ok(()) => {
-                self.rx_from_client_packets.fetch_add(1, Ordering::Relaxed);
-                self.rx_from_client_bytes
-                    .fetch_add(len as u64, Ordering::Relaxed);
+                self.accept(len);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -372,16 +418,30 @@ pub struct FabricPortSender {
     bytes: Option<Arc<Semaphore>>,
 }
 
+/// Outcome at the destination queue, before any device or socket write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortAdmission {
+    Accepted,
+    Full,
+    ByteLimit,
+    Closed,
+    Unavailable,
+}
+
 impl FabricPortSender {
     /// Enqueue `packet` to the client without blocking. Only a full queue
     /// or an exhausted byte budget counts as congestion.
     pub fn try_send(&self, packet: Vec<u8>) -> bool {
+        self.try_send_outcome(packet) == PortAdmission::Accepted
+    }
+
+    pub(super) fn try_send_outcome(&self, packet: Vec<u8>) -> PortAdmission {
         let len = packet.len();
         let Some(packet) = QueuedPacket::new(packet, self.bytes.as_ref()) else {
             self.egress
                 .dropped_egress_full
                 .fetch_add(1, Ordering::Relaxed);
-            return false;
+            return PortAdmission::ByteLimit;
         };
         match self.to_client.try_send(packet) {
             Ok(()) => {
@@ -391,15 +451,15 @@ impl FabricPortSender {
                 self.egress
                     .tx_to_client_bytes
                     .fetch_add(len as u64, Ordering::Relaxed);
-                true
+                PortAdmission::Accepted
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.egress
                     .dropped_egress_full
                     .fetch_add(1, Ordering::Relaxed);
-                false
+                PortAdmission::Full
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => PortAdmission::Closed,
         }
     }
 

@@ -829,7 +829,8 @@ impl Pipeline {
         &mut self,
         offer: impl FnOnce(PacketMetadata, &[u8]) -> Result<Option<T>, E>,
     ) -> Result<Option<Admitted<T>>, DequeueError<E>> {
-        self.offer_front_inner(offer, true).and_then(owned_handoff)
+        self.offer_front_inner(offer, true, None)
+            .and_then(owned_handoff)
     }
 
     /// Offer actual retained bytes and release their slot only after Some permit.
@@ -840,13 +841,30 @@ impl Pipeline {
         &mut self,
         offer: impl FnOnce(PacketMetadata, &[u8]) -> Result<Option<T>, E>,
     ) -> Result<Option<Admission<T>>, DequeueError<E>> {
-        self.offer_front_inner(offer, false).map(borrowed_handoff)
+        self.offer_front_borrowed_excluding(None, offer)
+    }
+
+    /// Keep all heads on a temporarily unavailable channel in their original
+    /// FIFOs. TAP retains channel round-robin and TUN retains flow DRR.
+    pub fn offer_front_borrowed_excluding<T, E>(
+        &mut self,
+        excluded: Option<u16>,
+        offer: impl FnOnce(PacketMetadata, &[u8]) -> Result<Option<T>, E>,
+    ) -> Result<Option<Admission<T>>, DequeueError<E>> {
+        if let Some(channel) = excluded
+            && self.qos.is_some()
+        {
+            return self.offer_with_borrowed(|head| head.binding.channel != channel, offer);
+        }
+        self.offer_front_inner(offer, false, excluded)
+            .map(borrowed_handoff)
     }
 
     fn offer_front_inner<T, E>(
         &mut self,
         offer: impl FnOnce(PacketMetadata, &[u8]) -> Result<Option<T>, E>,
         owned: bool,
+        excluded: Option<u16>,
     ) -> Result<Option<Handoff<T>>, DequeueError<E>> {
         if let Some(qos) = &mut self.qos {
             let head = qos
@@ -902,17 +920,22 @@ impl Pipeline {
                 })
             })
         } else {
-            self.mux.offer_front_borrowed(commit).map(|selected| {
-                selected.map(|(_, (metadata, permit))| Handoff {
-                    metadata,
-                    permit,
-                    payload: None,
+            self.mux
+                .offer_front_borrowed_excluding(excluded, commit)
+                .map(|selected| {
+                    selected.map(|(_, (metadata, permit))| Handoff {
+                        metadata,
+                        permit,
+                        payload: None,
+                    })
                 })
-            })
         }
         .map_err(mux_offer_error)?;
         match selected {
-            None if !entered && self.usage != QueueUsage::default() => {
+            None if !entered
+                && self.usage != QueueUsage::default()
+                && excluded.is_none_or(|channel| self.has_queued_except(channel)) =>
+            {
                 Err(DequeueError::Pipeline(PipelineError::Invariant))
             }
             value => Ok(value),
@@ -1070,6 +1093,22 @@ impl Pipeline {
     /// Aggregate original-packet retention across every stage.
     pub fn usage(&self) -> QueueUsage {
         self.usage
+    }
+
+    /// Observe a possible admission without earning service or moving a cursor.
+    pub fn has_queued_except(&self, channel: u16) -> bool {
+        if self.qos.is_some() {
+            self.states.iter().any(|(_, flow)| {
+                flow.snapshot.binding.channel != channel && flow.snapshot.queued.packets != 0
+            })
+        } else {
+            self.channel_metadata
+                .iter()
+                .enumerate()
+                .any(|(index, queue)| {
+                    index != usize::from(channel) && queue.front(&self.metadata_pool).is_some()
+                })
+        }
     }
 
     /// Payload bytes currently queued on one MUX channel.

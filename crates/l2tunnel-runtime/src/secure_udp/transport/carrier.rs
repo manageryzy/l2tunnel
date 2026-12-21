@@ -260,6 +260,30 @@ impl<R: RawBacking> IoOwner<R> {
     pub(super) fn is_maintained(&self) -> bool {
         matches!(self, Self::Maintained(_))
     }
+    pub(super) fn uses_record_bundle(&self) -> bool {
+        matches!(self, Self::Maintained(values) if values[0].uses_record_bundle())
+    }
+    pub(super) fn assist_user(&mut self, waker: &std::task::Waker) -> io::Result<bool> {
+        match self {
+            Self::Maintained(values) if values[0].uses_record_bundle() => {
+                values[0].assist_user(waker)
+            }
+            _ => Ok(false),
+        }
+    }
+    pub(super) fn can_park_user(&self, identity: UserIdentity) -> bool {
+        matches!(self, Self::Maintained(values) if values[0].can_park_user(identity))
+    }
+    pub(super) fn park_user(
+        &mut self,
+        identity: UserIdentity,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Maintained(values) => values[0].park_user(identity, commit),
+            _ => Err(protocol("User parking requires retained TLS bundle")),
+        }
+    }
     #[cfg(unix)]
     pub(super) fn retained_peer_close(&self, error: &io::Error) -> bool {
         match self {
@@ -532,6 +556,12 @@ impl<R: RawBacking> IoOwner<R> {
         let cost = control.cost;
         value.control = None;
         complete(result).map(|progress| Some((progress, cost)))
+    }
+    fn take_parked_user(&mut self) -> io::Result<Option<(UserIdentity, SendProgress)>> {
+        match self {
+            Self::Maintained(values) => values[0].take_parked_user(),
+            _ => Ok(None),
+        }
     }
     pub(super) fn take_user(&mut self) -> io::Result<Option<(UserIdentity, SendProgress)>> {
         if let Self::Raw(values) = self {
@@ -833,7 +863,7 @@ impl Driver {
         prior_error: Option<&io::Error>,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
-        // Both physical facts survive errors. Only the Research User receipt
+        // All physical facts survive errors. Only the active Research User receipt
         // may wait for older bounded raw candidates to reach Records verification.
         // Deferral grants no authentication, retirement, or liveness authority.
         let control = socket.take_control();
@@ -859,6 +889,7 @@ impl Driver {
         } else {
             socket.take_user()
         };
+        let parked = socket.take_parked_user();
         let control = control.and_then(|value| {
             if let Some((SendProgress::Whole { receipt, late }, cost)) = value {
                 self.observe_carrier_acceptance(receipt)?;
@@ -880,14 +911,19 @@ impl Driver {
             }
             Ok(())
         });
-        let user = user.and_then(|value| match value {
-            Some((identity, SendProgress::Whole { receipt, late })) => self
-                .complete_common_carrier(identity, receipt, late, &mut sample)
-                .map(|_| ()),
-            _ => Ok(()),
+        // Evaluate every receipt before propagating even a terminal failure.
+        // The identity selects its exact ciphertext in the Common owner.
+        let [user, parked] = [user, parked].map(|result| {
+            result.and_then(|value| match value {
+                Some((identity, SendProgress::Whole { receipt, late })) => self
+                    .complete_common_carrier(identity, receipt, late, &mut sample)
+                    .map(|_| ()),
+                _ => Ok(()),
+            })
         });
         control?;
         user?;
+        parked?;
         ordering?;
         let failure = if terminal {
             socket.check_retained_physical_failure()
@@ -997,6 +1033,7 @@ impl Driver {
         socket: &mut IoOwner<R>,
         now: u64,
         instant: Instant,
+        waker: &std::task::Waker,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<()> {
         if let IoOwner::Udp(socket) = socket {
@@ -1015,7 +1052,7 @@ impl Driver {
             // Retry existing ciphertext before a new Control claims the same
             // raw Full slot. Independent Half lanes keep their usual priority.
             if socket.user_precedes_control() {
-                if !self.send_common_carrier(socket, now, &mut sample)? {
+                if !self.send_common_carrier(socket, now, waker, &mut sample)? {
                     break;
                 }
                 continue;
@@ -1038,7 +1075,7 @@ impl Driver {
                     // another fresh control occupies Full's sole lane. If the
                     // data horizon is closed, reserved strong controls still run.
                     if self.common.as_deref().is_some_and(|r| r.unsealed.is_some())
-                        && (self.send_common_carrier(socket, now, &mut sample)?
+                        && (self.send_common_carrier(socket, now, waker, &mut sample)?
                             || self.common.as_deref().is_some_and(|r| r.unsealed.is_none()))
                     {
                         continue;
@@ -1055,7 +1092,7 @@ impl Driver {
                     continue;
                 }
             }
-            if !self.send_common_carrier(socket, now, &mut sample)? {
+            if !self.send_common_carrier(socket, now, waker, &mut sample)? {
                 break;
             }
         }
@@ -1097,8 +1134,12 @@ impl Driver {
         socket: &IoOwner<R>,
         now: u64,
     ) -> io::Result<SelectedWake> {
-        let mut wake =
-            self.wake_common_with_custody(now, socket.user_pending(), socket.control_pending())?;
+        let mut wake = self.wake_common_for_bundle(
+            now,
+            socket.user_pending(),
+            socket.control_pending(),
+            self.bundle_reordering(socket.uses_record_bundle()),
+        )?;
         if let Some(cap) = socket.deadline() {
             wake.at = wake.at.min(cap);
         }

@@ -2,15 +2,48 @@
 
 use super::*;
 
+// A missing head can be overtaken by at most WINDOW - 1 later records.
+// The peer must also allow a WINDOW-sized advance from its previous high
+// water mark and retain the preceding generation throughout that gap.
+fn can_reorder_users(packets_per_key: u64, max_forward_packets: u32) -> bool {
+    let window = crate::bundle::WINDOW as u64;
+    window <= security::REPLAY_PACKETS
+        && packets_per_key.min(u64::from(max_forward_packets)) >= window
+}
+
+#[test]
+fn bundle_user_reordering_requires_full_forward_range_and_replay_width() {
+    let width = crate::bundle::WINDOW as u32;
+    assert!(can_reorder_users(u64::from(width), width));
+    assert!(can_reorder_users(
+        security::MAX_PACKETS_PER_KEY,
+        i32::MAX as u32
+    ));
+    assert!(!can_reorder_users(u64::from(width - 1), width));
+    assert!(!can_reorder_users(security::MAX_PACKETS_PER_KEY, width - 1));
+}
+
 impl Driver {
+    pub(in super::super) fn bundle_reordering(&self, record_bundle: bool) -> bool {
+        record_bundle
+            && self.common.as_deref().is_some_and(|runtime| {
+                can_reorder_users(
+                    self.config.security.packets_per_key,
+                    runtime.contract.compact_wire().limits.max_forward_packets,
+                )
+            })
+    }
+
     pub(in super::super) fn send_common_carrier<R: raw_carrier::RawBacking>(
         &mut self,
         socket: &mut carrier::IoOwner<R>,
         now: u64,
+        waker: &std::task::Waker,
         mut sample: impl FnMut() -> Instant,
     ) -> io::Result<bool> {
         let result = (|| -> io::Result<bool> {
-            if !self.prepare_common_wire_for(now, socket.final_raw_mut())? {
+            let reorder = self.bundle_reordering(socket.uses_record_bundle());
+            if !self.prepare_common_wire_for(now, socket.final_raw_mut(), reorder)? {
                 return Ok(false);
             }
             let runtime = self
@@ -21,8 +54,33 @@ impl Driver {
                 .sealed
                 .as_ref()
                 .ok_or_else(|| protocol("common carrier output custody"))?;
+            // Only the original generation can identify the immutable record.
+            // Any unknown output stays ordered with all other User records,
+            // while Control retains its independent ordering and credit.
+            let user_order = if reorder
+                && pending.stable_scope
+                && let Some(token) = &pending.carrier
+                && pending.fragment.is_none()
+            {
+                use crate::bundle::UserOrder;
+                let engine = self
+                    .transaction
+                    .engine(core::Epoch(pending.scope.epoch.0))?;
+                if pending.feedback {
+                    // Acknowledge reverse channels without waiting for unrelated
+                    // forward data. Still a User record with its sealed number.
+                    engine
+                        .pending_swift_feedback(&token.emission())
+                        .then_some(UserOrder::Feedback)
+                } else {
+                    engine.pending_output_channel().map(UserOrder::Channel)
+                }
+            } else {
+                None
+            };
             let identity = carrier::UserIdentity {
                 scope: pending.scope,
+                user_order,
                 number: pending.sealed.number,
                 bytes: pending.sealed.bytes,
                 deadline: self
@@ -38,8 +96,50 @@ impl Driver {
             };
             match progress {
                 carrier::SendProgress::Pending => {
+                    // A short record can complete within the original send turn.
+                    // The normal settlement below still checks the physical receipt.
+                    if !ordering && identity.user_order.is_some() && socket.assist_user(waker)? {
+                        return Ok(true);
+                    }
                     if let Some(runtime) = self.common.as_deref_mut() {
                         runtime.buffer_event(Site::CommonUserSlot, Reason::ReceiptWait, now, true);
+                        if matches!(
+                            identity.user_order,
+                            Some(crate::bundle::UserOrder::Channel(_))
+                        ) && !ordering
+                            && runtime.parked.is_none()
+                            && self.transaction.peer().operation().is_none()
+                            && self.transaction.peer().active_epoch().0 == identity.scope.epoch.0
+                            && socket.can_park_user(identity)
+                        {
+                            // The adapter has consumed the entire slab. Move only
+                            // custody, keeping the original charge, token and cap.
+                            let pending = runtime
+                                .sealed
+                                .as_ref()
+                                .ok_or_else(|| protocol("parked record missing custody"))?;
+                            let token = pending
+                                .carrier
+                                .as_ref()
+                                .ok_or_else(|| protocol("parked record missing emission"))?;
+                            socket.park_user(identity, || {
+                                self.transaction
+                                    .entry(core::Epoch(identity.scope.epoch.0))?
+                                    .park_swift_output(token)
+                                    .map_err(protocol)
+                            })?;
+                            runtime.parked = Some(common::ParkedUser {
+                                identity,
+                                pending: runtime
+                                    .sealed
+                                    .take()
+                                    .ok_or_else(|| protocol("parked record lost custody"))?,
+                                sample: runtime.wire_sample.take(),
+                            });
+                            // Progress permits another scheduling turn. Only
+                            // complete_common_carrier may settle the emission.
+                            return Ok(true);
+                        }
                     }
                     Ok(false)
                 }
@@ -67,13 +167,29 @@ impl Driver {
         let receipt = receipt.into();
         // Physical facts are irreversible, including completion observed after a cap.
         self.observe_carrier_acceptance(receipt)?;
-        let pending = self
+        let runtime = self
             .common
             .as_deref_mut()
-            .ok_or_else(|| protocol("whole carrier write lost runtime"))?
-            .sealed
-            .take()
-            .ok_or_else(|| protocol("whole carrier write lost pending ciphertext"))?;
+            .ok_or_else(|| protocol("whole carrier write lost runtime"))?;
+        let (pending, wire_sample) = if runtime
+            .parked
+            .as_ref()
+            .is_some_and(|p| p.identity == identity)
+        {
+            let parked = runtime
+                .parked
+                .take()
+                .ok_or_else(|| protocol("whole carrier write lost parked record"))?;
+            (parked.pending, parked.sample)
+        } else {
+            (
+                runtime
+                    .sealed
+                    .take()
+                    .ok_or_else(|| protocol("whole carrier write lost pending ciphertext"))?,
+                runtime.wire_sample.take(),
+            )
+        };
         if pending.scope != identity.scope
             || pending.sealed.number != identity.number
             || pending.sealed.bytes != identity.bytes
@@ -91,7 +207,7 @@ impl Driver {
         // Attribute lengths only after correlating the actual receipt with its
         // retained ciphertext. Genuine late acceptance still counts below.
         if let Some(runtime) = self.common.as_deref_mut()
-            && let Some(sample) = runtime.wire_sample.take()
+            && let Some(sample) = wire_sample
             && let Some(metrics) = runtime.wire_metrics.as_mut()
         {
             metrics.accepted(
@@ -111,6 +227,8 @@ impl Driver {
         let physical_at = accepted.as_ref().copied().unwrap_or(u64::MAX);
         if let Ok(at) = completed.as_ref()
             && let Some(runtime) = self.common.as_deref_mut()
+            && runtime.parked.is_none()
+            && runtime.sealed.is_none()
         {
             runtime.buffer_event(Site::CommonUserSlot, Reason::ReceiptWait, *at, false);
             runtime.buffer_event(Site::CommonUserSlot, Reason::SocketWrite, *at, false);

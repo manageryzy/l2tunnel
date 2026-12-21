@@ -4,6 +4,7 @@
 use crate::stats::{History, Sample};
 use l2tunnel_client_core::local::elevate::{StartRequest, Started};
 use l2tunnel_client_core::local::keys::KeyReference;
+use l2tunnel_client_core::local::share_uri::PendingCommonImport;
 use l2tunnel_client_core::local::tunnel_test::{TestRequest, TestState};
 use l2tunnel_client_core::local::{
     CarrierSwitchView, DeviceChange, DeviceState, EventBody, EventState, Feature, MeterPage,
@@ -71,6 +72,8 @@ pub enum Payload {
     Route(RouteChange),
     /// Profile store change.
     Profile(ProfileChange),
+    /// Save a staged Common import. The worker shares ownership until completion.
+    ProfileImport(ProfileChange, PendingCommonImport),
     /// Connect with (or replace the session by) a stored profile.
     ProfileConnect {
         /// Profile name.
@@ -207,6 +210,8 @@ pub struct CatalogView {
 pub enum ActionOutcome {
     /// The service replied (accepted or refused).
     Reply(Box<OperationReply>),
+    /// A profile import completed with a confirmed store write.
+    Saved(String),
     /// No reply; the text says whether anything may have been submitted.
     Failed(String),
 }
@@ -912,6 +917,13 @@ impl Model {
     /// Submit a profile store change.
     pub fn change_profile(&mut self, change: ProfileChange) -> Vec<Command> {
         self.submit(Action::Profile, Some(Payload::Profile(change)))
+    }
+    pub(crate) fn save_import(
+        &mut self,
+        change: ProfileChange,
+        files: PendingCommonImport,
+    ) -> Vec<Command> {
+        self.submit(Action::Profile, Some(Payload::ProfileImport(change, files)))
     }
     /// Connect with a stored profile (`replace` replaces a live session).
     pub fn connect_profile(&mut self, name: String, replace: bool) -> Vec<Command> {
@@ -1934,6 +1946,7 @@ impl Model {
             } if current(attach) => {
                 self.busy = None;
                 let result = match outcome {
+                    ActionOutcome::Saved(summary) => Ok(summary),
                     ActionOutcome::Reply(reply) if reply.ok => {
                         let id = dash(reply.operation.as_ref().map(|state| state.id));
                         let message = if action == Action::Cancel {

@@ -281,7 +281,7 @@ pub struct HubPeerFileConfig {
 /// Complete multi-client hub server JSON configuration (`hub-server.json`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HubServerFileConfig {
-    /// Must equal [`super::HUB_CONFIG_VERSION`] (`1`).
+    /// Version 1 by default. Version 2 requires `tcp_bundle_lanes`.
     pub version: u32,
     /// Fabric mode: `"l2-switch"`, `"l2-vxlan"`, `"l2-per-peer-tap"`, `"l3-shared-tun"`, or `"l3-per-peer-tun"`.
     pub mode: String,
@@ -347,6 +347,9 @@ pub struct HubServerFileConfig {
     /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
     #[serde(default = "default_tcp_raw_capsule")]
     pub tcp_raw_capsule: String,
+    /// Two or four independent physical TCP/TLS connections per session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_bundle_lanes: Option<u8>,
     /// Wall-clock skew window in seconds for timestamped M1 UDP anti-replay (default `120`; `0` disables).
     #[serde(default = "default_udp_replay_window_secs")]
     pub udp_replay_window_secs: u64,
@@ -412,7 +415,7 @@ pub struct HubServerFileConfig {
 /// Complete multi-client hub client JSON configuration (`client-<name>.json`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HubClientFileConfig {
-    /// Must equal [`super::HUB_CONFIG_VERSION`] (`1`).
+    /// Version 1 by default. Version 2 requires `tcp_bundle_lanes`.
     pub version: u32,
     /// Inner packet layer: `"tap"` (Ethernet) or `"tun"` (IP).
     pub layer: String,
@@ -529,6 +532,9 @@ pub struct HubClientFileConfig {
     /// TCP raw-capsule mode (`"auto"` default, `"on"`, or `"off"`).
     #[serde(default = "default_tcp_raw_capsule")]
     pub tcp_raw_capsule: String,
+    /// Two or four independent physical TCP/TLS connections per session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_bundle_lanes: Option<u8>,
     /// Linux outer TCP MSS request for native TCP/TLS and HTTPS lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_mss: Option<u16>,

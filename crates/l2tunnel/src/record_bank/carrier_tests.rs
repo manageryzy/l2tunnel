@@ -438,6 +438,210 @@ fn actual_aligned_and_packed_carrier_tokens_hold_source_and_arm_retry_at_accepta
 }
 
 #[test]
+fn parked_swift_keeps_one_sibling_packing_credit() -> tests::TestResult {
+    let plan = tests::plan(tests::Family::Swift, Role::Client, 7)?;
+    let mut bank = tests::bank(plan, 0)?;
+    let id = bank.initial();
+    let mut entry = bank.entry(id)?;
+    let mut output = [0u8; 1500];
+    let mut budget = OutboundBudget {
+        packets: 3,
+        wire_bytes: 4500,
+    };
+    let mut packet = tests::packet(8);
+    assert_eq!(
+        entry
+            .enqueue_borrowed(engine::Tick(0), &packet)?
+            .binding
+            .channel,
+        0
+    );
+    entry
+        .admit_borrowed(engine::Tick(0))?
+        .ok_or("first credit")?;
+    entry
+        .poll(
+            engine::Tick(1000),
+            7,
+            true,
+            &mut output,
+            &mut budget,
+            &mut [],
+        )?
+        .ok_or("first Swift output")?;
+    assert_eq!(output[0] >> 2, 0);
+    let first = entry.pending_carrier_output().ok_or("first Swift token")?;
+    entry.park_swift_output(&first)?;
+    packet.resize(1024, 0x55);
+    let mut accepted = 0;
+    for _ in 0..64 {
+        assert_eq!(
+            entry
+                .enqueue_borrowed(engine::Tick(1001), &packet)?
+                .binding
+                .channel,
+            0
+        );
+        if entry.admit_borrowed(engine::Tick(1001))?.is_none() {
+            break;
+        }
+        accepted += 1;
+    }
+    assert!(accepted < 64, "aggregate budget exceeded");
+    packet[11] = 3;
+    assert_eq!(
+        entry
+            .enqueue_borrowed(engine::Tick(1001), &packet)?
+            .binding
+            .channel,
+        1
+    );
+    let other = entry
+        .admit_borrowed(engine::Tick(1001))?
+        .ok_or("no sibling packing credit")?;
+    assert_eq!(other.metadata.binding.channel, 1);
+    entry
+        .poll(
+            engine::Tick(1200),
+            8,
+            true,
+            &mut output,
+            &mut budget,
+            &mut [],
+        )?
+        .ok_or("independent Swift output")?;
+    assert_eq!(output[0] >> 2, 1);
+    let second = entry.pending_carrier_output().ok_or("sibling token")?;
+    entry.confirm_carrier_output_at(engine::Tick(1300), engine::Tick(1250), second)?;
+    entry.confirm_carrier_output_at(engine::Tick(1400), engine::Tick(1350), first)?;
+    entry
+        .poll(
+            engine::Tick(1500),
+            9,
+            true,
+            &mut output,
+            &mut budget,
+            &mut [],
+        )?
+        .ok_or("parked channel did not resume")?;
+    assert_eq!(output[0] >> 2, 0);
+    Ok(())
+}
+
+#[test]
+fn parked_swift_preserves_generation_budget_and_independent_receipts() -> tests::TestResult {
+    for first_completes_first in [false, true] {
+        let plan = tests::plan(tests::Family::Swift, Role::Client, 7)?;
+        let next = tests::plan(tests::Family::Swift, Role::Client, 8)?;
+        let mut bank = tests::bank(plan, next.heap_bytes())?;
+        let old = bank.initial();
+        let mut prepared = bank.prepare(next)?;
+        let other = bank.publish(&mut prepared)?;
+        let usage = bank.usage();
+        let mut output = [0u8; 1500];
+        let mut budget = OutboundBudget {
+            packets: 2,
+            wire_bytes: 3000,
+        };
+        let mut entry = bank.entry(old)?;
+        for i in 0..2 {
+            let mut packet = tests::packet(8 + i);
+            packet[11] = 2 + i;
+            let metadata = entry.enqueue_borrowed(engine::Tick(0), &packet)?;
+            assert_eq!(metadata.binding.channel, u16::from(i));
+            entry
+                .admit_borrowed(engine::Tick(0))?
+                .ok_or("Swift admission")?;
+        }
+        let a = entry
+            .poll(
+                engine::Tick(1000),
+                7,
+                true,
+                &mut output,
+                &mut budget,
+                &mut [],
+            )?
+            .ok_or("first Swift output")?;
+        assert_eq!(output[0] >> 2, 0);
+        let first = entry.pending_carrier_output().ok_or("first Swift token")?;
+        let duplicate = entry
+            .pending_carrier_output()
+            .ok_or("duplicate Swift token")?;
+        assert_eq!(
+            bank.entry(other)?.park_swift_output(&first),
+            Err(Error::Stale)
+        );
+        assert!(!bank.engine(other)?.has_parked_swift_output());
+        let mut entry = bank.entry(old)?;
+        entry.park_swift_output(&first)?;
+        assert!(entry.pending_carrier_output().is_none());
+        assert_eq!(
+            entry.park_swift_output(&first),
+            Err(Error::Engine(engine::Error::Token))
+        );
+        assert!(bank.engine(old)?.has_parked_swift_output());
+        assert!(!bank.engine(old)?.drained()?);
+        assert_eq!(bank.retire(old), Err(Error::NotDrained));
+        let mut entry = bank.entry(old)?;
+        let b = entry
+            .poll(
+                engine::Tick(1100),
+                8,
+                true,
+                &mut output,
+                &mut budget,
+                &mut [],
+            )?
+            .ok_or("independent Swift output")?;
+        assert_eq!(output[0] >> 2, 1);
+        let second = entry.pending_carrier_output().ok_or("second Swift token")?;
+        assert_eq!(
+            entry.park_swift_output(&second),
+            Err(Error::Engine(engine::Error::Token))
+        );
+        assert_eq!(budget.packets, 0);
+        assert_eq!(budget.wire_bytes, 3000 - a.wire_bytes - b.wire_bytes);
+        let same_budget = budget;
+        if first_completes_first {
+            entry.confirm_carrier_output_at(engine::Tick(1500), engine::Tick(1400), first)?;
+            assert_eq!(entry.pending_carrier_output().as_ref(), Some(&second));
+            assert_eq!(
+                entry.poll(
+                    engine::Tick(1510),
+                    9,
+                    false,
+                    &mut output,
+                    &mut budget,
+                    &mut []
+                )?,
+                Some(b)
+            );
+            entry.confirm_carrier_output_at(engine::Tick(2000), engine::Tick(1800), second)?;
+        } else {
+            entry.confirm_carrier_output_at(engine::Tick(1500), engine::Tick(1400), second)?;
+            assert!(entry.pending_carrier_output().is_none());
+            assert!(bank.engine(old)?.has_parked_swift_output());
+            bank.entry(old)?.confirm_carrier_output_at(
+                engine::Tick(2000),
+                engine::Tick(1800),
+                first,
+            )?;
+        }
+        assert_eq!(budget, same_budget);
+        assert!(!bank.engine(old)?.has_parked_swift_output());
+        assert_eq!(
+            bank.entry(old)?
+                .confirm_carrier_output(engine::Tick(u64::MAX), duplicate),
+            Err(Error::Engine(engine::Error::Token))
+        );
+        assert_eq!(bank.engine(old)?.statistics().emitted, 2);
+        assert_eq!(bank.usage(), usage);
+    }
+    Ok(())
+}
+
+#[test]
 fn actual_swift_carrier_token_keeps_original_epoch_and_once_only_budget() -> tests::TestResult {
     let plan = tests::plan(tests::Family::Swift, Role::Client, 7)?;
     let mut bank = tests::bank(plan, 0)?;

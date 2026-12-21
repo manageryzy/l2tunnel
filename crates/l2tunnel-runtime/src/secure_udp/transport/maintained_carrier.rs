@@ -16,6 +16,7 @@ struct Pending {
 struct User {
     identity: UserIdentity,
     pending: Pending,
+    park_notified: bool,
 }
 struct Control {
     bytes: usize,
@@ -30,6 +31,7 @@ pub(super) struct MaintainedIo {
     input_meta: Option<wire::Received>,
     control_bytes: Vec<u8>,
     user: Option<User>,
+    parked: Option<User>,
     control: Option<Control>,
 }
 impl MaintainedIo {
@@ -66,6 +68,7 @@ impl MaintainedIo {
             input_meta: None,
             control_bytes: buffer(maximum)?,
             user: None,
+            parked: None,
             control: None,
         });
         Ok(values)
@@ -94,6 +97,9 @@ impl MaintainedIo {
     pub(super) fn geometry(&self) -> crate::secure_udp::maintained::Geometry {
         self.carrier.geometry()
     }
+    pub(super) fn uses_record_bundle(&self) -> bool {
+        self.carrier.uses_record_bundle()
+    }
     pub(super) fn check_failure(&self) -> io::Result<()> {
         self.carrier.check_failure()
     }
@@ -107,13 +113,15 @@ impl MaintainedIo {
         #[cfg(debug_assertions)]
         if std::env::var_os("L2TUNNEL_MEASURED_TRACE").is_some() {
             eprintln!(
-                "MAINTAINED_CLOSE_CUSTODY user={} control={} input_meta={} earliest={earliest:?} lower={lower}",
+                "MAINTAINED_CLOSE_CUSTODY user={} parked={} control={} input_meta={} earliest={earliest:?} lower={lower}",
                 self.user.is_some(),
+                self.parked.is_some(),
                 self.control.is_some(),
                 self.input_meta.is_some(),
             );
         }
         self.user.is_none()
+            && self.parked.is_none()
             && self.control.is_none()
             && self.input_meta.is_none()
             && earliest.is_none()
@@ -124,13 +132,40 @@ impl MaintainedIo {
             .next_deadline()
             .into_iter()
             .chain(self.user.as_ref().map(|u| u.pending.deadline))
+            .chain(self.parked.as_ref().map(|u| u.pending.deadline))
             .chain(self.control.as_ref().map(|c| c.pending.deadline))
             .min()
     }
+    // Only the active slot gates admission. The parked ticket still has
+    // custody, a wake registration, and its original absolute deadline.
     pub(super) fn user_pending(&self) -> bool {
         self.user
             .as_ref()
             .is_some_and(|u| u.pending.result.is_none())
+    }
+    fn park_ticket(user: Option<&User>, identity: UserIdentity) -> Option<&wire::PendingSend> {
+        let active = user?;
+        if active.identity != identity || active.pending.result.is_some() {
+            return None;
+        }
+        active.pending.ticket.as_ref()
+    }
+    pub(super) fn can_park_user(&self, identity: UserIdentity) -> bool {
+        self.parked.is_none()
+            && Self::park_ticket(self.user.as_ref(), identity)
+                .is_some_and(|ticket| self.carrier.can_park_user(ticket))
+    }
+    pub(super) fn park_user(
+        &mut self,
+        identity: UserIdentity,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let ticket = Self::park_ticket(self.user.as_ref(), identity)
+            .filter(|_| self.parked.is_none())
+            .ok_or_else(|| protocol("missing active maintained User ticket"))?;
+        self.carrier.park_user(ticket, commit)?;
+        self.parked = self.user.take();
+        Ok(())
     }
     pub(super) fn control_pending(&self) -> bool {
         self.control.is_some()
@@ -170,6 +205,11 @@ impl MaintainedIo {
         if bytes.len() != identity.bytes {
             return Err(protocol("maintained User length differs"));
         }
+        // Feedback and data have independent packet-number spaces. Correlate
+        // the complete trusted local identity, including its ordering context.
+        if self.parked.as_ref().is_some_and(|u| u.identity == identity) {
+            return Err(protocol("parked maintained User already submitted"));
+        }
         if let Some(user) = &self.user {
             if user.identity != identity {
                 return Err(protocol("maintained User changed while pending"));
@@ -179,6 +219,7 @@ impl MaintainedIo {
             self.user = Some(User {
                 identity,
                 pending: pending(identity.deadline),
+                park_notified: false,
             });
         }
         let user = self
@@ -257,21 +298,34 @@ impl MaintainedIo {
         complete(result).map(|progress| Some((progress, cost)))
     }
     pub(super) fn take_user(&mut self) -> io::Result<Option<(UserIdentity, SendProgress)>> {
-        let Some(user) = &mut self.user else {
+        Self::take_completed(&mut self.carrier, &mut self.user)
+    }
+    pub(super) fn take_parked_user(&mut self) -> io::Result<Option<(UserIdentity, SendProgress)>> {
+        Self::take_completed(&mut self.carrier, &mut self.parked)
+    }
+    fn take_completed(
+        carrier: &mut Carrier,
+        slot: &mut Option<User>,
+    ) -> io::Result<Option<(UserIdentity, SendProgress)>> {
+        let Some(user) = slot else {
             return Ok(None);
         };
         let Some(result) = user.pending.result.take() else {
             return Ok(None);
         };
         let identity = user.identity;
-        self.carrier.observe_ticket_take(user.pending.metric_ticket);
-        self.user = None;
+        carrier.observe_ticket_take(user.pending.metric_ticket);
+        *slot = None;
         complete(result).map(|progress| Some((identity, progress)))
     }
     pub(super) fn receipt_ready(&self) -> bool {
         self.user
             .as_ref()
             .is_some_and(|user| user.pending.result.is_some())
+            || self
+                .parked
+                .as_ref()
+                .is_some_and(|user| user.pending.result.is_some())
             || self
                 .control
                 .as_ref()
@@ -314,31 +368,78 @@ impl MaintainedIo {
         cx: &mut Context<'_>,
         receive: bool,
     ) -> Poll<io::Result<()>> {
-        let mut ready = false;
-        if let Some(control) = &mut self.control {
-            if let Err(error) = begin(
+        if let Some(control) = &mut self.control
+            && let Err(error) = begin(
                 &mut self.carrier,
                 &mut control.pending,
                 Class::Control,
                 &self.control_bytes[..control.bytes],
                 control.framing,
                 None,
-            ) {
-                control.pending.result = Some(Err(wire::SendFailure::Io(error)));
-            }
-            ready |= poll(&mut self.carrier, &mut control.pending, cx);
+            )
+        {
+            control.pending.result = Some(Err(wire::SendFailure::Io(error)));
+        }
+        let bundle = self.carrier.uses_record_bundle();
+        let mut ready = !bundle && self.poll_tickets(cx, false);
+        let progress = self.progress(cx, receive);
+        // Bundle progress drives all writers, including while reading. Promote
+        // every saved result after the last poll, even if that poll failed.
+        if bundle {
+            ready |= self.poll_tickets(cx, true);
+        }
+        if ready {
+            return Poll::Ready(Ok(()));
+        }
+        progress?;
+        // Admission and flush have different wake points. Let Common try
+        // parking the admitted record before a blocked flush can suppress the
+        // next turn. A refused park must not cause a busy readiness loop.
+        if bundle
+            && self.parked.is_none()
+            && let Some(user) = &mut self.user
+            && !user.park_notified
+            && let Some(ticket) = user.pending.ticket.as_ref()
+            && self.carrier.can_park_user(ticket)
+        {
+            user.park_notified = true;
+            return Poll::Ready(Ok(()));
+        }
+        if receive && self.input_meta.is_some() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+    /// Drive one bounded bundle turn and retain every irreversible result,
+    /// including those of siblings when this turn also observed an error.
+    /// The caller settles all tickets before returning to the session loop.
+    pub(super) fn assist_user(&mut self, waker: &std::task::Waker) -> io::Result<bool> {
+        let mut cx = Context::from_waker(waker);
+        let result = self.progress(&mut cx, false);
+        self.poll_tickets(&mut cx, true);
+        result?;
+        Ok(self
+            .user
+            .as_ref()
+            .is_some_and(|u| u.pending.result.is_some()))
+    }
+    fn poll_tickets(&mut self, cx: &mut Context<'_>, bundle: bool) -> bool {
+        let mut ready = false;
+        if let Some(control) = &mut self.control {
+            ready |= poll(&mut self.carrier, &mut control.pending, cx, bundle);
         }
         if let Some(user) = &mut self.user {
-            ready |= poll(&mut self.carrier, &mut user.pending, cx);
+            ready |= poll(&mut self.carrier, &mut user.pending, cx, bundle);
         }
-        // Completed receipts must reach the Common owner even if the connection
-        // became terminal in the same poll. Failure is checked after both slots.
-        if let Poll::Ready(Err(error)) = self.carrier.poll_progress(cx) {
-            return if ready {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Ready(Err(error))
-            };
+        if let Some(parked) = &mut self.parked {
+            ready |= poll(&mut self.carrier, &mut parked.pending, cx, bundle);
+        }
+        ready
+    }
+    fn progress(&mut self, cx: &mut Context<'_>, receive: bool) -> io::Result<()> {
+        if let Poll::Ready(result) = self.carrier.poll_progress(cx) {
+            result?;
         }
         if receive && self.input_meta.is_none() {
             match self.carrier.poll_recv(cx, &mut self.input) {
@@ -346,21 +447,11 @@ impl MaintainedIo {
                     self.carrier.observe_runtime_input(Some(meta.bytes));
                     self.input_meta = Some(meta);
                 }
-                Poll::Ready(Err(error)) => {
-                    return if ready {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        Poll::Ready(Err(error))
-                    };
-                }
+                Poll::Ready(Err(error)) => return Err(error),
                 Poll::Pending => {}
             }
         }
-        if ready || (receive && self.input_meta.is_some()) {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
+        Ok(())
     }
 }
 fn pending(deadline: Instant) -> Pending {
@@ -380,7 +471,13 @@ fn begin(
     user: Option<UserIdentity>,
 ) -> io::Result<()> {
     if pending.ticket.is_none() && pending.result.is_none() {
-        match carrier.try_send(class, bytes, pending.deadline, framing) {
+        match carrier.try_send_ordered(
+            class,
+            bytes,
+            pending.deadline,
+            framing,
+            user.and_then(|identity| identity.user_order),
+        ) {
             Ok(ticket) => {
                 pending.metric_ticket = carrier.bind_ticket_metrics(&ticket, user);
                 pending.ticket = Some(ticket);
@@ -391,13 +488,19 @@ fn begin(
     }
     Ok(())
 }
-fn poll(carrier: &mut Carrier, pending: &mut Pending, cx: &mut Context<'_>) -> bool {
+fn poll(carrier: &mut Carrier, pending: &mut Pending, cx: &mut Context<'_>, bundle: bool) -> bool {
     if pending.result.is_some() {
         return true;
     }
-    if let Some(ticket) = &mut pending.ticket
-        && let Poll::Ready(result) = carrier.poll_send(cx, ticket)
-    {
+    if let Some(ticket) = &mut pending.ticket {
+        let result = if bundle {
+            carrier.poll_bundle_completion(cx, ticket)
+        } else {
+            carrier.poll_send(cx, ticket)
+        };
+        let Poll::Ready(result) = result else {
+            return false;
+        };
         pending.result = Some(result);
         carrier.observe_ticket_result(pending.metric_ticket);
         pending.ticket = None;

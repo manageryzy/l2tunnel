@@ -138,6 +138,9 @@ struct Output {
     pending: Pending,
     result: Option<Result<Receipt, SendFailure>>,
 }
+// An already submitted final TLS bundle User can await its physical flush
+// outside the ordinary User slot. It retains its original serial and deadline.
+const PARKED_USER: usize = 2;
 
 /// Sole genuine Full/Half transport owner through Common setup and final traffic.
 pub struct Carrier {
@@ -145,7 +148,7 @@ pub struct Carrier {
     proof: Authenticated,
     owner: u64,
     next: Option<u64>,
-    output: [Option<Output>; 2],
+    output: [Option<Output>; 3],
     input: [Option<quic::Received>; 2],
     control_lane: usize,
     receive_lane: usize,
@@ -371,7 +374,7 @@ impl Carrier {
             proof,
             owner,
             next: Some(0),
-            output: [None, None],
+            output: [None, None, None],
             input: [None, None],
             control_lane: 0,
             receive_lane: 0,
@@ -667,6 +670,67 @@ impl Carrier {
         self.final_records = true;
         Ok(())
     }
+    pub(in crate::secure_udp) fn uses_record_bundle(&self) -> bool {
+        matches!(&self.backend, Backend::Tls(value) if value[0].uses_record_bundle())
+    }
+
+    fn output_index(&self, token: &PendingSend) -> Option<usize> {
+        if token.owner != self.owner || token.consumed {
+            return None;
+        }
+        let matches = |index: usize| {
+            self.output[index]
+                .as_ref()
+                .is_some_and(|output| output.serial == token.serial)
+        };
+        if matches(token.class.index()) {
+            Some(token.class.index())
+        } else if token.class == Class::User && matches(PARKED_USER) {
+            Some(PARKED_USER)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::secure_udp) fn can_park_user(&self, ticket: &PendingSend) -> bool {
+        self.final_records
+            && self.output[PARKED_USER].is_none()
+            && self.output_index(ticket) == Some(Class::User.index())
+            && matches!(
+                (&self.backend, &self.output[Class::User.index()]),
+                (Backend::Tls(values), Some(Output {
+                    framing: Framing::Final,
+                    pending: Pending::Tls(token),
+                    result: None,
+                    ..
+                })) if values[0].can_park_user(token)
+            )
+    }
+
+    pub(in crate::secure_udp) fn park_user(
+        &mut self,
+        ticket: &PendingSend,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let index = Class::User.index();
+        if !self.can_park_user(ticket) {
+            return Err(invalid("maintained TLS User cannot be parked"));
+        }
+        let (
+            Backend::Tls(values),
+            Some(Output {
+                pending: Pending::Tls(token),
+                ..
+            }),
+        ) = (&mut self.backend, &self.output[index])
+        else {
+            return Err(invalid("missing maintained TLS User"));
+        };
+        values[0].park_user(token, commit)?;
+        self.output.swap(index, PARKED_USER);
+        Ok(())
+    }
+
     /// Reserve one independent User/Control slot without rebuilding pending bytes.
     pub fn try_send(
         &mut self,
@@ -674,6 +738,17 @@ impl Carrier {
         bytes: &[u8],
         deadline: Instant,
         framing: Framing,
+    ) -> io::Result<PendingSend> {
+        self.try_send_ordered(class, bytes, deadline, framing, None)
+    }
+
+    pub(in crate::secure_udp) fn try_send_ordered(
+        &mut self,
+        class: Class,
+        bytes: &[u8],
+        deadline: Instant,
+        framing: Framing,
+        user_order: Option<crate::bundle::UserOrder>,
     ) -> io::Result<PendingSend> {
         self.check_failure()?;
         self.geometry()
@@ -697,8 +772,13 @@ impl Carrier {
         let server = self.proof.info()?.peer_member.is_some();
         let (pending, lane, effective) = match &mut self.backend {
             Backend::Tls(value) => {
-                let token =
-                    value[0].try_send(tls_class(class), bytes, deadline, tls_framing(framing))?;
+                let token = value[0].try_send_ordered(
+                    tls_class(class),
+                    bytes,
+                    deadline,
+                    tls_framing(framing),
+                    user_order,
+                )?;
                 let effective = token.operation_deadline();
                 (Pending::Tls(token), 0, effective)
             }
@@ -790,8 +870,12 @@ impl Carrier {
         let mut metric_terminal = false;
         // Every entry point services both retained classes. Preserve Control
         // priority even when the caller is polling its User ticket first.
-        for class in [Class::Control, Class::User] {
-            let Some(output) = &mut self.output[class.index()] else {
+        for (class, index) in [
+            (Class::Control, Class::Control.index()),
+            (Class::User, Class::User.index()),
+            (Class::User, PARKED_USER),
+        ] {
+            let Some(output) = &mut self.output[index] else {
                 continue;
             };
             if output.result.is_some() {
@@ -809,33 +893,7 @@ impl Carrier {
                 (Backend::Tls(adapter), Pending::Tls(token)) => {
                     match adapter[0].poll_send(cx, token) {
                         Poll::Pending => None,
-                        Poll::Ready(result) => {
-                            Some(result.map_err(SendFailure::Io).and_then(|value| {
-                                let charged = geometry
-                                    .charge(
-                                        value.record_bytes,
-                                        output.framing == Framing::Bootstrap,
-                                    )
-                                    .map_err(SendFailure::Io)?;
-                                let receipt = Receipt {
-                                    record_bytes: value.record_bytes,
-                                    framed_bytes: value.framed_bytes,
-                                    charged_bytes: charged,
-                                    accepted_at: value.flushed_at,
-                                    deadline: value.operation_deadline,
-                                    late: value.late,
-                                    boundary: crate::secure_udp::SendBoundary::TlsStreamFlushed,
-                                    lane: value.lane,
-                                };
-                                if value.late {
-                                    Err(SendFailure::Expired {
-                                        accepted: Some(receipt),
-                                    })
-                                } else {
-                                    Ok(receipt)
-                                }
-                            }))
-                        }
+                        Poll::Ready(result) => Some(map_tls_send(result, geometry, output.framing)),
                     }
                 }
                 (Backend::Quic(values), Pending::Quic(token)) => {
@@ -958,14 +1016,45 @@ impl Carrier {
         cx: &mut Context<'_>,
         token: &mut PendingSend,
     ) -> Poll<Result<Receipt, SendFailure>> {
-        let index = token.class.index();
-        if token.owner != self.owner
-            || token.consumed
-            || self.output[index].as_ref().map(|value| value.serial) != Some(token.serial)
-        {
+        let Some(index) = self.output_index(token) else {
             return Poll::Ready(Err(SendFailure::Ticket));
-        }
+        };
         let _ = self.poll_progress(cx);
+        self.collect(cx, token, index)
+    }
+
+    /// A bundle owner has already driven every class in one bounded turn.
+    /// A sibling poll, including receive, can itself complete a flush. Settle
+    /// those observations without starting another round of I/O.
+    pub(in crate::secure_udp) fn poll_bundle_completion(
+        &mut self,
+        cx: &mut Context<'_>,
+        token: &mut PendingSend,
+    ) -> Poll<Result<Receipt, SendFailure>> {
+        let Some(index) = self.output_index(token) else {
+            return Poll::Ready(Err(SendFailure::Ticket));
+        };
+        self.collect(cx, token, index)
+    }
+
+    fn collect(
+        &mut self,
+        cx: &mut Context<'_>,
+        token: &mut PendingSend,
+        index: usize,
+    ) -> Poll<Result<Receipt, SendFailure>> {
+        let geometry = self.geometry();
+        if let (Backend::Tls(values), Some(output)) = (&mut self.backend, &mut self.output[index])
+            && output.result.is_none()
+            && let Pending::Tls(inner) = &mut output.pending
+            // A terminal adapter drops its lanes. Its retained receipt
+            // remains collectible and its failure prevents any new I/O.
+            && ((values[0].uses_record_bundle() && values[0].receipt_ready(inner))
+                || values[0].check_failure().is_err())
+            && let Poll::Ready(result) = values[0].poll_send(cx, inner)
+        {
+            output.result = Some(map_tls_send(result, geometry, output.framing));
+        }
         if let Some(result) = self.output[index]
             .as_mut()
             .and_then(|value| value.result.take())
@@ -1202,6 +1291,33 @@ fn quic_framing(value: Framing) -> quic::Framing {
         Framing::Final => quic::Framing::Final,
     }
 }
+fn map_tls_send(
+    value: io::Result<tls::Receipt>,
+    geometry: Geometry,
+    framing: Framing,
+) -> Result<Receipt, SendFailure> {
+    let value = value.map_err(SendFailure::Io)?;
+    let charged_bytes = geometry
+        .charge(value.record_bytes, framing == Framing::Bootstrap)
+        .map_err(SendFailure::Io)?;
+    let receipt = Receipt {
+        record_bytes: value.record_bytes,
+        framed_bytes: value.framed_bytes,
+        charged_bytes,
+        accepted_at: value.flushed_at,
+        deadline: value.operation_deadline,
+        late: value.late,
+        boundary: crate::secure_udp::SendBoundary::TlsStreamFlushed,
+        lane: value.lane,
+    };
+    if value.late {
+        Err(SendFailure::Expired {
+            accepted: Some(receipt),
+        })
+    } else {
+        Ok(receipt)
+    }
+}
 fn map_quic_send(
     value: Result<quic::SendReceipt, quic::SendFailure>,
     lane: usize,
@@ -1266,6 +1382,11 @@ pub(crate) fn test_framing_carrier(
     // Private synthetic framing custody only. Public factories still require
     // actual member-authenticated original TLS/QUIC owners.
     let (adapter, peer) = tls::test_framing_adapter(capacity)?;
+    Ok((test_tls_carrier(adapter)?, peer))
+}
+
+#[cfg(test)]
+pub(crate) fn test_tls_carrier(adapter: tls::Adapter) -> io::Result<Carrier> {
     let info = adapter.info();
     let base = info.first.session.config;
     let request = Request {
@@ -1297,10 +1418,7 @@ pub(crate) fn test_framing_carrier(
         [Some(base), None],
         adapter.setup_deadline(),
     )?;
-    Ok((
-        Carrier::finish(Backend::Tls(vec![adapter]), proof, 0, 0)?,
-        peer,
-    ))
+    Carrier::finish(Backend::Tls(vec![adapter]), proof, 0, 0)
 }
 
 #[cfg(test)]
@@ -1339,6 +1457,123 @@ mod tests {
     use l2tunnel_quic::{self as transport, DatagramFormat, EndpointLimits, Profile};
     use std::time::Duration;
     type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+    #[tokio::test]
+    async fn park_user_rejection_and_expiry_preserve_active_custody() -> Result<(), Failure> {
+        let (sender, _peer) = tls::test_bundle_pair().await?;
+        let mut carrier = test_tls_carrier(sender)?;
+        carrier.select_final_records(carrier.setup_deadline())?;
+        tokio::time::pause();
+        let cap = Instant::now() + Duration::from_millis(950);
+        let mut first = carrier.try_send_ordered(
+            Class::User,
+            b"first",
+            cap,
+            Framing::Final,
+            Some(crate::bundle::UserOrder::Channel(0)),
+        )?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(carrier.poll_send(&mut cx, &mut first).is_pending());
+        assert!(carrier.can_park_user(&first));
+        let mut commits = 0;
+        let rejected = carrier.park_user(&first, || {
+            commits += 1;
+            Err(io::Error::other("Swift refused"))
+        });
+        assert_eq!(rejected.err().map(|e| e.kind()), Some(io::ErrorKind::Other));
+        assert!(carrier.can_park_user(&first));
+        tokio::time::advance(Duration::from_millis(950)).await;
+        let expired = carrier.park_user(&first, || {
+            commits += 1;
+            Ok(())
+        });
+        assert_eq!(
+            expired.err().map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(commits, 1);
+        assert_eq!(carrier.output_index(&first), Some(Class::User.index()));
+        assert!(carrier.output[PARKED_USER].is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parked_bundle_flush_survives_terminal_sibling_before_wrapper_collection()
+    -> Result<(), Failure> {
+        let (sender, _peer) = tls::test_bundle_pair().await?;
+        let mut carrier = test_tls_carrier(sender)?;
+        carrier.select_final_records(carrier.setup_deadline())?;
+        let cap = Instant::now() + Duration::from_millis(950);
+        let mut first = carrier.try_send_ordered(
+            Class::User,
+            b"first",
+            cap,
+            Framing::Final,
+            Some(crate::bundle::UserOrder::Channel(0)),
+        )?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(carrier.poll_send(&mut cx, &mut first).is_pending());
+        carrier.park_user(&first, || Ok(()))?;
+        // Drive only the authenticated adapter. A trailing read/progress
+        // poll may retain a physical flush before the wrapper samples it.
+        let (
+            Backend::Tls(values),
+            Some(Output {
+                pending: Pending::Tls(inner),
+                ..
+            }),
+        ) = (&mut carrier.backend, &carrier.output[PARKED_USER])
+        else {
+            return Err("missing parked TLS submission".into());
+        };
+        tokio::time::timeout_at(
+            cap,
+            poll_fn(|cx| {
+                if let Poll::Ready(result) = values[0].poll_progress(cx) {
+                    result?;
+                }
+                if values[0].receipt_ready(inner) {
+                    Poll::Ready(Ok::<_, io::Error>(()))
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await??;
+        assert!(!carrier.can_park_user(&first));
+        tokio::time::pause();
+        let mut second = carrier.try_send_ordered(
+            Class::User,
+            b"second",
+            Instant::now() + Duration::from_millis(10),
+            Framing::Final,
+            Some(crate::bundle::UserOrder::Channel(1)),
+        )?;
+        tokio::time::advance(Duration::from_millis(11)).await;
+        let Backend::Tls(values) = &mut carrier.backend else {
+            return Err("missing TLS adapter".into());
+        };
+        assert!(
+            matches!(values[0].poll_progress(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(!carrier.uses_record_bundle());
+        assert!(
+            matches!(carrier.poll_bundle_completion(&mut cx, &mut second),
+            Poll::Ready(Err(SendFailure::Io(error))) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        let Poll::Ready(Ok(receipt)) = carrier.poll_bundle_completion(&mut cx, &mut first) else {
+            return Err("lost parked TLS flush".into());
+        };
+        assert_eq!(receipt.record_bytes, 5);
+        assert_eq!(receipt.deadline, cap);
+        assert!(receipt.accepted_at < cap && !receipt.late);
+        assert!(matches!(
+            carrier.poll_bundle_completion(&mut cx, &mut first),
+            Poll::Ready(Err(SendFailure::Ticket))
+        ));
+        assert!(carrier.output.iter().all(Option::is_none));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn tls_local_unsent_readback_does_not_change_shared_authentication() -> Result<(), Failure>

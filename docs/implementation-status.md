@@ -29,6 +29,50 @@ covers fresh authentication during Common and Hub setup, Android 15
 emulator recovery after peer restart and the limits of service recreation.
 The original setup deadline and explicit authentication failures still apply.
 
+The [experimental TCP/TLS bundle](common-hub-migration-evidence.md#replaceable-tcp-tls-connections)
+implements two or four replaceable physical connections for one full-duplex
+Common or Hub session. Both endpoints must opt in to the same lab version.
+Direct outer-only Hub can order independent flows or MUX channels separately.
+Common version 4 separates control, eligible single-channel Swift records
+and compact feedback at the receiver. Unknown or mixed User records retain
+a User barrier. One unflushed whole Swift record can remain in the
+adapter while another eligible channel or feedback progresses. The
+[local write tests](common-hub-migration-evidence.md#parallel-common-writes-and-hub-stream-frames)
+cover this bounded overlap. [Hub bulk repair and EOF evidence](common-hub-migration-evidence.md#selective-hub-bulk-repair-and-short-tls-writes)
+covers the isolated Linux candidate. [Interrupted joins](common-hub-migration-evidence.md#slot-recovery-after-interrupted-joins)
+use a bounded retry schedule per connection and wait for sustained echo
+progress before resetting that schedule.
+[Physical flush and Hub reassembly tests](common-hub-migration-evidence.md#writer-flushes-and-partial-hub-packets)
+cover control and repair writes ahead of a stalled successor and bounded
+fragment retention during an outage or low-rate pacing.
+[Two-client Hub forwarding](common-hub-migration-evidence.md#hub-forwarding-across-two-tls-bundles)
+tracks userspace destination queue outcomes. The Unix native IP client
+retains a blocked batch for bounded retries on the opt-in TLS profile.
+Isolated Linux tests cover both legs and native packet delivery.
+An optional [shared transmit budget](common-hub-migration-evidence.md#shared-tls-transmit-budget)
+limits encoded bundle bytes entering TLS across all physical sockets of
+one parent. Local Linux tests cover both directions and replacement
+under load. The cap excludes outer protocol overhead. The service API
+does not yet expose the budget or its payment counters.
+[Single-vacancy tests](common-hub-migration-evidence.md#per-socket-repair-reservations)
+cover blocked writers and bounded control priority with and without
+the cap. Separate Linux slot holds verify continued transfer over
+the original parent. [Control service during bulk refill](common-hub-migration-evidence.md#control-service-during-bulk-refill)
+is scheduler-tested with simulated time. General throughput parity remains open.
+[Full-outage tests](common-hub-migration-evidence.md#complete-outages-and-recovery-pacing)
+exercise paced recovery on both modes with extended deadlines in
+the Common lab profile. [Explicit file profiles](common-hub-migration-evidence.md#explicit-common-and-hub-tls-bundle-profiles)
+let the CLI generate matching two- or four-connection settings for both
+roles. The [Common desktop wizard](common-hub-migration-evidence.md#common-profile-ownership)
+offers the same TCP widths. CLI and desktop imports isolate each set of
+policy and key files. Existing single-connection defaults stay in place.
+[Common tail tests](common-hub-migration-evidence.md#common-swift-tail-evidence)
+link selected UDP probe delivery to sibling retransmission in a private build.
+Service API v5 includes [physical socket observations](common-hub-migration-evidence.md#physical-slot-visibility-in-service-api-v5)
+for Common and Hub clients and an aggregate count on the Hub listener.
+First-run Common timeouts, native delivery receipts, per-socket byte
+accounting and speed parity remain open.
+
 ## Implemented subsystems
 
 | Subsystem | Status | Scope & key references |

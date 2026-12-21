@@ -6,7 +6,7 @@ use super::parse::{
     parse_stp_policy, parse_tcp_raw_capsule,
 };
 use super::schema::{HubPeerFileConfig, HubPeerPlacementConfig, HubServerFileConfig};
-use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
+use super::{MAX_CERT_DER_BYTES, MAX_CONFIG_FILE_BYTES, invalid};
 use l2tunnel_auth::ServerTls;
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::Profile as NoiseProfile;
@@ -258,11 +258,10 @@ impl HubServerFileConfig {
     }
 
     fn validated(&self) -> io::Result<ValidatedServer> {
-        if self.version != HUB_CONFIG_VERSION {
-            return Err(invalid(format!(
-                "unsupported hub config version {} (expected {HUB_CONFIG_VERSION})",
-                self.version
-            )));
+        if self.version != super::bundle_version(self.tcp_bundle_lanes) {
+            return Err(invalid(
+                "unsupported Hub config version or missing TLS bundle width",
+            ));
         }
         if self.udp_bind.is_none()
             && self.udp_obfs_bind.is_none()
@@ -296,7 +295,14 @@ impl HubServerFileConfig {
             }
         }
         let _ = parse_quic_cc(&self.quic_cc)?;
-        let _ = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
+        let capsule = parse_tcp_raw_capsule(&self.tcp_raw_capsule)?;
+        if super::bundle_width(self.tcp_bundle_lanes)?.is_some()
+            && (self.tcp_bind.is_none() || capsule != l2tunnel_hub::TcpRawCapsuleMode::Off)
+        {
+            return Err(invalid(
+                "TCP bundles require a TCP listener without raw capsule",
+            ));
+        }
         let _ = parse_quic_disguise(
             &self.quic_disguise,
             Some(&self.https_authority),
@@ -661,6 +667,7 @@ impl HubServerFileConfig {
             ..HubServerTransportPolicy::default()
         };
         let server_cfg = HubServerConfig {
+            tcp_bundle: super::bundle_width(self.tcp_bundle_lanes)?,
             mode,
             server_noise_secret,
             noise_profile,

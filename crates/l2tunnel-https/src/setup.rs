@@ -128,7 +128,7 @@ impl ClientTls {
                 .map_err(io::Error::other)?;
         }
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = l2tunnel_auth::client_crypto_provider();
         let needs_wrapper = matches!(&sni, ClientSni::Named(_)) || server_pin.is_some();
         let verifier = if needs_wrapper {
             Some(

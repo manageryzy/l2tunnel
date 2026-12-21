@@ -168,7 +168,17 @@ pub(super) fn offer_diagnosed(
     if let Some(id) = admitted
         && let Some(window) = window.as_mut()
     {
-        window.admitted(now, id.identity, bytes.len())?;
+        let packed = if matches!(id.identity, ProfileIdentity::Swift(_)) {
+            Some(
+                id.encoding
+                    .encoded_body_bytes
+                    .checked_add(id.encoding.framing_bytes)
+                    .ok_or(Error::Arithmetic)?,
+            )
+        } else {
+            None
+        };
+        window.admitted(now, id.identity, bytes.len(), packed)?;
     }
     if admitted.is_some()
         && let Some(next) = next

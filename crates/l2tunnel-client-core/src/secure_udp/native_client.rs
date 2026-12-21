@@ -925,6 +925,34 @@ fn parse_native_vxlan(
     }))
 }
 
+/// Keep the explicit bundle's authenticated bootstrap settings aligned
+/// with the Common server. A physical bundle cannot use either hardening
+/// option on its individual sockets.
+#[cfg(any(unix, windows))]
+fn native_bundle_cover(opts: &BTreeMap<String, String>) -> io::Result<l2tunnel_cover::Appearance> {
+    if crate::local::bool_option(opts, "--tls-fragment-hello", false)?
+        || opts.get("--tcp-raw-capsule").is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0"
+            )
+        })
+    {
+        return Err(invalid(
+            "Common TLS bundle requires an unfragmented ClientHello and tcp_raw_capsule=off",
+        ));
+    }
+    match opts.get("--udp-cover").map(String::as_str) {
+        Some("quic-like") => Ok(l2tunnel_cover::Appearance::QuicLike),
+        Some("media-like") => Ok(l2tunnel_cover::Appearance::MediaLike),
+        Some("tls-like") => Ok(l2tunnel_cover::Appearance::TlsLike),
+        Some("stun-like") => Ok(l2tunnel_cover::Appearance::StunLike),
+        _ => Err(invalid(
+            "maintained Common requires explicit bootstrap cover",
+        )),
+    }
+}
+
 /// Prepare a stored Local API v5 [`crate::local::ProfileDocument`] for a native
 /// client (e.g. Windows Wintun L3, Windows TAP-Windows6 L2, or driverless
 /// cross-platform VXLAN L2) across all supported cross-platform Common carriers:
@@ -1282,8 +1310,12 @@ where
                     "--maintained-policy transport does not match --carrier",
                 ));
             }
+            let appearance = match settings.transport {
+                super::maintained::Transport::TlsBundle { .. } => native_bundle_cover(opts)?,
+                _ => l2tunnel_cover::Appearance::QuicLike,
+            };
             let common = Common {
-                appearance: l2tunnel_cover::Appearance::QuicLike,
+                appearance,
                 role: Role::Initiator,
                 local: settings.first.client,
                 peer: settings.first.server,
@@ -1309,7 +1341,8 @@ where
             let member =
                 std::sync::Arc::new(MemberKey::from_pkcs8(&member_der).map_err(io::Error::other)?);
             let outer = match settings.transport {
-                super::maintained::Transport::Tls(_) => {
+                super::maintained::Transport::Tls(_)
+                | super::maintained::Transport::TlsBundle { .. } => {
                     let tls =
                         ClientTls::from_der_roots_with_policy(&[ca], parse_sni()?, server_pin)
                             .map_err(io::Error::other)?;
@@ -1376,6 +1409,83 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn native_bundle_binds_explicit_cover_and_rejects_incompatible_hardening() -> io::Result<()> {
+        use l2tunnel_cover::Appearance;
+        let mut opts = BTreeMap::new();
+        assert!(native_bundle_cover(&opts).is_err());
+        for (name, expected) in [
+            ("quic-like", Appearance::QuicLike),
+            ("media-like", Appearance::MediaLike),
+            ("stun-like", Appearance::StunLike),
+            ("tls-like", Appearance::TlsLike),
+        ] {
+            opts.insert("--udp-cover".into(), name.into());
+            assert_eq!(native_bundle_cover(&opts)?, expected);
+        }
+        opts.insert("--tcp-raw-capsule".into(), "off".into());
+        opts.insert("--tls-fragment-hello".into(), "off".into());
+        assert_eq!(native_bundle_cover(&opts)?, Appearance::TlsLike);
+        for (key, value) in [
+            ("--udp-cover", "unknown"),
+            ("--tls-fragment-hello", "on"),
+            ("--tls-fragment-hello", "invalid"),
+            ("--tcp-raw-capsule", "auto"),
+            ("--tcp-raw-capsule", "1"),
+            ("--tcp-raw-capsule", "invalid"),
+        ] {
+            let mut bad = opts.clone();
+            bad.insert(key.into(), value.into());
+            assert!(native_bundle_cover(&bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_bundle_prepares_the_generated_pair_without_opening_a_device() -> io::Result<()> {
+        use crate::local::wizard::{
+            TlsBundle, WizardCarrier, WizardRequest, generate_pair_with_bundle,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "l2t-native-bundle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos()
+        ));
+        let mut req = WizardRequest::simple(
+            "native-bundle".into(),
+            WizardCarrier::Tcp,
+            "192.0.2.4:443".parse().map_err(io::Error::other)?,
+            None,
+            dir.clone(),
+        );
+        req.crawl = false;
+        let result = generate_pair_with_bundle(&req, Some(TlsBundle::Two))?;
+        let prepare = |doc: &crate::local::ProfileDocument| {
+            prepare_profile_document(doc, |details| {
+                Ok(service::Attachment::readable(details.layer, || {
+                    Err(io::Error::other("test device must remain unopened"))
+                }))
+            })
+        };
+        prepare(&result.client_profile)?;
+        for (key, value) in [
+            ("--udp-cover", "bad"),
+            ("--tls-fragment-hello", "on"),
+            ("--tcp-raw-capsule", "auto"),
+        ] {
+            let mut bad = result.client_profile.clone();
+            bad.options.insert(key.into(), value.into());
+            assert!(prepare(&bad).is_err());
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn manifest_accepts_ephemeral_mobile_bind_and_rejects_non_tun_layer() {

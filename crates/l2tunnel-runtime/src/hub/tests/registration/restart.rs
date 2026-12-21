@@ -186,8 +186,98 @@ async fn restart_before_stream_response_reopens_tls() -> io::Result<()> {
     stream_restart(true).await
 }
 
+fn stream_admission(
+    fx: &ParityFixture,
+    cfg: &HubServerConfig,
+    fabric_tx: mpsc::Sender<FabricCommand>,
+) -> io::Result<server::admission::Admission> {
+    Ok(server::admission::Admission {
+        mode: cfg.mode,
+        profile: cfg.noise_profile,
+        policy: cfg.transport_policy,
+        require_bundle_offer: cfg.tcp_bundle.is_some(),
+        secret: Arc::new(fx.server_noise_secret.clone()),
+        public: fx.server_noise_pub,
+        registry: Arc::new(RwLock::new(Membership::new(
+            fx.registry(200_000_000)?,
+            BTreeMap::new(),
+        )?)),
+        fabric_tx,
+        timeout: cfg.handshake_timeout,
+    })
+}
+
+#[tokio::test]
+async fn explicit_bundle_rejects_legacy_before_dial_or_registration() -> io::Result<()> {
+    use server::admission::Stream;
+
+    let fx = ParityFixture::new()?;
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut cfg = fx.alice_tcp_cfg(address, None);
+    let HubClientCarrier::TcpTls { tcp_bundle, .. } = &mut cfg.carrier else {
+        return Err(io::Error::other("fixture requires TCP"));
+    };
+    *tcp_bundle = Some(crate::bundle::Width::Two);
+    assert!(
+        matches!(HubClient::connect(cfg).await, Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+    );
+
+    // Present an authenticated legacy M1 directly, bypassing client policy.
+    // The exact same initiation must reach M2 on a normal TLS listener.
+    let member = MemberKey::from_pkcs8(&fx.alice_member)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?
+        .public_key();
+    let session = SessionId([0x2a; 16]);
+    let mut initiator = HubInitiator::new(
+        transcript::config(
+            NoiseProfile::Ik,
+            session,
+            ActiveCarrier::TcpTls,
+            Time(5_000_000),
+        ),
+        LocalSecret::new(fx.alice_noise.clone()),
+        fx.server_noise_pub,
+        None,
+        Time(0),
+        &mut RingEntropy(SystemRandom::new()),
+    )
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut m1 = [0; MAX_INITIATION_BYTES];
+    let len = initiator
+        .write_initiation(Time(1), &mut m1)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?
+        .bytes;
+    let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+    for width in [
+        None,
+        Some(crate::bundle::Width::Two),
+        Some(crate::bundle::Width::Four),
+    ] {
+        cfg.tcp_bundle = width;
+        let (tx, rx) = mpsc::channel(1);
+        let admission = stream_admission(&fx, &cfg, tx)?;
+        let (mut client, mut server) = tokio::io::duplex(MAX_INITIATION_BYTES + 512);
+        write_framed(&mut client, &m1[..len]).await?;
+        client.shutdown().await?;
+        let result = admission
+            .stream(&mut server, Stream::Tcp, member, session, address)
+            .await;
+        drop(server);
+        assert!(rx.is_empty());
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await?;
+        if width.is_some() {
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+            assert!(response.is_empty());
+        } else {
+            assert!(!response.is_empty());
+        }
+    }
+    Ok(())
+}
+
 async fn stream_restart(before_response: bool) -> io::Result<()> {
-    use server::admission::{Admission, Stream};
+    use server::admission::Stream;
 
     let fx = ParityFixture::new()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -197,19 +287,7 @@ async fn stream_restart(before_response: bool) -> io::Result<()> {
         let (tcp, source) = listener.accept().await?;
         let (fabric_tx, mut fabric_rx) = mpsc::channel(1);
         let mut next = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
-        let admission = Admission {
-            mode: next.mode,
-            profile: next.noise_profile,
-            policy: next.transport_policy,
-            secret: Arc::new(fx.server_noise_secret.clone()),
-            public: fx.server_noise_pub,
-            registry: Arc::new(RwLock::new(Membership::new(
-                fx.registry(200_000_000)?,
-                BTreeMap::new(),
-            )?)),
-            fabric_tx,
-            timeout: next.handshake_timeout,
-        };
+        let admission = stream_admission(&fx, &next, fabric_tx)?;
         let members = admission.allowlist()?;
         let mut tls = server_accept_io(
             tcp,

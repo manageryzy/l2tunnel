@@ -82,9 +82,9 @@ impl Driver {
             .ok_or_else(|| protocol("common scan contract"))?;
         Ok(self.common_epochs().into_iter().flatten().any(|epoch| {
             runtime.native_work[(epoch.0 % 2) as usize] > 0
-                && state.engine(epoch).is_ok_and(|e| {
-                    e.pending_native().is_none() && e.pending_native_delivery().is_none()
-                })
+                && state
+                    .engine(epoch)
+                    .is_ok_and(|e| e.pending_native().is_none() && !e.native_receipt_blocks_read())
         }))
     }
 

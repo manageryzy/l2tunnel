@@ -5,7 +5,11 @@
 //! - `L3SharedTun`: dual-stack LPM + strict RPF router (`ClientToClientMode::Disabled` default).
 //! - `L3PerPeerTun`: per-client dedicated P2P TUN (for native FRR/BIRD OSPF, BGP, Babel, BFD).
 
-use crate::hub::virtual_port::FabricPortSender;
+use crate::hub::{
+    LaneKey,
+    terminal::{Outcome, Ticket},
+    virtual_port::{FabricPortSender, PortAdmission},
+};
 use l2tunnel_device::{PacketDevice, PacketLayer};
 use l2tunnel_hub::{HubLaneRole, HubPeerId, PeerRecord, PeerVxlanPlacement};
 use l2tunnel_platform_vxlan::MultiVniVtepHost;
@@ -99,14 +103,43 @@ impl HostDeviceStats {
 
     // One nonblocking attempt per delivery. A slow device must not hold up
     // the next peer or retain bytes across a change of attachment.
-    fn write(&mut self, device: Option<&mut HostDevice>, packet: &[u8]) {
-        let counter = match device.map(|d| d.transmit(packet)) {
-            Some(Ok(())) => &mut self.written_packets,
-            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => &mut self.backpressure_drops,
-            Some(Err(_)) => &mut self.write_errors,
-            None => &mut self.unattached_drops,
+    fn write(&mut self, device: Option<&mut HostDevice>, packet: &[u8]) -> Outcome {
+        let (counter, outcome) = match device.map(|d| d.transmit(packet)) {
+            Some(Ok(())) => (&mut self.written_packets, Outcome::NativeWritten),
+            Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                (&mut self.backpressure_drops, Outcome::NativeFull)
+            }
+            Some(Err(_)) => (&mut self.write_errors, Outcome::NativeError),
+            None => (&mut self.unattached_drops, Outcome::NativeMissing),
         };
         *counter = counter.saturating_add(1);
+        outcome
+    }
+}
+
+/// Listener-lifetime destination queue outcomes for L3 userspace hairpins.
+/// Each router ToPeer decision contributes once. No packet is retained here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HairpinHandoffStats {
+    /// Admitted to the intended peer's queue. Device completion is separate.
+    pub accepted: u64,
+    /// Refused by the destination packet queue or byte quota.
+    pub full: u64,
+    /// No downlink was attached, or the destination receiver had closed.
+    pub unavailable: u64,
+}
+
+impl HairpinHandoffStats {
+    fn record(&mut self, outcome: PortAdmission) -> Outcome {
+        let (counter, terminal) = match outcome {
+            PortAdmission::Accepted => (&mut self.accepted, Outcome::ForwardAccepted),
+            PortAdmission::Full => (&mut self.full, Outcome::ForwardFull),
+            PortAdmission::ByteLimit => (&mut self.full, Outcome::ForwardBytes),
+            PortAdmission::Closed => (&mut self.unavailable, Outcome::ForwardClosed),
+            PortAdmission::Unavailable => (&mut self.unavailable, Outcome::ForwardMissing),
+        };
+        *counter = counter.saturating_add(1);
+        terminal
     }
 }
 
@@ -155,6 +188,7 @@ pub struct HubFabric {
     peer_link_local: BTreeMap<HubPeerId, bool>,
     routing_control_packets: u64,
     host_device: HostDeviceStats,
+    hairpin: HairpinHandoffStats,
     io_buf: Vec<u8>,
     // Device replacement keeps its original slot. The server owns these
     // attachments independently of virtual port reconnects.
@@ -194,6 +228,7 @@ impl HubFabric {
             peer_link_local: BTreeMap::new(),
             routing_control_packets: 0,
             host_device: HostDeviceStats::default(),
+            hairpin: HairpinHandoffStats::default(),
             io_buf: vec![0u8; l2tunnel_device::READ_BUFFER_BYTES],
             uplinks: Vec::new(),
             next_uplink: 0,
@@ -204,6 +239,11 @@ impl HubFabric {
     /// Active fabric mode.
     pub const fn mode(&self) -> HubFabricMode {
         self.mode
+    }
+
+    /// Observe queue handoffs after L3 routing, excluding host writes and policy drops.
+    pub const fn hairpin_handoff_stats(&self) -> HairpinHandoffStats {
+        self.hairpin
     }
 
     /// Returns `true` if any host TAP/TUN, per-peer TAP/TUN, or external VXLAN VTEP socket is attached.
@@ -493,33 +533,58 @@ impl HubFabric {
 
     /// Process one packet arriving from authenticated client `peer_id`.
     pub fn handle_client_packet(&mut self, peer_id: HubPeerId, packet: &[u8]) {
+        self.route_client_packet(peer_id, packet);
+    }
+
+    pub(super) fn settle_client_packet(
+        &mut self,
+        source: LaneKey,
+        packet: &[u8],
+        current: bool,
+        terminal: Option<Ticket>,
+    ) {
+        let outcome = if current {
+            self.route_client_packet(source.peer_id, packet)
+        } else {
+            Outcome::Stale
+        };
+        if let Some(ticket) = terminal {
+            ticket.finish(outcome);
+        }
+    }
+
+    fn route_client_packet(&mut self, peer_id: HubPeerId, packet: &[u8]) -> Outcome {
         let now = self.now_micros();
         match self.mode {
             HubFabricMode::L2Switch | HubFabricMode::L2Vxlan => {
                 let Some(sw) = self.l2_switch.as_mut() else {
-                    return;
+                    return Outcome::PolicyDrop;
                 };
                 let dec = sw.forward_from_client(peer_id.0, packet, now);
                 self.emit_l2(dec);
+                // L2 fanout has no single terminal and never carries a ticket.
+                Outcome::PolicyDrop
             }
             HubFabricMode::L3SharedTun(_) => {
                 if classify_ip_routing_control(packet).is_some() {
                     self.routing_control_packets = self.routing_control_packets.saturating_add(1);
                 }
                 let Some(router) = self.l3_router.as_mut() else {
-                    return;
+                    return Outcome::PolicyDrop;
                 };
                 match router.route_from_peer(peer_id, packet) {
-                    IngressRouteAction::ToHostTun { vrf_id } => {
-                        self.host_device
-                            .write(self.host_tuns.get_mut(&vrf_id), packet);
-                    }
+                    IngressRouteAction::ToHostTun { vrf_id } => self
+                        .host_device
+                        .write(self.host_tuns.get_mut(&vrf_id), packet),
                     IngressRouteAction::ToPeer { peer } => {
-                        if let Some(tx) = self.clients.get(&peer) {
-                            let _ = tx.try_send(packet.to_vec());
-                        }
+                        let outcome = if let Some(tx) = self.clients.get(&peer) {
+                            tx.try_send_outcome(packet.to_vec())
+                        } else {
+                            PortAdmission::Unavailable
+                        };
+                        self.hairpin.record(outcome)
                     }
-                    IngressRouteAction::Drop(_) => {}
+                    IngressRouteAction::Drop(_) => Outcome::PolicyDrop,
                 }
             }
             HubFabricMode::L2PerPeerTap | HubFabricMode::L3PerPeerTun => {
@@ -529,7 +594,7 @@ impl HubFabric {
                     self.routing_control_packets = self.routing_control_packets.saturating_add(1);
                 }
                 self.host_device
-                    .write(self.per_peer_devices.get_mut(&peer_id), packet);
+                    .write(self.per_peer_devices.get_mut(&peer_id), packet)
             }
         }
     }
@@ -687,5 +752,7 @@ impl HubFabric {
     }
 }
 
+#[cfg(test)]
+mod hairpin_tests;
 #[cfg(test)]
 mod tests;

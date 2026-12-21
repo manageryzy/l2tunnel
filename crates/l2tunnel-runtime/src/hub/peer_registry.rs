@@ -2,6 +2,7 @@
 //! cleanup. A listener may confirm a handshake only after successful attachment.
 
 use super::*;
+use std::sync::{OnceLock, Weak};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy)]
@@ -52,6 +53,21 @@ pub(super) struct RegisteredLane {
 pub(super) struct LaneGuard {
     pub key: LaneKey,
     cleanup: Option<mpsc::OwnedPermit<FabricCommand>>,
+    confirmed: Arc<OnceLock<Connections>>,
+}
+
+// While a handshake is provisional the cell is empty. The guard owns the
+// publication, so even a delayed cleanup cannot keep a dead lane counted.
+enum Connections {
+    Single,
+    Bundle(crate::bundle::Monitor),
+}
+
+impl LaneGuard {
+    pub fn confirmed(&self, bundle: Option<crate::bundle::Monitor>) {
+        self.confirmed
+            .get_or_init(|| bundle.map_or(Connections::Single, Connections::Bundle));
+    }
 }
 
 impl Drop for LaneGuard {
@@ -98,6 +114,23 @@ struct ActiveLane {
     generation: u64,
     cancel: watch::Sender<bool>,
     telemetry: SharedPeerTelemetry,
+    confirmed: Weak<OnceLock<Connections>>,
+}
+
+impl ActiveLane {
+    fn connections(&self) -> usize {
+        let Some(confirmed) = self.confirmed.upgrade() else {
+            return 0;
+        };
+        if self.telemetry.termination().is_some() {
+            return 0;
+        }
+        match confirmed.get() {
+            None => 0,
+            Some(Connections::Single) => 1,
+            Some(Connections::Bundle(monitor)) => monitor.slots().len(),
+        }
+    }
 }
 
 impl Drop for ActiveLane {
@@ -107,6 +140,7 @@ impl Drop for ActiveLane {
 }
 
 pub(crate) struct LaneSnapshot {
+    pub(super) connections: usize,
     pub(super) active_sessions: Vec<ActiveSession>,
     pub(super) peer_bindings: BTreeMap<HubPeerId, HubPeerBindingSnapshot>,
     pub(super) peer_metrics: BTreeMap<HubPeerId, HubPeerMetrics>,
@@ -153,7 +187,9 @@ impl LaneRegistry {
         let mut peer_metrics = BTreeMap::new();
         let mut swift_lanes = BTreeMap::new();
         let mut quic_lanes = BTreeMap::new();
+        let mut connections = 0usize;
         for (&(id, lane_id), lane) in &self.active {
+            connections = connections.saturating_add(lane.connections());
             let (m, quic, swift) = lane.telemetry.snapshot();
             if let Some(sample) = swift {
                 swift_lanes.insert((id, lane_id, lane.generation), sample);
@@ -167,6 +203,7 @@ impl LaneRegistry {
                 .or_insert(m);
         }
         Ok(LaneSnapshot {
+            connections,
             active_sessions,
             peer_bindings,
             peer_metrics,
@@ -247,6 +284,7 @@ impl LaneRegistry {
                     sibling.link.bind(&link);
                 }
             }
+            let confirmed = Arc::new(OnceLock::new());
             self.active.insert(
                 (id, session.lane_id),
                 ActiveLane {
@@ -254,12 +292,14 @@ impl LaneRegistry {
                     generation: session.generation,
                     cancel,
                     telemetry: telemetry.clone(),
+                    confirmed: Arc::downgrade(&confirmed),
                 },
             );
             Ok(RegisteredLane {
                 guard: LaneGuard {
                     key: session.into(),
                     cleanup: Some(cleanup),
+                    confirmed,
                 },
                 cancel_rx,
                 telemetry,

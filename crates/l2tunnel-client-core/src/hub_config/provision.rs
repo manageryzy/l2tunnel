@@ -10,7 +10,7 @@ use super::schema::{
     default_quic_cc, default_quic_disguise, default_quic_wire_defense, default_raw_mark,
     default_tcp_raw_capsule, default_timeout_secs, default_udp_replay_window_secs,
 };
-use super::{HUB_CONFIG_VERSION, MAX_CERT_DER_BYTES, invalid};
+use super::{MAX_CERT_DER_BYTES, invalid};
 use l2tunnel_auth::MemberKey;
 use l2tunnel_device::PacketLayer;
 use l2tunnel_handshake::{LocalSecret, Profile as NoiseProfile};
@@ -79,6 +79,19 @@ pub struct HubInitResult {
 
 /// Initialize a new multi-client hub server bundle (`hub-server.json` + TLS DER credentials).
 pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
+    init_hub_with_tcp_bundle(req, None)
+}
+
+/// Initialize a Hub whose TCP listener requires a particular physical width.
+/// UDP, HTTPS and QUIC peers continue using their original carriers.
+pub fn init_hub_with_tcp_bundle(
+    req: &HubInitRequest,
+    width: Option<l2tunnel_runtime::bundle::Width>,
+) -> io::Result<HubInitResult> {
+    if width.is_some() && req.tcp_bind.is_none() {
+        return Err(invalid("TLS bundle requires --tcp-bind"));
+    }
+    let tcp_bundle_lanes = width.map(|w| w.lanes() as u8);
     let secret = random_32()?;
     let pub_key = LocalSecret::new(secret.clone()).public_key();
 
@@ -94,7 +107,8 @@ pub fn init_hub_bundle(req: &HubInitRequest) -> io::Result<HubInitResult> {
     };
 
     let cfg = HubServerFileConfig {
-        version: HUB_CONFIG_VERSION,
+        tcp_bundle_lanes,
+        version: super::bundle_version(tcp_bundle_lanes),
         mode: req.mode.clone(),
         client_to_client: req.client_to_client.clone(),
         noise_profile: req.noise_profile.clone(),
@@ -285,8 +299,15 @@ pub(crate) fn prepare_hub_peer<T>(
         PacketLayer::Ethernet => "tap",
         PacketLayer::Ip => "tun",
     };
+    let tcp_bundle_lanes =
+        if carrier_profile(&req.carrier)?.hub == l2tunnel_hub::ActiveCarrier::TcpTls {
+            server_cfg.tcp_bundle_lanes
+        } else {
+            None
+        };
     let client_cfg = HubClientFileConfig {
-        version: HUB_CONFIG_VERSION,
+        version: super::bundle_version(tcp_bundle_lanes),
+        tcp_bundle_lanes,
         layer: layer.to_owned(),
         carrier: req.carrier.clone(),
         remote: req.remote,

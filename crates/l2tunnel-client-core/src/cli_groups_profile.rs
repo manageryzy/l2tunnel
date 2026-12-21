@@ -1,6 +1,7 @@
 //! `profile` commands of the grouped CLI (stored profiles, DGUI-10).
 //! `profile inspect` stays the offline plan inspection.
 use super::{Usage, usage};
+use crate::local::share_uri::PendingCommonImport;
 use crate::local::{
     PROFILE_VERSION, ProfileChange, ProfileCheck, ProfileDocument, ProfileEntry, ProfileSummary,
 };
@@ -70,7 +71,7 @@ fn read_share_uri_document(
     uri_arg: &str,
     profile_name: &str,
     key_dir: Option<&str>,
-) -> Result<ProfileDocument, Usage> {
+) -> Result<(ProfileDocument, Option<PendingCommonImport>), Usage> {
     use std::io::Read;
     let raw = if uri_arg == "-" {
         let mut buf = String::new();
@@ -94,7 +95,7 @@ fn read_share_uri_document(
         .map_err(|e| usage(format!("invalid share URI: {e}")))?
     {
         crate::local::share_uri::AnyShareUri::Common(parsed) => parsed
-            .to_profile_document(default_dir.as_deref())
+            .stage_profile_document(default_dir.as_deref())
             .map_err(|e| usage(format!("cannot materialize shared profile: {e}"))),
         crate::local::share_uri::AnyShareUri::Hub(parsed) => {
             let out_dir = default_dir
@@ -102,7 +103,7 @@ fn read_share_uri_document(
             let (doc, _imported) = parsed
                 .to_profile_document(&out_dir, Some(profile_name), None)
                 .map_err(|e| usage(format!("cannot materialize shared hub profile: {e}")))?;
-            Ok(doc)
+            Ok((doc, None))
         }
     }
 }
@@ -127,14 +128,38 @@ pub(super) enum Query {
     },
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Change {
+    pub change: ProfileChange,
+    pub pending: Option<PendingCommonImport>,
+}
+
+#[cfg(test)]
+#[test]
+fn common_import_cli_releases_unsubmitted_files() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().canonicalize()?;
+    let uri = format!(
+        "l2tunnel://v1/connect?peer=192.0.2.3%3A443&cover=tls-like&carrier=tcp-bundle-2&key={}",
+        "48".repeat(32)
+    );
+    let (doc, pending) =
+        read_share_uri_document(&uri, "office", path.to_str()).map_err(|Usage(message)| message)?;
+    let key = std::path::Path::new(&doc.options["--noise-private-key-file"]);
+    assert!(key.is_file());
+    drop(pending);
+    assert!(!key.exists());
+    Ok(())
+}
+
 /// Parse a profile verb: a query, or the change it submits.
 pub(super) fn parse(
     verb: &str,
     positional: &[String],
     options: &BTreeMap<String, String>,
     flag: impl Fn(&str) -> bool,
-) -> Result<Result<Query, ProfileChange>, Usage> {
-    Ok(match verb {
+) -> Result<Result<Query, Change>, Usage> {
+    let mut pending = None;
+    let command = match verb {
         "list" => Ok(Query::List),
         "show" => Ok(Query::Show(name(positional)?)),
         "validate" => Ok(Query::Validate(name(positional)?)),
@@ -173,23 +198,34 @@ pub(super) fn parse(
         }),
         "import" => {
             let profile_name = name(positional)?;
+            let expected_revision = revision(options)?;
             let document = match (options.get("--file"), options.get("--uri")) {
                 (Some(file), None) => read_document(file)?,
-                (None, Some(uri)) => read_share_uri_document(
-                    uri,
-                    &profile_name,
-                    options.get("--key-dir").map(String::as_str),
-                )?,
+                (None, Some(uri)) => {
+                    let (doc, files) = read_share_uri_document(
+                        uri,
+                        &profile_name,
+                        options.get("--key-dir").map(String::as_str),
+                    )?;
+                    pending = files;
+                    doc
+                }
                 (Some(_), Some(_)) => {
                     return Err(usage("pass either --file FILE or --uri URI, not both"));
                 }
                 (None, None) => return Err(usage("missing --file FILE or --uri URI")),
             };
-            Err(ProfileChange::Save {
+            let change = ProfileChange::Save {
                 name: profile_name,
                 document,
-                expected_revision: revision(options)?,
-            })
+                expected_revision,
+            };
+            if let Some(files) = &pending {
+                files
+                    .check_save(&change)
+                    .map_err(|e| usage(e.to_string()))?;
+            }
+            Err(change)
         }
         "delete" => Err(ProfileChange::Delete {
             name: name(positional)?,
@@ -203,7 +239,8 @@ pub(super) fn parse(
                 (true, _) => return Err(usage("--clear takes no profile name")),
             },
         }),
-    })
+    };
+    Ok(command.map_err(|change| Change { change, pending }))
 }
 
 /// Human profile listing.

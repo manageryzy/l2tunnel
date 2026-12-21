@@ -495,6 +495,7 @@ async fn deferred_whole_receipt_retires_original_without_using_an_ended_turn_or_
         let accepted_before = driver.counters.socket_accepted_packets;
         let bytes_before = driver.counters.socket_accepted_ip_bytes;
         let id = carrier::UserIdentity {
+            user_order: None,
             scope: pending.scope,
             number: pending.sealed.number,
             bytes: pending.sealed.bytes,

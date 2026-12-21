@@ -97,6 +97,11 @@ pub enum ReceiptPolicy {
         /// Exclusive channel bound, within1..=256.
         channels: u16,
     },
+    /// Explicit independent-stream registration for per-channel FIFO delivery.
+    ChannelPrefix {
+        /// Exclusive channel bound, within 1..=256.
+        channels: u16,
+    },
 }
 /// Immutable scope registration, with no algorithm-owned state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +167,13 @@ pub enum NativeReceipt {
         channel: u16,
         /// Original native record identity.
         record: u64,
+    },
+    /// All native records in this channel strictly below `records` completed.
+    ChannelPrefix {
+        /// Authenticated MUX channel identity, below 256.
+        channel: u16,
+        /// Exclusive nonzero delivery prefix, never an individual identity.
+        records: u64,
     },
 }
 /// Borrowed bounded body; recovery semantics remain in the selected engine.
@@ -295,6 +307,16 @@ impl<'a> Envelope<'a> {
                             channel: u16::from_be_bytes(read(bytes, 6)?),
                             record,
                         },
+                        3 => {
+                            let channel = u16::from_be_bytes(read(bytes, 6)?);
+                            if channel >= 256 || record == 0 {
+                                return Err(Error::Receipt);
+                            }
+                            NativeReceipt::ChannelPrefix {
+                                channel,
+                                records: record,
+                            }
+                        }
                         _ => return Err(Error::Reserved),
                     },
                 }
@@ -354,6 +376,10 @@ impl<'a> Envelope<'a> {
             return Err(Error::Length);
         }
         match self.body {
+            Body::NativeReceipt {
+                receipt: NativeReceipt::ChannelPrefix { channel, records },
+                ..
+            } if channel >= 256 || records == 0 => return Err(Error::Receipt),
             Body::Management(bytes) if bytes.len() > limits.max_management_bytes => {
                 return Err(Error::Length);
             }
@@ -447,6 +473,11 @@ impl<'a> Envelope<'a> {
                         body[4] = 2;
                         body[6..8].copy_from_slice(&channel.to_be_bytes());
                         record
+                    }
+                    NativeReceipt::ChannelPrefix { channel, records } => {
+                        body[4] = 3;
+                        body[6..8].copy_from_slice(&channel.to_be_bytes());
+                        records
                     }
                 };
                 body[8..16].copy_from_slice(&record.to_be_bytes());
@@ -610,6 +641,13 @@ impl Gate {
                     if channel < channels && self.binding.data_lanes.contains(&Some(lane)) => {}
                 _ => return Err(Error::Receipt),
             },
+            // Prefix service requires the explicitly registered DataFeedback stream.
+            Body::NativeReceipt {
+                receipt: NativeReceipt::ChannelPrefix { .. },
+                ..
+            } => {
+                return Err(Error::Receipt);
+            }
             _ => {}
         }
         let expected = self
@@ -627,6 +665,7 @@ impl Gate {
 }
 fn validate_policy(policy: ScopePolicy, limits: Limits) -> Result<(), Error> {
     if policy.scope.epoch.0 == 0
+        || matches!(policy.receipts, ReceiptPolicy::ChannelPrefix { .. })
         || policy.max_feedback_bytes == 0
         || policy.max_feedback_bytes > limits.max_feedback_bytes
     {

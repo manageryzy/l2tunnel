@@ -217,6 +217,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
 
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L2Vxlan,
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -277,6 +278,7 @@ async fn mixed_carrier_l2_vxlan_forced_vni_isolation_bpdu_guard_and_roaming() ->
     let mut bob = HubClient::connect(HubClientConfig {
         layer: PacketLayer::Ethernet,
         carrier: HubClientCarrier::TcpTls {
+            tcp_bundle: None,
             tcp_mss: None,
             remote: tcp_addr,
             tls: client_tls_google,
@@ -534,6 +536,7 @@ async fn l3_shared_tun_default_disabled_c2c_and_anti_spoofing() -> io::Result<()
 
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::default()),
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -683,6 +686,7 @@ async fn l3_per_peer_tun_preserves_ospf_ttl1_and_bgp_for_frr_bird() -> io::Resul
 
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3PerPeerTun,
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -842,6 +846,7 @@ async fn l3_shared_tun_userspace_hairpin_forwards_client_to_client_with_rpf() ->
     ))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -1029,6 +1034,7 @@ async fn udp_handshake_recovers_dropped_m1_m2_cconf_sconf_without_duplicate_sess
     ))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -1237,6 +1243,7 @@ async fn hub_v2_quic_datagram_bbr_swift_fec_live_tuning_cover_switch_meters_and_
     ))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -1568,6 +1575,7 @@ async fn hub_openvpn_like_mixed_udp_and_fake_tcp_packet_phase() -> io::Result<()
     ))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
             server_noise_secret,
             noise_profile: NoiseProfile::Ik,
@@ -1881,6 +1889,7 @@ async fn hub_udp_blocks_cross_ip_replay_stale_m1_timestamp_and_honors_capsule_of
     fabric.attach_host_tun(0, Box::new(host_dev))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode,
             server_noise_secret: server_secret,
             noise_profile: NoiseProfile::Ik,
@@ -2079,6 +2088,7 @@ async fn hub_udp_obfs_masks_wire_drops_active_probes_and_forwards_packets() -> i
     };
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode,
             server_noise_secret: server_secret,
             noise_profile: NoiseProfile::Ik,
@@ -2343,6 +2353,7 @@ async fn hub_https_h2_forwards_packets_fragments_client_hello_and_serves_decoy()
     fabric.attach_host_tun(0, Box::new(host_dev))?;
     let server = HubServer::start(
         HubServerConfig {
+            tcp_bundle: None,
             mode,
             server_noise_secret: server_secret,
             noise_profile: NoiseProfile::Ik,
@@ -2557,13 +2568,13 @@ async fn hub_stream_session_delivers_inbound_while_outbound_writer_blocks() -> i
 }
 
 #[test]
-fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> {
+fn hub_raw_packet_bootstrap_advertises_client_window_scale() -> io::Result<()> {
     let cfg = l2tunnel_raw_tcp::Config {
         local: "192.0.2.2:41234".parse().map_err(io::Error::other)?,
         peer: "192.0.2.1:44760".parse().map_err(io::Error::other)?,
         mtu: 1400,
         send_bytes: 65_535,
-        receive_bytes: 2_097_152,
+        receive_bytes: raw_listener::CLIENT_BOOTSTRAP_RX_BYTES,
         packet_slots: 64,
         random_seed: 42,
         ack_delay_millis: 0,
@@ -2602,10 +2613,8 @@ fn hub_raw_packet_bootstrap_advertises_nonzero_window_scale() -> io::Result<()> 
             }
         }
     }
-    assert!(
-        wscale.is_some_and(|shift| shift >= 5),
-        "expected RFC 7323 wscale >= 5 on SYN, got {wscale:?}"
-    );
+    let expected = if cfg!(target_os = "linux") { 7 } else { 6 };
+    assert_eq!(wscale, Some(expected), "unexpected RFC 7323 scale on SYN");
     Ok(())
 }
 
@@ -2736,6 +2745,7 @@ impl ParityFixture {
         max_bps: u64,
     ) -> io::Result<HubServerConfig> {
         Ok(HubServerConfig {
+            tcp_bundle: None,
             mode: HubFabricMode::L3SharedTun(ClientToClientMode::UserspaceHairpin),
             server_noise_secret: self.server_noise_secret.clone(),
             noise_profile: NoiseProfile::Ik,
@@ -2796,6 +2806,7 @@ impl ParityFixture {
         HubClientConfig {
             layer: PacketLayer::Ip,
             carrier: HubClientCarrier::TcpTls {
+                tcp_bundle: None,
                 tcp_mss: None,
                 remote,
                 tls: self.client_tls.clone(),

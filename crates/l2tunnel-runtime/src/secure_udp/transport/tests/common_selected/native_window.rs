@@ -2,7 +2,7 @@
 use super::*;
 use l2tunnel::record_configuration as c;
 
-fn with_window(value: C) -> Result<C> {
+pub(super) fn with_window(value: C) -> Result<C> {
     let descriptor = value.descriptor();
     let common = |role| {
         let view = descriptor.direction(role);

@@ -74,11 +74,34 @@ pub fn mul_add(destination: &mut [u8], source: &[u8], factor: u8) {
         return;
     }
     if count >= 32 {
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("ssse3") {
+            mul_add_scalar(destination, source, factor);
+            return;
+        }
         tape_reed_solomon::gf::mul_slice_xor(destination, source, factor);
         return;
     }
     let row = &MUL[usize::from(factor)];
     for (d, s) in destination.iter_mut().zip(source) {
+        *d ^= row[usize::from(*s)];
+    }
+}
+
+// Without SSSE3 the SIMD backend falls back to byte-at-a-time table lookups.
+// Gather eight independent products before updating the destination.
+#[cfg(any(target_arch = "x86_64", test))]
+fn mul_add_scalar(destination: &mut [u8], source: &[u8], factor: u8) {
+    let row = &MUL[usize::from(factor)];
+    let (dst, dst_tail) = destination.as_chunks_mut::<8>();
+    let (src, src_tail) = source.as_chunks::<8>();
+    for (d, s) in dst.iter_mut().zip(src) {
+        let products = s.map(|byte| row[usize::from(byte)]);
+        for (byte, product) in d.iter_mut().zip(products) {
+            *byte ^= product;
+        }
+    }
+    for (d, s) in dst_tail.iter_mut().zip(src_tail) {
         *d ^= row[usize::from(*s)];
     }
 }
@@ -160,6 +183,24 @@ mod tests {
         assert!((0..10_000u32).all(|s| coefficient(42, s) != 0));
         assert_ne!(coefficient(1, 5), coefficient(2, 5));
     }
+    #[test]
+    fn scalar_blocks_and_tails_match_every_byte_and_factor() {
+        let source: Vec<u8> = (0..=255).cycle().take(1300).collect();
+        for factor in 0..=255 {
+            for len in [
+                0, 7, 8, 31, 32, 33, 1280, 1281, 1282, 1283, 1284, 1285, 1286, 1287,
+            ] {
+                let mut actual = vec![0xa5; len + 2];
+                let mut expected = actual.clone();
+                for (d, s) in expected[1..=len].iter_mut().zip(&source) {
+                    *d ^= mul(factor, *s);
+                }
+                mul_add_scalar(&mut actual[1..=len], &source[..len], factor);
+                assert_eq!(actual, expected, "len={len} factor={factor}");
+            }
+        }
+    }
+
     #[test]
     fn simd_and_tail_lengths_match_scalar_table_for_all_factors() {
         for len in [0usize, 1, 7, 15, 31, 32, 33, 64, 511, 512, 513, 1400] {

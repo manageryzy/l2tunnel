@@ -110,6 +110,24 @@ impl HubServer {
             ));
         }
 
+        if config.tcp_bundle.is_some() && config.tcp_bind.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP bundle requires a TCP listener",
+            ));
+        }
+        let tcp_bundle = if config.tcp_bind.is_some() {
+            crate::bundle::resolve(config.tcp_bundle)?
+        } else {
+            None
+        };
+        if tcp_bundle.is_some() && config.transport_policy.tcp_raw_capsule != TcpRawCapsuleMode::Off
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Hub TCP bundles require tcp_raw_capsule=off",
+            ));
+        }
         let sessions = Arc::new(Mutex::new(
             SessionTable::new(config.max_sessions)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?,
@@ -129,6 +147,7 @@ impl HubServer {
             mode: config.mode,
             profile: config.noise_profile,
             policy: transport_policy,
+            require_bundle_offer: false,
             secret: server_secret,
             public: server_pub,
             registry: Arc::clone(&registry),
@@ -170,10 +189,8 @@ impl HubServer {
                                     };
                                     let _ = reply.send(result);
                                 }
-                                FabricCommand::ClientPacket { source, packet, .. } => {
-                                    if lanes.is_current(source) {
-                                        fabric.handle_client_packet(source.peer_id, &packet.bytes);
-                                    }
+                                FabricCommand::ClientPacket { source, packet, terminal, .. } => {
+                                    fabric.settle_client_packet(source, &packet.bytes, lanes.is_current(source), terminal);
                                 }
                                 FabricCommand::UnquarantinePort { domain, peer_id, reply } => {
                                     let _ = reply.send(fabric.unquarantine_client(domain, peer_id));
@@ -245,6 +262,20 @@ impl HubServer {
                 tcp_admission.policy.allowed_capabilities &=
                     !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
             }
+            let tcp_mode = if let Some(lanes) = tcp_bundle {
+                // Paired lanes are directional Hub sessions. Physical bundle
+                // slots all belong to a single full-duplex Hub session.
+                tcp_admission.policy.allow_paired_lanes = false;
+                // Only explicit profiles require v2. The legacy lab override
+                // can still exercise a v1 file with no transport offer.
+                tcp_admission.require_bundle_offer = config.tcp_bundle.is_some();
+                streams::TcpMode::Bundle {
+                    pool: crate::bundle::Pool::default(),
+                    lanes,
+                }
+            } else {
+                streams::TcpMode::Single(tcp_capsule_demux)
+            };
             let mut tcp_shutdown = shutdown_rx.clone();
 
             tasks.push(tokio::spawn(async move {
@@ -268,7 +299,7 @@ impl HubServer {
                             };
                             let tls = Arc::clone(&tls);
                             let admission = tcp_admission.clone();
-                            let capsule_demux = tcp_capsule_demux.clone();
+                            let mode = tcp_mode.clone();
                             clients.tasks.spawn(async move {
                                 let _ = handle_tcp_client(
                                     stream,
@@ -276,7 +307,7 @@ impl HubServer {
                                     admission,
                                     tls,
                                     cur_allowlist,
-                                    capsule_demux,
+                                    mode,
                                     setup,
                                 )
                                 .await;
@@ -582,6 +613,16 @@ impl HubServer {
 
     /// Query a live snapshot of connected sessions, FDB entries, fabric counters, and per-peer CSR metrics.
     pub async fn snapshot(&self) -> io::Result<HubSnapshot> {
+        self.snapshot_with_connections()
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// Return the logical snapshot and the authenticated physical connection
+    /// count from the same fabric turn. A retained TLS session can have zero
+    /// sockets. The count includes suspect sockets until retirement and never
+    /// exposes peer socket inventories or a live monitor.
+    pub async fn snapshot_with_connections(&self) -> io::Result<(HubSnapshot, usize)> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.fabric_tx
             .send(FabricCommand::Snapshot { reply: tx })
@@ -590,6 +631,7 @@ impl HubServer {
         let (
             fabric,
             peer_registry::LaneSnapshot {
+                connections,
                 active_sessions,
                 peer_bindings,
                 peer_metrics,
@@ -600,7 +642,7 @@ impl HubServer {
             .await
             .map_err(|_| io::Error::other("hub fabric snapshot dropped"))??;
         let configured_peers = self.registry.read().map(|r| r.len()).unwrap_or(0);
-        Ok(HubSnapshot {
+        let snapshot = HubSnapshot {
             mode: self.mode,
             udp_addr: self.udp_addr,
             tcp_addr: self.tcp_addr,
@@ -616,7 +658,8 @@ impl HubServer {
             swift_lanes,
             quic_lanes,
             peer_bindings,
-        })
+        };
+        Ok((snapshot, connections))
     }
 
     /// Gracefully stop all hub listeners, client sessions, and the fabric loop.

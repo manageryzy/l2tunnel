@@ -159,6 +159,7 @@ async fn actual_udp_metrics_require_receipt_identity_and_preserve_late_acceptanc
             );
             (
                 carrier::UserIdentity {
+                    user_order: None,
                     scope: pending.scope,
                     number: pending.sealed.number,
                     bytes: pending.sealed.bytes,
@@ -375,6 +376,7 @@ async fn exercise_early_feedback(
         );
         (
             carrier::UserIdentity {
+                user_order: None,
                 scope: pending.scope,
                 number: pending.sealed.number,
                 bytes: pending.sealed.bytes,

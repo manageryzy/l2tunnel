@@ -16,6 +16,7 @@
 //! - Cross-platform socket buffer (`SO_RCVBUFFORCE`/`SO_SNDBUFFORCE`), `TCP_NODELAY`,
 //!   and `TCP_NOTSENT_LOWAT` tuning helpers.
 
+use crate::bundle::Order as DeliveryOrder;
 use l2tunnel::mux::Mux as LogicalMux;
 use l2tunnel_aligned::{
     ChannelId as AlignedChannelId, Config as AlignedConfig, Endpoint as AlignedEndpoint,
@@ -150,6 +151,7 @@ fn hub_security_limits() -> SecurityLimits {
     }
 }
 
+mod bundle_order;
 mod record_profile;
 pub use record_profile::HubRecordProfileSpec;
 
@@ -380,6 +382,9 @@ impl HubDataCrypto {
 
 struct ReassemblyEntry {
     created_micros: u64,
+    advanced_micros: u64,
+    allowance_micros: u64,
+    bytes: usize,
     total: usize,
     received: usize,
     lz4: bool,
@@ -728,9 +733,14 @@ pub struct HubSessionPipeline {
     codec_scratch: Vec<u8>,
     next_frag_id: u32,
     reassembly: BTreeMap<u32, ReassemblyEntry>,
-    direct_out: VecDeque<OutboundWireFrame>,
-    ctrl_out: VecDeque<OutboundWireFrame>,
-    probe_out: VecDeque<OutboundWireFrame>,
+    bundle: bundle_order::TransportOrder,
+    stream_direct_limit: usize,
+    // Keep the original fragment-slot budget even when one stream record
+    // carries all bytes. The third field holds the additional slots charged.
+    direct_extra_slots: usize,
+    direct_out: VecDeque<(Vec<u8>, DeliveryOrder, usize)>,
+    ctrl_out: VecDeque<(Vec<u8>, DeliveryOrder)>,
+    probe_out: VecDeque<(Vec<u8>, DeliveryOrder)>,
     pending_probes: usize,
     probe_turn: bool,
     pacer: RatePacer,
@@ -845,6 +855,9 @@ impl HubSessionPipeline {
             codec_scratch: vec![0u8; MAX_HUB_INNER_PACKET + 32],
             next_frag_id: 1,
             reassembly: BTreeMap::new(),
+            bundle: bundle_order::TransportOrder::Unbundled,
+            stream_direct_limit: 0,
+            direct_extra_slots: 0,
             direct_out: VecDeque::with_capacity(128),
             ctrl_out: VecDeque::with_capacity(32),
             probe_out: VecDeque::new(),
@@ -1070,10 +1083,8 @@ impl HubSessionPipeline {
         let Ok(bytes) = msg.encode_frame(usize::from(profile.max_datagram_payload)) else {
             return false;
         };
-        self.ctrl_out.push_back(OutboundWireFrame {
-            bytes,
-            strong_control: true,
-        });
+        let order = self.control_order(msg);
+        self.ctrl_out.push_back((bytes, order));
         true
     }
 
@@ -1150,10 +1161,9 @@ impl HubSessionPipeline {
                             self.enqueue_classified_packet(now, channel as u8, frame)
                         }
                         Some((1, bytes)) => {
-                            self.probe_out.push_back(OutboundWireFrame {
-                                bytes: bytes.to_vec(),
-                                strong_control: true,
-                            });
+                            // Tunnel tests already paid the ordinary user MUX.
+                            let order = self.probe_order(channel);
+                            self.probe_out.push_back((bytes.to_vec(), order));
                             Transfer::Accepted
                         }
                         _ => return Err(()),
@@ -1196,10 +1206,8 @@ impl HubSessionPipeline {
             }
             self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
             self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(packet.len() as u64);
-            self.direct_out.push_back(OutboundWireFrame {
-                bytes: packet.to_vec(),
-                strong_control: false,
-            });
+            self.direct_out
+                .push_back((packet.to_vec(), DeliveryOrder::Fence, 0));
             return Transfer::Accepted;
         };
 
@@ -1222,6 +1230,8 @@ impl HubSessionPipeline {
             };
         }
 
+        // Preserve the post-MUX ordering key before compression or fragmentation.
+        let order = self.direct_order(channel, packet);
         // Optional LZ4 compression before Swift or Direct framing.
         let (encoded_slice, is_lz4): (&[u8], bool) =
             if prof.compression == HubCompression::Lz4 && packet.len() >= 64 {
@@ -1266,31 +1276,36 @@ impl HubSessionPipeline {
             // Direct mode with optional LZ4 + inner MTU fragmentation when packet exceeds max_datagram_payload.
             let max_dg = usize::from(prof.max_datagram_payload)
                 .saturating_sub(epoch_overhead(self.record_epoch));
-            if self.direct_out.len() >= 1024 {
+            let occupied = self.direct_out.len() + self.direct_extra_slots;
+            if occupied >= 1024 {
                 return Transfer::Retry;
             }
-            if encoded_slice.len() < max_dg {
-                let tag = if is_lz4 {
-                    TAG_DIRECT_LZ4
-                } else {
-                    TAG_DIRECT_RAW
-                };
-                let mut frame = record_frame(tag, self.record_epoch, encoded_slice.len());
-                frame.extend_from_slice(encoded_slice);
-                self.direct_out.push_back(OutboundWireFrame {
-                    bytes: frame,
-                    strong_control: false,
-                });
-            } else if (prof.capabilities & capabilities::INNER_FRAGMENTATION) != 0 {
-                let chunk_cap = max_dg.saturating_sub(1 + FRAG_HEADER_BYTES).max(256);
-                let total = encoded_slice.len().div_ceil(chunk_cap);
-                if total > MAX_FRAGMENTS_PER_PACKET {
-                    self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
-                    return Transfer::Dropped;
-                }
-                if total > 1024usize.saturating_sub(self.direct_out.len()) {
-                    return Transfer::Retry;
-                }
+            let fragment = encoded_slice.len() >= max_dg
+                && (prof.capabilities & capabilities::INNER_FRAGMENTATION) != 0;
+            let chunk_cap = max_dg.saturating_sub(1 + FRAG_HEADER_BYTES).max(256);
+            let total = if fragment {
+                encoded_slice.len().div_ceil(chunk_cap)
+            } else {
+                1
+            };
+            if total > MAX_FRAGMENTS_PER_PACKET {
+                self.metrics.tx_drops = self.metrics.tx_drops.saturating_add(1);
+                return Transfer::Dropped;
+            }
+            if total > 1024 - occupied {
+                return Transfer::Retry;
+            }
+            // The path payload cap applies to outer datagrams. An actual
+            // Direct TLS bundle can carry its existing whole stream frame.
+            // Keep the same MUX, pacing, queue and device limits.
+            let framed = 1 + epoch_overhead(self.record_epoch) + encoded_slice.len();
+            let whole = packet.len() <= self.stream_direct_limit.min(usize::from(prof.device_mtu))
+                && matches!(order, DeliveryOrder::Data(_))
+                && !prof.use_quic_datagram
+                && framed <= super::session_runner::MAX_HUB_FRAME_BYTES
+                && framed + 4 <= crate::bundle::CHUNK
+                && (self.pacer_wire_bytes(framed) as f64) <= self.pacer.burst_bytes;
+            if fragment && !whole {
                 let msg_id = self.next_frag_id;
                 self.next_frag_id = self.next_frag_id.wrapping_add(1).max(1);
                 for (idx, chunk) in encoded_slice.chunks(chunk_cap).enumerate() {
@@ -1305,10 +1320,7 @@ impl HubSessionPipeline {
                     frame.push(u8::from(is_lz4));
                     frame.push(0);
                     frame.extend_from_slice(chunk);
-                    self.direct_out.push_back(OutboundWireFrame {
-                        bytes: frame,
-                        strong_control: false,
-                    });
+                    self.direct_out.push_back((frame, order, 0));
                 }
             } else {
                 // Stream carrier or peer without fragmentation: send directly.
@@ -1319,10 +1331,8 @@ impl HubSessionPipeline {
                 };
                 let mut frame = record_frame(tag, self.record_epoch, encoded_slice.len());
                 frame.extend_from_slice(encoded_slice);
-                self.direct_out.push_back(OutboundWireFrame {
-                    bytes: frame,
-                    strong_control: false,
-                });
+                self.direct_extra_slots += total - 1;
+                self.direct_out.push_back((frame, order, total - 1));
             }
             self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
             self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(packet.len() as u64);
@@ -1333,6 +1343,26 @@ impl HubSessionPipeline {
     /// Drive periodic timers (keepalive ping, adaptive FEC ratio check, stale reassembly cleanup)
     /// and poll the next outbound wire frame (prioritizing control -> recovery feedback -> data).
     pub fn poll_outbound(&mut self, now_micros: u64) -> Option<OutboundWireFrame> {
+        self.poll_ordered(now_micros).map(|(frame, _)| frame)
+    }
+
+    /// Keep the original MUX, pacing and control priority in charge of admission.
+    /// Only the replaceable TLS writer consumes the attached ordering key.
+    pub(super) fn poll_ordered(
+        &mut self,
+        now_micros: u64,
+    ) -> Option<(OutboundWireFrame, DeliveryOrder)> {
+        self.poll_for_stream(now_micros, false)
+    }
+
+    /// The last bundle staging slot may poll management only. Keep timer
+    /// generation and transaction priority here, so the writer cannot skip
+    /// a pending epoch boundary or turn a paced probe into control traffic.
+    pub(super) fn poll_for_stream(
+        &mut self,
+        now_micros: u64,
+        control_only: bool,
+    ) -> Option<(OutboundWireFrame, DeliveryOrder)> {
         self.expire_switch(now_micros);
         if self.requires_reconnect() {
             return None;
@@ -1351,20 +1381,33 @@ impl HubSessionPipeline {
                 .metrics
                 .wire_tx_bytes
                 .saturating_add(bytes.len() as u64);
-            return Some(OutboundWireFrame {
-                bytes,
-                strong_control: true,
-            });
+            return Some((
+                OutboundWireFrame {
+                    bytes,
+                    strong_control: true,
+                },
+                DeliveryOrder::Fence,
+            ));
         }
 
         // 1. Control frames always bypass data pacing so keepalives/tuning/acks/switches stay responsive.
-        if let Some(ctrl) = self.ctrl_out.pop_front() {
+        if let Some((bytes, order)) = self.ctrl_out.pop_front() {
             self.metrics.wire_tx_packets = self.metrics.wire_tx_packets.saturating_add(1);
             self.metrics.wire_tx_bytes = self
                 .metrics
                 .wire_tx_bytes
-                .saturating_add(ctrl.bytes.len() as u64);
-            return Some(ctrl);
+                .saturating_add(bytes.len() as u64);
+            return Some((
+                OutboundWireFrame {
+                    bytes,
+                    strong_control: true,
+                },
+                order,
+            ));
+        }
+
+        if control_only {
+            return None;
         }
 
         // 2. Recovery feedback (Swift or Aligned/Packed) goes before bulk data so peer ARQ/RTT stays tight!
@@ -1382,10 +1425,13 @@ impl HubSessionPipeline {
                 .metrics
                 .wire_tx_bytes
                 .saturating_add(frame.len() as u64);
-            return Some(OutboundWireFrame {
-                bytes: frame,
-                strong_control: true,
-            });
+            return Some((
+                OutboundWireFrame {
+                    bytes: frame,
+                    strong_control: true,
+                },
+                DeliveryOrder::Fence,
+            ));
         }
 
         if let Some(owner) = &mut self.record_owner {
@@ -1410,10 +1456,13 @@ impl HubSessionPipeline {
                     .metrics
                     .wire_tx_bytes
                     .saturating_add(frame.len() as u64);
-                return Some(OutboundWireFrame {
-                    bytes: frame,
-                    strong_control: true,
-                });
+                return Some((
+                    OutboundWireFrame {
+                        bytes: frame,
+                        strong_control: true,
+                    },
+                    DeliveryOrder::Fence,
+                ));
             }
         }
 
@@ -1434,12 +1483,21 @@ impl HubSessionPipeline {
             return None;
         }
 
-        let frame = if self.probe_turn && !self.probe_out.is_empty() {
-            self.probe_out.pop_front()
+        let probe = |(bytes, order)| {
+            (
+                OutboundWireFrame {
+                    bytes,
+                    strong_control: true,
+                },
+                order,
+            )
+        };
+        let (frame, order) = if self.probe_turn && !self.probe_out.is_empty() {
+            self.probe_out.pop_front().map(probe)
         } else {
             match self.poll_user_frame(now_micros) {
                 None if self.requires_reconnect() => return None,
-                None => self.probe_out.pop_front(),
+                None => self.probe_out.pop_front().map(probe),
                 frame => frame,
             }
         }?;
@@ -1455,10 +1513,10 @@ impl HubSessionPipeline {
             .metrics
             .wire_tx_bytes
             .saturating_add(frame.bytes.len() as u64);
-        Some(frame)
+        Some((frame, order))
     }
 
-    fn poll_user_frame(&mut self, now_micros: u64) -> Option<OutboundWireFrame> {
+    fn poll_user_frame(&mut self, now_micros: u64) -> Option<(OutboundWireFrame, DeliveryOrder)> {
         if let Some(owner) = &mut self.record_owner {
             let need = owner.max_packet_bytes().max(256);
             if self.record_scratch.len() < need {
@@ -1473,10 +1531,13 @@ impl HubSessionPipeline {
                 frame.push(TAG_RECORD_EPOCH_DATA);
                 frame.extend_from_slice(&self.record_epoch.to_be_bytes());
                 frame.extend_from_slice(&self.record_scratch[..n]);
-                return Some(OutboundWireFrame {
-                    bytes: frame,
-                    strong_control: false,
-                });
+                return Some((
+                    OutboundWireFrame {
+                        bytes: frame,
+                        strong_control: false,
+                    },
+                    DeliveryOrder::Fence,
+                ));
             }
         }
 
@@ -1491,14 +1552,28 @@ impl HubSessionPipeline {
                 );
                 frame.extend_from_slice(&seed.to_be_bytes());
                 frame.extend_from_slice(&self.swift_scratch);
-                return Some(OutboundWireFrame {
-                    bytes: frame,
-                    strong_control: false,
-                });
+                return Some((
+                    OutboundWireFrame {
+                        bytes: frame,
+                        strong_control: false,
+                    },
+                    DeliveryOrder::Fence,
+                ));
             }
         }
 
-        self.direct_out.pop_front()
+        self.direct_out
+            .pop_front()
+            .map(|(bytes, order, extra_slots)| {
+                self.direct_extra_slots -= extra_slots;
+                (
+                    OutboundWireFrame {
+                        bytes,
+                        strong_control: false,
+                    },
+                    order,
+                )
+            })
     }
 
     /// Returns `true` when [`Self::poll_outbound`] has at least one ready frame right now.
@@ -1944,9 +2019,9 @@ impl HubSessionPipeline {
         self.adaptive_fec = adaptive_fec(now_micros, self.negotiated, self.swift_sender.as_ref());
     }
 
-    /// Current queued outbound frame count in `Direct` mode.
+    /// Current queued outbound frame slots in `Direct` mode.
     pub fn direct_out_len(&self) -> usize {
-        self.direct_out.len()
+        self.direct_out.len() + self.direct_extra_slots
     }
 
     /// True if at least one authenticated control or keepalive frame is queued.
@@ -1975,6 +2050,19 @@ impl HubSessionPipeline {
         }
     }
 
+    // A retained sender can owe a full wire packet to the pacer before
+    // the next fragment even reaches the transport. At most one paced
+    // probe can alternate with it. Budgets are local-direction metrics.
+    fn fragment_allowance_micros(&self) -> u64 {
+        let rate = self.metrics.receive_rate_budget_bps;
+        if rate == 0 || self.bundle == bundle_order::TransportOrder::Unbundled {
+            return 0;
+        }
+        self.negotiated.map_or(0, |p| {
+            (2 * u64::from(p.path_mtu) * 8_000_000).div_ceil(rate)
+        })
+    }
+
     fn handle_fragment(
         &mut self,
         now_micros: u64,
@@ -1994,6 +2082,12 @@ impl HubSessionPipeline {
             return;
         }
         let data = &body[FRAG_HEADER_BYTES..];
+        // Apply the final assembled-size bound before reserving an entry
+        // or retaining another part, including during a retained outage.
+        if data.len() > MAX_HUB_INNER_PACKET + 32 {
+            self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+            return;
+        }
         if !self.reassembly.contains_key(&msg_id) && self.reassembly.len() >= MAX_REASSEMBLY_ENTRIES
         {
             // Evict oldest incomplete entry.
@@ -2007,11 +2101,15 @@ impl HubSessionPipeline {
                 self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
             }
         }
+        let allowance = self.fragment_allowance_micros();
         let entry = self
             .reassembly
             .entry(msg_id)
             .or_insert_with(|| ReassemblyEntry {
                 created_micros: now_micros,
+                advanced_micros: now_micros,
+                allowance_micros: 0,
+                bytes: 0,
                 total,
                 received: 0,
                 lz4,
@@ -2022,6 +2120,13 @@ impl HubSessionPipeline {
             return;
         }
         if entry.parts[idx].is_none() {
+            if data.len() > (MAX_HUB_INNER_PACKET + 32).saturating_sub(entry.bytes) {
+                self.metrics.rx_drops = self.metrics.rx_drops.saturating_add(1);
+                return;
+            }
+            entry.bytes += data.len();
+            entry.advanced_micros = now_micros;
+            entry.allowance_micros = allowance;
             entry.parts[idx] = Some(data.to_vec());
             entry.received += 1;
         }
@@ -2164,8 +2269,22 @@ impl HubSessionPipeline {
         // Expire stale direct-mode reassembly entries.
         if !self.reassembly.is_empty() {
             let before = self.reassembly.len();
+            // Consumed fragments have already left the scheduler's repair
+            // window. The next ordered part can wait through a retained TLS
+            // outage. Only a new fragment buys another bounded interval.
+            let retained = self.bundle != bundle_order::TransportOrder::Unbundled;
+            let allowance = self.fragment_allowance_micros();
             self.reassembly.retain(|_, e| {
-                now_micros.saturating_sub(e.created_micros) < REASSEMBLY_TIMEOUT_MICROS
+                if retained {
+                    // A rate change cannot revoke time already allowed.
+                    e.allowance_micros = e.allowance_micros.max(allowance);
+                    now_micros.saturating_sub(e.advanced_micros)
+                        < crate::bundle::RETAIN_MICROS
+                            + REASSEMBLY_TIMEOUT_MICROS
+                            + e.allowance_micros
+                } else {
+                    now_micros.saturating_sub(e.created_micros) < REASSEMBLY_TIMEOUT_MICROS
+                }
             });
             let expired = before.saturating_sub(self.reassembly.len());
             if expired > 0 {

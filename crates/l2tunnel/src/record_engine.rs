@@ -365,6 +365,9 @@ pub struct Engine {
     limits: NativeLimits,
     pending: Option<PreparedNative>,
     inline_pending: Option<(Emission, carrier::InlinePrepared)>,
+    // Only the original metadata. Swift retains its exact sender witness
+    // and the caller retains the one immutable sealed wire record.
+    parked_swift: Option<Emission>,
     fragments: Option<fragment::State>,
     statistics: Statistics,
     last: Option<Tick>,
@@ -453,6 +456,7 @@ impl Engine {
             limits,
             pending: None,
             inline_pending: None,
+            parked_swift: None,
             fragments: None,
             statistics: Statistics::default(),
             last: None,
@@ -584,6 +588,7 @@ impl Engine {
         mut on_block: impl FnMut(AdmissionRefusal),
     ) -> Result<Option<pipeline::Admission<ObservedProfileIdentity>>, Error> {
         self.advance(now)?;
+        let excluded = self.packing_excluded_channel();
         let next = self
             .statistics
             .admitted
@@ -598,18 +603,20 @@ impl Engine {
             .local(self.context.role)
             .send()
             .channels();
-        match self.pipeline.offer_front_borrowed(|metadata, bytes| {
-            native_counts::offer_diagnosed(
-                owner,
-                counts,
-                window.as_mut(),
-                now,
-                metadata,
-                width,
-                bytes,
-                &mut on_block,
-            )
-        }) {
+        match self
+            .pipeline
+            .offer_front_borrowed_excluding(excluded, |metadata, bytes| {
+                native_counts::offer_diagnosed(
+                    owner,
+                    counts,
+                    window.as_mut(),
+                    now,
+                    metadata,
+                    width,
+                    bytes,
+                    &mut on_block,
+                )
+            }) {
             Ok(Some(admitted)) => {
                 self.statistics.admitted = next;
                 Ok(Some(admitted))
@@ -1237,6 +1244,44 @@ impl Engine {
     /// Exact common queue accounting, useful when a codec refuses a head.
     pub fn queue_usage(&self) -> pipeline::QueueUsage {
         self.pipeline.usage()
+    }
+
+    fn packing_excluded_channel(&self) -> Option<u16> {
+        let Owner::Swift(owner) = &self.owner else {
+            return None;
+        };
+        u16::try_from(owner.engine().packing_excluded_channel()?.index()).ok()
+    }
+
+    /// Bound a record-bundle preparation batch across parked sender changes.
+    /// Leave a maximum-sized packing credit available even if every admission
+    /// in this batch belongs to the channel that subsequently stalls. A codec
+    /// configured with only one credit must always be allowed to start.
+    pub fn swift_bundle_prefill(&self, batch: usize) -> usize {
+        let Owner::Swift(owner) = &self.owner else {
+            return batch;
+        };
+        if self.queue_usage().packets == 0 {
+            return batch;
+        }
+        owner.engine().bundle_prefill(batch)
+    }
+
+    /// A fully blocked parked queue is woken by its receipt, newly eligible
+    /// ingress or a normal owner deadline, not by repeatedly polling itself.
+    pub fn queued_admission_ready(&self) -> bool {
+        if self.pipeline.usage().packets == 0 {
+            return false;
+        }
+        if self.has_parked_swift_output()
+            && let Owner::Swift(owner) = &self.owner
+        {
+            return owner.engine().has_room()
+                && self
+                    .packing_excluded_channel()
+                    .is_none_or(|channel| self.pipeline.has_queued_except(channel));
+        }
+        true
     }
     /// Exact shared Aligned/Packed CompactARQ terminal evidence. Other families,
     /// including independent connection collections, are outside this snapshot.

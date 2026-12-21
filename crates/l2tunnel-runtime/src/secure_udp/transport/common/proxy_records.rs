@@ -173,7 +173,7 @@ impl Driver {
             source.is_some(),
             retired,
             drained,
-            runtime.sealed.is_some(),
+            runtime.sealed.is_some() || runtime.parked.is_some(),
             runtime.unsealed.is_some(),
             runtime.raw_control.is_some(),
             runtime.pending_feedback.is_some(),
@@ -199,6 +199,7 @@ impl Driver {
             .transpose()?
             .unwrap_or(false);
         let drained = runtime.sealed.is_none()
+            && runtime.parked.is_none()
             && runtime.unsealed.is_none()
             && runtime.raw_control.is_none()
             && runtime.pending_feedback.is_none()

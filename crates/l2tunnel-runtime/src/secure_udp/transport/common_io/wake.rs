@@ -7,11 +7,21 @@ impl Driver {
     pub(in super::super) fn wake_common(&self, now: u64) -> io::Result<Instant> {
         Ok(self.wake_common_with_custody(now, false, false)?.at)
     }
+    #[cfg(test)]
     pub(in super::super) fn wake_common_with_custody(
         &self,
         now: u64,
         held_user: bool,
         held_control: bool,
+    ) -> io::Result<SelectedWake> {
+        self.wake_common_for_bundle(now, held_user, held_control, false)
+    }
+    pub(in super::super) fn wake_common_for_bundle(
+        &self,
+        now: u64,
+        held_user: bool,
+        held_control: bool,
+        reorder: bool,
     ) -> io::Result<SelectedWake> {
         let runtime = self.common_runtime()?;
         let mut wake = self.lease;
@@ -59,6 +69,9 @@ impl Driver {
         }
         if let Some(pending) = runtime.pending_feedback {
             wake = wake.min(pending.deadline);
+        }
+        if let Some(parked) = &runtime.parked {
+            wake = wake.min(parked.pending.deadline);
         }
         if !held_user && let Some(pending) = runtime.sealed.as_ref() {
             let retry = if runtime.path.unavailable {
@@ -196,7 +209,11 @@ impl Driver {
                 .common_fragment_wire_cost(epoch, logical, overhead)?
                 .map_or_else(|| logical.checked_add(overhead).ok_or_else(exhausted), Ok)?;
             let ready = ready_for(cost)?;
-            if engine.queue_usage().packets > 0 {
+            let reserve = reorder
+                && self.transaction.peer().operation().is_none()
+                && self.transaction.peer().active_epoch() == epoch;
+            if engine.queued_admission_ready() && (!reserve || engine.swift_bundle_prefill(1) != 0)
+            {
                 wake = wake.min(ready);
             }
             if let Some(at) = engine.wake_at().map_err(protocol)? {

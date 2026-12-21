@@ -164,6 +164,41 @@ fn checked_layouts_retain_full_width_and_distinct_logical_and_physical_limits() 
 }
 
 #[test]
+fn skipping_one_channel_keeps_refused_rr_heads_and_fifo() -> TestResult {
+    let mut mux = fixed(3, 12, 6, 4)?;
+    for (channel, byte) in [(0, 1), (0, 2), (1, 3), (2, 4)] {
+        mux.push_borrowed(channel, &[byte]).map_err(|_| "enqueue")?;
+    }
+    let before = (mux.next, mux.queued_bytes, mux.queued_frames);
+    for refused in [Ok(None), Err("reject")] {
+        let result = mux.offer_front_borrowed_excluding(Some(0), |channel, bytes| {
+            assert_eq!((channel, bytes), (1, &[3][..]));
+            refused
+        });
+        assert_eq!(
+            result,
+            refused
+                .map(|_: Option<()>| None)
+                .map_err(OfferError::Downstream)
+        );
+        assert_eq!((mux.next, mux.queued_bytes, mux.queued_frames), before);
+    }
+    let take = |channel, bytes: &[u8]| Ok::<_, &str>(Some((channel, bytes[0])));
+    for (channel, byte) in [(1, 3), (2, 4)] {
+        assert_eq!(
+            mux.offer_front_borrowed_excluding(Some(0), take),
+            Ok(Some((channel, (channel, byte))))
+        );
+    }
+    assert_eq!(mux.offer_front_borrowed_excluding(Some(0), take), Ok(None));
+    for byte in [1, 2] {
+        assert_eq!(mux.offer_front_borrowed(take), Ok(Some((0, (0, byte)))));
+    }
+    assert_eq!(mux.queued_bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn globally_shared_slots_refuse_without_changing_custody_and_recycle_in_place() -> TestResult {
     let mut mux = fixed(4, 12, 3, 4)?;
     let original = backing(&mux)?;
@@ -188,7 +223,8 @@ fn globally_shared_slots_refuse_without_changing_custody_and_recycle_in_place() 
         assert_eq!(
             mux.offer_inner::<(), &str, Owned>(
                 |_, _| Err("must not enter after allocation refusal"),
-                &mut refused_copy
+                &mut refused_copy,
+                None
             ),
             Err(OfferError::Allocation)
         );

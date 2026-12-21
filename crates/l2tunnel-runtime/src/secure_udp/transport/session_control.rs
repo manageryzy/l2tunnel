@@ -75,8 +75,8 @@ impl Driver {
             .chain(
                 self.common
                     .as_deref()
-                    .and_then(|r| r.sealed.as_ref())
-                    .map(|pending| duration(pending.deadline)),
+                    .and_then(common::Runtime::sealed_deadline)
+                    .map(duration),
             )
             .chain(
                 self.common
@@ -108,8 +108,8 @@ impl Driver {
                         .and_then(|r| r.outcome)
                         .map(common_actions::outcome_deadline),
                     runtime
-                        .and_then(|r| r.sealed.as_ref())
-                        .map(|p| duration(p.deadline)),
+                        .and_then(common::Runtime::sealed_deadline)
+                        .map(duration),
                     runtime
                         .and_then(|r| r.unsealed.as_ref())
                         .map(|p| duration(p.deadline)),
@@ -281,7 +281,7 @@ impl Driver {
             enum Command {
                 Ping(u64),
                 Pong(u64),
-                Native(mg::LaneId, u16, u64),
+                Native(mg::LaneId, control::NativeReceipt),
                 Reuse(l2tunnel::connection_records::retirement::command::Command),
                 Test(Option<[u8; control::TUNNEL_TEST_BYTES]>),
                 Meters(Vec<u8>),
@@ -289,10 +289,11 @@ impl Driver {
                 CarrierSwitch(Vec<u8>),
             }
             let command = match envelope.body {
-                control::Body::NativeReceipt {
-                    lane,
-                    receipt: control::NativeReceipt::Record { channel, record },
-                } => Command::Native(lane, channel, record),
+                control::Body::NativeReceipt { lane, receipt }
+                    if incoming.stream == Some(streams::Stream::DataFeedback) =>
+                {
+                    Command::Native(lane, receipt)
+                }
                 control::Body::Ping { nonce } if scope == self.records.control_scope() => {
                     Command::Ping(nonce)
                 }
@@ -368,8 +369,8 @@ impl Driver {
                 Command::Meters(bytes) => self.receive_remote_meters(now, &bytes),
                 Command::RateBudget(bytes) => self.receive_rate_budget(now, &bytes)?,
                 Command::CarrierSwitch(bytes) => self.receive_carrier_switch(now, &bytes)?,
-                Command::Native(lane, channel, record) => {
-                    self.receive_common_native_delivery(now, scope, lane, channel, record)?
+                Command::Native(lane, receipt) => {
+                    self.receive_common_native_delivery(now, scope, lane, receipt)?
                 }
                 Command::Reuse(command) => self.receive_connection_reuse(now, command)?,
             }

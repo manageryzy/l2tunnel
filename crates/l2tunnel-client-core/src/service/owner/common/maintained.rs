@@ -3,8 +3,11 @@ use super::*;
 use crate::secure_udp::maintained::{
     Client as OuterClient, Server as OuterServer, Settings, Transport,
 };
-use l2tunnel_runtime::{retained_tls, secure_udp::maintained_io};
+use l2tunnel_runtime::{bundle::Monitor, retained_tls, secure_udp::maintained_io};
 use tokio::net::TcpListener;
+
+#[path = "maintained_bundle.rs"]
+mod physical;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "maintained_socket_tests.rs"]
@@ -71,12 +74,13 @@ pub(in crate::service::owner) fn authenticate<'a>(
         let mut retries = OuterRetries::default();
         let mut budget = initial::budget(&requested, deadline, role);
         loop {
-            let outer =
+            let (outer, monitor) =
                 establish_outer(shared, plan, accepted, deadline, &requested, &mut retries).await?;
             check(deadline)?;
             // Only the real completed TLS/QUIC owner supplies this proof. The original plan
             // remains immutable; all subsequent validation uses the effective profile.
-            let effective = Arc::new(requested.bind_maintained(outer.authenticated())?);
+            let effective =
+                Arc::new(requested.bind_maintained_with_monitor(outer.authenticated(), monitor)?);
             let result =
                 initial::maintained(shared, plan, accepted, &mut budget, role, effective, outer)
                     .await;
@@ -190,7 +194,7 @@ async fn establish_outer(
     deadline: Instant,
     profile: &crate::secure_udp::common_transaction_profile::Profile,
     retries: &mut OuterRetries,
-) -> io::Result<authentication::maintained::Outer> {
+) -> io::Result<(authentication::maintained::Outer, Option<Monitor>)> {
     let settings = profile
         .maintained_settings()
         .ok_or_else(|| invalid("maintained selection absent"))?;
@@ -204,13 +208,15 @@ async fn establish_outer(
             shared.changed();
         }
     };
+    let mut monitor = None;
     let owner = match settings.transport {
-        Transport::Tls(limits) => {
+        Transport::Tls(limits) | Transport::TlsBundle { limits, .. } => {
             let link = retries
                 .open(deadline, clear_listener, || {
                     tls_lanes(shared, plan, accepted, deadline, settings, base)
                 })
                 .await?;
+            monitor = link.bundle_monitor();
             maintained_io::Carrier::tls(link, limits, request, base, capacity)?
         }
         Transport::Https(limits) => {
@@ -227,7 +233,9 @@ async fn establish_outer(
             maintained_io::Carrier::quic(values, request, base, capacity)?
         }
     };
-    authentication::maintained::Outer::from_carrier(owner).map_err(authentication_error)
+    let outer =
+        authentication::maintained::Outer::from_carrier(owner).map_err(authentication_error)?;
+    Ok((outer, monitor))
 }
 async fn tls_lanes(
     shared: &Arc<Shared>,
@@ -237,9 +245,10 @@ async fn tls_lanes(
     settings: Settings,
     base: l2tunnel_auth::SessionConfig,
 ) -> io::Result<retained_tls::Link> {
-    let Transport::Tls(limits) = settings.transport else {
-        return Err(invalid("TLS framing limits absent"));
-    };
+    let (limits, bundle_lanes) = settings.tls_settings()?;
+    if bundle_lanes.is_some() {
+        physical::validate(settings, plan.hardening.tcp_raw_capsule)?;
+    }
     let trace_socket_error = |stage: &str,
                               local: std::net::SocketAddr,
                               peer: std::net::SocketAddr,
@@ -262,6 +271,9 @@ async fn tls_lanes(
             outer: OuterClient::Tls(credentials),
             ..
         } => {
+            if bundle_lanes.is_some() && credentials.tls.fragment_hello() {
+                return Err(invalid("Common TLS bundle requires unfragmented TLS"));
+            }
             if settings.second.is_none() && credentials.tls.fragment_hello() {
                 let path = settings.first;
                 check(deadline)?;
@@ -352,6 +364,17 @@ async fn tls_lanes(
                 .await
                 .map_err(tls_error)?;
                 check(deadline)?;
+                if let Some(count) = bundle_lanes {
+                    return physical::client(
+                        connection,
+                        count,
+                        path,
+                        credentials,
+                        deadline,
+                        limits,
+                    )
+                    .await;
+                }
                 lanes.push(connection);
             }
         }
@@ -407,6 +430,18 @@ async fn tls_lanes(
                 .await
                 .map_err(tls_error)?;
                 check(deadline)?;
+                if let Some(count) = bundle_lanes {
+                    return physical::server(
+                        connection,
+                        count,
+                        listener,
+                        path,
+                        credentials,
+                        deadline,
+                        limits,
+                    )
+                    .await;
+                }
                 lanes.push(connection);
             }
         }

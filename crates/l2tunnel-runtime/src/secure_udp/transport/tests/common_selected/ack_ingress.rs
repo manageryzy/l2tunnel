@@ -554,10 +554,24 @@ fn sending_reopens_a_capacity_blocked_native_read_before_select() -> Result {
                 0
             );
             assert!(!driver.can_admit_native()?);
-            driver.send_and_retry_native_ingress(&mut socket, &inputs.native, now, at, || at)?;
+            driver.send_and_retry_native_ingress(
+                &mut socket,
+                &inputs.native,
+                now,
+                at,
+                std::task::Waker::noop(),
+                || at,
+            )?;
             assert!(driver.can_admit_native()?);
             assert_eq!(driver.counters.native_read, before + 1);
-            driver.send_and_retry_native_ingress(&mut socket, &inputs.native, now, at, || at)?;
+            driver.send_and_retry_native_ingress(
+                &mut socket,
+                &inputs.native,
+                now,
+                at,
+                std::task::Waker::noop(),
+                || at,
+            )?;
             assert_eq!(driver.counters.native_read, before + 1);
             Ok(())
         })
@@ -599,7 +613,14 @@ async fn retained_tcp_data_retries_only_after_flow_bytes_are_available() -> Resu
     );
     let mut socket = carrier::IoOwner::from(endpoint.socket);
     let at = driver.origin + duration(now);
-    driver.send_and_retry_native_ingress(&mut socket, &input.native, now, at, || at)?;
+    driver.send_and_retry_native_ingress(
+        &mut socket,
+        &input.native,
+        now,
+        at,
+        std::task::Waker::noop(),
+        || at,
+    )?;
     assert_eq!(driver.counters.native_read, before + 1);
     assert!(driver.can_admit_native()?);
     Ok(())
@@ -639,7 +660,14 @@ async fn plain_pipeline_flow_byte_refusal_is_retained_backpressure_not_a_session
     );
     let mut socket = carrier::IoOwner::from(endpoint.socket);
     let at = driver.origin + duration(now);
-    driver.send_and_retry_native_ingress(&mut socket, &input.native, now, at, || at)?;
+    driver.send_and_retry_native_ingress(
+        &mut socket,
+        &input.native,
+        now,
+        at,
+        std::task::Waker::noop(),
+        || at,
+    )?;
     assert_eq!(driver.counters.native_read, before + 1);
     assert!(driver.can_admit_native()?);
     Ok(())

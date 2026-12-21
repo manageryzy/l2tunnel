@@ -202,7 +202,7 @@ struct Streamed {
     raw: Vec<u8>,
     poll_cursor: usize,
     receive_cursor: usize,
-    auto_cursor: usize,
+    auto_cursor: [usize; 4],
     quota: delivery::Settings,
     refill: Duration,
     packets_left: u32,
@@ -928,7 +928,7 @@ impl Owner {
                 raw,
                 poll_cursor: 0,
                 receive_cursor: 0,
-                auto_cursor: 0,
+                auto_cursor: [0; 4],
                 quota: base,
                 refill: now,
                 packets_left: 0,
@@ -1002,6 +1002,18 @@ impl Owner {
         ) && !matches!(&self.backend, Backend::Streamed(streamed) if streamed.lifecycle.is_some())
         {
             return Err(invalid("Lifecycle requires explicit v2 Control"));
+        }
+        if matches!(
+            body,
+            sc::Body::NativeReceipt {
+                receipt: sc::NativeReceipt::ChannelPrefix { .. },
+                ..
+            }
+        ) && matches!(&self.backend, Backend::Legacy(_))
+        {
+            return Err(invalid(
+                "native channel prefixes require independent control streams",
+            ));
         }
         self.observe(now)?;
         match &mut self.backend {
@@ -1702,6 +1714,20 @@ impl Owner {
         scope: sc::Scope,
         channels: u16,
     ) -> io::Result<()> {
+        self.register_receipts(scope, sc::ReceiptPolicy::Record { channels })
+    }
+
+    /// Register the sender's channel bound from an authenticated Swift
+    /// Delivery configuration. A staged scope never acquires authority.
+    pub(crate) fn register_channel_prefixes(
+        &mut self,
+        scope: sc::Scope,
+        channels: u16,
+    ) -> io::Result<()> {
+        self.register_receipts(scope, sc::ReceiptPolicy::ChannelPrefix { channels })
+    }
+
+    fn register_receipts(&mut self, scope: sc::Scope, policy: sc::ReceiptPolicy) -> io::Result<()> {
         let Backend::Streamed(streamed) = &mut self.backend else {
             return Err(invalid(
                 "native delivery requires independent control streams",
@@ -1712,7 +1738,7 @@ impl Owner {
         }
         streamed
             .gate
-            .set_receipt_policy(scope, sc::ReceiptPolicy::Record { channels })
+            .set_receipt_policy(scope, policy)
             .map_err(protocol)
     }
 
@@ -1845,13 +1871,14 @@ impl Owner {
                     }
                 }
             }
-            // Inspect one rotating entry in each automatic stream. Native
+            // Each stream needs its own rotation. One outstanding Ping must
+            // not keep resetting the feedback scan to the same entry. Native
             // receipts retain the same original message deadline and bounded
             // confirmation ledger; no recovery ACK is a device receipt.
             for stream in [streams::Stream::Liveness, streams::Stream::DataFeedback] {
                 let i = index(stream);
                 if !streamed.outgoing[i].is_empty() {
-                    let position = streamed.auto_cursor % streamed.outgoing[i].len();
+                    let position = streamed.auto_cursor[i] % streamed.outgoing[i].len();
                     let entry = &streamed.outgoing[i][position];
                     let TokenKind::Streamed { ticket, .. } = entry.token.kind else {
                         return Err(protocol("streamed custody contains a legacy token"));
@@ -1863,9 +1890,9 @@ impl Owner {
                     {
                         streamed.owners[i].retire(ticket, now).map_err(protocol)?;
                         streamed.outgoing[i].remove(position);
-                        streamed.auto_cursor = position;
+                        streamed.auto_cursor[i] = position;
                     } else {
-                        streamed.auto_cursor = position + 1;
+                        streamed.auto_cursor[i] = position + 1;
                     }
                 }
             }
@@ -1904,7 +1931,7 @@ fn outgoing_stream(body: sc::Body<'_>) -> io::Result<streams::Stream> {
             ..
         } => Ok(streams::Stream::Liveness),
         sc::Body::NativeReceipt {
-            receipt: sc::NativeReceipt::Record { .. },
+            receipt: sc::NativeReceipt::Record { .. } | sc::NativeReceipt::ChannelPrefix { .. },
             ..
         } => Ok(streams::Stream::DataFeedback),
         sc::Body::ProfileControl {
@@ -1966,6 +1993,26 @@ fn protocol(error: impl std::fmt::Display) -> io::Error {
 }
 fn exhausted() -> io::Error {
     invalid("control sequence or time arithmetic exhausted")
+}
+
+#[cfg(test)]
+#[test]
+fn channel_prefix_uses_the_independent_feedback_stream() -> io::Result<()> {
+    let receipt = sc::Body::NativeReceipt {
+        lane: mg::LaneId(0),
+        receipt: sc::NativeReceipt::ChannelPrefix {
+            channel: 255,
+            records: 1,
+        },
+    };
+    assert_eq!(outgoing_stream(receipt)?, streams::Stream::DataFeedback);
+    for leased in [false, true] {
+        assert_eq!(
+            leased::incoming_stream(receipt, leased)?,
+            streams::Stream::DataFeedback
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

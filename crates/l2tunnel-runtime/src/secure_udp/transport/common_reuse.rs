@@ -477,6 +477,7 @@ impl Driver {
             // This is a concrete external-custody guard, not an injected boolean.
             // All original retained input remains serviceable until this is true.
             let external = runtime.sealed.is_none()
+                && runtime.parked.is_none()
                 && runtime.unsealed.is_none()
                 && runtime.raw_control.is_none()
                 && runtime.pending_feedback.is_none()

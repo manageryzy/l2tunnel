@@ -1,6 +1,6 @@
 //! Version-5 `metrics`: a typed view of the meter CSR (meter-csr decision 8).
-//! Every number comes from a CSR path; lane endpoints come from the Common
-//! status. Nothing is estimated: a missing path is listed as `unreported`.
+//! Every counter comes from a CSR path. Physical TLS bundle endpoints come
+//! from the authenticated slot monitor, other endpoints from Common status.
 use super::*;
 use crate::local::{
     CHANNEL_LIMIT, ChannelMetrics, DeviceCounters, FLOW_LIMIT, FlowMetrics, LANE_LIMIT,
@@ -8,6 +8,7 @@ use crate::local::{
 };
 use crate::secure_udp::common_status::Status;
 use l2tunnel_meters::Table;
+use l2tunnel_runtime::bundle::SlotSnapshot;
 
 const WIRE: [&str; 9] = [
     "sent_packets",
@@ -176,20 +177,47 @@ fn lanes(status: &Status, role: Role) -> Vec<LaneMetrics> {
     }]
 }
 
-/// What metrics read: the CSR for numbers, the status for lane endpoints.
+/// A reconnect can fill any slot, so keep its physical ordinal rather than
+/// numbering the surviving connections from zero. Addresses are local to
+/// the observing endpoint on both roles.
+pub(super) fn bundle_lanes(slots: Vec<SlotSnapshot>) -> Vec<LaneMetrics> {
+    slots
+        .into_iter()
+        .take(LANE_LIMIT)
+        .filter_map(|slot| {
+            Some(LaneMetrics {
+                lane: u16::try_from(slot.slot).ok()?,
+                carrier: "tcp".to_owned(),
+                local: slot.local.to_string(),
+                remote: slot.peer.to_string(),
+                wire: None,
+            })
+        })
+        .collect()
+}
+
+/// What metrics read: one generation's CSR and observed lane inventory.
 pub(super) struct Source<'a> {
     pub generation: u64,
     pub carrier: &'a str,
     pub table: Option<&'a Table>,
     pub lanes: Vec<LaneMetrics>,
+    physical_bundle: bool,
 }
 impl<'a> Source<'a> {
-    fn of(status: &'a Status, role: Role, table: Option<&'a Table>) -> Self {
+    fn of(
+        generation: u64,
+        carrier: &'a str,
+        table: Option<&'a Table>,
+        slots: Option<Vec<SlotSnapshot>>,
+        original_lanes: impl FnOnce() -> Vec<LaneMetrics>,
+    ) -> Self {
         Self {
-            generation: status.generation,
-            carrier: &status.carrier,
+            generation,
+            carrier,
             table,
-            lanes: lanes(status, role),
+            physical_bundle: slots.is_some(),
+            lanes: slots.map_or_else(original_lanes, bundle_lanes),
         }
     }
 }
@@ -204,12 +232,19 @@ pub(super) fn project(source: Source<'_>, sampled_ms: u64) -> Metrics {
     let table = source.table;
     let aggregate = shared_wire(table);
     let mut lanes = source.lanes;
-    for lane in &mut lanes {
-        lane.wire = wire(table, &format!("lane{}", lane.lane));
+    // A bundle's Common registers refer to the logical authenticated
+    // stream. Neither those nor the aggregate describe a surviving socket.
+    if !source.physical_bundle {
+        for lane in &mut lanes {
+            lane.wire = wire(table, &format!("lane{}", lane.lane));
+        }
     }
     let per_lane = lanes.iter().any(|lane| lane.wire.is_some());
     // A single carrier connection carries the whole wire aggregate.
-    if !per_lane && let [lane] = lanes.as_mut_slice() {
+    if !source.physical_bundle
+        && !per_lane
+        && let [lane] = lanes.as_mut_slice()
+    {
         lane.wire = aggregate;
     }
     let rtt_micros = get(table, "runtime.session.rtt_us");
@@ -217,7 +252,7 @@ pub(super) fn project(source: Source<'_>, sampled_ms: u64) -> Metrics {
     let flows = flows(table);
     let device = device(table);
     let mut unreported = Vec::new();
-    if lanes.len() > 1 && !per_lane {
+    if source.physical_bundle || (lanes.len() > 1 && !per_lane) {
         unreported.push("lane_counters".to_owned());
     }
     for (missing, name) in [
@@ -270,18 +305,41 @@ impl Handle {
             )
         };
         let hub_sample = |(metrics, page)| (metrics, Some(page));
-        let frame = match backend {
+        let common = match backend {
             ObservedBackend::HubClient(hub) => return hub.metrics_view(sampled_ms).map(hub_sample),
             ObservedBackend::HubServer(hub) => return hub.metrics_view(sampled_ms).map(hub_sample),
-            ObservedBackend::SecureUdpCommon(common) => common.frame(),
+            ObservedBackend::SecureUdpCommon(common) => common,
             ObservedBackend::Proxy(_) => return None,
         };
         // A second live lookup could combine one generation's lanes and
         // another's table during replacement.
+        let frame = common.frame();
         let status = frame.status().ok()?;
+        if !status.running || status.terminal.is_some() {
+            return None;
+        }
         let table = frame.runtime.as_ref()?.meters.as_deref();
-        (status.running && status.terminal.is_none())
-            .then(|| (project(Source::of(&status, role, table), sampled_ms), None))
+        let slots = frame
+            .requested
+            .bundle_monitor()
+            .map(|monitor| monitor.slots());
+        // A completed disconnect/replacement invalidates the whole sample.
+        // Check identity only, never fetch endpoints from another generation.
+        if slots.is_some() {
+            let state = self.0.lock();
+            if !matches!(state.snapshot.phase, Phase::Connected | Phase::Applying)
+                || !matches!(
+                    state.backend.as_ref(),
+                    Some(ObservedBackend::SecureUdpCommon(current)) if Arc::ptr_eq(current, &common)
+                )
+            {
+                return None;
+            }
+        }
+        let source = Source::of(status.generation, &status.carrier, table, slots, || {
+            lanes(&status, role)
+        });
+        Some((project(source, sampled_ms), None))
     }
 }
 
@@ -312,6 +370,7 @@ mod tests {
             carrier: "quic-like",
             table,
             lanes,
+            physical_bundle: false,
         }
     }
     fn wire_registers(instance: &str) -> Vec<(String, u64)> {
@@ -352,6 +411,66 @@ mod tests {
         assert!(metrics.lanes.iter().all(|lane| lane.wire.is_none()));
         assert_eq!(metrics.unreported[0], "lane_counters");
         assert!(metrics.unreported.contains(&"wire".to_owned()));
+    }
+
+    #[test]
+    fn common_bundle_metrics_preserve_slot_ids_across_outage_and_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut registers = wire_registers("shared");
+        registers.extend(wire_registers("lane0"));
+        registers.extend(wire_registers("lane3"));
+        registers.push(("runtime.session.send_channels".into(), 1));
+        let borrowed: Vec<_> = registers.iter().map(|(p, v)| (p.as_str(), *v)).collect();
+        let table = table(&borrowed)?;
+        let sample = |slots| {
+            project(
+                Source::of(7, "tcp", Some(&table), Some(slots), || vec![lane(0)]),
+                42,
+            )
+        };
+        let socket = |slot, generation, port| SlotSnapshot {
+            slot,
+            generation,
+            local: std::net::SocketAddr::from(([192, 0, 2, 1], port)),
+            peer: std::net::SocketAddr::from(([192, 0, 2, 2], 443)),
+            suspect: false,
+        };
+        let primary = socket(0, 1, 41000);
+        let sibling = socket(3, 1, 41003);
+        let all = sample(vec![
+            primary,
+            socket(1, 1, 41001),
+            socket(2, 1, 41002),
+            sibling,
+        ]);
+        assert_eq!(all.lanes.len(), 4);
+        assert_eq!(all.send_channels, Some(1));
+        assert!(
+            all.lanes
+                .iter()
+                .all(|l| l.carrier == "tcp" && l.wire.is_none())
+        );
+        let survivor = sample(vec![sibling]);
+        assert_eq!(survivor.lanes.len(), 1);
+        assert_eq!(survivor.lanes[0].lane, 3);
+        assert_eq!(survivor.lanes[0].local, "192.0.2.1:41003");
+        assert_eq!(survivor.lanes[0].remote, "192.0.2.2:443");
+        assert!(survivor.lanes[0].wire.is_none());
+        assert!(survivor.unreported.iter().any(|s| s == "lane_counters"));
+        assert_eq!(survivor.wire.map(|w| w.sent_bytes), Some(10));
+        assert!(sample(Vec::new()).lanes.is_empty());
+        let rejoined = sample(vec![socket(0, 2, 42000), sibling]);
+        assert_eq!(rejoined.lanes.len(), 2);
+        assert_eq!(
+            rejoined.generation, 7,
+            "slot replacement is not a new session"
+        );
+        assert_eq!(rejoined.lanes[0].lane, 0);
+        assert_eq!(rejoined.lanes[0].local, "192.0.2.1:42000");
+        let encoded = serde_json::to_value(&rejoined)?;
+        assert!(encoded["lanes"][0].get("wire").is_none());
+        assert_eq!(serde_json::from_value::<Metrics>(encoded)?, rejoined);
+        Ok(())
     }
 
     #[test]

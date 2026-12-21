@@ -351,6 +351,69 @@ async fn exchange_with_retry(
     Err("transient connection reset".into())
 }
 
+async fn save_import(
+    path: &Path,
+    change: local::ProfileChange,
+    files: local::share_uri::PendingCommonImport,
+) -> ActionOutcome {
+    use client::StepFailure;
+    if let Err(error) = files.check_save(&change) {
+        return ActionOutcome::Failed(error.to_string());
+    }
+    // If the application closes during submission, the daemon may still
+    // commit the document. Only a known refusal permits automatic cleanup.
+    struct InFlight(Option<local::share_uri::PendingCommonImport>);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            if let Some(files) = &self.0 {
+                files.keep();
+            }
+        }
+    }
+    let mut pending = InFlight(Some(files));
+    let result = client::submit_and_wait(path, 30, |request_key| OperationAction::Profile {
+        request_key,
+        change,
+    })
+    .await;
+    let refusal = match result {
+        Ok(local::OperationResult::ProfileApplied { summary }) => {
+            return ActionOutcome::Saved(summary);
+        }
+        Ok(local::OperationResult::OutcomeUnknown)
+        | Err(
+            StepFailure::Running(_)
+            | StepFailure::Lost(_)
+            | StepFailure::Submit(SubmitFailure::OutcomeUnknown { .. }),
+        ) => {
+            return ActionOutcome::Failed(
+                "save unconfirmed, check the stored profile before retrying".into(),
+            );
+        }
+        Ok(result) => result.summary_text(),
+        Err(StepFailure::Refused(code))
+            if matches!(
+                code.as_str(),
+                "expired"
+                    | "closed"
+                    | "service_restarted"
+                    | "outcome_unknown"
+                    | "accepted without an operation"
+            ) =>
+        {
+            return ActionOutcome::Failed(format!(
+                "save unconfirmed ({code}), check the stored profile"
+            ));
+        }
+        Err(StepFailure::Refused(code) | StepFailure::Precondition(code)) => code,
+        Err(StepFailure::Submit(SubmitFailure::Refused(reply))) => reply.code,
+        Err(StepFailure::Submit(SubmitFailure::Unreachable(error))) => error.to_string(),
+        Err(StepFailure::Submit(SubmitFailure::NoKey)) => "service is closed".into(),
+    };
+    pending.0 = None;
+    ActionOutcome::Failed(refusal)
+}
+
 async fn act(
     path: &Path,
     action: Action,
@@ -398,6 +461,9 @@ async fn act(
                 change,
             })
             .await
+        }
+        (Action::Profile, Some(Payload::ProfileImport(change, files))) => {
+            return save_import(path, change, files).await;
         }
         (Action::Profile, Some(Payload::Profile(change))) => {
             client::submit(path, None, |request_key| OperationAction::Profile {

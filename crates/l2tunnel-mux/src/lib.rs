@@ -367,7 +367,7 @@ impl Mux {
         &mut self,
         offer: impl FnOnce(u16, &[u8]) -> Result<Option<T>, E>,
     ) -> Result<Option<Offered<T>>, OfferError<E>> {
-        self.offer_inner::<T, E, Owned>(offer, &mut storage::Allocation::default())
+        self.offer_inner::<T, E, Owned>(offer, &mut storage::Allocation::default(), None)
     }
 
     /// Offer the retained RR head without copying or allocating on reserved storage.
@@ -376,7 +376,17 @@ impl Mux {
         &mut self,
         offer: impl FnOnce(u16, &[u8]) -> Result<Option<T>, E>,
     ) -> Result<Option<(u16, T)>, OfferError<E>> {
-        self.offer_inner::<T, E, Borrowed>(offer, &mut storage::Allocation::default())
+        self.offer_front_borrowed_excluding(None, offer)
+    }
+
+    /// Keep one ineligible channel in custody. Only a successful downstream
+    /// permit advances the normal round-robin cursor or releases a slot.
+    pub fn offer_front_borrowed_excluding<T, E>(
+        &mut self,
+        excluded: Option<u16>,
+        offer: impl FnOnce(u16, &[u8]) -> Result<Option<T>, E>,
+    ) -> Result<Option<(u16, T)>, OfferError<E>> {
+        self.offer_inner::<T, E, Borrowed>(offer, &mut storage::Allocation::default(), excluded)
             .map(|offered| offered.map(|(channel, (), token)| (channel, token)))
     }
 
@@ -384,8 +394,15 @@ impl Mux {
         &mut self,
         offer: impl FnOnce(u16, &[u8]) -> Result<Option<T>, E>,
         allocation: &mut storage::Allocation,
+        excluded: Option<u16>,
     ) -> OfferResult<T, E, R::Output> {
-        let Some(plan) = self.prepare_offer().map_err(|()| OfferError::Invariant)? else {
+        if excluded.is_some_and(|channel| channel >= self.channels) {
+            return Err(OfferError::Channel);
+        }
+        let Some(plan) = self
+            .prepare_offer(excluded)
+            .map_err(|()| OfferError::Invariant)?
+        else {
             return Ok(None);
         };
         // The checked full channel width makes this conversion exact.
@@ -629,7 +646,7 @@ impl Mux {
         }
     }
 
-    fn prepare_offer(&self) -> Result<Option<Selection>, ()> {
+    fn prepare_offer(&self, excluded: Option<u16>) -> Result<Option<Selection>, ()> {
         let channels = self.check_layout()?;
         if self.queued_bytes > self.byte_limit || self.queued_frames > self.frame_limit {
             return Err(());
@@ -640,6 +657,7 @@ impl Mux {
             return Err(());
         }
         let mut index = self.next;
+        let mut skipped = false;
         for _ in 0..channels {
             let next = (index + 1) % channels;
             if let Some((frame, release)) = self.front(index)? {
@@ -651,6 +669,11 @@ impl Mux {
                 if (frames == 0) != (bytes == 0) {
                     return Err(());
                 }
+                if excluded.map(usize::from) == Some(index) {
+                    skipped = true;
+                    index = next;
+                    continue;
+                }
                 return Ok(Some(Selection {
                     index,
                     next,
@@ -661,7 +684,7 @@ impl Mux {
             }
             index = next;
         }
-        if self.queued_bytes != 0 || self.queued_frames != 0 {
+        if !skipped && (self.queued_bytes != 0 || self.queued_frames != 0) {
             return Err(());
         }
         Ok(None)

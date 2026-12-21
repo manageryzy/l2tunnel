@@ -593,6 +593,10 @@ impl Entry<'_> {
             feedback_body_limit,
         )
     }
+    /// Keep the original output witness while another sender uses the slab.
+    pub fn park_output(&mut self, witness: records::PreparedOutput) -> Result<(), records::Error> {
+        self.engine.park_output(witness)
+    }
     /// Consume the same output after caller-observed complete carrier acceptance.
     pub fn confirm_output_at(
         &mut self,

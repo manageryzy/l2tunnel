@@ -252,15 +252,21 @@ where
             if let carrier::IoOwner::Udp(udp) = &socket {
                 driver.credit_observe_udp(udp)?;
             }
-            execution.measure_result(TimingStage::CommonSend, || {
-                driver.send_and_retry_native_ingress(
-                    &mut socket,
-                    &inputs.native,
-                    now,
-                    instant,
-                    &mut sample,
-                )
-            })?;
+            // Borrow this turn's live waker for inline TLS progress. The batch
+            // is synchronous and must never be repeated on a Pending poll.
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(execution.measure_result(TimingStage::CommonSend, || {
+                    driver.send_and_retry_native_ingress(
+                        &mut socket,
+                        &inputs.native,
+                        now,
+                        instant,
+                        cx.waker(),
+                        &mut sample,
+                    )
+                }))
+            })
+            .await?;
             let native_before = driver.performance.counters.native_write_batch_packets;
             let native_spent = execution
                 .measure_future(

@@ -4,6 +4,86 @@ mod restart;
 mod setup;
 
 #[tokio::test]
+async fn tls_bundle_control_tracks_physical_sockets_within_one_assignment() -> io::Result<()> {
+    use crate::bundle::Width;
+
+    let fx = ParityFixture::new()?;
+    for width in [None, Some(Width::Two), Some(Width::Four)] {
+        let mut cfg = fx.l3_config(HubServerTransportPolicy::default(), 200_000_000)?;
+        cfg.udp_bind = None;
+        cfg.quic_bind = None;
+        cfg.tcp_bundle = width;
+        let fabric = HubFabric::new(cfg.mode)?;
+        let server = HubServer::start(cfg, fabric).await?;
+        let tcp = server
+            .tcp_addr()
+            .ok_or_else(|| io::Error::other("missing TCP listener"))?;
+        let mut offer = HubClientOffer::for_carrier(ActiveCarrier::TcpTls);
+        offer.capabilities &= !l2tunnel_hub::capabilities::TCP_RAW_CAPSULE;
+        let mut cfg = fx.alice_tcp_cfg(tcp, Some(offer));
+        let HubClientCarrier::TcpTls { tcp_bundle, .. } = &mut cfg.carrier else {
+            return Err(io::Error::other("fixture requires TCP"));
+        };
+        *tcp_bundle = width;
+        let client = HubClient::connect(cfg).await?;
+        let control = client.control();
+        assert!(!control.is_paired());
+        assert_eq!(control.lane_binding().active_outer_connections, 1);
+        if let Some(width) = width {
+            // The parent can authenticate before all sibling joins complete.
+            let slots = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(slots) = control.bundle_slots()
+                        && slots.len() == width.lanes()
+                    {
+                        break slots;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("bundle slots did not join"))?;
+            assert_eq!(control.active_outer_connections(), width.lanes());
+            let mut locals = std::collections::BTreeSet::new();
+            for (index, slot) in slots.iter().enumerate() {
+                assert_eq!(slot.slot, index);
+                assert_eq!(slot.peer, tcp);
+                assert_eq!(slot.local.ip(), tcp.ip());
+                assert_ne!(slot.local.port(), 0);
+                assert!(locals.insert(slot.local));
+            }
+        } else {
+            assert!(control.bundle_slots().is_none());
+            assert_eq!(control.active_outer_connections(), 1);
+        }
+        let expected = width.map_or(1, Width::lanes);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (snapshot, sockets) = server.snapshot_with_connections().await?;
+                assert_eq!(snapshot.active_sessions.len(), 1);
+                assert_eq!(snapshot.peer_bindings.len(), 1);
+                assert!(sockets <= expected);
+                if sockets == expected {
+                    break Ok::<_, io::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| io::Error::other("server did not observe confirmed sockets"))??;
+        assert!(server.kick_peer(HubPeerId(1)).await?);
+        let (snapshot, sockets) = server.snapshot_with_connections().await?;
+        assert!(snapshot.active_sessions.is_empty());
+        assert_eq!(sockets, 0);
+        client.close().await;
+        server.shutdown().await;
+        assert_eq!(control.bundle_slots(), width.map(|_| Vec::new()));
+        assert_eq!(control.active_outer_connections(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn fabric_refusal_never_confirms_or_publishes_a_lane() -> io::Result<()> {
     let fx = ParityFixture::new()?;
     // Both valid identities carry only L3 policy. An L2 switch cannot attach them.
@@ -92,18 +172,26 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     let pending = tokio::spawn(start(1));
     attach(&mut lanes, &mut fabric, rx.recv().await)?;
     let old = pending.await??;
+    assert_eq!(lanes.snapshot()?.connections, 0, "provisional registration");
+    old.1.guard.confirmed(None);
+    assert_eq!(lanes.snapshot()?.connections, 1);
     let pending = tokio::spawn(start(2));
     attach(&mut lanes, &mut fabric, rx.recv().await)?;
     let new = pending.await??;
     assert!(*old.1.cancel_rx.borrow());
     assert!(!lanes.is_current(old.1.guard.key));
     assert!(lanes.is_current(new.1.guard.key));
+    assert_eq!(lanes.snapshot()?.connections, 0, "displaced guard is stale");
+    new.1.guard.confirmed(None);
+    assert_eq!(lanes.snapshot()?.connections, 1);
     let (reply, _) = tokio::sync::oneshot::channel();
     tx.try_send(FabricCommand::Snapshot { reply })
         .map_err(|_| io::Error::other("no snapshot slot"))?;
     assert_eq!(tx.capacity(), 0);
     drop(old);
+    assert_eq!(lanes.snapshot()?.connections, 1);
     drop(new);
+    assert_eq!(lanes.snapshot()?.connections, 0, "cleanup is still queued");
     assert!(matches!(rx.try_recv(), Ok(FabricCommand::Snapshot { .. })));
     for remaining in [1, 0] {
         let Ok(FabricCommand::FinishLane(key)) = rx.try_recv() else {
@@ -125,6 +213,7 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     attach(&mut lanes, &mut fabric, rx.recv().await)?;
     pending.abort();
     assert!(pending.await.is_err());
+    assert_eq!(lanes.snapshot()?.connections, 0);
     let Ok(FabricCommand::FinishLane(key)) = rx.try_recv() else {
         return Err(io::Error::other("lost attachment reply leaked a lane"));
     };
@@ -139,9 +228,26 @@ async fn lane_cleanup_survives_saturation_replacement_and_lost_reply() -> io::Re
     );
     assert!(lanes.snapshot()?.peer_metrics.is_empty());
     assert_eq!(tx.capacity(), 3);
+    // A worker may publish its terminal frame before releasing its guard.
+    let pending = tokio::spawn(start(5));
+    attach(&mut lanes, &mut fabric, rx.recv().await)?;
+    let ended = pending.await??;
+    ended.1.guard.confirmed(None);
+    assert_eq!(lanes.snapshot()?.connections, 1);
+    ended.1.telemetry.set_termination(HubSessionTermination {
+        reason: HubSessionExitReason::Shutdown,
+        session_uptime_micros: 1,
+        since_last_authenticated_rx_micros: 0,
+    });
+    assert_eq!(lanes.snapshot()?.connections, 0);
+    drop(ended);
+    let Ok(FabricCommand::FinishLane(key)) = rx.try_recv() else {
+        return Err(io::Error::other("missing terminal cleanup"));
+    };
+    lanes.finish(&mut fabric, key);
     // Registration was queued under the old authorization. Even an
     // identical record added after revocation is a new membership.
-    let pending = tokio::spawn(start(5));
+    let pending = tokio::spawn(start(6));
     let request = rx.recv().await;
     {
         let mut directory = registry.write().map_err(|_| io::Error::other("registry"))?;

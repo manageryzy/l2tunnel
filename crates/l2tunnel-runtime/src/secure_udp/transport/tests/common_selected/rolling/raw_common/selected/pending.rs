@@ -112,7 +112,12 @@ async fn compact_raw_pending_plaintext_keeps_native_body_without_nonce_or_repeat
     for _ in 0..64 {
         now += 1000;
         let instant = pair.ad.origin + duration(now);
-        assert!(!pair.ad.send_common_carrier(&mut pair.a, now, || instant)?);
+        assert!(!pair.ad.send_common_carrier(
+            &mut pair.a,
+            now,
+            std::task::Waker::noop(),
+            || instant
+        )?);
         if pair
             .ad
             .common
@@ -148,7 +153,11 @@ async fn compact_raw_pending_plaintext_keeps_native_body_without_nonce_or_repeat
     .min(pending.deadline);
     for at in [now + 1, retry_cap - 1] {
         let instant = pair.ad.origin + duration(at);
-        assert!(!pair.ad.send_common_carrier(&mut pair.a, at, || instant)?);
+        assert!(
+            !pair
+                .ad
+                .send_common_carrier(&mut pair.a, at, std::task::Waker::noop(), || instant)?
+        );
         let runtime = pair.ad.common.as_ref().ok_or("Common runtime")?;
         let pending = runtime.unsealed.as_ref().ok_or("retained native body")?;
         assert_eq!(
@@ -170,7 +179,7 @@ async fn compact_raw_pending_plaintext_keeps_native_body_without_nonce_or_repeat
     let instant = pair.ad.origin + duration(at);
     let error = pair
         .ad
-        .send_common_carrier(&mut pair.a, at, || instant)
+        .send_common_carrier(&mut pair.a, at, std::task::Waker::noop(), || instant)
         .err()
         .ok_or("original native body cap was renewed")?;
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

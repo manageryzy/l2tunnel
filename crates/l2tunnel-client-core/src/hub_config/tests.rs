@@ -1116,6 +1116,115 @@ pub(crate) fn client_fixture(tag: &str) -> io::Result<(PathBuf, super::HubAddPee
     client_fixture_on(tag, "quic-like")
 }
 
+#[test]
+fn bundle_hub_files_require_compatible_profiles_and_propagate_width() -> io::Result<()> {
+    use l2tunnel_runtime::{bundle::Width, hub::HubClientCarrier};
+    let dir = temp_dir("tls-bundle-config")?;
+    init_hub_bundle(&HubInitRequest {
+        output_dir: dir.clone(),
+        mode: "l3-shared-tun".to_owned(),
+        client_to_client: "hairpin".to_owned(),
+        noise_profile: "ik".to_owned(),
+        udp_bind: Some("127.0.0.1:0".parse().map_err(io::Error::other)?),
+        tcp_bind: Some("127.0.0.1:4433".parse().map_err(io::Error::other)?),
+        quic_bind: None,
+        raw_bind: None,
+        udp_obfs_bind: None,
+        https_bind: None,
+        vxlan_bind: None,
+        domains: Vec::new(),
+        host_tuns: Vec::new(),
+    })?;
+    let path = dir.join("hub-server.json");
+    let mut server = HubServerFileConfig::load(&path)?;
+    server.tcp_bundle_lanes = Some(4);
+    assert!(server.validate().is_err());
+    server.version = super::HUB_BUNDLE_CONFIG_VERSION;
+    for bad in [None, Some(0), Some(1), Some(3), Some(8)] {
+        server.tcp_bundle_lanes = bad;
+        assert!(server.validate().is_err());
+    }
+    server.tcp_bundle_lanes = Some(4);
+    server.validate()?;
+    let mut no_tcp = server.clone();
+    no_tcp.tcp_bind = None;
+    assert!(no_tcp.validate().is_err());
+    std::fs::write(&path, serde_json::to_vec(&server)?)?;
+    let alice = add_hub_peer(&HubAddPeerRequest {
+        hub_dir: dir.clone(),
+        name: "alice".to_owned(),
+        carrier: "tcp".to_owned(),
+        remote: "127.0.0.1:1".parse().map_err(io::Error::other)?,
+        device: None,
+        l2: None,
+        l3: Some(HubPeerL3Config {
+            allowed_ips: vec!["10.233.9.10/32".to_owned()],
+            assigned_ipv4: Some(Ipv4Addr::new(10, 233, 9, 10)),
+            assigned_ipv6: None,
+            vrf_id: 0,
+            routing_link_local_allow: false,
+        }),
+        per_peer_device: None,
+        sni: None,
+    })?;
+
+    let config = HubClientFileConfig::load(&alice.client_config)?;
+    assert_eq!(config.tcp_bundle_lanes, Some(4));
+    assert_eq!(config.version, super::HUB_BUNDLE_CONFIG_VERSION);
+    assert!(config.build_transport_offer()?.is_some());
+    let mut legacy = config.clone();
+    legacy.engine = "legacy".into();
+    assert!(legacy.validate().is_err());
+    assert!(legacy.build_transport_offer().is_err());
+    legacy.version = 1;
+    legacy.tcp_bundle_lanes = None;
+    legacy.validate()?;
+    assert!(legacy.build_transport_offer()?.is_none());
+    let (actual, _) = HubServerFileConfig::load(&path)?.build_runtime(&dir)?;
+    assert_eq!(actual.tcp_bundle, Some(Width::Four));
+    assert!(matches!(
+        config.build_client_config(&dir)?.carrier,
+        HubClientCarrier::TcpTls {
+            tcp_bundle: Some(Width::Four),
+            ..
+        }
+    ));
+    for bad in [
+        HubClientFileConfig {
+            version: 1,
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            tcp_bundle_lanes: None,
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            tcp_bundle_lanes: Some(3),
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            tls_fragment_hello: true,
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            paired_downlink_remote: Some(config.remote),
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            carrier: "quic-like".into(),
+            ..config.clone()
+        },
+        HubClientFileConfig {
+            tcp_raw_capsule: "auto".into(),
+            ..config.clone()
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 fn client_fixture_on(tag: &str, carrier: &str) -> io::Result<(PathBuf, super::HubAddPeerResult)> {
     let dir = temp_dir(tag)?;
     init_hub_bundle(&HubInitRequest {
@@ -1174,14 +1283,20 @@ async fn hub_listener_status_tracks_quic_channels_not_socket_availability() -> i
             .ok_or_else(|| io::Error::other("no QUIC socket"))?;
         profile.quic_datagram = datagram;
         profile.engine = "direct".into();
-        backend.store_snapshot(server.snapshot().await?);
+        assert_eq!(backend.hub_status().outer_connections, None);
+        let idle_sample = server.snapshot_with_connections().await?;
+        backend.store_snapshot((idle_sample.0.clone(), 255));
+        assert_eq!(backend.hub_status().outer_connections, Some(255));
+        backend.store_snapshot((idle_sample.0.clone(), 256));
+        assert_eq!(backend.hub_status().outer_connections, None);
+        backend.store_snapshot(idle_sample);
         let idle = backend.hub_status();
         let client = profile.connection_plan(&dir)?.connect().await?;
         let negotiated = client
             .control()
             .negotiated_profile()
             .ok_or_else(|| io::Error::other("no negotiated profile"))?;
-        backend.store_snapshot(server.snapshot().await?);
+        backend.store_snapshot(server.snapshot_with_connections().await?);
         let active = backend.hub_status();
         client.close().await;
         server.shutdown().await;

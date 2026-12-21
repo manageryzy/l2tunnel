@@ -61,6 +61,7 @@ async fn actual_swift_receipt_survives_early_ack_and_preserves_late_success() ->
             );
             (
                 carrier::UserIdentity {
+                    user_order: None,
                     scope: pending.scope,
                     number: pending.sealed.number,
                     bytes: pending.sealed.bytes,

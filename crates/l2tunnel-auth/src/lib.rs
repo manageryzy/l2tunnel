@@ -27,6 +27,9 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::{TlsAcceptor, TlsStream};
 use zeroize::Zeroizing;
 
+mod client_crypto;
+pub use client_crypto::client_crypto_provider;
+
 pub mod fragment;
 pub mod https_request;
 
@@ -332,7 +335,7 @@ impl ClientTls {
                 .map_err(Error::Tls)?;
         }
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = client_crypto_provider();
         let needs_wrapper = matches!(&sni, ClientSni::Named(_)) || server_pin.is_some();
         let verifier = if needs_wrapper {
             Some(

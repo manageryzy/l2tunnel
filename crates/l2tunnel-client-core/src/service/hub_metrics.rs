@@ -2,10 +2,12 @@
 //! The v5 wire and device groups require counters the Hub does not collect.
 //! Keep the measured subset in a matching register page instead.
 use super::meters_local::page;
+use super::metrics_local::bundle_lanes;
 use crate::carriers::Carrier;
 use crate::hub_config::HubPacketCounts;
 use crate::local::{LaneMetrics, METER_PAGE_LIMIT, MeterPage, MeterSide, Metrics, check_request};
 use l2tunnel_meters::{Limits, Table};
+use l2tunnel_runtime::bundle::SlotSnapshot;
 use l2tunnel_runtime::hub::{
     HubClientControl, HubPeerMetrics, HubUdpStatsSnapshot, fabric::HostDeviceStats,
 };
@@ -178,6 +180,23 @@ fn project(
     )
 }
 
+// The authenticated Hub binding stays full-duplex as physical sockets
+// disappear and rejoin. Never fill a retired slot with the parent label.
+fn project_bundle(
+    generation: u64,
+    sampled_ms: u64,
+    table: Table,
+    slots: Vec<SlotSnapshot>,
+) -> (Metrics, MeterPage) {
+    project(
+        generation,
+        sampled_ms,
+        table,
+        "tcp".to_owned(),
+        bundle_lanes(slots),
+    )
+}
+
 /// Per-connection device observations. The attachment can outlive the session.
 pub struct HubMeasurements {
     pub(super) generation: u64,
@@ -237,6 +256,9 @@ impl HubMeasurements {
         sampled_ms: u64,
     ) -> Option<(Metrics, MeterPage)> {
         let table = self.table(control)?;
+        if let Some(slots) = control.bundle_slots() {
+            return Some(project_bundle(self.generation, sampled_ms, table, slots));
+        }
         let binding = control.lane_binding();
         let mut lanes = Vec::new();
         for b in [
@@ -327,6 +349,51 @@ pub(super) fn listener_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_bundle_lanes_are_sparse_physical_sockets_not_mux_or_counters() {
+        let peer = ([192, 0, 2, 10], 443).into();
+        let slot = |slot, generation, port, suspect| SlotSnapshot {
+            slot,
+            generation,
+            local: ([192, 0, 2, 11], port).into(),
+            peer,
+            suspect,
+        };
+        let sample = |slots| {
+            let m = HubPeerMetrics {
+                wire_tx_bytes: 80,
+                tx_mux_channels: 1,
+                rx_mux_channels: 4,
+                ..Default::default()
+            };
+            let table = build_hub_meter_table(&m, 0, 0, 51);
+            project_bundle(9, 15, table, slots).0
+        };
+        let sibling = slot(3, 1, 41003, true);
+        let before = sample(vec![slot(0, 0, 41000, false), sibling]);
+        assert_eq!(before.lanes.len(), 2);
+        assert_eq!(before.lanes[0].local, "192.0.2.11:41000");
+        let partial = sample(vec![sibling]);
+        assert_eq!(partial.lanes, vec![before.lanes[1].clone()]);
+        assert_eq!(partial.lanes[0].lane, 3);
+        assert_eq!(partial.lanes[0].remote, peer.to_string());
+        assert_eq!(partial.lanes[0].carrier, "tcp");
+        assert!(partial.lanes[0].wire.is_none());
+        assert!(partial.unreported.iter().any(|key| key == "lane_counters"));
+        let outage = sample(Vec::new());
+        assert_eq!(outage.carrier, "tcp");
+        assert!(outage.lanes.is_empty());
+        let after = sample(vec![slot(0, 1, 42000, false), sibling]);
+        assert_eq!(after.lanes[0].lane, 0);
+        assert_eq!(after.lanes[0].local, "192.0.2.11:42000");
+        assert_eq!(after.lanes[1], before.lanes[1]);
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(
+            (after.send_channels, after.receive_channels),
+            (Some(1), Some(4))
+        );
+    }
 
     #[test]
     fn hub_meter_scopes_preserve_real_zeros_and_exclude_substitutes() -> Result<(), &'static str> {
