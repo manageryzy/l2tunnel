@@ -523,7 +523,7 @@ fn swift_partial_crossings_and_wrap_never_renew_debt() -> Result {
         });
         let t = Tick(8 * i);
         state.admitted(t, id, 100, Some(78))?;
-        state.confirm_swift(t, t, 0, 77)?;
+        state.confirm_swift(t, t, t, 0, 77)?;
         let status = state.status(t)?.ok_or("window")?;
         assert_eq!(status.flushed_total.records, i);
         assert_eq!(status.retained_records, 1);
@@ -534,8 +534,40 @@ fn swift_partial_crossings_and_wrap_never_renew_debt() -> Result {
                 Err(Error::NativeWindow(window::Error::FlushExpired))
             );
         } else {
-            state.confirm_swift(t, t, 0, 1)?;
+            state.confirm_swift(t, t, t, 0, 1)?;
             state.delivered(t, t, identity(id)?, 0)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_prefix_preceding_tail_preparation_is_atomic_after_callbacks() -> Result {
+    for role in [Role::Client, Role::Server] {
+        for early in [5, 999] {
+            let mut a = engine(with_capacity(Family::Swift, 2)?, role)?;
+            for t in [0, 10] {
+                a.enqueue_borrowed(Tick(t), &packet(false, 1001, 76, 8))?;
+                a.admit_borrowed(Tick(t))?.ok_or("admission")?;
+            }
+            let source = poll_swift(&mut a, 1000)?;
+            a.confirm_carrier_output_at(Tick(1010), Tick(1009), source)?;
+            let before = a.native_window_status(Tick(1020))?.ok_or("window")?;
+            assert_eq!(before.flushed_total.records, 2);
+            assert!(
+                a.accept_native_prefix(Tick(early), Tick(1020), 0, 2)
+                    .is_err()
+            );
+            assert_eq!(a.native_window_status(Tick(1020))?, Some(before));
+            // Valid early receipt was observed between preparation and the
+            // later callback. Neither event uses the observation timestamp.
+            a.accept_native_prefix(Tick(1005), Tick(1030), 0, 2)?;
+            assert_eq!(
+                a.native_window_status(Tick(1030))?
+                    .ok_or("window")?
+                    .retained_records,
+                0
+            );
         }
     }
     Ok(())

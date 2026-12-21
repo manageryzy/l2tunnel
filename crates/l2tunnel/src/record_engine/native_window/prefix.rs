@@ -112,7 +112,7 @@ impl Engine {
             .and_then(|s| s.sender.as_mut())
             .filter(|s| !s.chains.is_empty())
             .ok_or(Error::Unsupported(Capability::NativeWindow))?;
-        let Some(tail) = sender.delivery_ordinal(id, pending)? else {
+        let Some(tail) = sender.delivery_ordinal(id, received, pending)? else {
             return Ok(());
         };
         // Replay of an unretired prefix cannot create a new RTT sample.

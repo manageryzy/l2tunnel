@@ -185,6 +185,7 @@ struct Chain {
 }
 #[derive(Clone, Copy, Default)]
 struct Extent {
+    prepared_at: u64,
     remaining: usize,
     next: Option<usize>,
 }
@@ -343,6 +344,7 @@ impl State {
                 chain.head = Some(index);
             }
             sender.extents[index] = Extent {
+                prepared_at: now.0,
                 remaining,
                 next: None,
             };
@@ -380,13 +382,14 @@ impl State {
         &mut self,
         now: Tick,
         actual: Tick,
+        prepared: Tick,
         channel: usize,
         mut bytes: usize,
     ) -> Result<(), Error> {
         let Some(sender) = &mut self.sender else {
             return Ok(());
         };
-        if actual > now {
+        if prepared > actual || actual > now {
             return Err(Error::Time);
         }
         if bytes == 0 {
@@ -397,12 +400,15 @@ impl State {
             let index = chain.head.ok_or(Error::Invariant)?;
             let extent = &mut sender.extents[index];
             let entry = sender.entries[index].as_mut().ok_or(Error::Invariant)?;
-            if actual < entry.latest
+            if prepared < entry.latest
                 || extent.remaining == 0
                 || usize::from(entry.identity.channel.0) != channel
             {
                 return Err(Error::Invariant);
             }
+            // A receipt may race a delayed write callback. Keep the earliest
+            // possible time for the final contributing original separately.
+            extent.prepared_at = prepared.0;
             entry.latest = actual;
             let consumed = extent.remaining.min(bytes);
             bytes -= consumed;
@@ -529,7 +535,7 @@ impl State {
             .sender
             .as_mut()
             .ok_or(Error::Unsupported(Capability::NativeWindow))?;
-        let Some(ordinal) = sender.delivery_ordinal(id, pending_original_bytes)? else {
+        let Some(ordinal) = sender.delivery_ordinal(id, received, pending_original_bytes)? else {
             return Ok(());
         };
         sender
@@ -545,6 +551,7 @@ impl Sender {
     fn delivery_ordinal(
         &self,
         id: receiver::RecordIdentity,
+        received: Tick,
         pending_original_bytes: usize,
     ) -> Result<Option<u64>, Error> {
         let channel = usize::from(id.channel.0);
@@ -558,8 +565,15 @@ impl Sender {
             .enumerate()
             .find_map(|(i, entry)| entry.filter(|e| e.identity == id).map(|e| (i, e)))
             .ok_or(Error::NativeWindow(window::Error::Feedback))?;
-        if !self.extents.is_empty() && self.extents[index].remaining != 0 {
-            self.require_swift_coverage(channel, index, pending_original_bytes)?;
+        if let Some(extent) = self.extents.get(index) {
+            // Swift admission and original preparation are FIFO per channel.
+            // Validate the entire prefix before any earlier ordinal can retire.
+            if received < entry.admitted || received.0 < extent.prepared_at {
+                return Err(Error::NativeWindow(window::Error::Feedback));
+            }
+            if extent.remaining != 0 {
+                self.require_swift_coverage(channel, index, pending_original_bytes)?;
+            }
         }
         Ok(Some(entry.ordinal))
     }

@@ -359,7 +359,7 @@ impl Engine {
                 if let (Owner::Swift(owner), Prepared::Swift(p)) = (&self.owner, &token.prepared)
                     && let Some((channel, bytes)) = owner.engine().original_extent(*p)
                 {
-                    w.confirm_swift(now, accepted, channel.index(), bytes)
+                    w.confirm_swift(now, accepted, Tick(p.prepared_at()), channel.index(), bytes)
                 } else {
                     w.confirm(now, accepted)
                 }
