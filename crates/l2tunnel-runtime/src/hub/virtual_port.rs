@@ -165,6 +165,17 @@ impl VirtualPort {
         Ok((port, handle.sender))
     }
 
+    pub(super) fn ingress_occupancy(&self) -> (usize, usize) {
+        let limit = self.to_fabric.max_capacity();
+        (limit - self.to_fabric.capacity(), limit)
+    }
+
+    /// Wait for room on the dedicated client port. Drop the temporary
+    /// permits before using the usual, metered delivery callback.
+    pub(super) async fn wait_for_ingress(&self, count: usize) {
+        drop(self.to_fabric.reserve_many(count).await);
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.from_fabric.max_capacity()
     }

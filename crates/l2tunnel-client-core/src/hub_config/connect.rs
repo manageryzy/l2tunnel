@@ -90,6 +90,7 @@ fn status(request: &serde_json::Value, live: Option<&LiveClient>) -> serde_json:
     json!({
         "ok": true,
         "role": "client",
+        "raw_ingress": live.control.raw_ingress().map(super::diagnostics::raw_ingress_json),
         "session_elapsed_us": u64::try_from(live.since.elapsed().as_micros()).unwrap_or(u64::MAX),
         "peer_bindings": {(peer.clone()): peer_binding_json(&binding, false)},
         "peer_metrics": {(peer): peer_metrics_json(&metrics)},

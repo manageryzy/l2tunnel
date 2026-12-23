@@ -6,6 +6,7 @@ mod stream_writer;
 mod turn;
 use turn::{next_command, signaled};
 
+use super::raw_ingress::{RawDrainStats, RawIngress, RawSessionPacket, elapsed_us};
 use crate::hub::session_pipeline::{
     HubControlMsg, HubDataCrypto, HubPeerMetrics, HubPipelineEvent, HubRecordProfileSpec,
     HubSessionPipeline, tune_udp_socket_buffers,
@@ -293,6 +294,7 @@ pub struct SharedPeerTelemetry {
 
 #[derive(Clone, Default)]
 struct PeerTelemetryState {
+    raw_ingress: Option<RawIngress>,
     cover: Option<Appearance>,
     cover_switches: u64,
     metrics: HubPeerMetrics,
@@ -313,6 +315,7 @@ impl SharedPeerTelemetry {
     pub fn new(negotiated: Option<HubNegotiatedProfile>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PeerTelemetryState {
+                raw_ingress: None,
                 cover: None,
                 cover_switches: 0,
                 metrics: HubPeerMetrics::default(),
@@ -323,6 +326,18 @@ impl SharedPeerTelemetry {
                 termination: None,
             })),
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn attach_raw_ingress(&self, ingress: RawIngress) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .raw_ingress = Some(ingress);
+    }
+
+    pub(super) fn raw_ingress(&self) -> Option<RawIngress> {
+        self.inner.lock().ok()?.raw_ingress.clone()
     }
 
     fn cover_committed(&self, cover: Appearance) {
@@ -2663,13 +2678,58 @@ fn raw_send_busy(err: &io::Error) -> bool {
 pub async fn run_fake_tcp_packet_session<S, F>(
     local: std::net::SocketAddrV4,
     remote: std::net::SocketAddrV4,
+    seq: u32,
+    ack: u32,
+    tls_like_cover: bool,
+    pipeline: HubSessionPipeline,
+    crypto: HubDataCrypto,
+    vport: VirtualPort,
+    ingress_rx: mpsc::Receiver<Vec<u8>>,
+    send_raw_ipv4: S,
+    deliver_packet: F,
+    telemetry: SharedPeerTelemetry,
+    cmd_rx: Option<mpsc::Receiver<HubClientCommand>>,
+    shutdown: watch::Receiver<bool>,
+    cancel: Option<watch::Receiver<bool>>,
+    on_first_valid_rx: Option<Box<dyn FnOnce() + Send>>,
+) where
+    S: FnMut(&[u8]) -> io::Result<()>,
+    F: FnMut(Vec<u8>),
+{
+    run_raw_session(
+        local,
+        remote,
+        seq,
+        ack,
+        tls_like_cover,
+        pipeline,
+        crypto,
+        vport,
+        ingress_rx,
+        send_raw_ipv4,
+        deliver_packet,
+        telemetry,
+        cmd_rx,
+        shutdown,
+        cancel,
+        on_first_valid_rx,
+    )
+    .await;
+}
+
+// Keep the byte-vector entry point for other carriers, with the timestamped
+// receive channel confined to the dedicated RawPacket client.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_raw_session<S, F>(
+    local: std::net::SocketAddrV4,
+    remote: std::net::SocketAddrV4,
     mut seq: u32,
     mut ack: u32,
     tls_like_cover: bool,
     mut pipeline: HubSessionPipeline,
     mut crypto: HubDataCrypto,
     mut vport: VirtualPort,
-    mut ingress_rx: mpsc::Receiver<Vec<u8>>,
+    mut ingress_rx: mpsc::Receiver<impl Into<RawSessionPacket>>,
     mut send_raw_ipv4: S,
     mut deliver_packet: F,
     telemetry: SharedPeerTelemetry,
@@ -2696,7 +2756,10 @@ pub async fn run_fake_tcp_packet_session<S, F>(
     let mut plain_buf = vec![0u8; 4096];
     let mut pkt_buf = Vec::with_capacity(4096);
     let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
-    let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut rx_batch = Vec::with_capacity(64);
+    let raw_ingress = telemetry.raw_ingress();
+    let mut drain = RawDrainStats::default();
+    let mut backlogged_since = None;
     let mut delivered: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut events: Vec<HubPipelineEvent> = Vec::with_capacity(8);
     let mut rpc = ControlRpcState::default();
@@ -2896,33 +2959,53 @@ pub async fn run_fake_tcp_packet_session<S, F>(
                 let now = now_us();
                 delivered.clear();
                 events.clear();
+                let removed_at = Instant::now();
+                if let Some(start) = backlogged_since {
+                    drain.max_backlogged_gap_us = drain.max_backlogged_gap_us.max(elapsed_us(removed_at, start));
+                }
+                backlogged_since = (!ingress_rx.is_empty()).then_some(removed_at);
                 for raw_pkt in rx_batch.drain(..) {
-                    let Some(parsed) = parse_ipv4_tcp(&raw_pkt) else {
+                    let packet: RawSessionPacket = raw_pkt.into();
+                    if let Some(at) = packet.admitted {
+                        drain.remove(removed_at, at);
+                    }
+                    let Some(parsed) = parse_ipv4_tcp(&packet.bytes).filter(|p| p.src == remote && p.dst == local) else {
+                        drain.invalid = drain.invalid.saturating_add(1);
                         continue;
                     };
-                    if parsed.src != remote || parsed.dst != local {
+                    if parsed.payload.is_empty() {
+                        drain.empty = drain.empty.saturating_add(1);
                         continue;
                     }
                     let Some(protected) = unwrap_fake_tcp_payload(parsed.payload, tls_like_cover) else {
+                        drain.invalid_cover = drain.invalid_cover.saturating_add(1);
                         continue;
                     };
                     if plain_buf.len() < protected.len() + 64 {
                         plain_buf.resize(protected.len() + 64, 0);
                     }
-                    if let Ok((plen, strong)) = crypto.open(protected, &mut plain_buf) {
+                    let Ok((plen, strong)) = crypto.open(protected, &mut plain_buf) else {
+                        drain.open_failed = drain.open_failed.saturating_add(1);
+                        continue;
+                    };
+                    drain.opened = drain.opened.saturating_add(1);
                     let next_ack = parsed.seq.wrapping_add(parsed.payload.len() as u32);
                     if (next_ack.wrapping_sub(ack) as i32) > 0 {
                         ack = next_ack;
                     }
-                        if let Some(cb) = on_first_valid_rx.take() {
-                            cb();
-                        }
-                        saw_valid_rx_since_ack = true;
-                        pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
+                    if let Some(cb) = on_first_valid_rx.take() {
+                        cb();
                     }
+                    saw_valid_rx_since_ack = true;
+                    pipeline.on_wire_payload(now, &plain_buf[..plen], strong, &mut delivered, &mut events);
                 }
-                for pkt in delivered.drain(..) {
-                    deliver_packet(pkt);
+                if let Some(stats) = &raw_ingress {
+                    drain.deliver(&vport, &mut delivered, &mut deliver_packet).await;
+                    stats.publish_drain(drain);
+                } else {
+                    for pkt in delivered.drain(..) {
+                        deliver_packet(pkt);
+                    }
                 }
                 let mut no_cover = |_| false;
                 rpc.publish_events(now, &mut pipeline, &mut events, &telemetry, &mut no_cover);

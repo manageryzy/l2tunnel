@@ -10910,3 +10910,149 @@ One earlier instrumented Common session reached its setup deadline at
 15% loss. Its receipt was retained. The fresh eight-session training
 series completed with 16 profiles. Training rates are excluded from
 all release measurements.
+
+### RawPacket client admission and adaptive repair, 2026-12-21
+
+FIX-07, CH-25 and SW-01 cover the dedicated Hub RawPacket client and
+the shared [Swift repair controller](modules/swift.md#rawpacket-flight-and-recovery).
+The client retains the 1,024-slot FIFO. At saturation it keeps one
+packet in the existing read buffer while waiting for a slot or shutdown.
+It yields under backlog and excludes bare ACKs only after handoff. A
+best-effort bind to the selected local IPv4 address reduces unrelated
+socket reads. Tuple checks, record opening, replay handling, the
+shared multi-peer listener and the wire format retain their prior rules.
+
+The client control socket reports `raw_ingress` for the primary lane
+in `hub status`. For a single full-duplex session this includes the
+downlink. A separate paired downlink is outside that snapshot. Do not
+compare primary-only counters to merged totals across multiple lanes.
+Take differences within one connection after allowing queued work to
+drain. `received` includes other traffic and empty ACKs. Subtract
+`malformed`, `unmatched` and `empty` before comparing with `enqueued`.
+`full` counts waits. An `open_failed` record never enters the pipeline.
+Compare `decoded` with `accepted` and `port_full` at the virtual port,
+then compare with TUN receive counters and the application’s byte counts.
+The FIFO histogram `wait_us_log2` starts at admission, excluding socket
+residence and pre-admission waiting. `max_backlogged_gap_us` measures the
+longest gap after a drain that left packets queued. It includes time
+spent doing other work. Producer and consumer snapshots update by batch.
+
+One decoded prefix can exceed the capacity of the virtual port. The
+dedicated client hands it off in chunks of at most 64. If yielding at
+half capacity still leaves too little room for the next chunk, the
+whole turn shares a one-millisecond deadline. A timeout suppresses waits
+until the observed queue drains below half. Scheduling can delay wakeup
+past the requested deadline. Check `port_waits`, `port_timeouts`,
+`port_stalled`, `max_port_wait_us` and `port_full` together. This
+does not make delivery lossless under sustained overload.
+
+The isolated Linux checks use separate link, client and server namespaces,
+a private identity per run, one logical CPU per daemon, four inner TCP
+streams, MTU 1500 and 60 ms nominal RTT. Controlled client pauses and
+burst delivery are independent stress tests. They do not identify what
+happened on any particular public path.
+
+The instrumented v0.4.1 reader discarded 108,944 of 634,955 matching
+data packets in one overload trial with no kernel socket drops. All
+526,011 remaining data records opened. The virtual port separately
+rejected 1,129 decoded packets. In three matched 30-second trials with
+70 ms client pauses every 500 ms and asymmetric loss, changing just the
+server left median download at 156 Mbps. Changing just the client
+raised it from 157 to 453 Mbps and eliminated pre-open FIFO loss.
+This comparison preceded the final bounded device wait. With 40 ms
+arrival grouping the wait reduced virtual-port rejects from 934 to 269
+across three pairs. The virtual interface also lost packets before the
+socket. These counts belong to different stages.
+
+In six sender-only pairs with repeated severe-loss reversals at 20
+or 65 Mbps, return to the configured 1/3 floor took about 14 seconds
+instead of 48. The return is timed from the start of the final sustained
+lower-loss phase to the first once-per-250-ms poll at the floor. Both
+versions raised protection back to 3/2 within 1.6 seconds of new severe
+loss. The earlier reduction spent fewer repair bytes at the cost of
+more retransmissions. At 5 Mbps a separate comparison took about 24
+seconds with either version. Local receipts, per-stage counts and
+reproduction commands are in `work/rx041-20261221/`.
+
+The freshly profiled Linux candidate and the published v0.4.1 archive
+completed 84 matched sessions, 132 measured directions and 133,439,863,416
+verified application bytes. Each primary condition used six pairs, three
+in each order, with 30 seconds of traffic per direction plus drain. The
+download loss rates were 35% below 300 IPv4 bytes and 5% above or at
+300 bytes. The reverse rates were 0.5% and 0.13%. The TUN shapers
+limited server and client output to 500 and 40 Mbps.
+
+| Condition | Download Mbps, release / candidate | Upload Mbps, release / candidate |
+| --- | ---: | ---: |
+| Clean | 461.72 / 465.50 | 38.43 / 38.45 |
+| Size-dependent loss | 437.64 / 455.30 | 38.06 / 38.07 |
+| Same loss with 70 ms receiver pauses every 500 ms | 127.95 / 393.51 | 38.44 / 38.15 |
+| Unshaped, independent 15% loss each way | 533.60 / 551.09 | 517.22 / 521.74 |
+
+Across the candidate downloads, all 54,038,507 matching nonempty packets
+entered the FIFO and opened. No raw socket drops were observed. Of
+38,879,874 decoded packets, 103 hit the full virtual port, all in
+separate 40 ms arrival-grouping tests. In 293 of 300 distinct observed
+windows at 3/2 during those tests, peers reported substantial gaps or
+requests beyond the active window. Continued high protection in that
+case is consistent with ongoing pressure.
+
+Seven initial pairs tripped an independent 250 ms scheduling guard.
+The full pairs were repeated and the original observations retained.
+One candidate upload paused for 3.49 s with healthy independent timers
+and remains in the results. A separate traced upload ran at 290.66 Mbps.
+The figures are medians under the specified lab conditions. Timing,
+ordering effects and individual stalls limit conclusions about other
+workloads or field performance.
+
+Four final mixed-version groups alternated all four client/server
+combinations. An additional 220 Mbps bridge limit applied after repair.
+Each session offered 65 Mbps for 30 seconds, beginning with six seconds
+of severe loss and pausing the client for 150 ms every half second.
+The link schedule started 0.69–2.94 seconds before the first TCP
+send. The release pair and the server-only update delivered 55.00 and
+55.38 Mbps. Updating the client alone or both endpoints delivered
+64.93 Mbps. The final four client-only downloads reached the 1/3 floor
+using the original server. The longest individual client-only read gap
+still reached 1.05 seconds.
+
+Six separate final pairs varied loss at fixed offers of 20 or 65 Mbps.
+After repeated reversals, candidate time to 1/3 was 14.35 seconds at
+both offers. Release medians were 48.35 and 48.10 seconds. During the
+54-second recovery interval the candidate sent about 29% fewer record
+bytes and made more retransmissions. It changed tiers more often during the
+preceding bursts. Across 24 renewed severe episodes per build, the
+slowest return to 3/2 was 2.55 seconds on the release and 3.05 on the
+candidate. A separate complete reverse-path interruption showed zero
+feedback and zero new decision windows for 5.25 seconds. Protection
+remained at 3/2 until feedback returned.
+
+Three pairs changed the application offer within the same session.
+During the first 12 seconds at 1 Mbps, the candidate saw only five
+or six new decision windows. Both arms remained at 3/2. After the
+rate rose to 65 Mbps, all three candidate sessions reached 1/3 within
+14.3 seconds. The release never reached the floor in the 54-second
+lower-loss interval. The candidate used fewer record bytes but made
+more retransmissions and had a longer worst read gap, 344 vs 218 ms.
+These were the first complete pairs to pass the independent clocks.
+The first two attempts per pair had correlated host timing interruptions.
+
+The stock RawPacket benchmark, run serially across six additional
+pairs per mode, gave Common medians of 353.85/384.57 Mbps down/up on
+v0.4.1 and 380.95/375.05 on the candidate. Two candidate downloads
+were below 350 Mbps. Hub medians were 636.80/493.41 and 651.02/615.92
+respectively. All four original pairs with timer interruptions were
+Hub release runs. Including all first attempts changes the Hub upload
+comparison to 518.95/497.89 Mbps. A stable upload improvement remains
+unproven. No public link was tested or changed.
+
+Three unpaused serial repeats of the asymmetric conditions measured
+475.87/38.34 Mbps down/up on the release and 476.64/38.04 on the
+candidate. In one additional device-pressure event the client rejected
+261 decoded packets after opening all matched records. Three more
+pairs on the same CPUs with the same seed did not reproduce it.
+Across the main and supplementary instrumented trials, 68 downloads
+with the final client opened all 78,401,903 matching nonempty packets.
+The bounded device port rejected 364 of 55,484,806 decoded packets in
+two intervals. Resolving pressure before record acceptance still leaves
+a separate potential bottleneck at the device.

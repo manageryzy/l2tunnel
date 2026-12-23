@@ -476,10 +476,14 @@ pub(super) async fn connect_hub_raw_packet(
     if let Some(cb) = &setup.protector {
         cb(raw_sock.as_fd())?;
     }
+    let address_bound = raw_sock.bind_client_address(local_ip);
     let raw_sock = Arc::new(raw_sock);
 
     let (hs_tx, hs_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>(1024);
+    use super::raw_ingress::{RawIngress, RawSessionPacket, RawSocketStats};
+    let ingress = RawIngress::default();
+    let reader = ingress.clone();
+    let (pkt_tx, pkt_rx) = mpsc::channel::<RawSessionPacket>(1024);
     let (phase_tx, phase_rx) = watch::channel(false);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -489,6 +493,10 @@ pub(super) async fn connect_hub_raw_packet(
     workers.spawn(async move {
         let Ok(async_fd) = AsyncFd::with_interest(rx_sock, tokio::io::Interest::READABLE) else {
             return;
+        };
+        let mut stats = RawSocketStats {
+            address_bound,
+            ..RawSocketStats::default()
         };
         let mut rx_buf = vec![0u8; 65_536];
         loop {
@@ -506,16 +514,34 @@ pub(super) async fn connect_hub_raw_packet(
                         match guard.get_inner().try_recv(&mut rx_buf) {
                             Ok(Some(n)) => {
                                 let pkt = &rx_buf[..n];
+                                let active = *phase_rx.borrow();
+                                if active {
+                                    stats.received = stats.received.saturating_add(1);
+                                }
                                 let Some(parsed) = parse_ipv4_tcp(pkt) else {
+                                    if active {
+                                        stats.malformed = stats.malformed.saturating_add(1);
+                                    }
                                     continue;
                                 };
                                 if parsed.src != remote_v4 || parsed.dst != local_v4 {
+                                    if active {
+                                        stats.unmatched = stats.unmatched.saturating_add(1);
+                                    }
                                     continue;
                                 }
-                                if *phase_rx.borrow() {
-                                    let _ = pkt_tx.try_send(pkt.to_vec());
-                                } else {
+                                if !active {
                                     let _ = hs_tx.try_send(pkt.to_vec());
+                                    continue;
+                                }
+                                // Packet mode never opens bare ACKs. The bootstrap
+                                // engine above still receives every matching packet.
+                                if parsed.payload.is_empty() {
+                                    stats.empty = stats.empty.saturating_add(1);
+                                    continue;
+                                }
+                                if !stats.admit(&pkt_tx, &mut rx_shutdown, pkt, &reader).await {
+                                    return;
                                 }
                             }
                             Ok(None) => {
@@ -523,10 +549,17 @@ pub(super) async fn connect_hub_raw_packet(
                                 break;
                             }
                             Err(_) => {
+                                stats.errors = stats.errors.saturating_add(1);
                                 guard.clear_ready();
                                 break;
                             }
                         }
+                    }
+                    reader.publish_socket(stats);
+                    // AsyncFd can remain ready for many consecutive 64-packet turns.
+                    // Let the consumer and device run before the FIFO fills.
+                    if pkt_tx.capacity() < pkt_tx.max_capacity() / 2 {
+                        tokio::task::yield_now().await;
                     }
                 }
             }
@@ -597,8 +630,9 @@ pub(super) async fn connect_hub_raw_packet(
     }
     let send_sock = Arc::clone(&raw_sock);
     established.launch_with_shutdown((shutdown_tx, shutdown_rx), move |lane| async move {
+        lane.telemetry.attach_raw_ingress(ingress);
         let deliver = lane.vport.client_delivery();
-        session_runner::run_fake_tcp_packet_session(
+        session_runner::run_raw_session(
             local_v4,
             remote_v4,
             seq,

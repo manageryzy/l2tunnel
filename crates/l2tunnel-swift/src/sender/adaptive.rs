@@ -4,6 +4,10 @@
 use super::Sender;
 type Ratio = (u32, u32);
 
+// Four seconds at the fastest positive-FEC sampling cadence. This is
+// independent evidence for retiring stale oscillation penalties, not a timer.
+const RAW_SETTLED_WINDOWS: u8 = 16;
+
 const ADAPTIVE_FEC_TIERS: &[Ratio] = &[
     (1, 8), // 11.1% redundancy
     (1, 6), // 14.3% redundancy
@@ -127,6 +131,18 @@ pub struct FecObservation {
     pub acknowledged: u64,
     /// Wall time covered by this sample in the injected clock.
     pub interval_us: u64,
+    /// Number of eligible windows since this controller was installed.
+    pub windows: u64,
+    /// Eligible low-pressure windows credited toward the next reduction.
+    pub clean_windows: u8,
+    /// Strong RawPacket recovery evidence after subtracting minor retry noise.
+    pub settled_windows: u8,
+    /// Required credit for the next reduction.
+    pub downstep_threshold: u8,
+    /// Peer requested at least one symbol beyond the active coding window.
+    pub past_window: bool,
+    /// Feedback indicated substantial outstanding gaps in this window.
+    pub gaps: bool,
 }
 
 /// Loss controller for one sender. Construct a fresh controller after replacing
@@ -136,6 +152,7 @@ pub struct AdaptiveFec {
     last: Sample,
     checked_at: u64,
     clean_windows: u8,
+    settled_windows: u8,
     lossy_windows: u8,
     downstep_threshold: u8,
     stepped_down_recently: bool,
@@ -155,6 +172,7 @@ impl AdaptiveFec {
             last: Sample::read(sender),
             checked_at: now_micros,
             clean_windows: 0,
+            settled_windows: 0,
             lossy_windows: 0,
             downstep_threshold: 8,
             stepped_down_recently: false,
@@ -163,7 +181,10 @@ impl AdaptiveFec {
             clear_micros: 0,
             recovery_probes: false,
             probe_from: None,
-            observation: FecObservation::default(),
+            observation: FecObservation {
+                downstep_threshold: 8,
+                ..FecObservation::default()
+            },
         }
     }
 
@@ -229,6 +250,12 @@ impl AdaptiveFec {
             retry_permille: residual,
             source_retry_permille: first_retries.map(|n| n.saturating_mul(1000) / sources),
             decision: FecDecision::Hold,
+            windows: self.observation.windows.saturating_add(1),
+            clean_windows: 0,
+            settled_windows: 0,
+            downstep_threshold: 0,
+            past_window,
+            gaps,
         };
         let next = self.decide(
             cur,
@@ -238,10 +265,54 @@ impl AdaptiveFec {
             sender.stats().smoothed_rtt_micros,
             &mut window,
         );
+        if next != cur {
+            self.settled_windows = 0;
+        }
+        window.clean_windows = self.clean_windows;
+        window.settled_windows = self.settled_windows;
+        window.downstep_threshold = self.downstep_threshold;
         self.observation = window;
         if next != cur {
             // Only the validated floor and the fixed tiers can be installed.
             sender.install_repair_ratio(next.0, next.1);
+        }
+    }
+
+    // Normal eight-window recovery and all upward rules remain available.
+    // During extended backoff one residual retry can otherwise erase up to
+    // 63 good windows. Only accept sustained, substantial *fresh* progress
+    // on an active RawPacket flight, without old holes or repeat pressure.
+    fn observe_raw_recovery(&mut self, cur: Ratio, w: &FecObservation) {
+        let Some(first) = w.source_retry_permille else {
+            return;
+        };
+        let at_floor = cur == self.base;
+        let credible = self.base.0 > 0
+            && !self.recovery_probes
+            && (at_floor || fec_ratio_ge(cur, (1, 2)))
+            && w.sources >= 256
+            && w.interval_us <= 1_000_000
+            && w.reports >= 4
+            && w.acknowledged >= w.sources.div_ceil(2)
+            && !w.past_window
+            && w.missing <= w.reports;
+        self.settled_windows = if !credible || first >= 15 || w.retry_permille >= 30 {
+            0
+        } else if first < 5 && w.retry_permille < 15 {
+            self.settled_windows
+                .saturating_add(1)
+                .min(RAW_SETTLED_WINDOWS)
+        } else {
+            // A little recent noise cannot complete a reduction. Charge
+            // two extra clean samples instead of erasing all evidence.
+            self.settled_windows.saturating_sub(2)
+        };
+        if self.settled_windows == RAW_SETTLED_WINDOWS {
+            self.downstep_threshold = 8;
+            if at_floor {
+                // A new loss episode after a settled floor is not a failed probe.
+                self.stepped_down_recently = false;
+            }
         }
     }
 
@@ -254,6 +325,7 @@ impl AdaptiveFec {
         rtt: u64,
         w: &mut FecObservation,
     ) -> Ratio {
+        self.observe_raw_recovery(cur, w);
         let progressing = w.reports > 0 && w.acknowledged > 0;
         let residual = w.source_retry_permille.unwrap_or(w.retry_permille);
         // Do not interpret an idle interval, repeated ACKs or a lost feedback
@@ -432,7 +504,9 @@ impl AdaptiveFec {
                 cur
             } else {
                 self.clean_windows = self.clean_windows.saturating_add(1);
-                if self.clean_windows >= self.downstep_threshold {
+                if self.clean_windows >= self.downstep_threshold
+                    || (self.settled_windows == RAW_SETTLED_WINDOWS && cur != base)
+                {
                     self.clean_windows = 0;
                     // Step down one tier at a time so lossy links where FEC absorbed loss
                     // do not oscillate sharply to baseline.
@@ -676,6 +750,142 @@ mod tests {
         policy.update(2, &mut tx);
         assert_eq!(before, policy.observation());
         assert_eq!(tx.repair_ratio(), (1, 2));
+        Ok(())
+    }
+
+    fn raw_window(
+        policy: &mut AdaptiveFec,
+        sender: &mut Sender,
+        first: u64,
+        advance: u64,
+        missing: u64,
+    ) -> FecDecision {
+        if let Some(flight) = sender.flight.as_mut() {
+            flight.retried_sources += first;
+        }
+        window(policy, sender, first * 2, advance, missing)
+    }
+
+    fn oscillating_raw() -> Result<(AdaptiveFec, Sender), crate::Error> {
+        let (_, mut sender) = fixture()?;
+        sender.enable_raw_recovery();
+        sender.set_repair_ratio(1, 3)?;
+        let mut policy = AdaptiveFec::new(0, &sender);
+        assert_eq!(policy.observation().windows, 0);
+        assert_eq!(policy.observation().downstep_threshold, 8);
+        for _ in 0..3 {
+            raw_window(&mut policy, &mut sender, 40, 300, 0);
+        }
+        assert_eq!(sender.repair_ratio(), (3, 2));
+        for threshold in [8, 16, 32] {
+            for _ in 0..threshold {
+                // Mild, persistent in-window gaps qualify for ordinary
+                // cooldown, not for early retirement of backoff.
+                raw_window(&mut policy, &mut sender, 0, 300, 12);
+            }
+            assert_eq!(sender.repair_ratio(), (5, 4));
+            raw_window(&mut policy, &mut sender, 40, 300, 0);
+            assert_eq!(sender.repair_ratio(), (3, 2));
+            assert_eq!(policy.downstep_threshold, threshold * 2);
+        }
+        Ok((policy, sender))
+    }
+
+    #[test]
+    fn strong_ack_progress_retires_old_raw_backoff_one_tier_at_a_time() -> Result<(), crate::Error>
+    {
+        let (mut policy, mut sender) = oscillating_raw()?;
+        let initial = policy.observation().windows;
+        for _ in 0..15 {
+            assert_eq!(
+                raw_window(&mut policy, &mut sender, 0, 300, 0),
+                FecDecision::Hold
+            );
+        }
+        // 2/300 is above the usual five-per-thousand cut-off.
+        assert_eq!(
+            raw_window(&mut policy, &mut sender, 2, 300, 0),
+            FecDecision::Hold
+        );
+        assert_eq!(policy.observation().settled_windows, 13);
+        assert_eq!(policy.observation().clean_windows, 0);
+        for _ in 0..2 {
+            assert_eq!(
+                raw_window(&mut policy, &mut sender, 0, 300, 0),
+                FecDecision::Hold
+            );
+        }
+        assert_eq!(
+            raw_window(&mut policy, &mut sender, 0, 300, 0),
+            FecDecision::Decrease
+        );
+        assert_eq!(sender.repair_ratio(), (5, 4));
+        assert_eq!(policy.observation().windows, initial + 19);
+        assert_eq!(policy.observation().downstep_threshold, 8);
+        assert_eq!(
+            raw_window(&mut policy, &mut sender, 40, 300, 0),
+            FecDecision::Increase
+        );
+        assert_eq!(sender.repair_ratio(), (3, 2));
+        assert_eq!(policy.downstep_threshold, 16);
+        Ok(())
+    }
+
+    #[test]
+    fn weak_feedback_or_an_idle_period_cannot_retire_raw_backoff() -> Result<(), crate::Error> {
+        for case in 0..8 {
+            let (mut policy, mut sender) = oscillating_raw()?;
+            for _ in 0..15 {
+                raw_window(&mut policy, &mut sender, 0, 300, 0);
+            }
+            let mut advance = 300;
+            let mut first = 0;
+            let mut missing = 0;
+            match case {
+                0 => advance = 0,
+                1 => advance = 149,
+                2 => missing = 9,
+                3 => first = 5,
+                4 => {
+                    policy.update(policy.checked_at + 8_000_000, &mut sender);
+                    assert_eq!(policy.observation().settled_windows, 15);
+                }
+                5 => {
+                    if let Some(flight) = sender.flight.as_mut() {
+                        flight.past_window_request = true;
+                    }
+                }
+                6 => sender.stats.retransmits += 9,
+                _ => {
+                    sender.stats.sources += 300;
+                    sender.acked += 300;
+                    policy.update(policy.checked_at + 250_000, &mut sender);
+                    assert_eq!(policy.observation().decision, FecDecision::NoProgress);
+                    assert_eq!(policy.observation().settled_windows, 0);
+                    continue;
+                }
+            }
+            raw_window(&mut policy, &mut sender, first, advance, missing);
+            assert_eq!(policy.observation().settled_windows, 0);
+            assert_eq!(policy.downstep_threshold, 64);
+            assert_eq!(sender.repair_ratio(), (3, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settled_floor_does_not_pin_backoff_to_unrelated_later_loss() -> Result<(), crate::Error> {
+        let (mut policy, mut sender) = oscillating_raw()?;
+        for _ in 0..72 {
+            raw_window(&mut policy, &mut sender, 0, 300, 0);
+        }
+        assert_eq!(sender.repair_ratio(), (1, 3));
+        assert_eq!(
+            raw_window(&mut policy, &mut sender, 40, 0, 0),
+            FecDecision::Increase
+        );
+        assert_eq!(sender.repair_ratio(), (2, 3));
+        assert_eq!(policy.downstep_threshold, 8);
         Ok(())
     }
 

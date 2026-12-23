@@ -165,6 +165,47 @@ pub(super) fn peer_binding_json(
     })
 }
 
+// Local only. Keep socket admission, record acceptance and inner delivery
+// separate, without adding fields to the on-wire peer meter format.
+pub(super) fn raw_ingress_json(
+    snapshot: l2tunnel_runtime::hub::RawIngressSnapshot,
+) -> serde_json::Value {
+    let s = snapshot.socket;
+    let d = snapshot.drain;
+    serde_json::json!({
+        "address_bound": s.address_bound,
+        "received": s.received,
+        "read_errors": s.errors,
+        "malformed": s.malformed,
+        "unmatched": s.unmatched,
+        "empty": s.empty,
+        "enqueued": s.enqueued,
+        "full": s.full,
+        "full_wait_us": s.full_wait_us,
+        "max_full_wait_us": s.max_full_wait_us,
+        "closed": s.closed,
+        "peak_depth": s.peak_depth,
+        "dequeued": d.dequeued,
+        "empty_dequeued": d.empty,
+        "invalid": d.invalid,
+        "invalid_cover": d.invalid_cover,
+        "open_failed": d.open_failed,
+        "opened": d.opened,
+        "decoded": d.decoded,
+        "accepted": d.accepted,
+        "port_full": d.port_full,
+        "port_peak": d.port_peak,
+        "port_yields": d.port_yields,
+        "port_waits": d.port_waits,
+        "port_timeouts": d.port_timeouts,
+        "port_stalled": d.port_stalled,
+        "max_port_wait_us": d.max_port_wait_us,
+        "max_wait_us": d.max_wait_us,
+        "wait_us_log2": d.wait_us_log2,
+        "max_backlogged_gap_us": d.max_backlogged_gap_us,
+    })
+}
+
 pub(super) fn peer_metrics_json(
     metrics: &l2tunnel_runtime::hub::HubPeerMetrics,
 ) -> serde_json::Value {
@@ -228,6 +269,9 @@ pub fn snapshot_to_json(snap: &HubSnapshot) -> serde_json::Value {
                     "adaptation": sender.adaptation.map(|w| serde_json::json!({
                         "decision": format!("{:?}", w.decision),
                         "interval_us": w.interval_us, "sources": w.sources,
+                        "windows": w.windows, "clean_windows": w.clean_windows,
+                        "downstep_threshold": w.downstep_threshold, "settled_windows": w.settled_windows,
+                        "past_window": w.past_window, "gaps": w.gaps,
                         "retry_permille": w.retry_permille, "reports": w.reports,
                         "missing": w.missing, "acknowledged": w.acknowledged,
                     })),

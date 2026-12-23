@@ -3008,9 +3008,14 @@ mod tests {
         )?;
         tx.install_tuning_local(clock, changed);
         tx.maintenance_tick(clock + 250_000);
+        // Retuning clears every observation and restores the initial
+        // eight-window threshold, including after earlier reversals.
         assert_eq!(
             tx.swift_observation().and_then(|s| s.adaptation),
-            Some(Default::default())
+            Some(l2tunnel_swift::FecObservation {
+                downstep_threshold: 8,
+                ..Default::default()
+            })
         );
         assert_eq!(
             (tx.metrics().fec_numerator, tx.metrics().fec_denominator),

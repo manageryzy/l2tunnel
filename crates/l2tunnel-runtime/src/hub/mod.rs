@@ -25,7 +25,9 @@ pub mod obfs_carrier;
 pub mod openvpn_carrier;
 /// Fake TCP (`raw-packet`) IPv4+TCP wire codec & Linux/Android raw socket owner for Hub v2.
 pub mod raw_carrier;
+mod raw_ingress;
 mod raw_listener;
+pub use raw_ingress::{RawDrainStats, RawIngressSnapshot, RawSocketStats};
 /// Per-peer high-speed Hub v2 Swift/FEC/fragmentation/LZ4/credit/control pipeline.
 pub mod session_pipeline;
 /// High-speed async QUIC DATAGRAM, coalesced stream, UDP, OpenVPN-like, and Fake TCP session runners.
@@ -914,6 +916,11 @@ pub struct HubClientControl {
 }
 
 impl HubClientControl {
+    /// RawPacket client receive stages for this connection, if attached.
+    pub fn raw_ingress(&self) -> Option<RawIngressSnapshot> {
+        self.primary.telemetry.raw_ingress().map(|rx| rx.snapshot())
+    }
+
     /// Read-only server-assigned debug info received inside Noise M2.
     pub fn assigned_debug_info(&self) -> &AssignedDebugInfo {
         &self.assigned

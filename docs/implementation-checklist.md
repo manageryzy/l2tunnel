@@ -72,6 +72,11 @@ MOD-RAWPHASE-06..09. Common and Hub use the same Swift sender rules.
 The Common receive horizon and plan storage limits are separate. The
 isolated Linux results do not qualify a public path, TAP or mobile devices.
 
+[RawPacket client admission and adaptive repair](common-hub-migration-evidence.md#rawpacket-client-admission-and-adaptive-repair-2026-12-21)
+continues FIX-07, CH-25 and SW-01. The dedicated Hub raw socket, the
+virtual port and the Swift sender have separate pressure measurements.
+These Linux namespace checks leave public path qualification open.
+
 [CH-25](modules/carrier-hardening.md) raises the Linux Hub RawPacket client
 bootstrap receive buffer from 2 to 4 MiB. The SYN test uses the runtime
 constant and checks scale 7 on Linux and 6 elsewhere. The server keeps

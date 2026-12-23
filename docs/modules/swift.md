@@ -194,6 +194,21 @@ retransmissions and control service intact.
   inspects the inner packet type. Severe pressure (at least 12%) can
   still raise protection immediately. Fixed-repair profiles remain fixed.
 
+- Repeated reversals can extend a reduction from 8 to 64 qualifying
+  windows. A RawPacket sender with a positive repair floor can retire
+  that penalty after 16 strong samples at the floor or at ratios of at
+  least 1/2. Each sample spans at most one second, sends at least 256
+  sources and gets at least four reports. ACK advance must cover at
+  least half as many sources. Old holes and more than one missing symbol
+  per report on average disqualify the sample.
+- A strong sample needs fewer than 5 first retries and fewer than 15
+  total retries per thousand new sources. Mild noise subtracts two
+  samples. At 15 first retries or 30 total retries per thousand, or
+  without the required progress, this extra evidence resets. Idle time
+  cannot supply credit. Reductions remain one tier at a time and a new
+  burst can immediately raise the ratio. The ordinary cooldown still
+  handles sparse traffic. Fixed profiles retain their configured ratio.
+
 See [sender and storage tests](../../crates/l2tunnel-swift/src/sender_storage_tests.rs),
 the [Common horizon and tuning rules](raw-common-carrier.md#large-window-rawpacket-plans)
 and [isolated Linux evidence](../common-hub-migration-evidence.md#rawpacket-adaptive-flight-and-recovery-2026-12-21).
@@ -212,6 +227,13 @@ peer, lane and generation. RawPacket senders expose the local
 `flight_limit` in source symbols and `source_retry_permille` for the
 distinct-source pressure sample. `retry_permille` still includes copies.
 The Hub listener groups these extra fields under `swift_fec.raw_recovery`.
+The listener's local `swift_fec.adaptation` object adds `windows`,
+`clean_windows`, `settled_windows`, `downstep_threshold`, `past_window`
+and `gaps`. Compare `windows` within one sender generation to distinguish
+fresh decisions from repeated polls. `Hold` at 3/2 can mean that the
+sender has already reached the ceiling. Retries for earlier flights can
+arrive during a window with few new sources, so either retry gauge can
+exceed 1,000. Neither gauge is a measured link loss percentage.
 The existing peer meter wire payload is unchanged.
 
 | Decision gauge | Meaning |

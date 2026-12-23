@@ -319,6 +319,18 @@ impl HubRawSocket {
         Ok((raw, actual))
     }
 
+    /// A dedicated client accepts only packets for its selected local IPv4
+    /// address. Filter at the socket too, so locally delivered inner TCP
+    /// packets on other addresses need not be copied back to the reader.
+    /// The userspace endpoint check is still required in either case.
+    pub(super) fn bind_client_address(&self, local: Ipv4Addr) -> bool {
+        !local.is_unspecified()
+            && self
+                .socket
+                .bind(&socket2::SockAddr::from(SocketAddrV4::new(local, 0)))
+                .is_ok()
+    }
+
     /// Nonblocking receive of one raw IPv4 packet into `buf`.
     pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         use std::mem::MaybeUninit;
