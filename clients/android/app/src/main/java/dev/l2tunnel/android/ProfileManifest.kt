@@ -424,7 +424,10 @@ data class AndroidVpnProfile(
             require(carrier in SUPPORTED_HUB_CARRIERS) { "Unsupported Hub carrier: $carrier" }
             val remote = hub.optString("remote", "").trim()
             require(remote.isNotEmpty() && remote.contains(':') && !remote.any { it.isWhitespace() }) {
-                "hub.json remote must be a valid IP:PORT"
+                "hub.json remote must be a valid host:port"
+            }
+            require(hubDnsHost(remote) == null || (layer == "tun" && carrier == "quic")) {
+                "Hub DNS endpoints require QUIC and TUN"
             }
             val noiseProfile = hub.optString("noise_profile", "ik").trim()
             require(noiseProfile in SUPPORTED_NOISE) { "Unsupported Noise profile: $noiseProfile" }

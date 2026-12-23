@@ -290,6 +290,12 @@ impl<'a> HubCommands<'a> {
 }
 
 impl HubClientBackend {
+    #[cfg(unix)]
+    pub(super) fn with_destination(mut self, destination: SocketAddr) -> Self {
+        self.remote = destination;
+        self
+    }
+
     /// Retain only display metadata from the file profile. The authenticated
     /// control handle remains the authority for negotiated settings.
     pub fn new(

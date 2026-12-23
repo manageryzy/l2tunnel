@@ -40,6 +40,37 @@ pub(super) async fn join(session: &mut Active) {
     let _ = session.runtime.as_mut().await;
 }
 
+#[cfg(unix)]
+async fn resolve_host(
+    lookup: &crate::service::HubLookup,
+    deadline: Instant,
+) -> io::Result<std::net::Ipv4Addr> {
+    let mut waits = [200, 500].into_iter();
+    loop {
+        check(deadline)?;
+        let fetch = Arc::clone(lookup);
+        match tokio::task::spawn_blocking(move || fetch())
+            .await
+            .map_err(io::Error::other)?
+        {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrNotAvailable
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                let Some(ms) = waits.next() else {
+                    return Err(e);
+                };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn establish_client(
     shared: &Arc<Shared>,
     plan: &Prepared,
@@ -49,8 +80,21 @@ pub(super) async fn establish_client(
 ) -> io::Result<Active> {
     setup::stage(shared, accepted.operation, SetupStage::Configuration);
     #[cfg(unix)]
+    let mut destination = hub_plan.config.remote;
+    #[cfg(unix)]
     let connection = match plan.hosted() {
-        Some(host) => host.connection.clone(),
+        Some(host) => {
+            let mut attempt = host.connection.clone();
+            if let Some(lookup) = &host.lookup {
+                setup::stage(shared, accepted.operation, SetupStage::SocketConnect);
+                let ip = resolve_host(lookup, deadline).await.inspect_err(|_| {
+                    setup::reason(shared, accepted.operation, SetupFailureReason::LocalIo);
+                })?;
+                attempt.resolve_quic(ip)?;
+                destination.set_ip(ip.into());
+            }
+            attempt
+        }
         None => hub_plan.config.connection_plan(&hub_plan.base_dir)?,
     };
     #[cfg(not(unix))]
@@ -91,13 +135,16 @@ pub(super) async fn establish_client(
         return Err(error);
     }
 
-    let backend = Arc::new(HubClientBackend::new(
+    let backend = HubClientBackend::new(
         client.control(),
         &hub_plan.config,
         local_label,
         local_dev.device().attached(),
         accepted.operation.value(),
-    ));
+    );
+    #[cfg(unix)]
+    let backend = backend.with_destination(destination);
+    let backend = Arc::new(backend);
 
     let run_backend = Arc::clone(&backend);
     let run_shared = Arc::clone(shared);

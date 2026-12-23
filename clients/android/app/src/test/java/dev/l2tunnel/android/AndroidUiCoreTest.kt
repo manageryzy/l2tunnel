@@ -20,6 +20,43 @@ import javax.crypto.SecretKey
 
 class AndroidUiCoreTest {
     @Test
+    fun hubDnsStaysInProfileThroughEditsAndExport() {
+        val root = Files.createTempDirectory("hub-ddns-test").toFile()
+        try {
+            val secrets = KeystoreSecretStore(InMemoryAesKeyProvider())
+            val store = ProfileStore(root, secretStore = secrets)
+            val link = HubShareUri(
+                name = "Android-Home", layer = "tun", carrier = "quic", remote = "home.example.test:1195",
+                noise = "ik", serverPub = ByteArray(32) { 0x11 }, caDer = byteArrayOf(48, 4, 2, 1),
+                serverName = "original.example", serverPin = ByteArray(32) { 0x44 },
+                secrets = HubShareSecrets(noisePrivate = ByteArray(32) { 0x22 }, memberPk8 = ByteArray(48) { 0x33 }),
+            )
+            val encoded = link.encode()
+            assertTrue(encoded.contains("remote=home.example.test%3A1195"))
+            val original = store.importShareUri(encoded)
+            assertEquals(link.remote, checkNotNull(original.profile).udpPeer)
+            val updated = store.saveEditedProfile(original.id, checkNotNull(original.profile).copy(udpPeer = "new.example.test:1195"))
+            val exported = HubShareUri.decode(store.exportShareUri(updated.id, includeSecrets = true))
+            assertEquals("new.example.test:1195", exported.remote)
+            assertEquals(link.serverName, exported.serverName)
+            assertArrayEquals(link.serverPin, exported.serverPin)
+            assertArrayEquals(link.caDer, exported.caDer)
+            assertArrayEquals(link.secrets.noisePrivate, exported.secrets.noisePrivate)
+            assertArrayEquals(link.secrets.memberPk8, exported.secrets.memberPk8)
+            val stage = File(root, "stage")
+            secrets.materializeRuntimeDirectory(updated.directory, stage)
+            assertTrue(File(stage, "hub.json").readText().contains("new.example.test:1195"))
+            assertEquals(null, hubDnsHost("192.0.2.1:1195"))
+            assertEquals(null, hubDnsHost("[2001:db8::1]:1195"))
+            listOf("-bad.test:1195", "a..b:1195", "host:0", "user@host:1195", "host:65536", "256.1.1.1:80").forEach {
+                assertTrue(runCatching { hubDnsHost(it) }.isFailure)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun invalidHubTransportFieldsAreNotSilentlyReplaced() {
         val link = "l2tunnel://v1/hub-connect?layer=tap&carrier=quic-like&remote=1.2.3.4%3A4433&server_pub=" +
             "11".repeat(32)

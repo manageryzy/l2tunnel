@@ -486,6 +486,9 @@ data class HubShareUri(
         require(remote.isNotBlank() && remote.contains(':') && !remote.any { it.isWhitespace() }) {
             "remote must be a non-empty host:port"
         }
+        require(hubDnsHost(remote) == null || (layer == "tun" && carrier == "quic")) {
+            "Hub DNS endpoints require QUIC and TUN"
+        }
         require(noise in SUPPORTED_NOISE) { "Unsupported Noise profile: $noise" }
         require(deviceMtu in 1280..9000 && pathMtu in 1200..1500) { "Invalid Hub MTU" }
         secrets.obfsKey?.let { require(it.size == 32 && it.any { b -> b.toInt() != 0 }) { "Invalid Hub obfuscation key" } }

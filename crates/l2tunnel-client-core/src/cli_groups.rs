@@ -151,9 +151,10 @@ pub(super) const HELP: &str =
                [--routing-link-local] [--per-peer-device DEV] [--sni HOST]
                [--share-uri] [--include-secrets]
   hub remove-peer --hub-dir DIR --name NAME
-  hub share --config PATH [--name NAME] [--tun CIDR] [--routes CIDR,...] [--dns IP,...] [--include-secrets]
+  hub share --config PATH [--remote DNS:PORT] [--name NAME] [--tun CIDR] [--routes CIDR,...] [--dns IP,...] [--include-secrets]
       (encode a multi-client hub client-<name>.json into an l2tunnel://v1/hub-connect?... URI)
   hub import --uri URI|- --output DIR [--name NAME] [--device DEV]
+  hub import --uri - --check-only
       (materialize an l2tunnel://v1/hub-connect?... URI into DIR/client-<name>.json; use --uri - for stdin)
   hub validate --config PATH
   hub status|peers|fdb --control-socket PATH

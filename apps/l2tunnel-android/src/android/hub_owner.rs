@@ -9,6 +9,7 @@ pub(super) struct Owner {
     pub(super) telemetry: Arc<HubTelemetry>,
     pub(super) attachment: HubAttachment,
     pub(super) profile: HubClientFileConfig,
+    pub(super) lookup: Option<service::HubLookup>,
     pub(super) directory: PathBuf,
     pub(super) protector: Option<HubSocketProtector>,
 }
@@ -34,12 +35,13 @@ impl Owner {
             telemetry,
             attachment,
             profile,
+            lookup,
             directory,
             protector,
         } = self;
         let observer = Arc::clone(&telemetry);
         let (ready, gate) = tokio::sync::watch::channel(false);
-        let (handle, run) = service::channel_with_hub_client(
+        let (handle, run) = service::channel_with_resolving_hub_client(
             HubClientPlan {
                 config: profile,
                 base_dir: directory,
@@ -47,6 +49,7 @@ impl Owner {
             attachment,
             gate,
             protector,
+            lookup,
             move |session| observer.replace_session(session),
         )?;
         handle.set_auto_recovery(service::AutoRecoveryPolicy {

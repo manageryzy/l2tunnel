@@ -400,6 +400,12 @@ class L2TunnelVpnService : VpnService() {
                     updateNotification("Connected · ${profile.udpPeer}")
                 },
                 allowRootPeer = profile.requiresRoot,
+                lookup = { host ->
+                    if (profile.isHub && profile.usesVpnServiceTun && profile.cover == "quic" &&
+                        !profile.requiresRoot && host == hubDnsHost(profile.udpPeer)
+                    ) getSystemService(ConnectivityManager::class.java)?.let { underlyingLookup(it, host) }
+                    else null
+                },
             )
             broker = fdBroker
             fdBroker.start()

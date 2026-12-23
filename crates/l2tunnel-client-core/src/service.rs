@@ -1498,7 +1498,24 @@ pub fn channel_with_hub_client(
     protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
     observer: impl Fn(Option<Arc<hub_backend::HubClientBackend>>) + Send + Sync + 'static,
 ) -> io::Result<(Handle, Run)> {
-    let prepared = Prepared::hosted_hub(plan, device, ready, protector)?;
+    channel_with_resolving_hub_client(plan, device, ready, protector, None, observer)
+}
+
+/// Synchronous host lookup, executed on the blocking pool for each hosted setup.
+#[cfg(unix)]
+pub type HubLookup = Arc<dyn Fn() -> io::Result<std::net::Ipv4Addr> + Send + Sync>;
+
+/// As for channel_with_hub_client, with per-attempt resolution for one QUIC lane.
+#[cfg(unix)]
+pub fn channel_with_resolving_hub_client(
+    plan: hub_backend::HubClientPlan,
+    device: crate::hub_config::HubAttachment,
+    ready: watch::Receiver<bool>,
+    protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+    lookup: Option<HubLookup>,
+    observer: impl Fn(Option<Arc<hub_backend::HubClientBackend>>) + Send + Sync + 'static,
+) -> io::Result<(Handle, Run)> {
+    let prepared = Prepared::hosted_hub(plan, device, ready, protector, lookup)?;
     Ok(create_channel(Some(prepared), Some(Box::new(observer))))
 }
 

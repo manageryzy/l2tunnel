@@ -78,10 +78,15 @@ pub(super) fn accepted(verb: &str) -> Option<(&'static [&'static str], &'static 
         ),
         "remove-peer" => (&["--hub-dir", "--name"], &[]),
         "share" => (
-            &["--config", "--name", "--tun", "--routes", "--dns"],
+            &[
+                "--config", "--name", "--tun", "--routes", "--dns", "--remote",
+            ],
             &["--include-secrets"],
         ),
-        "import" => (&["--uri", "--output", "--name", "--device"], &[]),
+        "import" => (
+            &["--uri", "--output", "--name", "--device"],
+            &["--check-only"],
+        ),
         "validate" => (&["--config"], &[]),
         "status" | "peers" | "fdb" => (&[], &[]),
         "kick" | "revoke-peer" => (&["--peer-id"], &[]),
@@ -105,6 +110,7 @@ pub(super) enum HubCommand {
     },
     Share {
         config: PathBuf,
+        remote: Option<String>,
         name: Option<String>,
         tun: Option<String>,
         routes: Vec<String>,
@@ -113,7 +119,7 @@ pub(super) enum HubCommand {
     },
     Import {
         uri: String,
-        output: PathBuf,
+        output: Option<PathBuf>,
         name: Option<String>,
         device: Option<String>,
     },
@@ -506,6 +512,7 @@ pub(super) fn parse(
                 .unwrap_or_default();
             Ok(HubCommand::Share {
                 config,
+                remote: options.get("--remote").cloned(),
                 name,
                 tun,
                 routes,
@@ -518,11 +525,21 @@ pub(super) fn parse(
                 .get("--uri")
                 .ok_or_else(|| usage("hub import requires --uri URI (or --uri - for stdin)"))?
                 .clone();
-            let output = PathBuf::from(
-                options
-                    .get("--output")
-                    .ok_or_else(|| usage("hub import requires --output DIR"))?,
-            );
+            let output = if flag("--check-only") {
+                if ["--output", "--name", "--device"]
+                    .iter()
+                    .any(|k| options.contains_key(*k))
+                {
+                    return Err(usage(
+                        "hub import --check-only does not write or override profiles",
+                    ));
+                }
+                None
+            } else {
+                Some(PathBuf::from(options.get("--output").ok_or_else(|| {
+                    usage("hub import requires --output DIR or --check-only")
+                })?))
+            };
             let name = options.get("--name").cloned();
             let device = options.get("--device").cloned();
             Ok(HubCommand::Import {
@@ -751,6 +768,7 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
         },
         HubCommand::Share {
             config,
+            remote,
             name,
             tun,
             routes,
@@ -785,6 +803,19 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
                     return Exit::Failed;
                 }
             };
+            if let Some(remote) = remote {
+                if share.layer != "tun"
+                    || share.carrier != "quic"
+                    || crate::local::share_uri::hub_dns_endpoint(&remote).is_none()
+                {
+                    let _ = writeln!(
+                        err,
+                        "hub share --remote requires a QUIC TUN profile and a DNS hostname:port for Android"
+                    );
+                    return Exit::Failed;
+                }
+                share.remote = remote;
+            }
             share.tun = tun;
             share.routes = routes;
             share.dns = dns;
@@ -835,6 +866,40 @@ pub(super) fn run(cmd: HubCommand, json: bool, out: &mut dyn Write, err: &mut dy
                 buf
             } else {
                 uri
+            };
+            let Some(output) = output else {
+                let valid = HubShareProfile::decode(&raw_uri).is_ok_and(|p| {
+                    let numeric = p
+                        .remote
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|a| a.port() != 0);
+                    let dns = p.carrier == "quic"
+                        && p.layer == "tun"
+                        && crate::local::share_uri::hub_dns_endpoint(&p.remote).is_some();
+                    (numeric || dns) && (p.carrier != "quic" || p.ca_der.is_some())
+                });
+                if !valid {
+                    let _ = writeln!(
+                        err,
+                        "Invalid Hub link, unsupported endpoint or missing QUIC trust root"
+                    );
+                    return Exit::Failed;
+                }
+                return if writeln!(
+                    out,
+                    "{}",
+                    if json {
+                        r#"{"valid":true}"#
+                    } else {
+                        "Valid Hub link syntax"
+                    }
+                )
+                .is_ok()
+                {
+                    Exit::Completed
+                } else {
+                    Exit::Failed
+                };
             };
             let parsed = match HubShareProfile::decode(&raw_uri) {
                 Ok(p) => p,
@@ -1056,6 +1121,7 @@ mod tests {
         init_opts.insert("--mode".into(), "l3-shared-tun".into());
         init_opts.insert("--output".into(), srv_dir.display().to_string());
         init_opts.insert("--udp-bind".into(), "127.0.0.1:4433".into());
+        init_opts.insert("--quic-bind".into(), "127.0.0.1:1195".into());
         init_opts.insert("--noise".into(), "ikpsk2".into());
         init_opts.insert("--udp-obfs-bind".into(), "127.0.0.1:4434".into());
         let init_cmd = parse("init", &[], &init_opts, |_| false).map_err(|u| u.0)?;
@@ -1095,6 +1161,40 @@ mod tests {
         assert!(add_uri.starts_with("l2tunnel://v1/hub-connect?"));
         assert_eq!(add_json["includes_secrets"], serde_json::json!(true));
 
+        let mut quic = add_opts.clone();
+        quic.insert("--name".into(), "mobile".into());
+        quic.insert("--carrier".into(), "quic".into());
+        quic.insert("--allowed-ips".into(), "10.231.0.11/32".into());
+        let cmd = parse("add-peer", &[], &quic, |_| false).map_err(|u| u.0)?;
+        assert_eq!(run(cmd, true, &mut out, &mut err_buf), Exit::Completed);
+        let profile = srv_dir.join("client-mobile.json");
+        let original = std::fs::read(&profile)?;
+        let mut opts = BTreeMap::from([
+            ("--config".to_owned(), profile.display().to_string()),
+            ("--remote".into(), "home.example.test:1195".into()),
+        ]);
+        let cmd = parse("share", &[], &opts, |_| false).map_err(|u| u.0)?;
+        out.clear();
+        assert_eq!(run(cmd, false, &mut out, &mut err_buf), Exit::Completed);
+        let link = String::from_utf8(out.clone())?;
+        assert!(link.contains("remote=home.example.test%3A1195"));
+        let check = BTreeMap::from([("--uri".to_owned(), link)]);
+        let cmd = parse("import", &[], &check, |k| k == "--check-only").map_err(|u| u.0)?;
+        out.clear();
+        assert_eq!(run(cmd, false, &mut out, &mut err_buf), Exit::Completed);
+        assert_eq!(out, b"Valid Hub link syntax\n");
+        for invalid in [
+            "a..b:1195",
+            "-bad.test:1195",
+            "bad@test:1195",
+            "host:65536",
+            "127.0.0.1:0",
+        ] {
+            opts.insert("--remote".into(), invalid.to_owned());
+            let cmd = parse("share", &[], &opts, |_| false).map_err(|u| u.0)?;
+            assert_eq!(run(cmd, false, &mut out, &mut err_buf), Exit::Failed);
+        }
+        assert_eq!(std::fs::read(&profile)?, original);
         // 3. hub share (public by default -> omits secrets)
         let mut share_opts = BTreeMap::new();
         share_opts.insert(

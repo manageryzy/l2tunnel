@@ -29,6 +29,7 @@ enum Open {
 }
 #[cfg(unix)]
 pub(super) struct HostedHub {
+    pub(super) lookup: Option<super::HubLookup>,
     pub(super) ready: tokio::sync::watch::Receiver<bool>,
     pub(super) device: Arc<tokio::sync::Mutex<crate::hub_config::HubAttachment>>,
     pub(super) connection: crate::hub_config::HubConnectionPlan,
@@ -326,6 +327,7 @@ impl Prepared {
         device: crate::hub_config::HubAttachment,
         ready: tokio::sync::watch::Receiver<bool>,
         protector: Option<l2tunnel_runtime::hub::HubSocketProtector>,
+        lookup: Option<super::HubLookup>,
     ) -> io::Result<Self> {
         let connection = plan.config.connection_plan(&plan.base_dir)?;
         let layer = connection.layer();
@@ -342,6 +344,7 @@ impl Prepared {
                 ready,
                 connection,
                 protector,
+                lookup,
             })),
             device_mtu: None,
         };

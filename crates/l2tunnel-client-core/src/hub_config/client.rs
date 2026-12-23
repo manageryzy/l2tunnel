@@ -529,6 +529,27 @@ impl HubClientFileConfig {
 }
 
 impl HubConnectionPlan {
+    // Only mutate the attempt-local destination. Keep the parsed trust roots,
+    // verification name, pin and credentials from before staging was erased.
+    #[cfg(unix)]
+    pub(crate) fn resolve_quic(&mut self, ip: std::net::Ipv4Addr) -> io::Result<()> {
+        match &mut self.primary.carrier {
+            HubClientCarrier::Quic { remote, .. }
+                if self.downlink.is_none()
+                    && self.primary.layer == PacketLayer::Ip
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast() =>
+            {
+                remote.set_ip(ip.into());
+                Ok(())
+            }
+            _ => Err(invalid(
+                "invalid resolved address or unsupported hosted Hub configuration",
+            )),
+        }
+    }
+
     pub(crate) fn layer(&self) -> PacketLayer {
         self.primary.layer
     }

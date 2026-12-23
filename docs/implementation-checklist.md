@@ -38,6 +38,8 @@ in order. The [dated evidence log](common-hub-migration-evidence.md)
 preserves the observations, commands and results for each change.
 The parent gates remain open.
 
+[Android Hub dynamic DNS](android-hub-ddns.md) extends CL-29, CL-30, CL-38 and FIX-07 for non-root QUIC TUN clients. The local checks cover stored identities and retained setup after a changed address. Physical roaming remains open.
+
 [Hub TAP interface transitions](common-hub-migration-evidence.md#hub-tap-interface-transitions-2026-12-17)
 records the FIX-07 regression and three isolated Linux client checks during
 v0.4.0 qualification.

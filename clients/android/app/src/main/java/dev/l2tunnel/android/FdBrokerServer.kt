@@ -38,7 +38,9 @@ class FdBrokerServer(
      * abstract socket name always includes a 128-bit random nonce.
      */
     private val allowRootPeer: Boolean = false,
+    private val lookup: ((String) -> ByteArray?)? = null,
 ) : Closeable {
+    private val resolving = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val server = LocalServerSocket(abstractName)
     private val executor: ExecutorService = Executors.newCachedThreadPool { r ->
@@ -89,6 +91,19 @@ class FdBrokerServer(
                             monitorSocket = client
                         }
                     }
+                }
+                'D'.code -> {
+                    val input = java.io.DataInputStream(client.inputStream)
+                    val bytes = ByteArray(input.readUnsignedByte())
+                    input.readFully(bytes)
+                    val address = if (resolving.compareAndSet(false, true)) {
+                        try {
+                            runCatching { lookup?.invoke(bytes.toString(Charsets.US_ASCII)) }.getOrNull()
+                        } finally {
+                            resolving.set(false)
+                        }
+                    } else null
+                    client.outputStream.write(if (address?.size == 4) byteArrayOf(49) + address else byteArrayOf(48, 0, 0, 0, 0))
                 }
                 'P'.code -> handleProtect(client)
                 'T'.code -> handleTun(client)

@@ -18,6 +18,30 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
+
+/// Parse a DNS endpoint without looking it up. Numeric sockets use the existing path.
+pub fn hub_dns_endpoint(value: &str) -> Option<(&str, u16)> {
+    let (name, service) = value.rsplit_once(':')?;
+    let host = name.strip_suffix('.').unwrap_or(name);
+    if host.len() > 253
+        || !host.bytes().any(|b| b.is_ascii_alphabetic())
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !service.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = service.parse::<u16>().ok()?;
+    (port != 0).then_some((name, port))
+}
+
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 

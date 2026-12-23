@@ -978,7 +978,32 @@ impl HubTelemetry {
     }
 }
 
-fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig, Option<[u8; 6]>)> {
+struct AndroidHubProfile {
+    config: HubClientFileConfig,
+    tap_mac: Option<[u8; 6]>,
+    hostname: Option<String>,
+}
+
+// Only ask the UID-checked VPN broker. The broker checks the requested name
+// against its immutable active profile and only queries non-VPN networks.
+fn lookup_hub(name: &str, uid: u32, host: &str) -> io::Result<std::net::Ipv4Addr> {
+    let mut s = open_with_uid(name, uid)?;
+    let size = u8::try_from(host.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    s.write_all(&[b'D', size])?;
+    s.write_all(host.as_bytes())?;
+    let mut reply = [0u8; 5];
+    s.read_exact(&mut reply)?;
+    match reply {
+        [b'1', a, b, c, d] => Ok(std::net::Ipv4Addr::new(a, b, c, d)),
+        [b'0', 0, 0, 0, 0] => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "underlying network DNS unavailable",
+        )),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+fn load_android_hub_config(directory: &Path) -> io::Result<AndroidHubProfile> {
     use serde_json::Value;
 
     fn invalid(message: &'static str) -> io::Error {
@@ -1081,6 +1106,15 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
         }
         fields.insert("obfs_key_hex".into(), encode_hex(&bytes).into());
     }
+    let mut hostname = None;
+    if let Some(Value::String(remote)) = fields.get_mut("remote")
+        && let Some((host, port)) = local::share_uri::hub_dns_endpoint(remote)
+    {
+        hostname = Some(host.to_owned());
+        // Only the in-memory typed plan needs a socket address. The owner
+        // replaces this sentinel on every attempt before opening a socket.
+        *remote = format!("0.0.0.0:{port}");
+    }
     let cfg: HubClientFileConfig = serde_json::from_value(Value::Object(fields))
         .map_err(|_| invalid("invalid or missing typed field in hub.json"))?;
     if cfg.is_paired() || cfg.socks_bind.is_some() {
@@ -1093,7 +1127,14 @@ fn load_android_hub_config(directory: &Path) -> io::Result<(HubClientFileConfig,
         return Err(invalid("tap_mac requires a kernel TAP device"));
     }
     cfg.validate()?;
-    Ok((cfg, tap_mac))
+    if hostname.is_some() && (cfg.carrier != "quic" || cfg.layer != "tun" || cfg.vni.is_some()) {
+        return Err(invalid("DNS remotes require a QUIC TUN Hub"));
+    }
+    Ok(AndroidHubProfile {
+        config: cfg,
+        tap_mac,
+        hostname,
+    })
 }
 
 fn parse_hub_tap_mac(text: &str) -> io::Result<[u8; 6]> {
@@ -1131,7 +1172,22 @@ async fn run_hub(
     parent.set_nonblocking(true)?;
     let parent = tokio::net::UnixStream::from_std(parent)?;
 
-    let (file_cfg, tap_mac) = load_android_hub_config(&directory)?;
+    let AndroidHubProfile {
+        config: file_cfg,
+        tap_mac,
+        hostname,
+    } = load_android_hub_config(&directory)?;
+    if hostname.is_some() && no_vpn_broker {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let peer = hostname.as_ref().map_or_else(
+        || file_cfg.remote.to_string(),
+        |host| format!("{host}:{}", file_cfg.remote.port()),
+    );
+    let lookup: Option<service::HubLookup> = hostname.map(|host| {
+        let broker = name.clone();
+        Arc::new(move || lookup_hub(&broker, broker_uid, &host)) as service::HubLookup
+    });
     let is_vxlan =
         file_cfg.vxlan_bind.is_some() && file_cfg.vxlan_peer.is_some() && file_cfg.vni.is_some();
     let is_tap = file_cfg.layer == "tap" && !is_vxlan;
@@ -1144,7 +1200,7 @@ async fn run_hub(
     }
     let telemetry = Arc::new(HubTelemetry {
         started_at: Instant::now(),
-        peer: file_cfg.remote.to_string(),
+        peer,
         requested_carrier: file_cfg.carrier.clone(),
         layer: file_cfg.layer.clone(),
         privileged: is_effective_root(),
@@ -1201,6 +1257,7 @@ async fn run_hub(
             telemetry,
             attachment,
             profile: file_cfg,
+            lookup,
             directory,
             protector,
         }
@@ -1321,6 +1378,41 @@ mod tests {
         assert_eq!(planned[1].device, Some(9));
         assert_eq!(planned[2].destination, Prefix::parse("128.0.0.0/1")?);
         assert_eq!(planned[2].device, Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn hub_dns_broker_round_trip_and_refusal() -> io::Result<()> {
+        let uid = rustix::process::geteuid().as_raw();
+        let name = unique_abstract_name("dns");
+        let listener = bind_abstract_listener(&name)?;
+        let worker = thread::spawn(move || -> io::Result<()> {
+            for reply in [[b'1', 192, 0, 2, 7], [b'0', 0, 0, 0, 0], [b'?', 1, 2, 3, 4]] {
+                let mut stream =
+                    UnixStream::from(net::accept_with(&listener, net::SocketFlags::CLOEXEC)?);
+                let mut prefix = [0; 2];
+                stream.read_exact(&mut prefix)?;
+                assert_eq!(prefix[0], b'D');
+                let mut query = vec![0; usize::from(prefix[1])];
+                stream.read_exact(&mut query)?;
+                assert_eq!(query, b"home.example.test");
+                stream.write_all(&reply)?;
+            }
+            Ok(())
+        });
+        let ask = || lookup_hub(&name, uid, "home.example.test");
+        assert_eq!(ask()?.octets(), [192, 0, 2, 7]);
+        assert_eq!(
+            ask().err().map(|e| e.kind()),
+            Some(io::ErrorKind::AddrNotAvailable)
+        );
+        assert_eq!(
+            ask().err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        worker
+            .join()
+            .map_err(|_| io::Error::other("DNS broker exited"))??;
         Ok(())
     }
 
@@ -1467,11 +1559,32 @@ mod tests {
             "handshake_timeout_secs": 15
         });
         std::fs::write(dir.join("hub.json"), serde_json::to_vec_pretty(&hub_json)?)?;
-        let (cfg, mac) = load_android_hub_config(&dir)?;
+        let AndroidHubProfile {
+            config: cfg,
+            tap_mac: mac,
+            ..
+        } = load_android_hub_config(&dir)?;
         assert_eq!(cfg.layer, "tun");
         assert!(mac.is_none());
         let built = cfg.build_client_config(&dir)?;
         assert_eq!(built.layer, PacketLayer::Ip);
+
+        let mut dns = hub_json.clone();
+        dns["remote"] = "home.example.test:1195".into();
+        dns["carrier"] = "quic".into();
+        dns["server_name"] = "trusted.example".into();
+        std::fs::write(dir.join("server.cert.der"), [1_u8])?;
+        let bytes = serde_json::to_vec(&dns)?;
+        std::fs::write(dir.join("hub.json"), &bytes)?;
+        let loaded = load_android_hub_config(&dir)?;
+        assert_eq!(loaded.hostname.as_deref(), Some("home.example.test"));
+        assert_eq!(loaded.config.remote.port(), 1195);
+        assert_eq!(
+            loaded.config.server_name.as_deref(),
+            Some("trusted.example")
+        );
+        assert_eq!(std::fs::read(dir.join("hub.json"))?, bytes);
+        std::fs::remove_file(dir.join("server.cert.der"))?;
 
         for (key, value) in [
             ("tx_mux_channels", serde_json::json!(256)),
@@ -1502,7 +1615,11 @@ mod tests {
         std::fs::write(dir.join("hub.json"), serde_json::to_vec(&keyed)?)?;
         assert!(load_android_hub_config(&dir).is_err());
         std::fs::write(dir.join("hub-obfs.key"), [0x55; 32])?;
-        let (masked, _) = load_android_hub_config(&dir)?;
+        let AndroidHubProfile {
+            config: masked,
+            tap_mac: _,
+            ..
+        } = load_android_hub_config(&dir)?;
         assert_eq!((masked.tx_mux_channels, masked.rx_mux_channels), (4, 2));
         assert!(masked.build_client_config(&dir).is_ok());
         assert_eq!(masked.tcp_raw_capsule, "auto");
@@ -1520,7 +1637,11 @@ mod tests {
             "server_noise_public_hex": srv_pub_hex
         });
         std::fs::write(dir.join("hub.json"), serde_json::to_vec_pretty(&tap_json)?)?;
-        let (tap_cfg, tap_mac) = load_android_hub_config(&dir)?;
+        let AndroidHubProfile {
+            config: tap_cfg,
+            tap_mac,
+            ..
+        } = load_android_hub_config(&dir)?;
         assert_eq!(tap_cfg.layer, "tap");
         assert_eq!(tap_cfg.device.as_deref(), Some("l2t-tap1"));
         assert_eq!(tap_mac, Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]));
@@ -1641,6 +1762,15 @@ mod tests {
         dir: &Path,
         tls: bool,
     ) -> io::Result<(l2tunnel_runtime::hub::HubServer, HubClientFileConfig)> {
+        loopback_kind(dir, tls, false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn loopback_kind(
+        dir: &Path,
+        tls: bool,
+        quic: bool,
+    ) -> io::Result<(l2tunnel_runtime::hub::HubServer, HubClientFileConfig)> {
         use l2tunnel_client_core::hub_config::{
             HubAddPeerRequest, HubInitRequest, HubPeerL3Config, HubServerFileConfig, add_hub_peer,
             init_hub_bundle,
@@ -1653,9 +1783,9 @@ mod tests {
             mode: "l3-shared-tun".into(),
             client_to_client: "disabled".into(),
             noise_profile: "ik".into(),
-            udp_bind: (!tls).then_some(bind),
+            udp_bind: (!tls && !quic).then_some(bind),
             tcp_bind: tls.then_some(bind),
-            quic_bind: None,
+            quic_bind: quic.then_some(bind),
             raw_bind: None,
             udp_obfs_bind: None,
             https_bind: None,
@@ -1666,7 +1796,14 @@ mod tests {
         let peer = add_hub_peer(&HubAddPeerRequest {
             hub_dir: dir.to_owned(),
             name: "mobile".into(),
-            carrier: if tls { "tcp" } else { "quic-like" }.into(),
+            carrier: if quic {
+                "quic"
+            } else if tls {
+                "tcp"
+            } else {
+                "quic-like"
+            }
+            .into(),
             remote: std::net::SocketAddr::new(bind.ip(), 1),
             device: None,
             l2: None,
@@ -1684,11 +1821,74 @@ mod tests {
             HubServerFileConfig::load(&peer.server_config)?.build_runtime(dir)?;
         let hub = l2tunnel_runtime::hub::HubServer::start(config, fabric).await?;
         let mut profile = HubClientFileConfig::load(&peer.client_config)?;
-        profile.remote = if tls { hub.tcp_addr() } else { hub.udp_addr() }
-            .ok_or_else(|| io::Error::other("loopback listener missing"))?;
+        profile.remote = if quic {
+            hub.quic_addr()
+        } else if tls {
+            hub.tcp_addr()
+        } else {
+            hub.udp_addr()
+        }
+        .ok_or_else(|| io::Error::other("loopback listener missing"))?;
         Ok((hub, profile))
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hub_dns_uses_new_address_on_manual_and_automatic_setup() -> io::Result<()> {
+        use l2tunnel_client_core::hub_config::HubServerFileConfig;
+        let (dir, telemetry) = hub_api_fixture()?;
+        let (hub, profile) = loopback_kind(&dir, false, true).await?;
+        let mut server = HubServerFileConfig::load(&dir.join("hub-server.json"))?;
+        let mut changed = profile.remote;
+        changed.set_ip("127.0.0.2".parse().map_err(io::Error::other)?);
+        server.quic_bind = Some(changed);
+        let (config, fabric) = server.build_runtime(&dir)?;
+        let second = l2tunnel_runtime::hub::HubServer::start(config, fabric).await?;
+        let (mut owner, monitor, _device) = make_owner(&dir, &telemetry, profile)?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        owner.lookup = Some(Arc::new(move || {
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(io::ErrorKind::AddrNotAvailable.into()),
+                2 => Ok(std::net::Ipv4Addr::new(127, 0, 0, 2)),
+                _ => Ok(std::net::Ipv4Addr::LOCALHOST),
+            }
+        }));
+        let (host, run) = owner.start()?;
+        let handle = host.handle.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(host.run(run, move || {
+            tx.send(()).map_err(|_| io::Error::other("ready"))
+        }));
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await?
+            .map_err(io::Error::other)?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // Runtime staging is no longer needed after ready.
+        std::fs::remove_file(dir.join("server.cert.der"))?;
+        replace_client(&handle).await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let old = handle.snapshot().generation;
+        second.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap.generation.is_some()
+                    && snap.generation != old
+                    && calls.load(Ordering::Relaxed) >= 4
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        drop(monitor);
+        task.await.map_err(io::Error::other)??;
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     fn make_owner(
         dir: &Path,
@@ -1708,6 +1908,7 @@ mod tests {
                 attachment,
                 directory: dir.to_owned(),
                 profile,
+                lookup: None,
                 telemetry: Arc::clone(telemetry),
                 protector: None,
             },
