@@ -167,6 +167,7 @@ pub(super) fn peer_binding_json(
 
 // Local only. Keep socket admission, record acceptance and inner delivery
 // separate, without adding fields to the on-wire peer meter format.
+#[cfg(target_os = "linux")]
 pub(super) fn raw_ingress_json(
     snapshot: l2tunnel_runtime::hub::RawIngressSnapshot,
 ) -> serde_json::Value {
